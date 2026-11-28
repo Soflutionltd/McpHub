@@ -1279,7 +1279,7 @@ impl ProxyServer {
         let mut tools = serde_json::json!([
             {
                 "name": "mcphub_search",
-                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default (no schemas) — set expand=true to get inputSchemas. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list.",
+                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default: inputSchema for the top 3 results only — set expand=true to get every inputSchema. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1437,6 +1437,28 @@ impl ProxyServer {
         }
     }
 
+    /// Juste après un démarrage sans cache, l'index se remplit en tâche de fond : une recherche
+    /// lancée là ne verrait que des noms de serveurs, et l'agent devrait chercher une seconde fois.
+    /// On attend donc l'index (5 s au plus) tant qu'un serveur visible y manque et que la
+    /// reconstruction tourne. Index complet ou reconstruction finie : aucune attente.
+    async fn wait_for_index(&self, servers: &[String]) {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let started = Instant::now();
+        loop {
+            let complete = {
+                let engine = self.search_engine.lock().await;
+                servers.iter().all(|s| engine.has_server(s))
+            };
+            if complete
+                || !self.catalog_refresh_in_progress.load(Ordering::SeqCst)
+                || started.elapsed() >= LIMIT
+            {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     async fn handle_discover(
         &self,
         id: Option<serde_json::Value>,
@@ -1495,6 +1517,7 @@ impl ProxyServer {
                 .collect()
         };
         all_server_names.retain(|s| crate::tenant::visible(&ctx, s));
+        self.wait_for_index(&all_server_names).await;
         let engine = self.search_engine.lock().await;
         let (effective_server_filter, filter_source) = infer_discover_server_filter(
             query,
@@ -1563,11 +1586,13 @@ impl ProxyServer {
             let mut seen_servers: Vec<String> = Vec::new();
             let tools_json: Vec<serde_json::Value> = paginated
                 .iter()
-                .map(|tool| {
+                .enumerate()
+                .map(|(rank, tool)| {
                     if !seen_servers.contains(&tool.server_name) {
                         seen_servers.push(tool.server_name.clone());
                     }
-                    // Compact: short description, no schema. Expand mode includes full schema.
+                    // Compact : description courte ; schéma des premiers résultats seulement, pour
+                    // que l'agent appelle l'outil sans chercher une seconde fois. Expand : tous.
                     let desc_limit = if expand { 200 } else { 120 };
                     let desc: String = tool.description.chars().take(desc_limit).collect();
                     let key = format!("{}__{}", tool.server_name, tool.original_name);
@@ -1591,6 +1616,9 @@ impl ProxyServer {
                             "tool": tool.original_name,
                             "description": desc,
                         });
+                        if rank < COMPACT_SCHEMAS {
+                            obj["inputSchema"] = strip_schema(&tool.tool_def.input_schema);
+                        }
                         if calls > 0 {
                             obj["calls"] = serde_json::json!(calls);
                         }
@@ -1638,7 +1666,7 @@ impl ProxyServer {
             }
             if !expand && !tools_json.is_empty() {
                 payload["hint"] = serde_json::json!(
-                    "Compact mode (no schemas). Re-call with expand=true to see inputSchemas, or use mcphub_call directly which returns the schema on argument error."
+                    "Compact mode: inputSchema for the top results only. Call mcphub_call directly; re-call with expand=true only if the tool you need has no inputSchema here."
                 );
             }
             let text = serde_json::to_string(&payload).unwrap();
@@ -3957,6 +3985,9 @@ fn unknown_arguments(schema: &serde_json::Value, arguments: &serde_json::Value) 
     unknown.sort();
     unknown
 }
+
+/// Résultats de `mcphub_search` (mode compact) qui portent leur schéma d'arguments.
+const COMPACT_SCHEMAS: usize = 3;
 
 /// Strip noise from inputSchema: remove title, examples, $schema, additionalProperties.
 /// Keeps type, properties, required, description (on root only), items, enum.
