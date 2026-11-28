@@ -1437,24 +1437,18 @@ impl ProxyServer {
         }
     }
 
-    /// Juste après un démarrage sans cache, l'index se remplit en tâche de fond : une recherche
-    /// lancée là ne verrait que des noms de serveurs, et l'agent devrait chercher une seconde fois.
-    /// On attend donc l'index (5 s au plus) tant qu'un serveur visible y manque et que la
-    /// reconstruction tourne. Index complet ou reconstruction finie : aucune attente.
-    async fn wait_for_index(&self, servers: &[String]) {
+    /// Juste après un démarrage sans cache, l'index se construit en tâche de fond (en une fois,
+    /// à la fin) : une recherche lancée là ne verrait que des noms de serveurs, et l'agent
+    /// devrait chercher une seconde fois. On attend donc l'index (5 s au plus) tant qu'il est
+    /// vide et que la reconstruction tourne. Un index déjà construit n'attend jamais, même si un
+    /// serveur en panne y manque.
+    async fn wait_for_index(&self) {
         const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
         let started = Instant::now();
-        loop {
-            let complete = {
-                let engine = self.search_engine.lock().await;
-                servers.iter().all(|s| engine.has_server(s))
-            };
-            if complete
-                || !self.catalog_refresh_in_progress.load(Ordering::SeqCst)
-                || started.elapsed() >= LIMIT
-            {
-                return;
-            }
+        while self.search_engine.lock().await.tool_count() == 0
+            && self.catalog_refresh_in_progress.load(Ordering::SeqCst)
+            && started.elapsed() < LIMIT
+        {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
@@ -1517,7 +1511,7 @@ impl ProxyServer {
                 .collect()
         };
         all_server_names.retain(|s| crate::tenant::visible(&ctx, s));
-        self.wait_for_index(&all_server_names).await;
+        self.wait_for_index().await;
         let engine = self.search_engine.lock().await;
         let (effective_server_filter, filter_source) = infer_discover_server_filter(
             query,
