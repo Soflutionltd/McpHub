@@ -34,7 +34,7 @@ def main() -> None:
         "",
         f"- Date : {meta.get('date')}",
         f"- Modèle : {meta.get('model')} (effort {meta.get('effort')}), SDK {meta.get('sdk')}",
-        f"- McpHub : {meta.get('mcphub')}",
+        f"- McpHub : {meta.get('mcphub')}, démarrage {meta.get('mcphub_start', 'cold')}",
         f"- Délai client par appel d'outil : {meta.get('client_timeout_s')} s",
         f"- Tarifs utilisés ($/M tokens) : {meta.get('price_per_mtok_usd')}",
         f"- Exécutions : {len(rows)}",

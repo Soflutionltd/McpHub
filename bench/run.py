@@ -26,6 +26,7 @@ import anthropic
 BENCH = Path(__file__).resolve().parent
 sys.path.insert(0, str(BENCH))
 import data
+import fake_server
 from mcp_client import McpTimeout, StdioMcp, clean_env
 
 MODEL = "claude-sonnet-5-5"
@@ -99,7 +100,7 @@ class Hub:
     installation n'est lu ni modifié.
     """
 
-    def __init__(self, binary: str, client_js: str):
+    def __init__(self, binary: str, client_js: str, warm: bool):
         self.root = Path(tempfile.mkdtemp(prefix="mcphub-bench-"))
         hub = self.root / "hub"
         (self.root / "home").mkdir()
@@ -127,6 +128,14 @@ class Hub:
                 self.daemon.kill()
                 raise RuntimeError("le démon McpHub de test n'a pas démarré")
             time.sleep(0.1)
+        # Le démon crée son jeton d'accès à la première requête HTTP (l'installation le fait
+        # d'habitude). Sans ce fichier, le client Node se rabat sur `McpHub stdio`.
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as probe:
+            probe.sendall(b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            probe.recv(1024)
+        if not (hub / "auth-token").exists():
+            self.daemon.kill()
+            raise RuntimeError("le démon McpHub de test n'a pas créé son jeton")
         node = shutil.which("node") or "node"
         env["PATH"] = f"{Path(node).parent}:{env['PATH']}"
         env["MCPHUB_BINARY"] = binary
@@ -137,6 +146,23 @@ class Hub:
             "input_schema": t.get("inputSchema") or {"type": "object"},
         } for t in self.client.list_tools()]
         self.instructions = self.client.instructions
+        if warm:
+            self._wait_indexed()
+
+    def _wait_indexed(self) -> None:
+        """Usage normal : le démon tourne déjà et son index est complet avant la tâche."""
+        expected = sum(len(fake_server.tools_for(kind)) for kind in SERVERS)
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            text, _ = self.client.call("mcphub_search", {"query": "warmup", "top_k": 1},
+                                       timeout=CLIENT_TIMEOUT)
+            try:
+                if json.loads(text).get("total_indexed", 0) >= expected:
+                    return
+            except json.JSONDecodeError:
+                pass
+            time.sleep(0.2)
+        raise RuntimeError("index McpHub incomplet après 60 s")
 
     def call(self, name: str, args: dict) -> tuple[str, bool]:
         return self.client.call(name, args, timeout=CLIENT_TIMEOUT)
@@ -190,15 +216,16 @@ def succeeded(answer: str, expected: list[str]) -> bool:
 
 
 def run_once(api: anthropic.Anthropic, task: dict, mode: str, rep: int, binary: str,
-             client_js: str, effort: str) -> dict:
+             client_js: str, effort: str, warm: bool) -> dict:
     t_setup = time.monotonic()
-    conn = Direct() if mode == "direct" else Hub(binary, client_js)
+    conn = Direct() if mode == "direct" else Hub(binary, client_js, warm)
     setup_s = time.monotonic() - t_setup
     system = SYSTEM + (f"\n\n<mcp_server_instructions>\n{conn.instructions}\n"
                        "</mcp_server_instructions>" if conn.instructions else "")
     messages: list = [{"role": "user", "content": task["prompt"]}]
     usage = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}
     tool_calls, tool_errors, timeouts, turns = 0, 0, 0, 0
+    trace: list[dict] = []
     answer, stop, error, peak_rss = "", "", None, 0.0
     started = time.monotonic()
     try:
@@ -232,6 +259,10 @@ def run_once(api: anthropic.Anthropic, task: dict, mode: str, rep: int, binary: 
                 except (RuntimeError, KeyError) as exc:
                     text, is_err = f"MCP error: {exc}", True
                 tool_errors += int(is_err)
+                trace.append({"turn": turns, "tool": block.name,
+                              "args": json.dumps(block.input)[:300],
+                              "result_chars": len(text), "error": is_err,
+                              "result_head": text[:200]})
                 results.append({"type": "tool_result", "tool_use_id": block.id,
                                 "content": text, "is_error": is_err})
             peak_rss = max(peak_rss, tree_rss_mb(conn.pids()))
@@ -252,7 +283,7 @@ def run_once(api: anthropic.Anthropic, task: dict, mode: str, rep: int, binary: 
         "client_timeouts": timeouts, "tools_exposed": len(conn.tools),
         "tokens": usage, "cost_usd": round(cost, 5),
         "wall_s": round(time.monotonic() - started, 2), "setup_s": round(setup_s, 2),
-        "peak_rss_mb": peak_rss,
+        "peak_rss_mb": peak_rss, "trace": trace,
     }
 
 
@@ -265,6 +296,8 @@ def main() -> None:
     p.add_argument("--effort", default="medium")
     p.add_argument("--mcphub", default=shutil.which("McpHub") or "McpHub")
     p.add_argument("--client-js", default=str(Path.home() / "Cursor/App/MCP/McpHub/client/index.js"))
+    p.add_argument("--cold", action="store_true",
+                   help="McpHub vient de démarrer, sans index (premier appel après un redémarrage)")
     p.add_argument("--out", default=None)
     args = p.parse_args()
 
@@ -278,7 +311,8 @@ def main() -> None:
     meta = {"meta": True, "date": dt.datetime.now().isoformat(timespec="seconds"),
             "model": MODEL, "effort": args.effort, "mcphub": version.strip(),
             "sdk": anthropic.__version__, "client_timeout_s": CLIENT_TIMEOUT,
-            "servers": SERVERS, "price_per_mtok_usd": PRICE}
+            "servers": SERVERS, "price_per_mtok_usd": PRICE,
+            "mcphub_start": "cold" if args.cold else "warm"}
     out.write_text(json.dumps(meta) + "\n")
 
     api = anthropic.Anthropic(max_retries=6)
@@ -287,7 +321,8 @@ def main() -> None:
 
     def work(job):
         task, mode, rep = job
-        row = run_once(api, task, mode, rep, args.mcphub, args.client_js, args.effort)
+        row = run_once(api, task, mode, rep, args.mcphub, args.client_js, args.effort,
+                       not args.cold)
         with lock:
             with out.open("a") as f:
                 f.write(json.dumps(row) + "\n")

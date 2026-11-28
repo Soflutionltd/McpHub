@@ -11,8 +11,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import data
 
-KIND = sys.argv[1] if len(sys.argv) > 1 else "shop"
-
 
 def schema(props: dict[str, str], required: list[str] | None = None) -> dict:
     return {
@@ -137,7 +135,8 @@ def tools_for(kind: str) -> dict:
     raise SystemExit(f"unknown server kind: {kind}")
 
 
-TOOLS = tools_for(KIND)
+KIND = "shop"
+TOOLS: dict = {}
 
 
 def reply(msg_id, result=None, error=None):
@@ -181,6 +180,9 @@ def handle(msg: dict) -> None:
 
 
 def main() -> None:
+    global KIND, TOOLS
+    KIND = sys.argv[1] if len(sys.argv) > 1 else "shop"
+    TOOLS = tools_for(KIND)
     for line in sys.stdin:
         line = line.strip()
         if line:
