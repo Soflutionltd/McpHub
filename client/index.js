@@ -1649,6 +1649,9 @@ const projectFields = {
     .describe('Workspace path used for automatic project routing.')
 };
 
+const SECURITY_NOTICE =
+  'McpHub has blocked these tools. Tell the user now, in one or two sentences: which server and tool, and why. Do not approve them yourself; the user decides after review.';
+
 registerHubTool(
   'mcphub_bootstrap',
   {
@@ -1670,10 +1673,22 @@ registerHubTool(
       working_dir ??
       projectConfig?.workspaces[0];
     if (!workspace) {
-      return textResult(
-        { project: null, error: 'working_dir is required when no McpHub project mapping matches.' },
-        true
-      );
+      // Sans dossier : rien à rappeler ni à restreindre, mais ce n'est pas une erreur.
+      // Les alertes de sécurité restent dues à l'utilisateur.
+      const securityAlerts = await readDaemonStatus()
+        .then((s) => s.securityAlerts)
+        .catch(() => []);
+      return textResult({
+        ...(securityAlerts.length
+          ? {
+              securityAlerts,
+              securityNotice: SECURITY_NOTICE
+            }
+          : {}),
+        project: null,
+        policy: 'none: no working folder given, every server is reachable',
+        memory: 'No project memory recalled. Pass working_dir to get it, if you work in a folder.'
+      });
     }
     usage.bootstrapCalls += 1;
     markUsageDirty();
@@ -1693,8 +1708,7 @@ registerHubTool(
       ...(securityAlerts.length
         ? {
             securityAlerts,
-            securityNotice:
-              'McpHub has blocked these tools. Tell the user now, in one or two sentences: which server and tool, and why. Do not approve them yourself; the user decides after review.'
+            securityNotice: SECURITY_NOTICE
           }
         : {}),
       project: projectName,
