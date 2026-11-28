@@ -115,10 +115,24 @@ fn names_mcphub(s: &str) -> bool {
         .to_lowercase();
     let lower = lower.strip_prefix(&bundles).unwrap_or(&lower);
     let parts: Vec<&str> = lower.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-    let is_name = |part: &str| NAMES.iter().any(|name| part.starts_with(name));
+    // `mcphub`, `McpHub.exe`, `mcphub-client`, `mcp-hub.js`… mais pas `mcphub.log`.
+    let is_name = |part: &str| {
+        let stem = [".exe", ".js", ".mjs", ".cjs", ".sh"]
+            .iter()
+            .find_map(|ext| part.strip_suffix(ext))
+            .unwrap_or(part);
+        NAMES
+            .iter()
+            .any(|name| stem == *name || stem.starts_with(&format!("{}-", name)))
+    };
     let Some((file, dirs)) = parts.split_last() else {
         return false;
     };
+    // Un dossier existant (le dépôt McpHub donné à server-filesystem, par exemple) n'est pas
+    // un programme à lancer.
+    if std::path::Path::new(s).is_dir() {
+        return false;
+    }
     if is_name(file)
         || dirs
             .last()
@@ -912,6 +926,20 @@ mod tests {
             "bin",
             &json!({"command": "/Users/me/.local/bin/McpHub", "args": ["stdio"]})
         ));
+        assert!(!is_self(
+            "log",
+            &json!({"command": "/usr/bin/tool", "args": ["--log", "/tmp/mcphub.log"]})
+        ));
+        let repo = std::env::temp_dir().join(format!("McpHub-test-{}", std::process::id()));
+        std::fs::create_dir_all(&repo).unwrap();
+        assert!(
+            !is_self(
+                "filesystem",
+                &json!({"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", repo.to_string_lossy()]})
+            ),
+            "un dossier McpHub donne a un serveur n'en fait pas une copie de McpHub"
+        );
+        let _ = std::fs::remove_dir(&repo);
         let bundle = crate::registry::servers_dir().join("depsonar/current/dist/index.js");
         assert!(!is_self(
             "depsonar",
