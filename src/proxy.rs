@@ -1015,17 +1015,43 @@ impl ProxyServer {
         self.child_manager.stop_all().await;
     }
 
-    /// Minimal init for stdio mode: load cache only, no background tasks.
-    /// No HTTP server, no preload, no health monitor, no idle reaper, no catalog refresh.
-    /// Goal: respond to initialize + tools/list as fast and quietly as possible.
+    /// Minimal init for stdio mode: load cache, no HTTP server, no preload, no health monitor,
+    /// no idle reaper. Goal: respond to initialize + tools/list as fast and quietly as possible.
+    /// Seule tâche de fond : sans cache, ou pour les serveurs configurés que le cache ne connaît
+    /// pas, le catalogue est construit une fois (sinon la recherche ne trouverait jamais rien).
     pub async fn init_minimal(&self) {
-        if let Some(cached) = crate::cache::load_cache() {
+        let configured = self.configured_server_names().await;
+        let cached = crate::cache::load_cache();
+        if let Some(cached) = &cached {
             let all_tools = indexed_tools_from_servers(&cached.servers);
             if !all_tools.is_empty() {
                 let mut eng = self.search_engine.lock().await;
                 eng.build_index(all_tools);
             }
         }
+        let to_build = servers_missing_from_cache(&configured, cached.as_ref());
+        if to_build.is_empty() {
+            return;
+        }
+        let (server_hashes, delay_ms) = {
+            let config = self.config.lock().await;
+            (
+                crate::cache::server_config_hashes(&config.servers),
+                config.preload_delay_ms,
+            )
+        };
+        spawn_catalog_refresh(
+            format!("stdio: {} server(s) not in cache", to_build.len()),
+            self.child_manager.clone(),
+            self.search_engine.clone(),
+            CatalogChanges {
+                names_to_refresh: to_build,
+                removed_names: Vec::new(),
+                server_hashes,
+            },
+            delay_ms,
+            self.catalog_refresh_in_progress.clone(),
+        );
     }
 
     async fn normalize_result_for_profile(&self, result: serde_json::Value) -> serde_json::Value {
@@ -1795,7 +1821,11 @@ impl ProxyServer {
                 ),
             },
             "total_indexed": 0,
-            "note": "Servers loading in background. Results based on server names. Use execute to call tools.",
+            "note": if self.catalog_refresh_in_progress.load(Ordering::SeqCst) {
+                "Tool catalog is being built: retry mcphub_search in a few seconds. Results below are server names only; mcphub_call works already."
+            } else {
+                "No tool catalog yet: results are server names only. Use mcphub_call with the server name and tool name."
+            },
             "available_servers": server_names,
             "results": matches,
         });
@@ -4087,6 +4117,22 @@ async fn preload_servers(manager: Arc<ChildManager>, names: Vec<String>, delay_m
 }
 
 /// Ce qui a changé dans la config : serveurs à réindexer, serveurs retirés, empreintes à jour.
+/// Serveurs configurés que le cache ne connaît pas encore (ni outils ni erreur enregistrée).
+/// Sans cache, ou avec un cache vide, ce sont tous les serveurs configurés.
+fn servers_missing_from_cache(
+    configured: &[String],
+    cached: Option<&crate::cache::SchemaCache>,
+) -> Vec<String> {
+    let Some(cached) = cached.filter(|c| c.servers.values().any(|tools| !tools.is_empty())) else {
+        return configured.to_vec();
+    };
+    configured
+        .iter()
+        .filter(|name| !cached.servers.contains_key(*name) && !cached.errors.contains_key(*name))
+        .cloned()
+        .collect()
+}
+
 struct CatalogChanges {
     names_to_refresh: Vec<String>,
     removed_names: Vec<String>,
@@ -4484,6 +4530,35 @@ async fn config_and_cache_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdio_sans_cache_construit_tout_le_catalogue() {
+        let configured = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(servers_missing_from_cache(&configured, None), configured);
+
+        let tool: crate::protocol::ToolDef =
+            serde_json::from_value(serde_json::json!({"name": "t"})).unwrap();
+        let mut cache = crate::cache::SchemaCache {
+            version: String::new(),
+            servers: HashMap::from([("a".to_string(), Vec::new())]),
+            errors: HashMap::new(),
+            server_hashes: HashMap::new(),
+        };
+        // Cache sans aucun outil : comme pas de cache.
+        assert_eq!(
+            servers_missing_from_cache(&configured, Some(&cache)),
+            configured
+        );
+
+        // Cache utile : seuls les serveurs inconnus (ni outils ni erreur) sont construits.
+        cache.servers.insert("a".to_string(), vec![tool]);
+        assert_eq!(
+            servers_missing_from_cache(&configured, Some(&cache)),
+            vec!["b".to_string()]
+        );
+        cache.errors.insert("b".to_string(), "echec".to_string());
+        assert!(servers_missing_from_cache(&configured, Some(&cache)).is_empty());
+    }
 
     #[test]
     fn resultat_relu_garde_la_marque_des_donnees_externes() {
