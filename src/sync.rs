@@ -25,7 +25,9 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(s: &str) -> Result<Vec<u8>, String> {
-    if !s.len().is_multiple_of(2) {
+    // Tout en chiffres hexadécimaux ASCII d'abord : un caractère multi-octet ferait paniquer
+    // le découpage par octets, et from_str_radix accepterait un signe (« +f »).
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("hexadecimal invalide".into());
     }
     (0..s.len())
@@ -561,6 +563,16 @@ pub fn run_cli(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hexadecimal_invalide_refuse_sans_paniquer() {
+        assert_eq!(unhex("00ff10").unwrap(), vec![0, 255, 16]);
+        assert_eq!(unhex("").unwrap(), Vec::<u8>::new());
+        // Un caractère multi-octet à cheval sur une paire, un signe, un espace : refusés.
+        for bad in ["aéb", "+f", "-1", " f", "0g", "abc"] {
+            assert!(unhex(bad).is_err(), "{:?}", bad);
+        }
+    }
 
     #[test]
     fn chiffrement_aller_retour() {
