@@ -2520,12 +2520,17 @@ impl ProxyServer {
             );
         }
         let running = self.child_manager.is_running(&name).await;
-        serde_json::json!({
+        let mut status = serde_json::json!({
             "server": name,
             "ready": issues.is_empty(),
             "running": running,
             "issues": issues,
-        })
+        });
+        // Un serveur que l'inactivité n'arrête pas : dire pourquoi (réglage, préchauffage, état gardé).
+        if let Some(reason) = self.child_manager.kept_alive_reason(&name).await {
+            status["keptAlive"] = serde_json::json!(reason);
+        }
+        status
     }
 
     /// Outils internes de McpHub (`mcphub_call` avec `server: "mcphub"`) : bibliothèque du
@@ -4744,6 +4749,7 @@ done
             headers: HashMap::new(),
             oauth: false,
             tenant: None,
+            idle_timeout: None,
         };
         let mut servers: HashMap<String, crate::config::ServerConfig> = names
             .iter()

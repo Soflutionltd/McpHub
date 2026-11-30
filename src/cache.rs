@@ -127,6 +127,7 @@ mod tests {
             headers: HashMap::new(),
             oauth: false,
             tenant: None,
+            idle_timeout: None,
         }
     }
 

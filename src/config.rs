@@ -26,6 +26,32 @@ pub struct ServerConfig {
     /// Instance d'un tenant (`serveur@tenant`) : environnement en liste blanche, HOME isolé,
     /// jamais l'agent SSH ni les variables du démon.
     pub tenant: Option<String>,
+    /// Délai d'inactivité propre à ce serveur (`idleTimeout`), None = celui des réglages.
+    pub idle_timeout: Option<IdleTimeout>,
+}
+
+/// `idleTimeout` d'un serveur : un serveur qui garde un état en mémoire (onglets d'un navigateur
+/// piloté, simulateur, shell) le perd pour toutes les conversations quand il est arrêté.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdleTimeout {
+    /// `false` : jamais arrêté pour inactivité.
+    Never,
+    /// Secondes d'inactivité avant l'arrêt, quoi que le serveur dise de son état.
+    AfterSecs(u64),
+}
+
+fn idle_timeout(name: &str, config: &Value) -> Result<Option<IdleTimeout>, String> {
+    match config.get("idleTimeout") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(false)) => Ok(Some(IdleTimeout::Never)),
+        Some(value) => match value.as_u64() {
+            Some(secs) if secs > 0 => Ok(Some(IdleTimeout::AfterSecs(secs))),
+            _ => Err(format!(
+                "{} : idleTimeout doit etre un nombre de secondes superieur a 0, ou false (jamais arrete)",
+                name
+            )),
+        },
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -371,6 +397,7 @@ pub(crate) fn parse_server_entry(
             headers: HashMap::new(),
             oauth: false,
             tenant: None,
+            idle_timeout: idle_timeout(name, config)?,
         })
     } else if let Some(url) = config.get("url").and_then(|v| v.as_str()) {
         // Serveur distant natif : {"url": "...", "headers": {...}, "auth": "oauth" | "none"}
@@ -394,6 +421,7 @@ pub(crate) fn parse_server_entry(
             headers,
             oauth,
             tenant: None,
+            idle_timeout: idle_timeout(name, config)?,
         })
     } else {
         Err(format!("{} : ni \"command\" ni \"url\"", name))
@@ -932,6 +960,29 @@ mod tests {
         assert_eq!(github.args.len(), 2);
         assert_eq!(github.env.get("GITHUB_TOKEN").unwrap(), "123");
         assert_eq!(github.request_timeout_secs, Some(240));
+    }
+
+    #[test]
+    fn idle_timeout_par_serveur() {
+        let parse = |entry: Value| parse_server_entry("x", &entry, None, &|v| Ok(v.to_string()));
+        let of = |entry: Value| parse(entry).expect("entrée valide").idle_timeout;
+        assert_eq!(of(json!({"command": "x"})), None);
+        assert_eq!(
+            of(json!({"command": "x", "idleTimeout": false})),
+            Some(IdleTimeout::Never)
+        );
+        assert_eq!(
+            of(json!({"command": "x", "idleTimeout": 3600})),
+            Some(IdleTimeout::AfterSecs(3600))
+        );
+        assert_eq!(
+            of(json!({"url": "https://example.com/mcp", "idleTimeout": false})),
+            Some(IdleTimeout::Never)
+        );
+        for invalid in [json!(0), json!(true), json!("never"), json!(-5)] {
+            let error = parse(json!({"command": "x", "idleTimeout": invalid})).unwrap_err();
+            assert!(error.contains("idleTimeout"), "{}", error);
+        }
     }
 
     #[test]

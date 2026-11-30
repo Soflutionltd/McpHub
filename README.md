@@ -335,6 +335,16 @@ McpHub runs one process of your server for every agent on the machine, so two co
 
 A server that keeps state (open tabs, a simulator, a shell) can keep each conversation's state apart with `id`; a server that ignores `_meta` works as before. Any hub may send the same keys. They are **never sent to remote servers**: a folder path of this machine and a conversation id do not leave it for a third party's service. They identify, they do not authenticate: do not grant rights on them.
 
+#### Holding state: do not stop me now
+
+McpHub stops a server nobody has called for a while (`idleTimeout`, 5 minutes by default). A server that holds state worth keeping says so with a notification, when it starts holding it and when it no longer does:
+
+```json
+{ "jsonrpc": "2.0", "method": "notifications/com.soflution.mcphub/state", "params": { "holdsState": true } }
+```
+
+While the last value sent is `true`, McpHub does not idle-stop the server; send `false` when the last tab is closed so the process can be reclaimed. It is a notification: no answer, nothing to wait for, and a client that does not know it ignores it. The user keeps the last word: an `idleTimeout` in seconds on the server stops it anyway.
+
 ## 🧠 Code mode
 
 <p align="center"><img src="docs/assets/codemode.svg" alt="Without code mode: 25 round trips. With mcphub_run: one call" width="100%"/></p>
@@ -627,6 +637,16 @@ Everything lives in `~/.McpHub/config.json` and is hot-reloaded while the daemon
 ```
 
 Servers named in `settings.preload` (`"auto"`, `"all"` or a list) are started with the daemon and are not stopped when idle, so their next call never waits for a cold start; set `"keepPreloadedWarm": false` to let `idleTimeout` stop them too. A start that fails for a reason time does not fix (refused or expired sign-in, program not found) is reported at once instead of being tried three times.
+
+A server that keeps state in memory (the tabs of a driven browser, a booted simulator, an open shell) loses it for every conversation when it is stopped. Give that server its own `idleTimeout`, next to its `command`: `false` never stops it for inactivity, a number of seconds replaces the global delay for it.
+
+```json
+"mcpServers": {
+  "browser": { "command": "npx", "args": ["-y", "some-browser-mcp"], "idleTimeout": false }
+}
+```
+
+A server can also say so itself, with no setting ([for server authors](#for-mcp-server-authors-which-project-which-conversation)). `mcphub_status` shows why a running server is spared (`keptAlive`: `idleTimeout: false`, `preloaded` or `holds state`). A number of seconds written on a server always wins: it stops that server even if it is preloaded or says it holds state.
 
 ### Per-server options
 

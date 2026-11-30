@@ -7,7 +7,7 @@
 /// tenu le temps d'une ligne).
 use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,6 +36,11 @@ tokio::task_local! {
 /// (propre au client McpHub de cette conversation) et le nom de l'application de l'agent. Un serveur
 /// partagé par plusieurs conversations (un navigateur piloté) sait ainsi à qui est chaque onglet.
 pub const SESSION_META: &str = "com.soflution.mcphub/session";
+
+/// Notification qu'un serveur local envoie à McpHub quand il commence à garder un état en mémoire
+/// (premier onglet ouvert, simulateur démarré) et quand il n'en garde plus : `{"holdsState": bool}`.
+/// Tant qu'il en garde un, il n'est pas arrêté pour inactivité.
+pub const STATE_NOTIFICATION: &str = "notifications/com.soflution.mcphub/state";
 
 /// La conversation dont vient un appel, telle que son client McpHub la déclare.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -285,6 +290,8 @@ struct StdioShared {
     next_id: AtomicU64,
     /// Dossier de la session du dernier appel transmis : ce que `roots/list` répond.
     root: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Le serveur a déclaré garder un état en mémoire (`STATE_NOTIFICATION`).
+    holds_state: AtomicBool,
 }
 
 impl StdioShared {
@@ -345,6 +352,25 @@ impl StdioShared {
                 }
                 None if server_method == "notifications/tools/list_changed" => {
                     notify_tools_changed(&self.server_name);
+                }
+                None if server_method == STATE_NOTIFICATION => {
+                    let holds = parsed
+                        .get("params")
+                        .and_then(|p| p.get("holdsState"))
+                        .and_then(|v| v.as_bool());
+                    if let Some(holds) = holds {
+                        if self.holds_state.swap(holds, Ordering::SeqCst) != holds {
+                            eprintln!(
+                                "[McpHub][INFO] {} {}",
+                                self.server_name,
+                                if holds {
+                                    "holds state: not idle-stopped until it releases it"
+                                } else {
+                                    "released its state"
+                                }
+                            );
+                        }
+                    }
                 }
                 None if server_method == "notifications/message" => {
                     if let Some(params) = parsed.get("params") {
@@ -453,6 +479,7 @@ impl StdioProcess {
             waiting: std::sync::Mutex::new(Waiting::default()),
             next_id: AtomicU64::new(1),
             root: std::sync::Mutex::new(None),
+            holds_state: AtomicBool::new(false),
         });
         tokio::spawn(read_replies(shared.clone(), BufReader::new(stdout).lines()));
         Self {
@@ -665,6 +692,8 @@ struct ServerPool {
     request_timeout_secs: u64,
     next_idx: AtomicUsize,
     last_used_ms: AtomicU64,
+    /// `idleTimeout` du serveur, None = le délai des réglages.
+    idle_timeout: Option<crate::config::IdleTimeout>,
 }
 
 impl ServerPool {
@@ -700,6 +729,14 @@ impl ServerPool {
 
     fn busy(&self) -> bool {
         self.procs.iter().any(|p| p.busy())
+    }
+
+    /// Une instance au moins a déclaré garder un état en mémoire.
+    fn holds_state(&self) -> bool {
+        self.procs.iter().any(|p| match &p.link {
+            Link::Stdio(proc) => proc.shared.holds_state.load(Ordering::SeqCst),
+            Link::Http(_) => false,
+        })
     }
 
     async fn kill_now(&self) {
@@ -1257,6 +1294,7 @@ impl ChildManager {
             request_timeout_secs,
             next_idx: AtomicUsize::new(0),
             last_used_ms: AtomicU64::new(now_ms()),
+            idle_timeout: config.idle_timeout,
         });
 
         let previous = self.pools.lock().await.insert(name.to_string(), pool);
@@ -1493,12 +1531,37 @@ impl ChildManager {
             .contains(name)
     }
 
+    /// Pourquoi ce serveur en marche échappe à l'arrêt d'inactivité, s'il y échappe.
+    fn kept_alive(&self, name: &str, pool: &ServerPool) -> Option<&'static str> {
+        use crate::config::IdleTimeout;
+        match pool.idle_timeout {
+            Some(IdleTimeout::Never) => Some("idleTimeout: false"),
+            // Un délai écrit pour ce serveur est le choix de l'utilisateur : il l'emporte sur ce
+            // que le serveur déclare et sur le préchauffage.
+            Some(IdleTimeout::AfterSecs(_)) => None,
+            None if self.kept_warm(name) => Some("preloaded"),
+            None if pool.holds_state() => Some("holds state"),
+            None => None,
+        }
+    }
+
+    /// Pour `mcphub_status` : la raison pour laquelle ce serveur n'est pas arrêté pour inactivité.
+    pub async fn kept_alive_reason(&self, name: &str) -> Option<&'static str> {
+        let pool = self.pools.lock().await.get(name).cloned()?;
+        self.kept_alive(name, &pool)
+    }
+
     /// Arrête les serveurs inactifs. Un serveur occupé (appel plus long que le délai
-    /// d'inactivité) n'est jamais considéré comme inactif, un serveur gardé au chaud non plus.
+    /// d'inactivité) n'est jamais considéré comme inactif ; un serveur gardé au chaud, un serveur
+    /// qui déclare garder un état et un serveur réglé sur `idleTimeout: false` non plus.
     pub async fn reap_idle(&self) {
-        let timeout = Duration::from_millis(self.idle_timeout_ms);
         for (name, pool) in self.snapshot().await {
-            if pool.idle_for() <= timeout || pool.busy() || self.kept_warm(&name) {
+            let timeout = match pool.idle_timeout {
+                Some(crate::config::IdleTimeout::AfterSecs(secs)) => Duration::from_secs(secs),
+                _ => Duration::from_millis(self.idle_timeout_ms),
+            };
+            if pool.idle_for() <= timeout || pool.busy() || self.kept_alive(&name, &pool).is_some()
+            {
                 continue;
             }
             if self.remove_if_same(&name, &pool).await {
@@ -1825,6 +1888,12 @@ while IFS= read -r line; do
       touch "$FAKE_DIR/grown"
       printf '{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"grown"}]}}\n' "$id" ;;
+    *'"name":"hold"'*)
+      printf '{"jsonrpc":"2.0","method":"notifications/com.soflution.mcphub/state","params":{"holdsState":true}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"held"}]}}\n' "$id" ;;
+    *'"name":"release"'*)
+      printf '{"jsonrpc":"2.0","method":"notifications/com.soflution.mcphub/state","params":{"holdsState":false}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"released"}]}}\n' "$id" ;;
     *'"name":"mutate"'*)
       echo done >> "$FAKE_DIR/mutations"
       exit 0 ;;
@@ -1885,6 +1954,7 @@ done
             headers: HashMap::new(),
             oauth: false,
             tenant: None,
+            idle_timeout: None,
         }
     }
 
@@ -2010,6 +2080,7 @@ done
             headers: HashMap::new(),
             oauth: false,
             tenant: None,
+            idle_timeout: None,
         }
     }
 
@@ -2177,6 +2248,81 @@ done
         manager.set_keep_warm(Vec::<String>::new());
         manager.reap_idle().await;
         assert!(manager.pool("warm").await.is_none());
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn serveur_qui_garde_un_etat_pas_arrete() {
+        let dir = fake_dir("etat");
+        let mut configs = HashMap::new();
+        configs.insert("etat".to_string(), fake_config(&dir, &[], 10));
+        let manager = ChildManager::new(configs, 1, 10);
+        manager.start_server("etat").await.unwrap();
+        manager
+            .call_tool("etat", "hold", serde_json::json!({}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        manager.reap_idle().await;
+        assert!(
+            manager.pool("etat").await.is_some(),
+            "un serveur qui garde un etat a ete arrete"
+        );
+        assert_eq!(manager.kept_alive_reason("etat").await, Some("holds state"));
+        // Il rend son état : il redevient arrêtable.
+        manager
+            .call_tool("etat", "release", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(manager.kept_alive_reason("etat").await, None);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        manager.reap_idle().await;
+        assert!(manager.pool("etat").await.is_none());
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_du_serveur_l_emporte() {
+        use crate::config::IdleTimeout;
+        let dir_never = fake_dir("jamais");
+        let dir_forced = fake_dir("force");
+        let dir_long = fake_dir("long");
+        let with = |dir: &Path, idle: IdleTimeout| ServerConfig {
+            idle_timeout: Some(idle),
+            ..fake_config(dir, &[], 10)
+        };
+        let mut configs = HashMap::new();
+        configs.insert("jamais".to_string(), with(&dir_never, IdleTimeout::Never));
+        configs.insert(
+            "long".to_string(),
+            with(&dir_long, IdleTimeout::AfterSecs(3600)),
+        );
+        configs.insert(
+            "force".to_string(),
+            with(&dir_forced, IdleTimeout::AfterSecs(1)),
+        );
+        let manager = ChildManager::new(configs, 1, 10);
+        // Préchauffé ET déclarant un état : son propre délai l'emporte quand même.
+        manager.set_keep_warm(["force".to_string()]);
+        for name in ["jamais", "long", "force"] {
+            manager.start_server(name).await.unwrap();
+        }
+        manager
+            .call_tool("force", "hold", serde_json::json!({}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        manager.reap_idle().await;
+        assert!(manager.pool("jamais").await.is_some(), "idleTimeout: false");
+        assert_eq!(
+            manager.kept_alive_reason("jamais").await,
+            Some("idleTimeout: false")
+        );
+        assert!(
+            manager.pool("long").await.is_some(),
+            "delai propre plus long"
+        );
+        assert!(manager.pool("force").await.is_none(), "delai propre ecoule");
         manager.stop_all().await;
     }
 
