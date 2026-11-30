@@ -70,7 +70,12 @@ pub fn call_session() -> Option<CallSession> {
 }
 
 /// Le `_meta` d'un `tools/call` : le dossier et la conversation de l'appel en cours, s'ils sont connus.
-fn call_meta() -> Option<serde_json::Value> {
+/// Jamais pour un serveur distant : le chemin d'un dossier de cette machine (nom d'utilisateur, nom du
+/// projet) et un identifiant de conversation ne sortent pas vers le service d'un tiers.
+fn call_meta(remote: bool) -> Option<serde_json::Value> {
+    if remote {
+        return None;
+    }
     let mut meta = serde_json::Map::new();
     if let Some(root) = call_root() {
         meta.insert(ROOTS_META.into(), roots_value(Some(&root)));
@@ -1359,7 +1364,13 @@ impl ChildManager {
             .await
             .ok_or_else(|| format!("Server not running: {}", server_name))?;
         let mut params = serde_json::json!({ "name": tool_name, "arguments": arguments });
-        if let Some(meta) = call_meta() {
+        let remote = self
+            .configs
+            .lock()
+            .await
+            .get(server_name)
+            .is_some_and(|config| config.url.is_some());
+        if let Some(meta) = call_meta(remote) {
             params["_meta"] = meta;
         }
 
@@ -2354,6 +2365,24 @@ done
         );
         assert!(!calls[2].contains("_meta"), "{}", calls[2]);
         assert_eq!(call_session(), None, "hors d'un appel, aucune conversation");
+        // Un serveur distant ne reçoit ni le dossier ni la conversation.
+        let scoped = CALL_ROOT.scope(
+            Some(PathBuf::from("/Users/moi/Projets/Client")),
+            CALL_SESSION.scope(
+                Some(CallSession {
+                    id: "abc-3".into(),
+                    client: None,
+                }),
+                async { (call_meta(false), call_meta(true)) },
+            ),
+        );
+        let (local, distant) = scoped.await;
+        assert!(
+            local.is_some_and(
+                |meta| meta.get(ROOTS_META).is_some() && meta.get(SESSION_META).is_some()
+            )
+        );
+        assert_eq!(distant, None);
         kill_fake(&dir);
     }
 

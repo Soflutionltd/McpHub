@@ -313,6 +313,26 @@ Wiring dozens of MCP servers straight into an editor loads every tool schema int
 
 ---
 
+### For MCP server authors: which project, which conversation
+
+McpHub runs one process of your server for every agent on the machine, so two conversations can call it at the same moment. Each `tools/call` it passes to a **local** server says where the call comes from, in the request's `_meta` (the field the MCP specification reserves for this), with no extra round trip:
+
+```json
+{
+  "name": "open_page",
+  "arguments": { "url": "https://example.com" },
+  "_meta": {
+    "com.soflution.mcphub/roots": [{ "uri": "file:///Users/me/Projects/Shop", "name": "Shop" }],
+    "com.soflution.mcphub/session": { "id": "0b6f41c2-...", "client": "claude-code" }
+  }
+}
+```
+
+- `com.soflution.mcphub/roots`: the project folder of the calling agent, in the shape of a `roots/list` answer.
+- `com.soflution.mcphub/session`: the conversation. `id` is the same for every call of one agent connection (one conversation in Claude Code; one window in apps that share a connection between their chats) and never reused; `client` is the agent app's name as it gave it at `initialize`, when it gave one.
+
+A server that keeps state (open tabs, a simulator, a shell) can keep each conversation's state apart with `id`; a server that ignores `_meta` works as before. Any hub may send the same keys. They are **never sent to remote servers**: a folder path of this machine and a conversation id do not leave it for a third party's service. They identify, they do not authenticate: do not grant rights on them.
+
 ## 🧠 Code mode
 
 <p align="center"><img src="docs/assets/codemode.svg" alt="Without code mode: 25 round trips. With mcphub_run: one call" width="100%"/></p>
