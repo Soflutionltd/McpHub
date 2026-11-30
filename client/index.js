@@ -702,6 +702,15 @@ function shapeChildResult(result, shaping, server) {
   return { result: { ...result, content }, value, notes };
 }
 
+// Dans un lot, structuredContent ferait doublon avec le texte déjà mis en forme dans result :
+// il n'est gardé que si l'enfant n'a renvoyé aucun texte, et passe alors par la même mise en forme.
+function withStructuredText(result) {
+  const hasText = (result.content ?? []).some((item) => item.type === 'text');
+  const { structuredContent, ...rest } = result;
+  if (hasText || structuredContent === undefined) return rest;
+  return { ...rest, content: [...(result.content ?? []), { type: 'text', text: JSON.stringify(structuredContent) }] };
+}
+
 function readStoredResult({ handle, offset = 0, length }, workingDirectory) {
   const stored = typeof handle === 'string' ? storedResults.get(handle) : undefined;
   // Un serveur rattaché à un projet ne se relit pas depuis un autre dossier.
@@ -1883,7 +1892,7 @@ registerHubTool(
             workingDirectory: working_dir
           });
           const status = callStatus(result);
-          const shaped = shapeChildResult(result, pickShaping(call), call.server);
+          const shaped = shapeChildResult(withStructuredText(result), pickShaping(call), call.server);
           recordServerUsage(call.server, result, shaped.value);
           return {
             id: call.id,
@@ -1891,7 +1900,6 @@ registerHubTool(
             status,
             result: shaped.value,
             ...(shaped.notes.length ? { notes: shaped.notes } : {}),
-            ...(result.structuredContent ? { structuredContent: result.structuredContent } : {}),
             ...(status === 'confirmation_required'
               ? {
                   confirmation_token:

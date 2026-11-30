@@ -59,6 +59,20 @@ function fakeHub() {
         ];
         return { content: [{ type: 'text', text: JSON.stringify({ rows, cursor: null, tags: [] }, null, 2) }] };
       }
+      if (args.tool === 'structured_rows') {
+        const rows = [
+          { id: 1, name: 'alpha', note: null },
+          { id: 2, name: 'beta', note: null }
+        ];
+        return { content: [{ type: 'text', text: JSON.stringify({ rows }) }], structuredContent: { rows } };
+      }
+      if (args.tool === 'structured_only') {
+        const rows = [
+          { id: 1, name: 'alpha', note: null },
+          { id: 2, name: 'beta', note: null }
+        ];
+        return { content: [], structuredContent: { rows } };
+      }
       if (args.tool === 'big_text') {
         return { content: [{ type: 'text', text: `${'a'.repeat(1500)}${'b'.repeat(1500)}` }] };
       }
@@ -474,6 +488,32 @@ try {
     notes: ['rows: kept 1 of 3 rows (max_rows).']
   });
   assert.equal(shapedResults[1].result, 'done read_row');
+
+  // structuredContent is not sent twice in a batch: the text already holds it, and
+  // when there is no text it goes through the same shaping as result (fields, max_rows).
+  const structuredBatch = await client.callTool({
+    name: 'mcphub_batch',
+    arguments: {
+      calls: [
+        { id: 'both', server: 'db', tool: 'structured_rows', arguments: {}, max_rows: 1 },
+        { id: 'only', server: 'db', tool: 'structured_only', arguments: {}, fields: ['id'] }
+      ]
+    }
+  });
+  const structuredResults = JSON.parse(text(structuredBatch)).results;
+  assert.deepEqual(structuredResults[0], {
+    id: 'both',
+    ok: true,
+    status: 'ok',
+    result: { rows: [{ id: 1, name: 'alpha' }] },
+    notes: ['rows: kept 1 of 2 rows (max_rows).']
+  });
+  assert.deepEqual(structuredResults[1], {
+    id: 'only',
+    ok: true,
+    status: 'ok',
+    result: { rows: [{ id: 1 }, { id: 2 }] }
+  });
 
   // Tenant: the caller's folders reach the daemon, which decides; the client only
   // lets the tenant's own servers and the shared ones through.
