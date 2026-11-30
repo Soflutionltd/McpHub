@@ -370,8 +370,19 @@ fn reports_version(binary: &Path, version: &str) -> bool {
 }
 
 /// L'ancien binaire reste en `McpHub.old` jusqu'à ce que la nouvelle version ait tourné
-/// `PROBATION` sans planter.
+/// `PROBATION` sans planter. Pendant ce temps, aucune autre version ne s'installe : elle
+/// remplacerait `McpHub.old`, la dernière version saine.
 fn install_binary(exe: &Path, new_binary: &Path, version: &str) -> Result<(), String> {
+    let previous = read_state(exe);
+    if let Some(pending) = previous.pending.as_ref() {
+        return Err(format!(
+            "v{} is still on probation (installed over v{}): it must run {} s under `McpHub serve` before another version can be installed, so that v{} stays available for a rollback",
+            pending.to,
+            pending.from,
+            PROBATION.as_secs(),
+            pending.from
+        ));
+    }
     let old = old_binary(exe);
     let staged = exe.with_extension("new");
     let _ = fs::remove_file(&staged);
@@ -379,26 +390,44 @@ fn install_binary(exe: &Path, new_binary: &Path, version: &str) -> Result<(), St
         .map_err(|e| format!("cannot write next to {}: {}", exe.display(), e))?;
     #[cfg(unix)]
     set_executable(&staged)?;
-    let _ = fs::remove_file(&old);
-    fs::rename(exe, &old).map_err(|e| {
+    // La période d'essai est notée avant l'échange : un binaire neuf ne tourne jamais sans elle.
+    let state = UpdateState {
+        pending: Some(Pending {
+            from: VERSION.to_string(),
+            to: version.to_string(),
+            boots: 0,
+        }),
+        ..previous
+    };
+    if let Err(e) = write_state(exe, &state) {
         let _ = fs::remove_file(&staged);
-        format!("cannot move the current binary: {}", e)
-    })?;
+        return Err(format!("cannot record the probation period: {}", e));
+    }
+    let restore_state = |state: UpdateState| {
+        let previous = UpdateState {
+            pending: None,
+            ..state
+        };
+        if let Err(e) = write_state(exe, &previous) {
+            eprintln!("[McpHub][UPDATE] {}", e);
+        }
+    };
+    let _ = fs::remove_file(&old);
+    if let Err(e) = fs::rename(exe, &old) {
+        let _ = fs::remove_file(&staged);
+        restore_state(state);
+        return Err(format!("cannot move the current binary: {}", e));
+    }
     if let Err(e) = fs::rename(&staged, exe) {
         let _ = fs::rename(&old, exe);
         let _ = fs::remove_file(&staged);
+        restore_state(state);
         return Err(format!(
             "cannot install the new binary: {} ; previous version kept",
             e
         ));
     }
-    let mut state = read_state(exe);
-    state.pending = Some(Pending {
-        from: VERSION.to_string(),
-        to: version.to_string(),
-        boots: 0,
-    });
-    write_state(exe, &state)
+    Ok(())
 }
 
 async fn install_client(manifest: &Manifest) -> Result<(), String> {
@@ -995,6 +1024,55 @@ mod tests {
             state.pending.as_ref().map(|p| p.from.as_str()),
             Some(VERSION)
         );
+    }
+
+    #[test]
+    fn pas_de_nouvelle_installation_pendant_une_periode_d_essai() {
+        let dir = PrivateDir::create().unwrap();
+        let exe = dir.path.join("McpHub");
+        let new_binary = dir.path.join("downloaded");
+        fs::write(&exe, b"on probation").unwrap();
+        fs::write(old_binary(&exe), b"last healthy").unwrap();
+        fs::write(&new_binary, b"newer").unwrap();
+        let state = UpdateState {
+            pending: Some(Pending {
+                from: "5.9.0".into(),
+                to: "5.10.0".into(),
+                boots: 1,
+            }),
+            rejected: vec![],
+        };
+        write_state(&exe, &state).unwrap();
+        let error = install_binary(&exe, &new_binary, "5.11.0").unwrap_err();
+        assert!(error.contains("5.10.0"), "{}", error);
+        // La dernière version saine et la version en essai sont intactes.
+        assert_eq!(fs::read(old_binary(&exe)).unwrap(), b"last healthy");
+        assert_eq!(fs::read(&exe).unwrap(), b"on probation");
+        assert_eq!(read_state(&exe), state);
+    }
+
+    #[test]
+    fn etat_ecrit_avant_l_echange_et_defait_en_cas_d_echec() {
+        // État impossible à écrire : rien n'est échangé.
+        let dir = PrivateDir::create().unwrap();
+        let exe = dir.path.join("McpHub");
+        let new_binary = dir.path.join("downloaded");
+        fs::write(&exe, b"old").unwrap();
+        fs::write(&new_binary, b"new").unwrap();
+        fs::create_dir(state_path(&exe)).unwrap();
+        assert!(install_binary(&exe, &new_binary, "9.0.0").is_err());
+        assert_eq!(fs::read(&exe).unwrap(), b"old");
+        assert!(!old_binary(&exe).exists());
+        assert!(!exe.with_extension("new").exists());
+
+        // Échange impossible (binaire courant absent) : l'état d'avant revient.
+        let dir = PrivateDir::create().unwrap();
+        let exe = dir.path.join("McpHub");
+        let new_binary = dir.path.join("downloaded");
+        fs::write(&new_binary, b"new").unwrap();
+        assert!(install_binary(&exe, &new_binary, "9.0.0").is_err());
+        assert_eq!(read_state(&exe), UpdateState::default());
+        assert!(!state_path(&exe).exists());
     }
 
     #[test]
