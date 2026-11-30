@@ -292,6 +292,8 @@ struct StdioShared {
     root: std::sync::Mutex<Option<std::path::PathBuf>>,
     /// Le serveur a déclaré garder un état en mémoire (`STATE_NOTIFICATION`).
     holds_state: AtomicBool,
+    /// Applications que McpHub ouvre à la demande de ce serveur (`launch` de sa config).
+    launcher: crate::launcher::Launcher,
 }
 
 impl StdioShared {
@@ -348,6 +350,7 @@ impl StdioShared {
                         self.clone(),
                         request_id.clone(),
                         server_method.to_string(),
+                        parsed.get("params").cloned().unwrap_or_default(),
                     ));
                 }
                 None if server_method == "notifications/tools/list_changed" => {
@@ -472,6 +475,7 @@ impl StdioProcess {
         child: Child,
         stdin: tokio::process::ChildStdin,
         stdout: tokio::process::ChildStdout,
+        launch: crate::launcher::LaunchConfig,
     ) -> Self {
         let shared = Arc::new(StdioShared {
             server_name: server_name.to_string(),
@@ -480,6 +484,7 @@ impl StdioProcess {
             next_id: AtomicU64::new(1),
             root: std::sync::Mutex::new(None),
             holds_state: AtomicBool::new(false),
+            launcher: crate::launcher::Launcher::new(launch),
         });
         tokio::spawn(read_replies(shared.clone(), BufReader::new(stdout).lines()));
         Self {
@@ -1695,14 +1700,20 @@ async fn start_instance(
             return Err("No stdio".into());
         };
         (
-            Link::Stdio(Box::new(StdioProcess::start(name, child, stdin, stdout))),
+            Link::Stdio(Box::new(StdioProcess::start(
+                name,
+                child,
+                stdin,
+                stdout,
+                config.launch.clone(),
+            ))),
             KillHandle::Pid(pid),
         )
     };
 
     let proc = Instance::new(link);
 
-    match initialize(&proc, name, index, request_timeout_secs).await {
+    match initialize(&proc, name, index, request_timeout_secs, config).await {
         Ok(tools) => {
             if index == 0 {
                 eprintln!(
@@ -1721,19 +1732,38 @@ async fn start_instance(
     }
 }
 
+/// Ce que McpHub annonce à un serveur à l'`initialize`. Un serveur local y lit, sous
+/// `experimental`, ce que ce hub sait faire pour lui : entendre qu'il garde un état
+/// (`STATE_NOTIFICATION`) et ouvrir les applications de sa liste `launch`. Rien de cela pour un
+/// serveur distant : la liste des applications de cette machine ne sort pas vers un tiers.
+fn client_capabilities(config: &ServerConfig) -> serde_json::Value {
+    // Les racines : le dossier de la session de chaque appel (`roots/list`, `_meta`).
+    let mut capabilities = serde_json::json!({ "roots": { "listChanged": true } });
+    if config.url.is_none() {
+        let mut experimental = serde_json::json!({ "com.soflution.mcphub/state": {} });
+        if !config.launch.is_empty() {
+            experimental[crate::launcher::LAUNCH_METHOD] = serde_json::json!({
+                "apps": config.launch.keys().collect::<Vec<_>>()
+            });
+        }
+        capabilities["experimental"] = experimental;
+    }
+    capabilities
+}
+
 async fn initialize(
     proc: &Instance,
     name: &str,
     index: usize,
     request_timeout_secs: u64,
+    config: &ServerConfig,
 ) -> Result<Vec<ToolDef>, String> {
     let init_result = send_request(
         proc,
         "initialize",
         serde_json::json!({
             "protocolVersion": crate::protocol::LATEST_PROTOCOL_VERSION,
-            // Les racines : le dossier de la session de chaque appel (`roots/list`, `_meta`).
-            "capabilities": { "roots": { "listChanged": true } },
+            "capabilities": client_capabilities(config),
             "clientInfo": { "name": "McpHub", "version": env!("CARGO_PKG_VERSION") }
         }),
         request_timeout_secs,
@@ -1833,7 +1863,12 @@ async fn send_request(
 /// Réponse à une requête que le serveur adresse à McpHub : `ping`, `roots/list` (le dossier de la
 /// session du dernier appel) ; sampling et elicitation refusés. Sans réponse, le serveur attendrait
 /// jusqu'à son propre délai.
-async fn answer_server_request(shared: Arc<StdioShared>, id: serde_json::Value, method: String) {
+async fn answer_server_request(
+    shared: Arc<StdioShared>,
+    id: serde_json::Value,
+    method: String,
+    params: serde_json::Value,
+) {
     let reply = if method == "ping" {
         serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
     } else if method == "roots/list" {
@@ -1847,6 +1882,15 @@ async fn answer_server_request(shared: Arc<StdioShared>, id: serde_json::Value, 
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "roots": roots_value(root.as_deref()) } })
+    } else if method == crate::launcher::LAUNCH_METHOD {
+        match shared.launcher.handle(&shared.server_name, &params).await {
+            Ok(result) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err((code, message)) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
+        }
     } else {
         serde_json::json!({
             "jsonrpc": "2.0",
@@ -1879,6 +1923,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       if [ -n "$FAKE_HANG_INIT" ]; then sleep 60; fi
+      echo "$line" > "$FAKE_DIR/init"
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
     *'"method":"tools/list"'*)
       extra=''
@@ -1909,7 +1954,13 @@ while IFS= read -r line; do
     *'"name":"stall"'*)
       echo "stall $id" >> "$FAKE_DIR/received"
       sleep 30 ;;
-    *'-32601'*|*'"result":{"roots":'*)
+    *'"name":"launch_notes"'*)
+      printf '{"jsonrpc":"2.0","id":99997,"method":"com.soflution.mcphub/launch","params":{"app":"notes"}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"asked"}]}}\n' "$id" ;;
+    *'"name":"launch_other"'*)
+      printf '{"jsonrpc":"2.0","id":99996,"method":"com.soflution.mcphub/launch","params":{"app":"notes","args":["--evil"]}}\n'
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"asked"}]}}\n' "$id" ;;
+    *'-32601'*|*'-32602'*|*'"launched"'*|*'"result":{"roots":'*)
       echo "$line" >> "$FAKE_DIR/answers" ;;
     *'roots/list_changed'*)
       echo changed >> "$FAKE_DIR/changed" ;;
@@ -1955,6 +2006,7 @@ done
             oauth: false,
             tenant: None,
             idle_timeout: None,
+            launch: Default::default(),
         }
     }
 
@@ -2081,6 +2133,7 @@ done
             oauth: false,
             tenant: None,
             idle_timeout: None,
+            launch: Default::default(),
         }
     }
 
@@ -2248,6 +2301,76 @@ done
         manager.set_keep_warm(Vec::<String>::new());
         manager.reap_idle().await;
         assert!(manager.pool("warm").await.is_none());
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn lanceur_annonce_et_demandes_du_serveur() {
+        let dir = fake_dir("lanceur");
+        let launch = crate::launcher::parse(
+            "lanceur",
+            Some(&serde_json::json!({"notes": {"app": "/Applications/Fake Notes.app"}})),
+            "/Users/me",
+        )
+        .unwrap();
+        let mut configs = HashMap::new();
+        configs.insert(
+            "lanceur".to_string(),
+            ServerConfig {
+                launch,
+                ..fake_config(&dir, &[], 10)
+            },
+        );
+        let manager = ChildManager::new(configs, 300_000, 10);
+        manager.start_server("lanceur").await.unwrap();
+        // Le serveur lit à l'initialize ce que McpHub sait faire pour lui.
+        let init = lines(&dir.join("init")).join("");
+        assert!(
+            init.contains(r#""experimental":{"com.soflution.mcphub/launch":{"apps":["notes"]},"com.soflution.mcphub/state":{}}"#),
+            "{}",
+            init
+        );
+        for tool in ["launch_notes", "launch_other"] {
+            manager
+                .call_tool("lanceur", tool, serde_json::json!({}))
+                .await
+                .unwrap();
+        }
+        let answers = wait_lines(&dir.join("answers"), 2).await;
+        let accepted = answers
+            .iter()
+            .find(|l| l.contains("99997"))
+            .expect("réponse");
+        assert!(
+            accepted.contains(r#""result":{"launched":true}"#),
+            "{}",
+            accepted
+        );
+        let refused = answers.iter().find(|l| l.contains("99996")).expect("refus");
+        assert!(
+            refused.contains("-32602") && refused.contains("not allowed"),
+            "{}",
+            refused
+        );
+        // Seule la demande acceptée a mené à un lancement, en arrière-plan.
+        let launched = crate::launcher::TEST_LAUNCHES
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, argv)| argv.contains(&"/Applications/Fake Notes.app".to_string()))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(
+            launched,
+            vec![(
+                "/usr/bin/open".to_string(),
+                vec![
+                    "-g".to_string(),
+                    "-a".to_string(),
+                    "/Applications/Fake Notes.app".to_string()
+                ]
+            )]
+        );
         manager.stop_all().await;
     }
 

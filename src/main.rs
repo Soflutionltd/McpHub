@@ -19,6 +19,7 @@ mod http_guard;
 mod install;
 mod instance;
 mod jobs;
+mod launcher;
 mod logs;
 mod metrics;
 mod oauth;

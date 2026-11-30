@@ -345,6 +345,17 @@ McpHub stops a server nobody has called for a while (`idleTimeout`, 5 minutes by
 
 While the last value sent is `true`, McpHub does not idle-stop the server; send `false` when the last tab is closed so the process can be reclaimed. It is a notification: no answer, nothing to wait for, and a client that does not know it ignores it. The user keeps the last word: an `idleTimeout` in seconds on the server stops it anyway.
 
+#### Opening an application
+
+Under the sandbox your server cannot run `open` (`spawn EPERM`). Ask McpHub to open an app of the list the user wrote for your server (`launch` in its config), with a request, as for `roots/list`:
+
+```json
+{ "jsonrpc": "2.0", "id": 7, "method": "com.soflution.mcphub/launch",
+  "params": { "app": "browser", "args": ["--profile-directory=Default"], "url": "http://127.0.0.1:9222" } }
+```
+
+The answer is `{ "launched": true }`, or an error whose message says what the user has to allow (`-32602`: outside the list; `-32000`: the app did not start). McpHub announces what it offers at `initialize`, in its capabilities: `experimental["com.soflution.mcphub/launch"].apps` lists the ids you may ask for (absent when the user allowed none), and `experimental["com.soflution.mcphub/state"]` says it listens to the state notification above. Without these keys you are not behind McpHub: launch the app yourself as before.
+
 ## 🧠 Code mode
 
 <p align="center"><img src="docs/assets/codemode.svg" alt="Without code mode: 25 round trips. With mcphub_run: one call" width="100%"/></p>
@@ -435,6 +446,27 @@ There is no pop-up: blocked tools are listed under `securityAlerts` in `mcphub_s
 `shield` runs every local server under `sandbox-exec`. Servers keep working normally but cannot read or write SSH and GPG keys, cloud and GitHub credentials, browser profiles and cookies, Claude/Cursor configs, shell profiles, LaunchAgents or McpHub's own files, and cannot run `security`, `launchctl`, `osascript` or `open`. A secret file that a server references in its own `env` or `args` (an App Store `.p8` key, for example) stays readable.
 
 Per server: `"sandbox": false`, `"strict"` (no writes outside temp folders and caches), or `{ "mode": "strict", "network": false, "allowWrite": ["~/data"], "allowExec": ["open"] }`.
+
+**Opening an app from an isolated server.** `allowExec: ["open"]` hands the server the whole `open` command: any app, any file, any URL, because the macOS sandbox cannot filter a program's arguments. Prefer a `launch` list on the server: McpHub, outside the sandbox, opens the app for it, and only what you wrote.
+
+```json
+"some-browser-mcp": {
+  "command": "npx", "args": ["-y", "some-browser-mcp"],
+  "launch": {
+    "browser": {
+      "app": "Google Chrome",
+      "args": ["--profile-directory=*", "--user-data-dir=~/Library/Application Support/SomeTool/*"],
+      "urls": ["http://127.0.0.1:*"]
+    }
+  }
+}
+```
+
+- `app`: the application (macOS: its name or path, opened with `open -g`, in the background, never in front of you; Linux and Windows: the absolute path of the program, started directly, without a shell).
+- `args`: the options the server may pass, each checked against a pattern where `*` stands for any text. Without `args` it may pass none. A pattern must start with `-` and at least 3 fixed characters, so `*` or `--*` is refused. Mind what you allow: `--remote-debugging-port=*` on your everyday browser profile hands that browser to the server.
+- `urls`: the origins it may open (`https://example.com`, `http://127.0.0.1:*` for any port). Without `urls`, no address.
+- Anything else is refused, `..` in an argument included; at most 10 launches a minute per server; every request, accepted or refused, is in the audit log (`McpHub audit --server NAME`).
+
 
 ```bash
 McpHub sandbox                 # effective isolation of every server

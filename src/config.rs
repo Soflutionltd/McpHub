@@ -28,6 +28,8 @@ pub struct ServerConfig {
     pub tenant: Option<String>,
     /// Délai d'inactivité propre à ce serveur (`idleTimeout`), None = celui des réglages.
     pub idle_timeout: Option<IdleTimeout>,
+    /// Applications que McpHub ouvre pour ce serveur à sa demande (`launch`), vide = aucune.
+    pub launch: crate::launcher::LaunchConfig,
 }
 
 /// `idleTimeout` d'un serveur : un serveur qui garde un état en mémoire (onglets d'un navigateur
@@ -398,6 +400,13 @@ pub(crate) fn parse_server_entry(
             oauth: false,
             tenant: None,
             idle_timeout: idle_timeout(name, config)?,
+            launch: crate::launcher::parse(
+                name,
+                config.get("launch"),
+                &dirs::home_dir()
+                    .map(|h| h.to_string_lossy().to_string())
+                    .unwrap_or_default(),
+            )?,
         })
     } else if let Some(url) = config.get("url").and_then(|v| v.as_str()) {
         // Serveur distant natif : {"url": "...", "headers": {...}, "auth": "oauth" | "none"}
@@ -422,6 +431,8 @@ pub(crate) fn parse_server_entry(
             oauth,
             tenant: None,
             idle_timeout: idle_timeout(name, config)?,
+            // Un serveur distant ne tourne pas sur cette machine : il n'y ouvre rien.
+            launch: crate::launcher::LaunchConfig::new(),
         })
     } else {
         Err(format!("{} : ni \"command\" ni \"url\"", name))

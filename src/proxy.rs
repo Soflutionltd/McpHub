@@ -4750,6 +4750,7 @@ done
             oauth: false,
             tenant: None,
             idle_timeout: None,
+            launch: Default::default(),
         };
         let mut servers: HashMap<String, crate::config::ServerConfig> = names
             .iter()

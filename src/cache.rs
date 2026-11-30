@@ -128,6 +128,7 @@ mod tests {
             oauth: false,
             tenant: None,
             idle_timeout: None,
+            launch: Default::default(),
         }
     }
 
