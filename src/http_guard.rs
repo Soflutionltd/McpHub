@@ -92,6 +92,12 @@ pub fn bearer_token(headers: &HashMap<String, String>) -> Option<&str> {
     }
 }
 
+/// Jeton Bearer lu comme pour /api (schéma sans casse, espaces ignorés), comparé en temps
+/// constant au jeton attendu.
+pub fn bearer_matches(headers: &HashMap<String, String>, expected: &str) -> bool {
+    bearer_token(headers).is_some_and(|t| token_matches(t, expected))
+}
+
 /// Secret de session du tableau de bord : aléatoire, propre à ce processus, distinct du
 /// jeton principal et valable seulement pour /api.
 pub fn session_secret() -> &'static str {

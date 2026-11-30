@@ -2628,7 +2628,6 @@ async fn handle_connection(
     let path = req.path.split('?').next().unwrap_or(&req.path).to_string();
 
     let auth_token = get_auth_token();
-    let expected_auth = format!("Bearer {}", auth_token);
 
     // Anti DNS rebinding et anti requêtes envoyées par des sites tiers.
     if !crate::http_guard::host_allowed(
@@ -2664,12 +2663,7 @@ async fn handle_connection(
 
     // SSE endpoint: long-lived connection, don't close
     if path == "/sse" && req.method == "GET" {
-        let auth = req
-            .headers
-            .get("authorization")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        if !crate::http_guard::token_matches(auth, &expected_auth) {
+        if !crate::http_guard::bearer_matches(&req.headers, &auth_token) {
             let resp = json_err(401, "Unauthorized");
             let _ = stream.write_all(&resp).await;
             let _ = stream.shutdown().await;
@@ -2723,12 +2717,7 @@ async fn handle_connection(
     // Streamable HTTP endpoint: Cursor V2 first POSTs JSON-RPC to the configured URL.
     // /mcp (et /mcp/<profil>) est l'adresse standard ; /sse en POST reste accepté.
     if (path == "/sse" || is_mcp_path) && req.method == "POST" {
-        let auth = req
-            .headers
-            .get("authorization")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        if !crate::http_guard::token_matches(auth, &expected_auth) {
+        if !crate::http_guard::bearer_matches(&req.headers, &auth_token) {
             let resp = json_err(401, "Unauthorized");
             let _ = stream.write_all(&resp).await;
             let _ = stream.shutdown().await;
@@ -2750,12 +2739,7 @@ async fn handle_connection(
 
     // Message endpoint: process JSON-RPC via SSE session
     if path == "/message" && req.method == "POST" {
-        let auth = req
-            .headers
-            .get("authorization")
-            .map(|s| s.as_str())
-            .unwrap_or("");
-        if !crate::http_guard::token_matches(auth, &expected_auth) {
+        if !crate::http_guard::bearer_matches(&req.headers, &auth_token) {
             let resp = json_err(401, "Unauthorized");
             let _ = stream.write_all(&resp).await;
             let _ = stream.shutdown().await;
