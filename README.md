@@ -464,7 +464,7 @@ There is no pop-up: blocked tools are listed under `securityAlerts` in `mcphub_s
 "settings": { "sandbox": "shield" }
 ```
 
-`shield` runs every local server under `sandbox-exec`. Servers keep working normally but cannot read or write SSH and GPG keys, cloud and GitHub credentials, browser profiles and cookies, Claude/Cursor configs, shell profiles, LaunchAgents or McpHub's own files, and cannot run `security`, `launchctl`, `osascript` or `open`. A secret file that a server references in its own `env` or `args` (an App Store `.p8` key, for example) stays readable.
+`shield` runs every local server under `sandbox-exec`. Servers keep working normally but cannot read or write SSH and GPG keys, cloud and GitHub credentials, browser profiles and cookies, Claude/Cursor configs, shell profiles, LaunchAgents or McpHub's own files, cannot modify git hooks (`.git/hooks` of any repository), git settings or shell plugins (`~/.oh-my-zsh/custom`, `~/.config/fish`), and cannot run `security`, `launchctl`, `osascript`, `osacompile`, `open`, `automator`, `shortcuts`, `crontab`, `at` or `batch`. A secret file that a server references in its own `env` or `args` (an App Store `.p8` key, for example) stays readable.
 
 Per server: `"sandbox": false`, `"strict"` (no writes outside temp folders and caches), or `{ "mode": "strict", "network": false, "allowWrite": ["~/data"], "allowExec": ["open"] }`.
 

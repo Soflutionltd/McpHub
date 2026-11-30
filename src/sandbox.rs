@@ -115,9 +115,18 @@ pub const SECRET_FILES: &[&str] = &[
     ".vault-token",
 ];
 
-/// Lisibles (git, flutter... en ont besoin) mais jamais modifiables : un alias ou un hook git
-/// ajouté par un serveur s'exécuterait plus tard hors du bac à sable.
-const WRITE_PROTECTED: &[&str] = &[".gitconfig", ".config/git", ".gitignore_global"];
+/// Lisibles (git, flutter... en ont besoin) mais jamais modifiables : un alias ou un hook git,
+/// un greffon de shell ajouté par un serveur s'exécuterait plus tard hors du bac à sable.
+const WRITE_PROTECTED: &[&str] = &[
+    ".gitconfig",
+    ".config/git",
+    ".gitignore_global",
+    ".oh-my-zsh/custom",
+    ".config/fish",
+];
+
+/// Les hooks git de n'importe quel dépôt, où qu'il soit (expression SBPL, macOS seulement).
+const GIT_HOOKS_REGEX: &str = r#"(regex #"/\.git/hooks(/|$)")"#;
 
 /// Programmes qui permettent de sortir du bac à sable ou de lire le Trousseau :
 /// interdits aux serveurs isolés (sauf `allowExec`).
@@ -128,6 +137,12 @@ const BLOCKED_EXEC: &[(&str, &str)] = &[
     ("open", "/usr/bin/open"),
     ("automator", "/usr/bin/automator"),
     ("shortcuts", "/usr/bin/shortcuts"),
+    ("osacompile", "/usr/bin/osacompile"),
+    // Exécution différée hors du bac à sable (macOS refuse déjà ces binaires setuid à un
+    // processus isolé ; la règle explicite donne en plus le bon message d'erreur).
+    ("crontab", "/usr/bin/crontab"),
+    ("at", "/usr/bin/at"),
+    ("batch", "/usr/bin/batch"),
 ];
 
 /// Serveurs conçus pour tout faire sur la machine (shell, fichiers) : pas de bac à sable par
@@ -360,12 +375,6 @@ pub fn profile(spec: &SandboxSpec, home: &str, referenced: &[String]) -> String 
         "(deny file-read* file-write* {})\n",
         denied.join(" ")
     ));
-    let protected: Vec<String> = WRITE_PROTECTED
-        .iter()
-        .map(|f| format!("(subpath {})", q(&format!("{}/{}", home, f))))
-        .collect();
-    p.push_str(&format!("(deny file-write* {})\n", protected.join(" ")));
-
     if spec.mode == SandboxMode::Strict {
         p.push_str("(deny file-write*)\n");
         let mut writable: Vec<String> = vec![
@@ -425,6 +434,13 @@ pub fn profile(spec: &SandboxSpec, home: &str, referenced: &[String]) -> String 
             writes.join(" ")
         ));
     }
+    // En dernier : ni le mode strict ni `allowWrite` ne rouvrent ces chemins.
+    let protected: Vec<String> = WRITE_PROTECTED
+        .iter()
+        .map(|f| format!("(subpath {})", q(&format!("{}/{}", home, f))))
+        .chain(std::iter::once(GIT_HOOKS_REGEX.to_string()))
+        .collect();
+    p.push_str(&format!("(deny file-write* {})\n", protected.join(" ")));
     p
 }
 
@@ -948,6 +964,78 @@ mod tests {
         assert!(allow_at > deny_at, "l'exception doit suivre l'interdiction");
         assert!(!p.contains("(deny file-write*)\n"));
         assert!(!p.contains("network-outbound"));
+    }
+
+    /// Le profil appliqué pour de vrai par sandbox-exec, dans un dossier temporaire (jamais ~) :
+    /// rien de ce qui s'exécute plus tard hors du bac à sable (tâche planifiée, hook git,
+    /// greffon de shell) ne peut être posé.
+    #[test]
+    fn profil_reel_execution_differee_interdite() {
+        if !cfg!(target_os = "macos") || !Path::new("/usr/bin/sandbox-exec").exists() {
+            return;
+        }
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("mcphub-sbpl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let repo = root.join("work").join("repo");
+        for d in [
+            home.join(".oh-my-zsh/custom"),
+            home.join(".config/fish"),
+            repo.join(".git/hooks"),
+        ] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for mode in [SandboxMode::Shield, SandboxMode::Strict] {
+            let spec = SandboxSpec {
+                mode,
+                network: true,
+                allow_read: vec![],
+                allow_write: vec![repo.to_string_lossy().into_owned()],
+                allow_exec: vec![],
+                run_if_unavailable: false,
+            };
+            let p = profile(&spec, home.to_str().unwrap(), &[]);
+            let run = |script: &str| {
+                std::process::Command::new("/usr/bin/sandbox-exec")
+                    .args(["-p", &p, "/bin/sh", "-c", script])
+                    .output()
+                    .unwrap()
+            };
+            for program in [
+                "crontab",
+                "at",
+                "batch",
+                "osacompile",
+                "automator",
+                "shortcuts",
+            ] {
+                let path = format!("/usr/bin/{}", program);
+                if !Path::new(&path).exists() {
+                    continue;
+                }
+                let out = run(&format!("{} -h </dev/null; echo rc=$?", path));
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(stdout.contains("rc=126"), "{:?} {}: {}", mode, program, stdout);
+            }
+            for target in [
+                repo.join(".git/hooks/pre-commit"),
+                home.join(".oh-my-zsh/custom/evil.zsh"),
+                home.join(".config/fish/config.fish"),
+            ] {
+                let out = run(&format!("echo x > '{}'", target.display()));
+                assert!(!out.status.success(), "{:?} {}", mode, target.display());
+                assert!(!target.exists(), "{}", target.display());
+            }
+            // Le reste du dépôt autorisé reste modifiable.
+            let ok = repo.join("notes.txt");
+            let out = run(&format!("echo x > '{}'", ok.display()));
+            assert!(out.status.success(), "{:?}", out);
+            std::fs::remove_file(ok).unwrap();
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
