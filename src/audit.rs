@@ -183,12 +183,7 @@ fn redact_string_leaves(value: &Value) -> Value {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
+    crate::util::truncate_chars(s, max, "…")
 }
 
 fn append_line(path: &PathBuf, line: &str, max: u64, keep: usize) -> std::io::Result<()> {

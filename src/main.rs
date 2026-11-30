@@ -40,6 +40,7 @@ mod token_watch;
 mod toolguard;
 mod untrusted;
 mod update;
+mod util;
 mod vault;
 
 use config::auto_detect;

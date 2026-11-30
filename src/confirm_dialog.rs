@@ -17,11 +17,7 @@ pub enum DialogAnswer {
 }
 
 fn shorten(s: &str, max: usize) -> String {
-    let mut out: String = s.chars().take(max).collect();
-    if s.chars().count() > max {
-        out.push_str(" [...]");
-    }
-    out
+    crate::util::truncate_chars(s, max, " [...]")
 }
 
 const PREVIEW_MAX: usize = 900;

@@ -2094,10 +2094,11 @@ impl ProxyServer {
                 }
             }
         }
-        let mut text = serde_json::to_string(&payload).unwrap_or_default();
-        if text.chars().count() > 100_000 {
-            text = text.chars().take(100_000).collect::<String>() + " [tronque]";
-        }
+        let text = crate::util::truncate_chars(
+            &serde_json::to_string(&payload).unwrap_or_default(),
+            100_000,
+            " [tronque]",
+        );
         JsonRpcResponse::success(
             id,
             serde_json::json!({ "content": [{ "type": "text", "text": text }], "isError": is_error }),
@@ -3687,10 +3688,7 @@ fn audit_error(res: &Result<serde_json::Value, String>) -> Option<String> {
         Ok(_) => return None,
     };
     let text = crate::redaction::redact_text(&text);
-    Some(match text.char_indices().nth(500) {
-        Some((cut, _)) => format!("{} [tronque]", &text[..cut]),
-        None => text,
-    })
+    Some(crate::util::truncate_chars(&text, 500, " [tronque]"))
 }
 
 /// État réel d'un appel en échec : rien n'a été exécuté, effet inconnu, ou erreur rendue.

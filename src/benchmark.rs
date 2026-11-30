@@ -181,5 +181,5 @@ fn yes_no(value: bool) -> &'static str {
 }
 
 fn truncate(value: &str, max_len: usize) -> String {
-    value.chars().take(max_len).collect()
+    crate::util::truncate_chars(value, max_len, "")
 }
