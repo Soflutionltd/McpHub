@@ -1018,7 +1018,13 @@ mod tests {
                 }
                 let out = run(&format!("{} -h </dev/null; echo rc=$?", path));
                 let stdout = String::from_utf8_lossy(&out.stdout);
-                assert!(stdout.contains("rc=126"), "{:?} {}: {}", mode, program, stdout);
+                assert!(
+                    stdout.contains("rc=126"),
+                    "{:?} {}: {}",
+                    mode,
+                    program,
+                    stdout
+                );
             }
             for target in [
                 repo.join(".git/hooks/pre-commit"),
