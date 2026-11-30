@@ -4219,6 +4219,36 @@ async fn watch_tools_changed(
     }
 }
 
+/// Applique au catalogue ce qu'une reconstruction a obtenu, et rien d'autre : les serveurs retirés,
+/// puis les outils ou l'erreur de chaque serveur démarré. Le reste du catalogue est laissé tel quel.
+fn apply_rebuild(
+    cache: &mut crate::cache::SchemaCache,
+    removed_names: Vec<String>,
+    outcomes: Vec<(String, Result<Vec<ToolDef>, String>)>,
+    server_hashes: &HashMap<String, String>,
+) {
+    for removed_name in removed_names {
+        cache.servers.remove(&removed_name);
+        cache.errors.remove(&removed_name);
+        cache.server_hashes.remove(&removed_name);
+    }
+    for (name, outcome) in outcomes {
+        match outcome {
+            Ok(tools) => {
+                cache.servers.insert(name.clone(), tools);
+                cache.errors.remove(&name);
+            }
+            Err(e) => {
+                cache.errors.insert(name.clone(), e);
+                cache.servers.remove(&name);
+            }
+        }
+        if let Some(server_hash) = server_hashes.get(&name) {
+            cache.server_hashes.insert(name, server_hash.clone());
+        }
+    }
+}
+
 /// Rebuild the in-memory search index and persist the refreshed cache.
 async fn rebuild_catalog(
     manager: Arc<ChildManager>,
@@ -4234,6 +4264,23 @@ async fn rebuild_catalog(
         total, delay_ms
     );
 
+    // Démarrer les serveurs prend des secondes : leurs résultats sont gardés à part, puis appliqués
+    // au catalogue relu juste avant de l'écrire. Écrire une copie lue au début effacerait ce
+    // qu'une autre tâche y a mis entre-temps (outils relus d'un serveur mis à jour).
+    let mut outcomes: Vec<(String, Result<Vec<ToolDef>, String>)> = Vec::with_capacity(total);
+    for (i, name) in names_to_refresh.iter().enumerate() {
+        let outcome = manager.start_server(name).await;
+        if let Err(e) = &outcome {
+            eprintln!("[McpHub][ERROR] Failed to start '{}': {}", name, e);
+        }
+        outcomes.push((name.clone(), outcome));
+
+        // Stagger starts (skip delay after last)
+        if i < total - 1 && delay_ms > 0 {
+            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
+        }
+    }
+
     let mut cache = crate::cache::load_cache().unwrap_or(crate::cache::SchemaCache {
         version: env!("CARGO_PKG_VERSION").to_string(),
         servers: HashMap::new(),
@@ -4241,36 +4288,7 @@ async fn rebuild_catalog(
         server_hashes: HashMap::new(),
     });
     cache.version = env!("CARGO_PKG_VERSION").to_string();
-
-    for removed_name in removed_names {
-        cache.servers.remove(&removed_name);
-        cache.errors.remove(&removed_name);
-        cache.server_hashes.remove(&removed_name);
-    }
-
-    for (i, name) in names_to_refresh.iter().enumerate() {
-        match manager.start_server(name).await {
-            Ok(tools) => {
-                cache.servers.insert(name.clone(), tools);
-                cache.errors.remove(name);
-            }
-            Err(e) => {
-                eprintln!("[McpHub][ERROR] Failed to start '{}': {}", name, e);
-                cache.errors.insert(name.clone(), e);
-                cache.servers.remove(name);
-            }
-        }
-        if let Some(server_hash) = server_hashes.get(name) {
-            cache
-                .server_hashes
-                .insert(name.clone(), server_hash.clone());
-        }
-
-        // Stagger starts (skip delay after last)
-        if i < total - 1 && delay_ms > 0 {
-            tokio::time::sleep(tokio::time::Duration::from_millis(delay_ms)).await;
-        }
-    }
+    apply_rebuild(&mut cache, removed_names, outcomes, &server_hashes);
 
     // Build search index
     let all_tools = indexed_tools_from_servers(&cache.servers);
@@ -4513,6 +4531,43 @@ mod tests {
         assert!(!audit_error(&Ok(secret))
             .unwrap()
             .contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+    }
+
+    #[test]
+    fn une_reconstruction_ne_touche_que_ses_serveurs() {
+        let tool = |name: &str| -> ToolDef {
+            serde_json::from_value(serde_json::json!({"name": name, "description": "", "inputSchema": {"type": "object"}})).unwrap()
+        };
+        // Le catalogue tel qu'il est au moment d'écrire : un autre serveur y a été mis à jour entre-temps.
+        let mut cache = crate::cache::SchemaCache {
+            version: "x".into(),
+            servers: HashMap::from([
+                ("navigateur".to_string(), vec![tool("open"), tool("task")]),
+                ("retire".to_string(), vec![tool("old")]),
+                ("casse".to_string(), vec![tool("was")]),
+            ]),
+            errors: HashMap::from([("repare".to_string(), "jeton expire".to_string())]),
+            server_hashes: HashMap::new(),
+        };
+        apply_rebuild(
+            &mut cache,
+            vec!["retire".into()],
+            vec![
+                ("repare".into(), Ok(vec![tool("list")])),
+                ("casse".into(), Err("connexion fermee".into())),
+            ],
+            &HashMap::from([("repare".to_string(), "h1".to_string())]),
+        );
+        assert_eq!(
+            cache.servers["navigateur"].len(),
+            2,
+            "serveur non concerne : intact"
+        );
+        assert!(!cache.servers.contains_key("retire") && !cache.servers.contains_key("casse"));
+        assert_eq!(cache.servers["repare"].len(), 1);
+        assert!(!cache.errors.contains_key("repare"));
+        assert_eq!(cache.errors["casse"], "connexion fermee");
+        assert_eq!(cache.server_hashes["repare"], "h1");
     }
 
     #[test]
