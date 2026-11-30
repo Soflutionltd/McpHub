@@ -4156,6 +4156,15 @@ async fn index_server(
     Ok(tools)
 }
 
+/// Deux listes d'outils identiques : mêmes noms, descriptions et schémas, dans le même ordre.
+fn same_tools(known: &[ToolDef], announced: &[ToolDef]) -> bool {
+    known.len() == announced.len()
+        && known
+            .iter()
+            .zip(announced)
+            .all(|(a, b)| serde_json::to_value(a).ok() == serde_json::to_value(b).ok())
+}
+
 /// Relit les outils d'un serveur qui annonce un changement, puis met à jour le cache et l'index.
 /// Les annonces rapprochées d'un même serveur sont regroupées.
 async fn watch_tools_changed(
@@ -4177,16 +4186,20 @@ async fn watch_tools_changed(
         for name in names {
             match manager.refresh_tools(&name).await {
                 Some(Ok(tools)) => {
-                    eprintln!(
-                        "[McpHub][INFO] {} : liste d'outils changee, {} outils relus",
-                        name,
-                        tools.len()
-                    );
                     // Une instance de dossier met à jour le catalogue de son serveur ; les
                     // instances de tenant ne sont pas au catalogue partagé.
                     if let Some(entry) = cache.servers.get_mut(crate::child::base_server(&name)) {
-                        *entry = tools;
-                        changed = true;
+                        // Un serveur qui démarre s'annonce toujours : le catalogue n'est réécrit
+                        // que si ses outils ont réellement changé.
+                        if !same_tools(entry, &tools) {
+                            eprintln!(
+                                "[McpHub][INFO] {} : liste d'outils changee, {} outils relus",
+                                name,
+                                tools.len()
+                            );
+                            *entry = tools;
+                            changed = true;
+                        }
                     }
                 }
                 Some(Err(e)) => eprintln!(
@@ -4500,6 +4513,32 @@ mod tests {
         assert!(!audit_error(&Ok(secret))
             .unwrap()
             .contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+    }
+
+    #[test]
+    fn un_catalogue_n_est_reecrit_que_si_les_outils_ont_change() {
+        let tool = |name: &str, schema: serde_json::Value| -> ToolDef {
+            serde_json::from_value(serde_json::json!({
+                "name": name, "description": "ouvre une page", "inputSchema": schema
+            }))
+            .unwrap()
+        };
+        let before = vec![tool(
+            "open",
+            serde_json::json!({"type": "object", "properties": {"url": {"type": "string"}}}),
+        )];
+        let same = vec![tool(
+            "open",
+            serde_json::json!({"type": "object", "properties": {"url": {"type": "string"}}}),
+        )];
+        // Le serveur a été mis à jour sur place : un paramètre de plus.
+        let updated = vec![tool(
+            "open",
+            serde_json::json!({"type": "object", "properties": {"url": {"type": "string"}, "task": {"type": "string"}}}),
+        )];
+        assert!(same_tools(&before, &same));
+        assert!(!same_tools(&before, &updated));
+        assert!(!same_tools(&before, &[]));
     }
 
     #[tokio::test]
