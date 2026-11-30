@@ -2546,19 +2546,48 @@ async fn start_http(
     }
 }
 
+/// Taille maximale des en-têtes d'une requête.
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+/// Position du corps : juste après la première ligne vide (`\r\n\r\n`, ou `\n\n`).
+fn header_end(bytes: &[u8]) -> Option<usize> {
+    (0..bytes.len()).find_map(|i| {
+        if bytes[i..].starts_with(b"\r\n\r\n") {
+            Some(i + 4)
+        } else if bytes[i..].starts_with(b"\n\n") {
+            Some(i + 2)
+        } else {
+            None
+        }
+    })
+}
+
 async fn handle_connection(
     mut stream: tokio::net::TcpStream,
     proxy: Option<Arc<ProxyServer>>,
     sse: Option<Arc<SseManager>>,
 ) {
-    // Add CORS OPTIONS handler
-    let mut buf = vec![0u8; 65536];
-    let mut total_read =
-        match tokio::time::timeout(std::time::Duration::from_secs(10), stream.read(&mut buf)).await
-        {
+    // Les en-têtes peuvent arriver en plusieurs paquets : on lit jusqu'à la ligne vide, dans
+    // la limite de MAX_HEADER_BYTES et de 10 s au total.
+    let mut buf = vec![0u8; MAX_HEADER_BYTES];
+    let mut total_read = 0;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let body_offset = loop {
+        let n = match tokio::time::timeout_at(deadline, stream.read(&mut buf[total_read..])).await {
             Ok(Ok(n)) if n > 0 => n,
-            _ => return, // Timeout or read error: drop connection
+            _ => return, // Timeout, read error or closed before the end of headers
         };
+        total_read += n;
+        if let Some(offset) = header_end(&buf[..total_read]) {
+            break offset;
+        }
+        if total_read == buf.len() {
+            let resp = json_err(431, "Request Header Fields Too Large");
+            let _ = stream.write_all(&resp).await;
+            let _ = stream.shutdown().await;
+            return;
+        }
+    };
 
     // Check if it's an OPTIONS request early
     if total_read >= 7 && &buf[..7] == b"OPTIONS" {
@@ -2568,57 +2597,52 @@ async fn handle_connection(
         return;
     }
 
-    // Find end of headers
-    let mut body_offset = 0;
-    for i in 0..total_read.saturating_sub(3) {
-        if &buf[i..i + 4] == b"\r\n\r\n" {
-            body_offset = i + 4;
-            break;
-        } else if i < total_read.saturating_sub(1) && &buf[i..i + 2] == b"\n\n" {
-            body_offset = i + 2;
+    // Find Content-Length
+    let headers_str = String::from_utf8_lossy(&buf[..body_offset]);
+    let mut content_length: usize = 0;
+    for line in headers_str.lines() {
+        let lower = line.to_lowercase();
+        if let Some(val) = lower.strip_prefix("content-length:") {
+            content_length = val.trim().parse().unwrap_or(0);
             break;
         }
     }
 
-    if body_offset > 0 {
-        // Find Content-Length
-        let headers_str = String::from_utf8_lossy(&buf[..body_offset]);
-        let mut content_length: usize = 0;
-        for line in headers_str.lines() {
-            let lower = line.to_lowercase();
-            if let Some(val) = lower.strip_prefix("content-length:") {
-                content_length = val.trim().parse().unwrap_or(0);
-                break;
-            }
-        }
+    // Corps limité à 16 Mo : un Content-Length géant ne doit pas faire planter le démon.
+    if content_length > 16 * 1024 * 1024 {
+        let resp = json_err(413, "Payload Too Large");
+        let _ = stream.write_all(&resp).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+    // Read the rest of the body if needed
+    let target_size = body_offset + content_length;
+    if target_size > buf.len() {
+        buf.resize(target_size, 0);
+    }
+    while total_read < target_size {
+        let n = match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            stream.read(&mut buf[total_read..]),
+        )
+        .await
+        {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return, // Timeout or read error
+        };
+        total_read += n;
+    }
 
-        // Corps limité à 16 Mo : un Content-Length géant ne doit pas faire planter le démon.
-        if content_length > 16 * 1024 * 1024 {
-            let resp = json_err(413, "Payload Too Large");
+    // Pas de remplacement silencieux des octets invalides : la requête serait autre.
+    let raw = match String::from_utf8(buf[..total_read].to_vec()) {
+        Ok(raw) => raw,
+        Err(_) => {
+            let resp = json_err(400, "Request is not valid UTF-8");
             let _ = stream.write_all(&resp).await;
             let _ = stream.shutdown().await;
             return;
         }
-        // Read the rest of the body if needed
-        let target_size = body_offset + content_length;
-        if target_size > buf.len() {
-            buf.resize(target_size, 0);
-        }
-        while total_read < target_size {
-            let n = match tokio::time::timeout(
-                std::time::Duration::from_secs(10),
-                stream.read(&mut buf[total_read..]),
-            )
-            .await
-            {
-                Ok(Ok(n)) if n > 0 => n,
-                _ => return, // Timeout or read error
-            };
-            total_read += n;
-        }
-    }
-
-    let raw = String::from_utf8_lossy(&buf[..total_read]).to_string();
+    };
 
     let req = match parse_request(&raw) {
         Some(r) => r,

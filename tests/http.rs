@@ -121,3 +121,42 @@ fn jeton_bearer_lu_comme_pour_l_api() {
     let missing = serve.post_mcp("", PING);
     assert!(status(&missing).contains(" 401 "), "{}", missing);
 }
+
+#[test]
+fn en_tetes_recus_en_plusieurs_morceaux_et_corps_invalide() {
+    let serve = Serve::start("chunks");
+    // Les en-têtes arrivent en deux paquets : la requête est lue en entier.
+    let head = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n",
+        serve.port, TOKEN
+    );
+    let tail = format!(
+        "Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        PING.len(),
+        PING
+    );
+    let resp = serve.send(&[head.as_bytes(), tail.as_bytes()]);
+    assert!(status(&resp).contains(" 200 "), "{}", resp);
+    assert!(resp.contains("\"id\":1"), "{}", resp);
+
+    // Un corps qui n'est pas de l'UTF-8 : 400, sans être réécrit.
+    let mut request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Length: 4\r\n\r\n",
+        serve.port, TOKEN
+    )
+    .into_bytes();
+    request.extend_from_slice(&[b'{', 0xff, 0xfe, b'}']);
+    let resp = serve.send(&[&request]);
+    assert!(status(&resp).contains(" 400 "), "{}", resp);
+
+    // En-têtes sans fin : refusés au-delà du plafond, sans attendre.
+    let mut flood = format!(
+        "GET /api/tenants HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n",
+        serve.port
+    );
+    while flood.len() < 70 * 1024 {
+        flood.push_str("X-Filler: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n");
+    }
+    let resp = serve.send(&[flood.as_bytes()]);
+    assert!(status(&resp).contains(" 431 "), "{}", resp);
+}
