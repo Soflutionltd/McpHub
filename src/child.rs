@@ -1695,7 +1695,14 @@ async fn initialize(
 
     proc.notify("notifications/initialized", serde_json::json!({}))
         .await?;
-    list_tools(proc, name, request_timeout_secs).await
+    let (tools, changed) = list_tools_reviewed(proc, name, request_timeout_secs).await?;
+    // Un serveur mis à jour sur place (nouvelle version, même configuration) démarre avec des outils
+    // nouveaux ou modifiés sans rien annoncer : le catalogue est relu comme après un
+    // `tools/list_changed`, sinon ses nouveaux paramètres seraient refusés comme inconnus.
+    if changed {
+        notify_tools_changed(name);
+    }
+    Ok(tools)
 }
 
 /// Lit `tools/list` (paginé, nextCursor) puis épingle et contrôle les définitions annoncées.
@@ -1704,6 +1711,17 @@ async fn list_tools(
     name: &str,
     request_timeout_secs: u64,
 ) -> Result<Vec<ToolDef>, String> {
+    list_tools_reviewed(proc, name, request_timeout_secs)
+        .await
+        .map(|(tools, _)| tools)
+}
+
+/// Comme `list_tools`, et dit si la garde a vu un outil nouveau ou une définition modifiée.
+async fn list_tools_reviewed(
+    proc: &Instance,
+    name: &str,
+    request_timeout_secs: u64,
+) -> Result<(Vec<ToolDef>, bool), String> {
     let mut tools: Vec<ToolDef> = Vec::new();
     let mut cursor: Option<String> = None;
     for _page in 0..50 {
@@ -1737,8 +1755,8 @@ async fn list_tools(
     // Épinglage / détection d'empoisonnement sur la définition réellement annoncée,
     // pour chaque instance du pool.
     // Une instance par dossier partage les épingles de son serveur.
-    crate::toolguard::review(base_server(name), &tools);
-    Ok(tools)
+    let changed = crate::toolguard::review(base_server(name), &tools);
+    Ok((tools, changed))
 }
 
 async fn send_request(
@@ -2302,14 +2320,31 @@ done
         let manager = started(&dir, "fake-outils", 10);
         let mut changes = subscribe_tools_changed();
         assert_eq!(manager.start_server("fake-outils").await.unwrap().len(), 3);
+        // Des outils que le catalogue n'a jamais vus (serveur neuf, ou mis à jour sur place) : le
+        // démarrage seul fait relire le catalogue, sans annonce du serveur.
+        // Le canal est commun au processus : les serveurs des autres tests s'y annoncent aussi.
+        async fn next_for(
+            changes: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+            server: &str,
+        ) {
+            let wait = async {
+                while let Some(name) = changes.recv().await {
+                    if name == server {
+                        return;
+                    }
+                }
+                panic!("canal ferme avant l'annonce de {}", server);
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait)
+                .await
+                .unwrap_or_else(|_| panic!("{} : aucune annonce", server));
+        }
+        next_for(&mut changes, "fake-outils").await;
         manager
             .call_tool("fake-outils", "grow", serde_json::json!({}))
             .await
             .unwrap();
-        let announced = tokio::time::timeout(Duration::from_secs(5), changes.recv())
-            .await
-            .unwrap();
-        assert_eq!(announced.as_deref(), Some("fake-outils"));
+        next_for(&mut changes, "fake-outils").await;
         let tools = manager.refresh_tools("fake-outils").await.unwrap().unwrap();
         assert!(
             tools.iter().any(|t| t.name == "extra"),

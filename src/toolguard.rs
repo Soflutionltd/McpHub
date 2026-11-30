@@ -1196,13 +1196,13 @@ pub fn configure(config: GuardConfig) {
 
 /// Passe en revue les outils annoncés EN DIRECT par un serveur (jamais ceux du cache, qui
 /// peuvent être périmés et lèveraient une quarantaine à tort).
-pub fn review(server: &str, tools: &[ToolDef]) {
+pub fn review(server: &str, tools: &[ToolDef]) -> bool {
     let mut st = state();
     if st.config.settings.pinning == GuardMode::Off
         && st.config.settings.scan == GuardMode::Off
         && st.config.settings.new_tools == GuardMode::Off
     {
-        return;
+        return false;
     }
     let _lock = match lock_pins() {
         Ok(l) => Some(l),
@@ -1217,7 +1217,7 @@ pub fn review(server: &str, tools: &[ToolDef]) {
             "[McpHub][GUARD][ERREUR] {} non revu : fichier d'epingles illisible (rien n'est reecrit).",
             server
         );
-        return;
+        return false;
     }
     let settings = st.config.settings.clone();
     let now = crate::audit::iso_utc_now();
@@ -1257,6 +1257,7 @@ pub fn review(server: &str, tools: &[ToolDef]) {
         }
         st.loaded_mtime = mtime(&pins_path());
     }
+    changed
 }
 
 /// Outils actuellement bloqués par la garde, avec la raison : remontés à l'agent par
