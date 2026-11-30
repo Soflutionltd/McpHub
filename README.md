@@ -197,17 +197,19 @@ Use `http://127.0.0.1:24680/sse` with the same `Authorization` header.
 
 Per-project policy lives in `~/.McpHub/projects.json` (or the path in `MCPHUB_PROJECTS`), see [`client/projects.example.json`](client/projects.example.json). For a workspace listed there, only its `allowedServers` are reachable (`["*"]` opens every server and keeps the identifier checks), and a call aimed at another Supabase project, App Store app or Cloudflare project is refused. Without the file there is no policy; an unreadable file is an error, never silently ignored.
 
-Each release ships the client as a single file, `mcphub-client.mjs`, which the daemon keeps up to date in `~/.McpHub/client/` (Node 20 or later, no `npm install`). Editors pick up a new version the next time they start the server:
+Each release ships the client as a single file, `mcphub-client.mjs`, installed in `~/.McpHub/client/` by `get.sh` and kept at the daemon's version (the daemon replaces a missing or outdated one when it starts). Agents start it with `McpHub client`, which finds Node (20 or later, no `npm install`) and runs that file, so the agent's config names neither Node nor a file and survives a Node upgrade:
 
 ```json
 {
   "mcpServers": {
-    "McpHub": { "command": "node", "args": ["/Users/you/.McpHub/client/mcphub-client.mjs"] }
+    "McpHub": { "command": "/Users/you/.local/bin/McpHub", "args": ["client"] }
   }
 }
 ```
 
-From a clone instead: `cd client && npm ci`, then point `args` at `/path/to/McpHub/client/index.js`.
+- `McpHub client migrate` rewrites the McpHub entry of Claude Code, Cursor and Claude Desktop that still runs `node /path/to/client/index.js` or `node …/mcphub-client.mjs` (a client inside a clone changes whenever someone switches branch there). It only touches that entry, keeps its `env`, leaves a backup next to each file, and `--dry-run` shows what it would do. `McpHub doctor` reports the configs left to migrate.
+- Node is looked up in `MCPHUB_NODE`, the `PATH`, then nvm, Volta, fnm, mise, asdf and the usual install folders. An agent picks up a new client the next time it starts the server.
+- From a clone: `make install` builds the client and installs it in the same place. To run a client under development, set `MCPHUB_CLIENT_ENTRY=/path/to/McpHub/client/index.js` in the entry's `env` (after `cd client && npm ci`).
 
 `npm test` runs smoke tests against the local daemon (MemoryPilot and supabase configured), with a throwaway project file.
 
@@ -285,8 +287,8 @@ A named instance never imports the servers declared in your editors, refuses the
 
 ```json
 "McpHub": {
-  "command": "node",
-  "args": ["/path/to/McpHub/client/index.js"],
+  "command": "/Users/you/.local/bin/McpHub",
+  "args": ["client"],
   "env": { "MCPHUB_INSTANCE": "acme", "MCPHUB_PORT": "24690" }
 }
 ```

@@ -181,7 +181,14 @@ pub async fn check_and_install(trigger: Trigger) -> Result<Outcome, String> {
 // ---------------------------------------------------------------------------
 
 async fn fetch_manifest() -> Result<Manifest, String> {
-    let base = format!("https://github.com/{}/releases/latest/download", REPO);
+    fetch_manifest_from(&format!(
+        "https://github.com/{}/releases/latest/download",
+        REPO
+    ))
+    .await
+}
+
+async fn fetch_manifest_from(base: &str) -> Result<Manifest, String> {
     let body = fetch(&format!("{}/latest.json", base), MAX_MANIFEST_BYTES).await?;
     let signature = fetch(&format!("{}/latest.json.minisig", base), MAX_MANIFEST_BYTES).await?;
     let signature = String::from_utf8(signature).map_err(|_| "unreadable manifest signature")?;
@@ -396,15 +403,65 @@ fn install_binary(exe: &Path, new_binary: &Path, version: &str) -> Result<(), St
 
 async fn install_client(manifest: &Manifest) -> Result<(), String> {
     let bytes = download_verified(manifest, CLIENT_ASSET).await?;
-    let dir = crate::instance::hub_dir().join("client");
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    write_client(
+        &crate::instance::hub_dir().join("client"),
+        &bytes,
+        &manifest.version,
+    )
+}
+
+/// Le client Node installé : l'endroit fixe que lancent les agents (`McpHub client`).
+pub fn client_path() -> PathBuf {
+    crate::instance::hub_dir().join("client").join(CLIENT_ASSET)
+}
+
+/// Version de McpHub dont vient le client installé dans `dir` (fichier `version` posé à côté).
+pub fn client_version(dir: &Path) -> Option<String> {
+    if !dir.join(CLIENT_ASSET).is_file() {
+        return None;
+    }
+    fs::read_to_string(dir.join("version"))
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Pose le client et note sa version. Le fichier est remplacé d'un seul geste : un agent qui le
+/// lance au même instant lit l'ancien ou le nouveau, jamais un fichier à moitié écrit.
+pub fn write_client(dir: &Path, bytes: &[u8], version: &str) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let target = dir.join(CLIENT_ASSET);
     let tmp = dir.join(format!("{}.tmp.{}", CLIENT_ASSET, std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         e.to_string()
-    })
+    })?;
+    fs::write(dir.join("version"), version).map_err(|e| e.to_string())
+}
+
+/// Le client installé est-il celui de cette version de McpHub ? Sinon (absent, ou posé par une
+/// autre version : installation par `get.sh`, binaire remplacé à la main), celui de la release
+/// de cette version est téléchargé, vérifié contre son manifeste signé. `true` s'il a été posé.
+pub async fn ensure_client() -> Result<bool, String> {
+    let dir = crate::instance::hub_dir().join("client");
+    if client_version(&dir).as_deref() == Some(VERSION) {
+        return Ok(false);
+    }
+    let manifest = fetch_manifest_from(&format!(
+        "https://github.com/{}/releases/download/v{}",
+        REPO, VERSION
+    ))
+    .await?;
+    if manifest.version != VERSION {
+        return Err(format!(
+            "the manifest of v{} announces v{}",
+            VERSION, manifest.version
+        ));
+    }
+    let bytes = download_verified(&manifest, CLIENT_ASSET).await?;
+    write_client(&dir, &bytes, VERSION)?;
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -535,6 +592,22 @@ fn confirm_healthy(exe: &Path) {
 pub fn spawn_daemon_tasks(proxy: Arc<crate::proxy::ProxyServer>) {
     let Ok(exe) = env::current_exe() else { return };
     let fingerprint = binary_fingerprint(&exe);
+
+    // Jamais depuis un binaire de développement (son client est celui du dépôt), ni quand
+    // l'utilisateur a coupé les mises à jour : aucun téléchargement qu'il n'a pas voulu.
+    let dev_build = cfg!(debug_assertions) || exe.components().any(|c| c.as_os_str() == "target");
+    let opted_out =
+        env::var("MCPHUB_AUTO_UPDATE").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+    tokio::spawn(async move {
+        if dev_build || opted_out || !auto_update_enabled() {
+            return;
+        }
+        match ensure_client().await {
+            Ok(true) => eprintln!("[McpHub][UPDATE] Node client v{} installed", VERSION),
+            Ok(false) => {}
+            Err(e) => eprintln!("[McpHub][UPDATE] Node client not installed: {}", e),
+        }
+    });
 
     if crate::instance::current().name.is_none() {
         let healthy_exe = exe.clone();
@@ -792,6 +865,27 @@ mod tests {
     const FIXTURE: &str = include_str!("../tests/fixtures/update-manifest.json");
     const FIXTURE_SIG: &str = include_str!("../tests/fixtures/update-manifest.json.minisig");
     const FIXTURE_KEY: &str = include_str!("../tests/fixtures/update-test-key.pub");
+
+    #[test]
+    fn client_pose_avec_sa_version() {
+        let dir = env::temp_dir().join(format!("mcphub-client-pose-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(client_version(&dir), None);
+        write_client(&dir, b"// client", "5.14.0").expect("pose");
+        assert_eq!(
+            fs::read(dir.join(CLIENT_ASSET)).expect("client"),
+            b"// client"
+        );
+        assert_eq!(client_version(&dir).as_deref(), Some("5.14.0"));
+        // Un client sans numéro (posé par une ancienne version) est à remplacer.
+        fs::remove_file(dir.join("version")).expect("version");
+        assert_eq!(client_version(&dir), None);
+        // Un numéro sans client ne vaut rien.
+        fs::write(dir.join("version"), "5.14.0").expect("version");
+        fs::remove_file(dir.join(CLIENT_ASSET)).expect("client");
+        assert_eq!(client_version(&dir), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn jamais_de_retour_en_arriere() {

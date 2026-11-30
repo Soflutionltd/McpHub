@@ -46,6 +46,29 @@ if [ "$(uname -s)" = "Darwin" ]; then
   xattr -d com.apple.quarantine "$INSTALL_DIR/McpHub" 2>/dev/null || true
 fi
 
+# The Node client of the agents (Claude Code, Cursor, Claude Desktop), in its fixed location.
+# Its checksum is read from the release manifest; without it the daemon installs the client itself.
+CLIENT_DIR="$HOME/.McpHub/client"
+CLIENT="mcphub-client.mjs"
+if curl -fsSL "$BASE/latest.json" -o "$TMP/latest.json" && curl -fsSL "$BASE/$CLIENT" -o "$TMP/$CLIENT"; then
+  CLIENT_SUM="$(tr -d ' \n' < "$TMP/latest.json" | sed -n "s/.*\"$CLIENT\":\"\([0-9a-fA-F]\{64\}\)\".*/\1/p")"
+  CLIENT_VERSION="$(tr -d ' \n' < "$TMP/latest.json" | sed -n 's/.*"version":"\([0-9.]*\)".*/\1/p')"
+  if command -v sha256sum >/dev/null; then
+    ACTUAL_SUM="$(sha256sum "$TMP/$CLIENT" | cut -d' ' -f1)"
+  else
+    ACTUAL_SUM="$(shasum -a 256 "$TMP/$CLIENT" | cut -d' ' -f1)"
+  fi
+  if [ -n "$CLIENT_SUM" ] && [ -n "$CLIENT_VERSION" ] && [ "$CLIENT_SUM" = "$ACTUAL_SUM" ]; then
+    mkdir -p "$CLIENT_DIR"
+    install -m 644 "$TMP/$CLIENT" "$CLIENT_DIR/$CLIENT"
+    printf '%s' "$CLIENT_VERSION" > "$CLIENT_DIR/version"
+  else
+    echo "Node client not installed (checksum not confirmed): the daemon installs it at its first start." >&2
+  fi
+else
+  echo "Node client not downloaded: the daemon installs it at its first start." >&2
+fi
+
 echo ""
 echo "McpHub installed: $INSTALL_DIR/McpHub"
 case ":$PATH:" in
@@ -62,6 +85,7 @@ echo "Next steps:"
 echo "  1. McpHub dashboard    # Library tab: add servers from the official MCP Registry"
 echo "     or McpHub registry search postgres && McpHub registry install NAME"
 echo "  2. McpHub install      # start the daemon at login (launchd on macOS, systemd --user on Linux)"
-echo "  3. Point your agent at http://127.0.0.1:24680/mcp (token in ~/.McpHub/auth-token)"
+echo "  3. Point your agent at McpHub: {\"command\": \"$INSTALL_DIR/McpHub\", \"args\": [\"client\"]} (needs Node 20 or later)"
+echo "     or, without Node, at http://127.0.0.1:24680/mcp (token in ~/.McpHub/auth-token)"
 echo "  Updates install themselves once the daemon runs (signed releases; opt out with \"autoUpdate\": false in settings)."
 echo "  Moving from another machine?  McpHub sync export file --secrets   then   McpHub sync import file --secrets"

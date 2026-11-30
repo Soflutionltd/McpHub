@@ -9,7 +9,10 @@ LAUNCHD_SERVICE := gui/$(shell id -u)/com.soflution.mcphub
 # Sans certificat, signature ad hoc (macOS redemandera les acces apres chaque mise a jour).
 SIGN_ID ?= $(shell security find-identity -v -p codesigning 2>/dev/null | grep -m1 "Developer ID Application" | sed -E 's/.*"(.*)"/\1/')
 
-.PHONY: build install dev test clean
+CLIENT_DIR := $(HOME)/.McpHub/client
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+
+.PHONY: build install client dev test clean
 
 build:
 	cargo build --release
@@ -32,6 +35,21 @@ install: build
 	@echo ""
 	@echo "✓ Installed: $(BIN)"
 	@$(BIN) version
+	@$(MAKE) --no-print-directory client
+
+# Le client Node des agents, construit depuis ce depot et pose a son endroit fixe (celui que
+# lance `McpHub client`), avec la version du demon : il ne le remplacera pas par celui d'une release.
+client:
+	@if command -v npm >/dev/null 2>&1; then \
+		(cd client && npm ci --silent && npm run -s bundle) && \
+		mkdir -p $(CLIENT_DIR) && \
+		cp client/dist/mcphub-client.mjs $(CLIENT_DIR)/mcphub-client.mjs.new && \
+		mv -f $(CLIENT_DIR)/mcphub-client.mjs.new $(CLIENT_DIR)/mcphub-client.mjs && \
+		printf '%s' "$(VERSION)" > $(CLIENT_DIR)/version && \
+		echo "✓ Client: $(CLIENT_DIR)/mcphub-client.mjs (v$(VERSION))"; \
+	else \
+		echo "! npm not found: Node client not installed (the daemon downloads the released one)"; \
+	fi
 
 dev: install
 	@echo "Reload Cursor to pick up changes."

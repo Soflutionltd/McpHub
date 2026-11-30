@@ -4,6 +4,7 @@ mod benchmark;
 mod cache;
 mod catalog;
 pub mod child;
+mod client;
 mod codemode;
 mod config;
 mod confirm_dialog;
@@ -81,6 +82,9 @@ USAGE:
   McpHub registry     Library of the official MCP Registry: search, info, install, uninstall
   McpHub sync         Move the config to another machine with no plaintext secret (export, import)
   McpHub update       Install the latest signed release now (--check: only report it)
+  McpHub client       Run the Node client of the agents from its installed location
+                      path: print it; migrate [--dry-run]: point Claude Code, Cursor and
+                      Claude Desktop at 'McpHub client' instead of a file inside a clone
   McpHub version      Show version
   McpHub help         Show this help
 
@@ -363,6 +367,7 @@ async fn main() {
         Some("dashboard") | Some("ui") | Some("web") => dashboard::start_dashboard().await,
         Some("install") => install::install(),
         Some("uninstall") => install::uninstall(),
+        Some("client") => std::process::exit(client::run_cli(&args[2..]).await),
         Some("update") => update::run(args.iter().skip(2).any(|a| a == "--check")).await,
         Some("serve") => cmd_serve().await,
         Some("stdio") => cmd_stdio().await,
