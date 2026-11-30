@@ -119,6 +119,17 @@ fn parse_url_pattern(label: &str, pattern: &str) -> Result<UrlPattern, String> {
 /// Lit `launch` dans l'entrée d'un serveur. Une liste mal écrite est une erreur de config, jamais
 /// une liste vide en silence : l'utilisateur croirait son application autorisée.
 pub fn parse(server: &str, value: Option<&Value>, home: &str) -> Result<LaunchConfig, String> {
+    parse_for(cfg!(target_os = "macos"), server, value, home)
+}
+
+/// `macos` : `app` peut être le nom d'une application (`open -a` la trouve) ; ailleurs, c'est le
+/// chemin absolu d'un programme, lancé tel quel.
+fn parse_for(
+    macos: bool,
+    server: &str,
+    value: Option<&Value>,
+    home: &str,
+) -> Result<LaunchConfig, String> {
     let Some(value) = value.filter(|v| !v.is_null()) else {
         return Ok(LaunchConfig::new());
     };
@@ -148,7 +159,7 @@ pub fn parse(server: &str, value: Option<&Value>, home: &str) -> Result<LaunchCo
             })
             .filter(|app| clean(app) && !app.starts_with('-'))
             .ok_or_else(|| format!("{}.app manquant ou invalide", label))?;
-        if !cfg!(target_os = "macos") && !std::path::Path::new(&app).is_absolute() {
+        if !macos && !std::path::Path::new(&app).is_absolute() {
             return Err(format!(
                 "{}.app doit etre le chemin absolu du programme sur ce systeme",
                 label
@@ -474,7 +485,8 @@ mod tests {
     use serde_json::json;
 
     fn config() -> LaunchConfig {
-        parse(
+        parse_for(
+            true,
             "srv",
             Some(&json!({
                 "browser": {
@@ -603,7 +615,8 @@ mod tests {
 
     #[test]
     fn config_invalide_refusee() {
-        let bad = |value: Value| parse("srv", Some(&value), "/Users/me").expect_err("refus");
+        let bad =
+            |value: Value| parse_for(true, "srv", Some(&value), "/Users/me").expect_err("refus");
         assert!(bad(json!(["Google Chrome"])).contains("objet"));
         assert!(bad(json!({"a b": {"app": "X"}})).contains("identifiant"));
         assert!(bad(json!({"a": {}})).contains("app"));
@@ -625,6 +638,13 @@ mod tests {
         }
         assert!(bad(json!({"a": {"app": "X", "args": "--x=*"}})).contains("liste"));
         assert_eq!(parse("srv", None, "/Users/me"), Ok(LaunchConfig::new()));
+        // Hors macOS : un nom d'application ne désigne rien, il faut le chemin du programme.
+        let by_name = json!({"a": {"app": "Google Chrome"}});
+        let error = parse_for(false, "srv", Some(&by_name), "/home/me").expect_err("refus");
+        assert!(error.contains("chemin absolu"), "{}", error);
+        let program = std::env::current_exe().expect("programme du test");
+        let by_path = json!({"a": {"app": program.to_string_lossy()}});
+        assert!(parse_for(false, "srv", Some(&by_path), "/home/me").is_ok());
         // `~` développé dans le chemin de l'application et dans les motifs.
         let config = config();
         assert_eq!(
