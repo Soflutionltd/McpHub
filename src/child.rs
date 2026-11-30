@@ -32,6 +32,55 @@ tokio::task_local! {
     pub static CALL_ROOT: Option<std::path::PathBuf>;
 }
 
+/// Clé `_meta` d'un `tools/call` qui porte la conversation à l'origine de l'appel : son identifiant
+/// (propre au client McpHub de cette conversation) et le nom de l'application de l'agent. Un serveur
+/// partagé par plusieurs conversations (un navigateur piloté) sait ainsi à qui est chaque onglet.
+pub const SESSION_META: &str = "com.soflution.mcphub/session";
+
+/// La conversation dont vient un appel, telle que son client McpHub la déclare.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CallSession {
+    pub id: String,
+    /// Nom de l'application de l'agent (`clientInfo.name` : « claude-code », « cursor »).
+    pub client: Option<String>,
+}
+
+impl CallSession {
+    pub fn to_json(&self) -> serde_json::Value {
+        let mut session = serde_json::Map::new();
+        session.insert("id".into(), serde_json::json!(self.id));
+        if let Some(client) = &self.client {
+            session.insert("client".into(), serde_json::json!(client));
+        }
+        serde_json::Value::Object(session)
+    }
+}
+
+tokio::task_local! {
+    /// Conversation dont vient l'appel en cours, si son client l'a déclarée.
+    pub static CALL_SESSION: Option<CallSession>;
+}
+
+/// La conversation à l'origine de l'appel en cours, si elle est connue.
+pub fn call_session() -> Option<CallSession> {
+    CALL_SESSION
+        .try_with(|session| session.clone())
+        .ok()
+        .flatten()
+}
+
+/// Le `_meta` d'un `tools/call` : le dossier et la conversation de l'appel en cours, s'ils sont connus.
+fn call_meta() -> Option<serde_json::Value> {
+    let mut meta = serde_json::Map::new();
+    if let Some(root) = call_root() {
+        meta.insert(ROOTS_META.into(), roots_value(Some(&root)));
+    }
+    if let Some(session) = call_session() {
+        meta.insert(SESSION_META.into(), session.to_json());
+    }
+    (!meta.is_empty()).then_some(serde_json::Value::Object(meta))
+}
+
 /// Le dossier de la session à l'origine de l'appel en cours, s'il est connu.
 pub fn call_root() -> Option<std::path::PathBuf> {
     CALL_ROOT.try_with(|root| root.clone()).ok().flatten()
@@ -1310,8 +1359,8 @@ impl ChildManager {
             .await
             .ok_or_else(|| format!("Server not running: {}", server_name))?;
         let mut params = serde_json::json!({ "name": tool_name, "arguments": arguments });
-        if let Some(root) = call_root() {
-            params["_meta"] = serde_json::json!({ ROOTS_META: roots_value(Some(&root)) });
+        if let Some(meta) = call_meta() {
+            params["_meta"] = meta;
         }
 
         match self.exchange(&pool, "tools/call", params.clone()).await {
@@ -2258,6 +2307,53 @@ done
         // Le serveur en marche rend désormais la liste relue.
         assert_eq!(manager.start_server("fake-outils").await.unwrap().len(), 4);
         assert!(manager.refresh_tools("inconnu").await.is_none());
+        kill_fake(&dir);
+    }
+
+    #[tokio::test]
+    async fn la_conversation_suit_chaque_appel_dans_meta() {
+        let dir = fake_dir("conversation");
+        let manager = started(&dir, "fake-conversation", 10);
+        manager.start_server("fake-conversation").await.unwrap();
+        let call = |session: Option<CallSession>| {
+            let manager = manager.clone();
+            async move {
+                CALL_SESSION
+                    .scope(session, async move {
+                        manager
+                            .call_tool("fake-conversation", "where", serde_json::json!({}))
+                            .await
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+        call(Some(CallSession {
+            id: "abc-1".into(),
+            client: Some("claude-code".into()),
+        }))
+        .await;
+        call(Some(CallSession {
+            id: "abc-2".into(),
+            client: None,
+        }))
+        .await;
+        call(None).await;
+        let calls = wait_lines(&dir.join("calls"), 3).await;
+        assert!(
+            calls[0].contains(
+                r#""_meta":{"com.soflution.mcphub/session":{"client":"claude-code","id":"abc-1"}}"#
+            ),
+            "{}",
+            calls[0]
+        );
+        assert!(
+            calls[1].contains(r#""_meta":{"com.soflution.mcphub/session":{"id":"abc-2"}}"#),
+            "{}",
+            calls[1]
+        );
+        assert!(!calls[2].contains("_meta"), "{}", calls[2]);
+        assert_eq!(call_session(), None, "hors d'un appel, aucune conversation");
         kill_fake(&dir);
     }
 

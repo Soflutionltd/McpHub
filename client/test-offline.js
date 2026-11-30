@@ -486,6 +486,10 @@ try {
   const sent = received.findLast((call) => call.tool === 'list_tables');
   assert.equal(sent._mcphub_context.working_dir, join(beta, 'site'));
   assert.ok(sent._mcphub_context.cwd, 'the client folder goes along');
+  // The conversation goes along too: the same id for every call of this client, with the agent's app.
+  assert.match(sent._mcphub_context.session, /^[0-9a-f-]{36}$/);
+  assert.equal(sent._mcphub_context.session, received.findLast((call) => call._mcphub_context && call !== sent)._mcphub_context.session);
+  assert.equal(typeof sent._mcphub_context.client, 'string');
   const outside = await client.callTool({
     name: 'mcphub_call',
     arguments: { server: 'github', tool: 'list_issues', arguments: {}, working_dir: beta }

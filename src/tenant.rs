@@ -393,6 +393,8 @@ pub struct CallOrigin {
     pub working_dir: Option<PathBuf>,
     /// Dossier courant du client McpHub (celui où l'agent a été lancé).
     pub cwd: Option<PathBuf>,
+    /// Conversation du client McpHub : transmise aux serveurs, sans effet sur le tenant ni les droits.
+    pub session: Option<crate::child::CallSession>,
 }
 
 impl CallOrigin {
@@ -405,9 +407,30 @@ impl CallOrigin {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
         };
+        // Un identifiant et un nom d'application courts, sans caractère de contrôle : ils finissent
+        // affichés à l'utilisateur par le serveur qui les reçoit.
+        let text = |key: &str, max: usize| {
+            ctx.and_then(|c| c.get(key))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty() && s.chars().count() <= max && !s.chars().any(char::is_control)
+                })
+                .map(String::from)
+        };
+        let session = text("session", 100)
+            .filter(|id| {
+                id.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_.:-".contains(c))
+            })
+            .map(|id| crate::child::CallSession {
+                id,
+                client: text("client", 40),
+            });
         Self {
             working_dir: dir("working_dir"),
             cwd: dir("cwd"),
+            session,
         }
     }
 
@@ -422,6 +445,12 @@ impl CallOrigin {
         }
         if let Some(c) = &self.cwd {
             ctx.insert("cwd".into(), json!(c.to_string_lossy()));
+        }
+        if let Some(s) = &self.session {
+            ctx.insert("session".into(), json!(s.id));
+            if let Some(client) = &s.client {
+                ctx.insert("client".into(), json!(client));
+            }
         }
         Value::Object(ctx)
     }
@@ -1521,6 +1550,7 @@ mod tests {
         CallOrigin {
             working_dir: wd.map(PathBuf::from),
             cwd: cwd.map(PathBuf::from),
+            ..Default::default()
         }
     }
 
@@ -1946,5 +1976,36 @@ mod tests {
         assert_eq!(o.working_dir, Some(PathBuf::from("/w/a")));
         assert_eq!(o.cwd, None, "chemin relatif ignore");
         assert!(CallOrigin::from_args(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn conversation_lue_dans_les_arguments_et_rendue_telle_quelle() {
+        let args = json!({"_mcphub_context": {"cwd": "/w/a", "session": "0b6f-41c2.a:1", "client": " claude-code "}});
+        let o = CallOrigin::from_args(&args);
+        let session = o.session.clone().expect("conversation lue");
+        assert_eq!(session.id, "0b6f-41c2.a:1");
+        assert_eq!(session.client.as_deref(), Some("claude-code"));
+        // Rendue aux appels internes du code mode : la même conversation.
+        assert_eq!(
+            CallOrigin::from_args(&json!({"_mcphub_context": o.to_json()})),
+            o
+        );
+        // La conversation ne compte pas pour dire qu'une origine est vide (seuls les dossiers comptent).
+        let alone = CallOrigin::from_args(&json!({"_mcphub_context": {"session": "abc"}}));
+        assert!(alone.is_empty() && alone.session.is_some());
+        // Un identifiant qui n'en est pas un est ignoré, avec son nom d'application.
+        for bad in ["", "a b", "a/b", "é", &"x".repeat(101)] {
+            let o = CallOrigin::from_args(
+                &json!({"_mcphub_context": {"session": bad, "client": "cursor"}}),
+            );
+            assert_eq!(o.session, None, "{:?}", bad);
+        }
+        // Un nom d'application trop long ou avec un saut de ligne : la conversation reste, sans nom.
+        for bad in ["a\nb".to_string(), "x".repeat(41)] {
+            let o = CallOrigin::from_args(
+                &json!({"_mcphub_context": {"session": "abc", "client": bad}}),
+            );
+            assert_eq!(o.session.unwrap().client, None);
+        }
     }
 }

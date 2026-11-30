@@ -1804,8 +1804,10 @@ impl ProxyServer {
             .call_context(&CallOrigin::from_args(&args))
             .ok()
             .and_then(|ctx| ctx.tenant_id().map(String::from));
-        let root = session_root(&CallOrigin::from_args(&args));
+        let origin = CallOrigin::from_args(&args);
+        let root = session_root(&origin);
         let run = CALL_TENANT.scope(tenant, Box::pin(self.handle_run_in(id, args)));
+        let run = crate::child::CALL_SESSION.scope(origin.session, run);
         crate::child::CALL_ROOT.scope(root, run).await
     }
 
@@ -2815,12 +2817,12 @@ impl ProxyServer {
         };
         let tenant = ctx.tenant_id().map(String::from);
         let call = CALL_TENANT.scope(tenant, Box::pin(self.handle_execute_in(id, args, ctx)));
-        // Le dossier de la session suit l'appel jusqu'au serveur ; un appel sans dossier (code mode)
-        // garde celui du `mcphub_run` qui l'a lancé.
-        match session_root(&origin) {
-            Some(root) => crate::child::CALL_ROOT.scope(Some(root), call).await,
-            None => call.await,
-        }
+        // Le dossier et la conversation suivent l'appel jusqu'au serveur ; un appel qui ne les donne
+        // pas (code mode) garde ceux du `mcphub_run` qui l'a lancé.
+        let root = session_root(&origin).or_else(crate::child::call_root);
+        let session = origin.session.or_else(crate::child::call_session);
+        let call = crate::child::CALL_SESSION.scope(session, call);
+        crate::child::CALL_ROOT.scope(root, call).await
     }
 
     async fn handle_execute_in(
@@ -3166,9 +3168,13 @@ impl ProxyServer {
             let manager = self.child_manager.clone();
             let (key, name, args) = (process_key.clone(), tool.clone(), arguments.clone());
             let root = crate::child::call_root();
-            let call = tokio::spawn(crate::child::CALL_ROOT.scope(root, async move {
-                manager.call_tool(&key, &name, args).await
-            }));
+            let session = crate::child::call_session();
+            let call = tokio::spawn(crate::child::CALL_ROOT.scope(
+                root,
+                crate::child::CALL_SESSION.scope(session, async move {
+                    manager.call_tool(&key, &name, args).await
+                }),
+            ));
             let tracker = CallTracker {
                 audit: self.audit.clone(),
                 config: self.config.clone(),
@@ -4501,11 +4507,13 @@ mod tests {
         let origin = CallOrigin {
             working_dir: Some("/a".into()),
             cwd: Some("/b".into()),
+            ..Default::default()
         };
         assert_eq!(session_root(&origin), Some(std::path::PathBuf::from("/a")));
         let only_cwd = CallOrigin {
             working_dir: None,
             cwd: Some("/b".into()),
+            ..Default::default()
         };
         assert_eq!(
             session_root(&only_cwd),

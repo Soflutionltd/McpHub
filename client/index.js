@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -1163,13 +1164,21 @@ async function daemonEnforcesRunPolicy() {
   return connection.enforcesRunPolicy;
 }
 
-// Dossiers de l'appelant, transmis au démon avec chaque appel : c'est lui qui en
-// déduit le tenant (comptes d'un client) et refuse tout ce qui sort de son périmètre.
+// Cette conversation : un client McpHub est lancé par conversation (ou par fenêtre, selon
+// l'application de l'agent). Le démon la transmet aux serveurs qu'il partage entre toutes, pour
+// qu'un navigateur piloté sache à quelle conversation est chaque onglet.
+const sessionId = randomUUID();
+
+// Dossiers et conversation de l'appelant, transmis au démon avec chaque appel : c'est lui qui déduit
+// le tenant (comptes d'un client) des dossiers et refuse tout ce qui sort de son périmètre.
 function hubContext(workingDirectory) {
+  const agent = String(server.server.getClientVersion()?.name ?? '').trim().slice(0, 40);
   return {
     _mcphub_context: {
       ...(workingDirectory ? { working_dir: normalize(workingDirectory) } : {}),
-      cwd: process.cwd()
+      cwd: process.cwd(),
+      session: sessionId,
+      ...(agent ? { client: agent } : {})
     }
   };
 }
