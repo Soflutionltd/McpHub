@@ -27,6 +27,16 @@ pub enum SandboxMode {
     Strict,
 }
 
+impl SandboxMode {
+    /// Nom du niveau tel que l'utilisateur l'écrit dans sa config.
+    pub fn label(self) -> &'static str {
+        match self {
+            SandboxMode::Shield => "shield",
+            SandboxMode::Strict => "strict",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SandboxSpec {
     pub mode: SandboxMode,
@@ -582,6 +592,74 @@ fn unavailable(
 }
 
 /// Commande enveloppée : `/usr/bin/sandbox-exec -p PROFIL commande args...` (macOS) ou
+/// Le texte d'une erreur ressemble-t-il à un refus du système ? Si oui, la ligne qui dit à
+/// l'agent que ce serveur est isolé par McpHub et quel réglage lèverait le refus : `allowExec`
+/// quand un programme interdit est cité, `allowRead` quand c'est un chemin protégé, sinon les
+/// réglages possibles. « may » : un `EPERM` peut avoir une autre cause, McpHub ne l'affirme pas.
+pub fn denial_hint(spec: &SandboxSpec, server: &str, error: &str, home: &str) -> Option<String> {
+    let lower = error.to_lowercase();
+    let denied = [
+        "eperm",
+        "eacces",
+        "operation not permitted",
+        "permission denied",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    if !denied {
+        return None;
+    }
+    let mode = spec.mode.label();
+    let setting = format!(
+        "this server's \"sandbox\" setting in the McpHub config (`McpHub sandbox show {}` prints the rules)",
+        server
+    );
+    let blocked_program = BLOCKED_EXEC
+        .iter()
+        .filter(|(name, _)| !spec.allow_exec.iter().any(|a| a == name))
+        .find(|(name, path)| {
+            lower.contains(&path.to_lowercase()) || lower.contains(&format!("spawn {}", name))
+        });
+    if let Some((name, path)) = blocked_program {
+        let launcher = if *name == "open" {
+            " To open one application only, prefer a \"launch\" list on the server: McpHub then opens it for the server."
+        } else {
+            ""
+        };
+        return Some(format!(
+            "[McpHub] This server runs inside the McpHub sandbox ({}), which forbids running {}. To allow it, add \"allowExec\": [\"{}\"] to {}.{}",
+            mode, path, name, setting, launcher
+        ));
+    }
+    let protected = SECRET_DIRS
+        .iter()
+        .chain(SECRET_FILES)
+        .chain(WRITE_PROTECTED)
+        .find(|relative| {
+            error.contains(&format!("{}/{}", home, relative))
+                || error.contains(&format!("~/{}", relative))
+        });
+    if let Some(relative) = protected {
+        return Some(format!(
+            "[McpHub] This server runs inside the McpHub sandbox ({}), which protects ~/{} (secrets). If the server really needs it, add the exact path to \"allowRead\" (or \"allowWrite\") in {}.",
+            mode, relative, setting
+        ));
+    }
+    let strict = match (spec.mode, spec.network) {
+        (SandboxMode::Strict, false) => {
+            " In strict mode it also refuses writes outside temp folders and caches, and this server has no network (\"network\": false)."
+        }
+        (SandboxMode::Strict, true) => {
+            " In strict mode it also refuses writes outside temp folders and caches."
+        }
+        (SandboxMode::Shield, _) => "",
+    };
+    Some(format!(
+        "[McpHub] This server runs inside the McpHub sandbox ({}), which may be the cause of this refusal: it blocks secrets (SSH and cloud keys, browser profiles, agent configs) and the programs security, launchctl, osascript, open, automator and shortcuts.{} If so, allow what the server needs in {}: \"allowRead\" or \"allowWrite\" for a path, \"allowExec\" for a program.",
+        mode, strict, setting
+    ))
+}
+
 /// `bwrap ... -- commande args...` (Linux). Sans l'un ni l'autre, une isolation demandée
 /// empêche le démarrage (sauf `"ifUnavailable": "run"`).
 pub fn wrap(
@@ -638,6 +716,57 @@ pub fn wrap(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn refus_expliques() {
+        let spec = |value: Value| {
+            resolve("x", &json!({ "sandbox": value }), None, "npx", &[])
+                .unwrap()
+                .unwrap()
+        };
+        let shield = spec(json!("shield"));
+        let hint = |spec: &SandboxSpec, error: &str| denial_hint(spec, "srv", error, "/Users/me");
+        // Rien qui ressemble à un refus : pas un mot.
+        assert_eq!(hint(&shield, "project not found"), None);
+        assert_eq!(hint(&shield, "ECONNREFUSED 127.0.0.1:5432"), None);
+        // Programme interdit : le réglage exact, et le lanceur pour `open`.
+        let open = hint(&shield, "Error: spawn /usr/bin/open EPERM").unwrap();
+        assert!(
+            open.contains(r#""allowExec": ["open"]"#) && open.contains("launch"),
+            "{}",
+            open
+        );
+        assert!(open.contains("McpHub sandbox show srv") && open.contains("(shield)"));
+        let osa = hint(&shield, "spawn osascript EACCES").unwrap();
+        assert!(
+            osa.contains(r#""allowExec": ["osascript"]"#) && !osa.contains("launch"),
+            "{}",
+            osa
+        );
+        // Déjà autorisé : ce n'est pas ce programme, message général.
+        let allowed = spec(json!({"mode": "shield", "allowExec": ["open"]}));
+        let general = hint(&allowed, "Error: spawn /usr/bin/open EPERM").unwrap();
+        assert!(general.contains("may be the cause"), "{}", general);
+        // Chemin protégé.
+        let ssh = hint(
+            &shield,
+            "EPERM: operation not permitted, open '/Users/me/.ssh/id_ed25519'",
+        )
+        .unwrap();
+        assert!(
+            ssh.contains("~/.ssh") && ssh.contains("allowRead"),
+            "{}",
+            ssh
+        );
+        // Mode strict sans réseau : dit.
+        let strict = spec(json!({"mode": "strict", "network": false}));
+        let message = hint(&strict, "Permission denied (os error 13)").unwrap();
+        assert!(
+            message.contains("(strict)") && message.contains(r#""network": false"#),
+            "{}",
+            message
+        );
+    }
 
     #[test]
     fn isolation_impossible_refusee_sauf_choix_explicite() {

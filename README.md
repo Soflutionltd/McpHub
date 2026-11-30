@@ -362,6 +362,10 @@ McpHub stops a server nobody has called for a while (`idleTimeout`, 5 minutes by
 
 While the last value sent is `true`, McpHub does not idle-stop the server; send `false` when the last tab is closed so the process can be reclaimed. It is a notification: no answer, nothing to wait for, and a client that does not know it ignores it. The user keeps the last word: an `idleTimeout` in seconds on the server stops it anyway.
 
+#### Knowing you are sandboxed
+
+An isolated server is started with `MCPHUB_SANDBOX=shield` or `MCPHUB_SANDBOX=strict` in its environment (absent when it is not isolated). Use it to word your own errors: a refused `spawn` or `open` is then the sandbox's doing, and the user can lift it in the server's `sandbox` setting.
+
 #### Opening an application
 
 Under the sandbox your server cannot run `open` (`spawn EPERM`). Ask McpHub to open an app of the list the user wrote for your server (`launch` in its config), with a request, as for `roots/list`:
@@ -463,6 +467,8 @@ There is no pop-up: blocked tools are listed under `securityAlerts` in `mcphub_s
 `shield` runs every local server under `sandbox-exec`. Servers keep working normally but cannot read or write SSH and GPG keys, cloud and GitHub credentials, browser profiles and cookies, Claude/Cursor configs, shell profiles, LaunchAgents or McpHub's own files, and cannot run `security`, `launchctl`, `osascript` or `open`. A secret file that a server references in its own `env` or `args` (an App Store `.p8` key, for example) stays readable.
 
 Per server: `"sandbox": false`, `"strict"` (no writes outside temp folders and caches), or `{ "mode": "strict", "network": false, "allowWrite": ["~/data"], "allowExec": ["open"] }`.
+
+**When the sandbox is the cause.** A server refused by the sandbox only sees a bare `EPERM`, and the agent has no way to guess McpHub is behind it. When a tool call of an isolated server fails with `EPERM`, `EACCES`, "Operation not permitted" or "Permission denied", McpHub adds a line after the server's own error: the server runs in the McpHub sandbox, and which setting would lift the refusal (`allowExec` with the program's name when a blocked program is named, `allowRead` when a protected path is, the possible settings otherwise). It says "may" when it cannot tell: such an error can have another cause. Nothing is added for a server that is not isolated.
 
 **Opening an app from an isolated server.** `allowExec: ["open"]` hands the server the whole `open` command: any app, any file, any URL, because the macOS sandbox cannot filter a program's arguments. Prefer a `launch` list on the server: McpHub, outside the sandbox, opens the app for it, and only what you wrote.
 

@@ -890,6 +890,14 @@ pub fn local_command(name: &str, config: &ServerConfig) -> Result<Command, Strin
     for (k, v) in &config.env {
         cmd.env(k, v);
     }
+    // Le serveur peut ainsi expliquer lui-même un refus : il sait qu'il est isolé, et à quel niveau.
+    if let Some(spec) = config
+        .sandbox
+        .as_ref()
+        .filter(|_| program != config.command)
+    {
+        cmd.env("MCPHUB_SANDBOX", spec.mode.label());
+    }
     #[cfg(unix)]
     cmd.process_group(0);
     Ok(cmd)
@@ -1441,12 +1449,14 @@ impl ChildManager {
             .await
             .ok_or_else(|| format!("Server not running: {}", server_name))?;
         let mut params = serde_json::json!({ "name": tool_name, "arguments": arguments });
-        let remote = self
-            .configs
-            .lock()
-            .await
-            .get(server_name)
-            .is_some_and(|config| config.url.is_some());
+        let (remote, sandbox) = {
+            let configs = self.configs.lock().await;
+            let config = configs.get(server_name);
+            (
+                config.is_some_and(|config| config.url.is_some()),
+                config.and_then(|config| config.sandbox.clone()),
+            )
+        };
         if let Some(meta) = call_meta(remote) {
             params["_meta"] = meta;
         }
@@ -1454,7 +1464,7 @@ impl ChildManager {
             pool.note_session(&session);
         }
 
-        match self.exchange(&pool, "tools/call", params.clone()).await {
+        let outcome = match self.exchange(&pool, "tools/call", params.clone()).await {
             Ok(result) => Ok(result),
             Err(CallError::Dead(e)) => {
                 eprintln!(
@@ -1487,6 +1497,10 @@ impl ChildManager {
                 }
                 Err(self.describe_tool_error(server_name, tool_name, e))
             }
+        };
+        match &sandbox {
+            Some(spec) => explain_sandbox_denial(spec, base_server(server_name), outcome),
+            None => outcome,
         }
     }
 
@@ -1934,6 +1948,49 @@ async fn send_request(
     }
 }
 
+/// Un serveur isolé qui échoue sur un refus du système (`EPERM`) ne sait pas que le bac à sable
+/// de McpHub en est la cause, et l'agent encore moins : l'erreur d'un tel appel est complétée par
+/// une ligne qui le dit et nomme le réglage à changer. L'erreur du serveur reste entière, devant.
+fn explain_sandbox_denial(
+    spec: &crate::sandbox::SandboxSpec,
+    server: &str,
+    outcome: Result<serde_json::Value, String>,
+) -> Result<serde_json::Value, String> {
+    let home = dirs::home_dir()
+        .map(|h| h.to_string_lossy().to_string())
+        .unwrap_or_default();
+    match outcome {
+        Err(error) => Err(
+            match crate::sandbox::denial_hint(spec, server, &error, &home) {
+                Some(hint) => format!("{}\n{}", error, hint),
+                None => error,
+            },
+        ),
+        Ok(mut result) => {
+            if result.get("isError").and_then(|v| v.as_bool()) == Some(true) {
+                let text = result
+                    .get("content")
+                    .and_then(|c| c.as_array())
+                    .map(|parts| {
+                        parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                if let Some(hint) = crate::sandbox::denial_hint(spec, server, &text, &home) {
+                    if let Some(content) = result.get_mut("content").and_then(|c| c.as_array_mut())
+                    {
+                        content.push(serde_json::json!({ "type": "text", "text": hint }));
+                    }
+                }
+            }
+            Ok(result)
+        }
+    }
+}
+
 /// Réponse à une requête que le serveur adresse à McpHub : `ping`, `roots/list` (le dossier de la
 /// session du dernier appel) ; sampling et elicitation refusés. Sans réponse, le serveur attendrait
 /// jusqu'à son propre délai.
@@ -2017,6 +2074,8 @@ while IFS= read -r line; do
     *'"name":"release"'*)
       printf '{"jsonrpc":"2.0","method":"notifications/com.soflution.mcphub/state","params":{"holdsState":false}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"released"}]}}\n' "$id" ;;
+    *'"name":"denied"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"Error: spawn /usr/bin/open EPERM"}]}}\n' "$id" ;;
     *'"name":"mutate"'*)
       echo done >> "$FAKE_DIR/mutations"
       exit 0 ;;
@@ -2490,6 +2549,71 @@ done
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(lines(&dir_asks.join("closed")).len(), 1);
         assert!(lines(&dir_silent.join("closed")).is_empty());
+        manager.stop_all().await;
+    }
+
+    #[test]
+    fn refus_du_bac_a_sable_explique_a_l_agent() {
+        let spec = crate::sandbox::resolve(
+            "x",
+            &serde_json::json!({"sandbox": "shield"}),
+            None,
+            "npx",
+            &[],
+        )
+        .unwrap()
+        .unwrap();
+        // Erreur rendue par l'outil : le texte du serveur reste, l'explication suit.
+        let rendered = explain_sandbox_denial(
+            &spec,
+            "nav",
+            Ok(serde_json::json!({
+                "isError": true,
+                "content": [{"type": "text", "text": "Error: spawn /usr/bin/open EPERM"}]
+            })),
+        )
+        .unwrap();
+        let content = rendered["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2);
+        assert_eq!(content[0]["text"], "Error: spawn /usr/bin/open EPERM");
+        let hint = content[1]["text"].as_str().unwrap();
+        assert!(
+            hint.contains("McpHub sandbox") && hint.contains(r#""allowExec": ["open"]"#),
+            "{}",
+            hint
+        );
+        // Erreur JSON-RPC du serveur.
+        let failed = explain_sandbox_denial(
+            &spec,
+            "nav",
+            Err("MCP error: EACCES: permission denied, open '/x'".into()),
+        )
+        .unwrap_err();
+        assert!(failed.starts_with("MCP error: EACCES") && failed.contains("allowRead"));
+        // Un succès qui cite EPERM, une erreur sans rapport : rien n'est ajouté.
+        let fine = serde_json::json!({"content": [{"type": "text", "text": "EPERM explained"}]});
+        assert_eq!(
+            explain_sandbox_denial(&spec, "nav", Ok(fine.clone())).unwrap(),
+            fine
+        );
+        let other = serde_json::json!({"isError": true, "content": [{"type": "text", "text": "project not found"}]});
+        assert_eq!(
+            explain_sandbox_denial(&spec, "nav", Ok(other.clone())).unwrap(),
+            other
+        );
+    }
+
+    #[tokio::test]
+    async fn serveur_non_isole_jamais_d_explication() {
+        let dir = fake_dir("refus");
+        let mut configs = HashMap::new();
+        configs.insert("refus".to_string(), fake_config(&dir, &[], 10));
+        let manager = ChildManager::new(configs, 300_000, 10);
+        let result = manager
+            .call_tool("refus", "denied", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["content"].as_array().unwrap().len(), 1);
         manager.stop_all().await;
     }
 
