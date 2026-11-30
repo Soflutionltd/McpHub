@@ -37,6 +37,12 @@ tokio::task_local! {
 /// partagé par plusieurs conversations (un navigateur piloté) sait ainsi à qui est chaque onglet.
 pub const SESSION_META: &str = "com.soflution.mcphub/session";
 
+/// Notification que McpHub envoie à un serveur local quand une conversation qui l'a appelé est
+/// terminée (son client McpHub s'est déconnecté) : `{"id": ..., "client": ...}`, les mêmes valeurs
+/// que `SESSION_META`. Envoyée aux seuls serveurs qui l'ont demandée à l'`initialize`
+/// (`capabilities.experimental["com.soflution.mcphub/session"]`).
+pub const SESSION_CLOSED_NOTIFICATION: &str = "notifications/com.soflution.mcphub/session/closed";
+
 /// Notification qu'un serveur local envoie à McpHub quand il commence à garder un état en mémoire
 /// (premier onglet ouvert, simulateur démarré) et quand il n'en garde plus : `{"holdsState": bool}`.
 /// Tant qu'il en garde un, il n'est pas arrêté pour inactivité.
@@ -593,6 +599,8 @@ enum Link {
 struct Instance {
     link: Link,
     in_flight: AtomicUsize,
+    /// Le serveur a demandé à l'`initialize` d'être prévenu des conversations terminées.
+    session_events: AtomicBool,
 }
 
 /// Compte un appel en cours, y compris si son futur est abandonné (délai dépassé).
@@ -616,6 +624,7 @@ impl Instance {
         Self {
             link,
             in_flight: AtomicUsize::new(0),
+            session_events: AtomicBool::new(false),
         }
     }
 
@@ -699,6 +708,8 @@ struct ServerPool {
     last_used_ms: AtomicU64,
     /// `idleTimeout` du serveur, None = le délai des réglages.
     idle_timeout: Option<crate::config::IdleTimeout>,
+    /// Conversations qui ont appelé ce serveur et dont il attend d'apprendre la fin.
+    sessions: std::sync::Mutex<HashSet<String>>,
 }
 
 impl ServerPool {
@@ -734,6 +745,28 @@ impl ServerPool {
 
     fn busy(&self) -> bool {
         self.procs.iter().any(|p| p.busy())
+    }
+
+    /// Note la conversation d'un appel, si le serveur veut apprendre sa fin.
+    fn note_session(&self, session: &CallSession) {
+        if self
+            .procs
+            .iter()
+            .any(|p| p.session_events.load(Ordering::SeqCst))
+        {
+            self.sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(session.id.clone());
+        }
+    }
+
+    /// Oublie une conversation ; `true` si ce serveur l'avait vue.
+    fn forget_session(&self, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id)
     }
 
     /// Une instance au moins a déclaré garder un état en mémoire.
@@ -1300,6 +1333,7 @@ impl ChildManager {
             next_idx: AtomicUsize::new(0),
             last_used_ms: AtomicU64::new(now_ms()),
             idle_timeout: config.idle_timeout,
+            sessions: std::sync::Mutex::new(HashSet::new()),
         });
 
         let previous = self.pools.lock().await.insert(name.to_string(), pool);
@@ -1416,6 +1450,9 @@ impl ChildManager {
         if let Some(meta) = call_meta(remote) {
             params["_meta"] = meta;
         }
+        if let Some(session) = call_session().filter(|_| !remote) {
+            pool.note_session(&session);
+        }
 
         match self.exchange(&pool, "tools/call", params.clone()).await {
             Ok(result) => Ok(result),
@@ -1465,6 +1502,30 @@ impl ChildManager {
                 NOT_SENT, server, tool, detail
             ),
             CallError::Server(detail) => detail,
+        }
+    }
+
+    /// Une conversation est terminée : chaque serveur local qu'elle a appelé, et qui l'a demandé,
+    /// l'apprend. Il peut alors libérer ce qu'il gardait pour elle (onglets, shell, fichiers).
+    pub async fn session_closed(&self, session: &CallSession) {
+        for (name, pool) in self.snapshot().await {
+            if !pool.forget_session(&session.id) {
+                continue;
+            }
+            for instance in &pool.procs {
+                if !instance.session_events.load(Ordering::SeqCst) {
+                    continue;
+                }
+                if let Err(e) = instance
+                    .notify(SESSION_CLOSED_NOTIFICATION, session.to_json())
+                    .await
+                {
+                    eprintln!(
+                        "[McpHub][WARN] {} : fin de conversation non transmise ({})",
+                        name, e
+                    );
+                }
+            }
         }
     }
 
@@ -1740,7 +1801,10 @@ fn client_capabilities(config: &ServerConfig) -> serde_json::Value {
     // Les racines : le dossier de la session de chaque appel (`roots/list`, `_meta`).
     let mut capabilities = serde_json::json!({ "roots": { "listChanged": true } });
     if config.url.is_none() {
-        let mut experimental = serde_json::json!({ "com.soflution.mcphub/state": {} });
+        let mut experimental = serde_json::json!({
+            "com.soflution.mcphub/state": {},
+            SESSION_META: { "closed": true },
+        });
         if !config.launch.is_empty() {
             experimental[crate::launcher::LAUNCH_METHOD] = serde_json::json!({
                 "apps": config.launch.keys().collect::<Vec<_>>()
@@ -1785,6 +1849,16 @@ async fn initialize(
             }
         }
     }
+
+    // Un serveur local qui déclare cette clé veut apprendre la fin des conversations qui l'appellent.
+    let wants_session_events = config.url.is_none()
+        && init_result
+            .get("capabilities")
+            .and_then(|c| c.get("experimental"))
+            .and_then(|e| e.get(SESSION_META))
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    proc.session_events
+        .store(wants_session_events, Ordering::SeqCst);
 
     proc.notify("notifications/initialized", serde_json::json!({}))
         .await?;
@@ -1924,7 +1998,11 @@ while IFS= read -r line; do
     *'"method":"initialize"'*)
       if [ -n "$FAKE_HANG_INIT" ]; then sleep 60; fi
       echo "$line" > "$FAKE_DIR/init"
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
+      caps='{}'
+      if [ -n "$FAKE_SESSION_EVENTS" ]; then caps='{"experimental":{"com.soflution.mcphub/session":{}}}'; fi
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":%s,"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" "$caps" ;;
+    *'session/closed'*)
+      echo "$line" >> "$FAKE_DIR/closed" ;;
     *'"method":"tools/list"'*)
       extra=''
       if [ -f "$FAKE_DIR/grown" ]; then extra=',{"name":"extra","description":"e","inputSchema":{"type":"object"}}'; fi
@@ -2326,7 +2404,7 @@ done
         // Le serveur lit à l'initialize ce que McpHub sait faire pour lui.
         let init = lines(&dir.join("init")).join("");
         assert!(
-            init.contains(r#""experimental":{"com.soflution.mcphub/launch":{"apps":["notes"]},"com.soflution.mcphub/state":{}}"#),
+            init.contains(r#""experimental":{"com.soflution.mcphub/launch":{"apps":["notes"]},"com.soflution.mcphub/session":{"closed":true},"com.soflution.mcphub/state":{}}"#),
             "{}",
             init
         );
@@ -2371,6 +2449,47 @@ done
                 ]
             )]
         );
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn fin_de_conversation_annoncee_aux_serveurs_qui_la_demandent() {
+        let dir_asks = fake_dir("fin-oui");
+        let dir_silent = fake_dir("fin-non");
+        let mut configs = HashMap::new();
+        configs.insert(
+            "oui".to_string(),
+            fake_config(&dir_asks, &[("FAKE_SESSION_EVENTS", "1")], 10),
+        );
+        configs.insert("non".to_string(), fake_config(&dir_silent, &[], 10));
+        let manager = ChildManager::new(configs, 300_000, 10);
+        let session = |id: &str| CallSession {
+            id: id.into(),
+            client: Some("claude-code".into()),
+        };
+        for name in ["oui", "non"] {
+            CALL_SESSION
+                .scope(
+                    Some(session("conv-1")),
+                    manager.call_tool(name, "read_x", serde_json::json!({})),
+                )
+                .await
+                .unwrap();
+        }
+        // Une conversation que ces serveurs n'ont jamais vue : rien n'est envoyé.
+        manager.session_closed(&session("conv-autre")).await;
+        manager.session_closed(&session("conv-1")).await;
+        let closed = wait_lines(&dir_asks.join("closed"), 1).await;
+        assert!(
+            closed[0].contains(r#""method":"notifications/com.soflution.mcphub/session/closed","params":{"client":"claude-code","id":"conv-1"}"#),
+            "{}",
+            closed[0]
+        );
+        // Annoncée une seule fois, et jamais au serveur qui ne l'a pas demandée.
+        manager.session_closed(&session("conv-1")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(lines(&dir_asks.join("closed")).len(), 1);
+        assert!(lines(&dir_silent.join("closed")).is_empty());
         manager.stop_all().await;
     }
 

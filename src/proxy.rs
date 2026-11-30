@@ -2533,6 +2533,12 @@ impl ProxyServer {
         status
     }
 
+    /// Le client McpHub d'une conversation s'est déconnecté pour de bon : les serveurs locaux
+    /// qu'elle a appelés l'apprennent.
+    pub async fn conversation_closed(&self, session: &crate::child::CallSession) {
+        self.child_manager.session_closed(session).await;
+    }
+
     /// Outils internes de McpHub (`mcphub_call` avec `server: "mcphub"`) : bibliothèque du
     /// registre officiel. Une installation est appliquée tout de suite et ses outils indexés.
     async fn handle_hub_tool(

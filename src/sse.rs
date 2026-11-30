@@ -23,7 +23,13 @@ struct SseSession {
     last_activity: Instant,
     /// Profil client choisi à la connexion (GET /sse?profile=...).
     profile: Option<String>,
+    /// Conversations vues sur cette connexion (une par client McpHub, en pratique).
+    conversations: Conversations,
 }
+
+/// Conversations d'une connexion, par identifiant. Gardées hors de la session : la connexion les
+/// lit encore après que la session a été retirée (fermée, expirée).
+type Conversations = Arc<std::sync::Mutex<HashMap<String, crate::child::CallSession>>>;
 
 /// Manages all active SSE sessions.
 pub struct SseManager {
@@ -36,6 +42,9 @@ const SESSION_TIMEOUT_SECS: u64 = 300;
 const REAPER_INTERVAL_SECS: u64 = 60;
 /// SSE keepalive interval.
 const KEEPALIVE_INTERVAL_SECS: u64 = 15;
+/// Délai entre la déconnexion d'un client et l'annonce de la fin de sa conversation aux serveurs :
+/// un client qui se reconnecte (coupure, redémarrage du démon) reprend la même conversation.
+const CONVERSATION_GRACE_SECS: u64 = 30;
 /// Attente maximale d'une place dans le canal d'une session avant de la fermer.
 const SEND_TIMEOUT_SECS: u64 = 30;
 
@@ -54,7 +63,12 @@ impl SseManager {
 
     /// Handle GET /sse — establish long-lived SSE connection.
     /// Sends endpoint event, then streams responses until client disconnects.
-    pub async fn handle_connect(&self, mut stream: TcpStream, profile: Option<String>) {
+    pub async fn handle_connect(
+        &self,
+        mut stream: TcpStream,
+        profile: Option<String>,
+        proxy: Option<Arc<ProxyServer>>,
+    ) {
         let session_id = generate_session_id();
 
         // Enable TCP keepalive to detect half-open connections.
@@ -88,6 +102,7 @@ impl SseManager {
 
         // Create channel for this session (bounded: backpressure if client is slow)
         let (tx, mut rx) = mpsc::channel::<String>(64);
+        let conversations = Conversations::default();
 
         {
             let mut sessions = self.sessions.lock().await;
@@ -97,6 +112,7 @@ impl SseManager {
                     tx,
                     last_activity: Instant::now(),
                     profile,
+                    conversations: conversations.clone(),
                 },
             );
         }
@@ -133,6 +149,23 @@ impl SseManager {
         // Explicitly shutdown the socket
         let _ = stream.shutdown().await;
         eprintln!("[McpHub][SSE] Client disconnected: {}", session_id);
+
+        // Les conversations de cette connexion sont terminées, sauf si leur client revient.
+        let ended: Vec<crate::child::CallSession> = conversations
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        if let (Some(proxy), false) = (proxy, ended.is_empty()) {
+            let sessions = self.sessions.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_secs(CONVERSATION_GRACE_SECS)).await;
+                for conversation in gone(&sessions, ended).await {
+                    proxy.conversation_closed(&conversation).await;
+                }
+            });
+        }
     }
 
     /// Handle POST /message?sessionId=xxx — process JSON-RPC and send response via SSE.
@@ -162,7 +195,15 @@ impl SseManager {
         let (profile, tx) = {
             let sessions = self.sessions.lock().await;
             match sessions.get(session_id) {
-                Some(s) => (s.profile.clone(), s.tx.clone()),
+                Some(s) => {
+                    if let Some(conversation) = conversation_of(&request) {
+                        s.conversations
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert(conversation.id.clone(), conversation);
+                    }
+                    (s.profile.clone(), s.tx.clone())
+                }
                 None => {
                     return http_response(404, "Not Found", "{\"error\":\"Session not found\"}")
                 }
@@ -267,6 +308,35 @@ fn configure_tcp_keepalive(stream: &TcpStream) {
     let _ = sock_ref.set_nodelay(true);
 }
 
+/// La conversation qu'un appel d'outil déclare (`_mcphub_context` posé par le client McpHub).
+fn conversation_of(request: &JsonRpcRequest) -> Option<crate::child::CallSession> {
+    if request.method != "tools/call" {
+        return None;
+    }
+    crate::tenant::CallOrigin::from_args(request.params.get("arguments")?).session
+}
+
+/// Parmi des conversations dont la connexion s'est fermée, celles qu'aucune connexion ouverte ne
+/// porte : les autres ont été reprises par leur client, reconnecté entre-temps.
+async fn gone(
+    sessions: &Arc<Mutex<HashMap<String, SseSession>>>,
+    ended: Vec<crate::child::CallSession>,
+) -> Vec<crate::child::CallSession> {
+    let sessions = sessions.lock().await;
+    ended
+        .into_iter()
+        .filter(|conversation| {
+            !sessions.values().any(|session| {
+                session
+                    .conversations
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .contains_key(&conversation.id)
+            })
+        })
+        .collect()
+}
+
 /// Periodically reap stale sessions (no successful reads/writes for SESSION_TIMEOUT_SECS).
 /// Dropping the sender half of the channel causes the SSE loop to break.
 async fn session_reaper(sessions: Arc<Mutex<HashMap<String, SseSession>>>) {
@@ -341,6 +411,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn conversation_notee_puis_terminee_sauf_si_son_client_revient() {
+        let proxy = Arc::new(ProxyServer::new(crate::config::ProxyConfig {
+            audit: crate::audit::AuditConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let manager = SseManager::new();
+        let open = |id: &str| {
+            let (tx, rx) = mpsc::channel::<String>(8);
+            let conversations = Conversations::default();
+            let session = SseSession {
+                tx,
+                last_activity: Instant::now(),
+                profile: None,
+                conversations: conversations.clone(),
+            };
+            (id.to_string(), session, conversations, rx)
+        };
+        let (first_id, first, first_seen, _first_rx) = open("connexion-1");
+        manager.sessions.lock().await.insert(first_id, first);
+        let call = |conversation: &str| {
+            format!(
+                r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"mcphub_status","arguments":{{"_mcphub_context":{{"session":"{}","client":"cursor"}}}}}}}}"#,
+                conversation
+            )
+        };
+        manager
+            .handle_message("connexion-1", &call("conv-a"), &proxy)
+            .await;
+        // Un appel sans conversation déclarée (agent branché sans le client) ne note rien.
+        let bare = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mcphub_status","arguments":{}}}"#;
+        manager.handle_message("connexion-1", bare, &proxy).await;
+        let ended: Vec<_> = first_seen.lock().unwrap().values().cloned().collect();
+        assert_eq!(
+            ended,
+            vec![crate::child::CallSession {
+                id: "conv-a".into(),
+                client: Some("cursor".into()),
+            }]
+        );
+
+        // Connexion fermée, client reconnecté sur une autre : la conversation continue.
+        manager.sessions.lock().await.remove("connexion-1");
+        let (second_id, second, _second_seen, _second_rx) = open("connexion-2");
+        manager.sessions.lock().await.insert(second_id, second);
+        manager
+            .handle_message("connexion-2", &call("conv-a"), &proxy)
+            .await;
+        assert!(gone(&manager.sessions, ended.clone()).await.is_empty());
+
+        // Plus aucune connexion ne la porte : elle est terminée.
+        manager.sessions.lock().await.remove("connexion-2");
+        assert_eq!(gone(&manager.sessions, ended.clone()).await, ended);
+    }
+
+    #[tokio::test]
     async fn touch_session_refreshes_activity_for_keepalive() {
         let (tx, _rx) = mpsc::channel::<String>(1);
         let sessions = Arc::new(Mutex::new(HashMap::from([(
@@ -350,6 +478,7 @@ mod tests {
                 last_activity: Instant::now()
                     - std::time::Duration::from_secs(SESSION_TIMEOUT_SECS + 10),
                 profile: None,
+                conversations: Conversations::default(),
             },
         )])));
 

@@ -335,6 +335,23 @@ McpHub runs one process of your server for every agent on the machine, so two co
 
 A server that keeps state (open tabs, a simulator, a shell) can keep each conversation's state apart with `id`; a server that ignores `_meta` works as before. Any hub may send the same keys. They are **never sent to remote servers**: a folder path of this machine and a conversation id do not leave it for a third party's service. They identify, they do not authenticate: do not grant rights on them.
 
+#### When a conversation ends
+
+A server that keeps something per conversation (its tabs, a shell, temporary files) can learn when to let go of it. Ask for it in the answer to `initialize`:
+
+```json
+{ "capabilities": { "experimental": { "com.soflution.mcphub/session": {} } } }
+```
+
+When the McpHub client of a conversation has been gone for 30 seconds (the agent closed it, or its window), each local server that asked, and that this conversation called, receives once:
+
+```json
+{ "jsonrpc": "2.0", "method": "notifications/com.soflution.mcphub/session/closed",
+  "params": { "id": "0b6f41c2-...", "client": "claude-code" } }
+```
+
+`id` is the one of `com.soflution.mcphub/session` in `_meta`. A client that reconnects within the 30 seconds (network cut, daemon restart) keeps its conversation and nothing is sent. Keep your own expiry as a safety net: an agent wired straight to the daemon's `/mcp` endpoint, without the McpHub client, declares no conversation, and a server restarted in between has nothing left to hear about. Never sent to remote servers.
+
 #### Holding state: do not stop me now
 
 McpHub stops a server nobody has called for a while (`idleTimeout`, 5 minutes by default). A server that holds state worth keeping says so with a notification, when it starts holding it and when it no longer does:
