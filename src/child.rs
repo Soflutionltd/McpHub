@@ -1182,6 +1182,21 @@ impl ChildManager {
         }
     }
 
+    /// Retrait pour inactivité : comme `remove_if_same`, mais l'inactivité est revérifiée sous le
+    /// verrou des pools. Un appel commencé depuis le premier contrôle garde son serveur.
+    async fn remove_if_idle(&self, name: &str, pool: &Arc<ServerPool>, timeout: Duration) -> bool {
+        let mut pools = self.pools.lock().await;
+        match pools.get(name) {
+            Some(current)
+                if Arc::ptr_eq(current, pool) && !pool.busy() && pool.idle_for() > timeout =>
+            {
+                pools.remove(name);
+                true
+            }
+            _ => false,
+        }
+    }
+
     async fn discard(&self, name: &str, pool: &Arc<ServerPool>) {
         if self.remove_if_same(name, pool).await {
             self.bump_epoch();
@@ -1649,7 +1664,7 @@ impl ChildManager {
             {
                 continue;
             }
-            if self.remove_if_same(&name, &pool).await {
+            if self.remove_if_idle(&name, &pool, timeout).await {
                 pool.kill_now().await;
                 eprintln!("[McpHub][INFO] Idle-stopped server: {}", name);
             }
@@ -2421,6 +2436,42 @@ done
             began.elapsed()
         );
         assert!(error.contains("not retried"), "{}", error);
+    }
+
+    /// Un appel qui démarre entre le contrôle d'inactivité et le retrait garde son serveur.
+    #[tokio::test]
+    async fn appel_arrive_apres_le_controle_d_inactivite() {
+        let dir = fake_dir("course");
+        let mut configs = HashMap::new();
+        configs.insert("course".to_string(), fake_config(&dir, &[], 10));
+        let manager = ChildManager::new(configs, 1, 10);
+        manager.start_server("course").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let pool = manager.pool("course").await.unwrap();
+        let timeout = Duration::from_millis(1);
+        // Contrôle passé (inactif, pas occupé), puis un appel entre avant le retrait.
+        assert!(pool.idle_for() > timeout && !pool.busy());
+        let instance = pool.pick();
+        let call = InFlight::enter(&instance.in_flight);
+        assert!(!manager.remove_if_idle("course", &pool, timeout).await);
+        assert!(
+            manager.pool("course").await.is_some(),
+            "serveur occupe arrete"
+        );
+        drop(call);
+        // Un appel qui vient de toucher le serveur le rend actif, lui aussi.
+        pool.touch();
+        assert!(
+            !manager
+                .remove_if_idle("course", &pool, Duration::from_secs(60))
+                .await
+        );
+        assert!(manager.pool("course").await.is_some());
+        // Au repos, il est retiré.
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        assert!(manager.remove_if_idle("course", &pool, timeout).await);
+        pool.kill_now().await;
+        manager.stop_all().await;
     }
 
     #[tokio::test]
