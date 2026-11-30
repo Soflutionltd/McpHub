@@ -90,6 +90,27 @@ impl Serve {
         );
         self.send(&[request.as_bytes()])
     }
+
+    /// Secret de session du tableau de bord, par le lien à usage unique (comme `McpHub dashboard`).
+    fn session_secret(&self) -> String {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            self.root.join("hub").join("dashboard-login"),
+            format!("nonce-test {}", now),
+        )
+        .unwrap();
+        let page = self.send(&[format!(
+            "GET /login?nonce=nonce-test HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            self.port
+        )
+        .as_bytes()]);
+        let start = page.find("'dash_").expect(&page) + 1;
+        let end = start + page[start..].find('\'').unwrap();
+        page[start..end].to_string()
+    }
 }
 
 impl Drop for Serve {
@@ -159,4 +180,28 @@ fn en_tetes_recus_en_plusieurs_morceaux_et_corps_invalide() {
     }
     let resp = serve.send(&[flood.as_bytes()]);
     assert!(status(&resp).contains(" 431 "), "{}", resp);
+}
+
+#[test]
+fn secret_de_session_en_parametre_reserve_au_flux_de_journal() {
+    let serve = Serve::start("session");
+    let secret = serve.session_secret();
+    let get = |path: &str, auth: Option<&str>| {
+        let auth = auth
+            .map(|a| format!("Authorization: Bearer {}\r\n", a))
+            .unwrap_or_default();
+        serve.send(&[format!(
+            "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}\r\n",
+            path, serve.port, auth
+        )
+        .as_bytes()])
+    };
+    // En-tête : le secret ouvre toute l'API.
+    let resp = get("/api/tenants", Some(&secret));
+    assert!(status(&resp).contains(" 200 "), "{}", resp);
+    // En paramètre d'URL : seulement le flux du journal (EventSource n'envoie pas d'en-tête).
+    let resp = get(&format!("/api/tenants?session={}", secret), None);
+    assert!(status(&resp).contains(" 401 "), "{}", resp);
+    let resp = get(&format!("/api/logs-stream?session={}", secret), None);
+    assert!(status(&resp).contains(" 200 "), "{}", resp);
 }

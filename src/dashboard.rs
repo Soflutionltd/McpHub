@@ -2674,8 +2674,14 @@ async fn handle_connection(
         return;
     }
 
-    // Toute l'API du tableau de bord exige le jeton (Bearer) ou le cookie de session.
-    let query_session = query_param(&req.path, "session");
+    // Toute l'API du tableau de bord exige le jeton (Bearer) ou le secret de session. Le secret
+    // en paramètre d'URL (`?session=`, qui finit dans l'historique et les journaux) n'est
+    // accepté que par le flux du journal : EventSource ne sait pas envoyer d'en-tête.
+    let query_session = if path == "/api/logs-stream" {
+        query_param(&req.path, "session")
+    } else {
+        None
+    };
     if path.starts_with("/api/")
         && !crate::http_guard::api_authorized(&req.headers, query_session.as_deref(), &auth_token)
     {

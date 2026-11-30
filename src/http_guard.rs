@@ -115,7 +115,7 @@ pub fn session_secret() -> &'static str {
 }
 
 /// Jeton principal, ou secret de session (Bearer, ou `session=` pour EventSource qui ne
-/// sait pas envoyer d'en-tête).
+/// sait pas envoyer d'en-tête : le tableau de bord ne le passe que pour /api/logs-stream).
 pub fn api_authorized(
     headers: &HashMap<String, String>,
     query_session: Option<&str>,
