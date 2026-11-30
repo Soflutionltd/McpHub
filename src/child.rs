@@ -1825,8 +1825,14 @@ fn client_capabilities(config: &ServerConfig) -> serde_json::Value {
             SESSION_META: { "closed": true },
         });
         if !config.launch.is_empty() {
+            // L'identifiant à demander et l'application qu'il ouvre : le serveur retrouve ainsi
+            // l'entrée du navigateur qu'il veut, sans convention de nommage.
             experimental[crate::launcher::LAUNCH_METHOD] = serde_json::json!({
-                "apps": config.launch.keys().collect::<Vec<_>>()
+                "apps": config
+                    .launch
+                    .iter()
+                    .map(|(id, entry)| serde_json::json!({ "id": id, "app": entry.app }))
+                    .collect::<Vec<_>>()
             });
         }
         capabilities["experimental"] = experimental;
@@ -2468,7 +2474,7 @@ done
         // Le serveur lit à l'initialize ce que McpHub sait faire pour lui.
         let init = lines(&dir.join("init")).join("");
         assert!(
-            init.contains(r#""experimental":{"com.soflution.mcphub/launch":{"apps":["notes"]},"com.soflution.mcphub/session":{"closed":true},"com.soflution.mcphub/state":{}}"#),
+            init.contains(r#""experimental":{"com.soflution.mcphub/launch":{"apps":[{"app":"/Applications/Fake Notes.app","id":"notes"}]},"com.soflution.mcphub/session":{"closed":true},"com.soflution.mcphub/state":{}}"#),
             "{}",
             init
         );
