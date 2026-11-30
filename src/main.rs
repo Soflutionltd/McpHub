@@ -236,6 +236,12 @@ async fn cmd_generate() {
     eprintln!("Proxy will now start instantly from cache.");
 }
 
+/// First 80 bytes of a description, cut on a character boundary so a
+/// multi-byte character (Chinese, accents, emoji) never makes the slice panic.
+fn description_preview(description: &str) -> &str {
+    &description[..description.floor_char_boundary(80)]
+}
+
 fn cmd_search(query: &str) {
     if let Some(cached) = cache::load_cache() {
         let mut engine = SearchEngine::new();
@@ -265,7 +271,7 @@ fn cmd_search(query: &str) {
                 i + 1,
                 t.original_name,
                 t.server_name,
-                &t.description[..t.description.len().min(80)]
+                description_preview(&t.description)
             );
         }
     } else {
@@ -469,5 +475,17 @@ async fn main() {
             // Run stdio loop (blocks until stdin closes)
             proxy.stdio_loop().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::description_preview;
+
+    #[test]
+    fn a_multi_byte_character_at_the_cut_does_not_panic() {
+        let description = format!("{}{}", "a".repeat(79), "搜索工具");
+        assert_eq!(description_preview(&description), "a".repeat(79));
+        assert_eq!(description_preview("short"), "short");
     }
 }
