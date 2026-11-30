@@ -1307,6 +1307,10 @@ impl ProxyServer {
                             "type": "boolean",
                             "description": "If true, include full inputSchema in each result. Default false (compact, ~80% fewer tokens)."
                         },
+                        "debug": {
+                            "type": "boolean",
+                            "description": "If true, also return the server list and how the search was routed (always returned when nothing matches)."
+                        },
                         "_mcphub_context": {
                             "type": "object",
                             "description": "Set by the McpHub client (working_dir, cwd): the daemon derives the tenant from it. Never set by hand."
@@ -1467,6 +1471,7 @@ impl ProxyServer {
             .get("expand")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let debug = args.get("debug").and_then(|v| v.as_bool()).unwrap_or(false);
 
         // Snapshot per-tool usage counts to boost frequently-used tools in BM25 ranking.
         let usage_boost: HashMap<String, u64> = {
@@ -1569,7 +1574,7 @@ impl ProxyServer {
                     }
                     // Compact: short description, no schema. Expand mode includes full schema.
                     let desc_limit = if expand { 200 } else { 120 };
-                    let desc: String = tool.description.chars().take(desc_limit).collect();
+                    let desc = cut_on_word(&tool.description, desc_limit);
                     let key = format!("{}__{}", tool.server_name, tool.original_name);
                     let calls = usage_boost.get(&key).copied().unwrap_or(0);
                     if expand {
@@ -1605,19 +1610,8 @@ impl ProxyServer {
             let mut payload = serde_json::json!({
                 "query": query,
                 "server_filter": effective_server_filter,
-                "routing": DiscoverRoutingInfo {
-                    strategy: DiscoverRouteStrategy::IndexedBm25,
-                    filter_source,
-                    server_filter: effective_server_filter.clone(),
-                    reason: discover_routing_reason(
-                        DiscoverRouteStrategy::IndexedBm25,
-                        filter_source,
-                        effective_server_filter.as_deref(),
-                    ),
-                },
                 "total_indexed": engine.tool_count(),
                 "total_servers": visible_server_names.len(),
-                "available_servers": visible_server_names,
                 "results": tools_json,
                 "pagination": {
                     "offset": offset,
@@ -1626,6 +1620,20 @@ impl ProxyServer {
                 },
                 "compact": !expand,
             });
+            // Diagnostic (liste des serveurs, routage) : seulement s'il aide, ou sur demande.
+            if debug || tools_json.is_empty() {
+                payload["routing"] = serde_json::json!(DiscoverRoutingInfo {
+                    strategy: DiscoverRouteStrategy::IndexedBm25,
+                    filter_source,
+                    server_filter: effective_server_filter.clone(),
+                    reason: discover_routing_reason(
+                        DiscoverRouteStrategy::IndexedBm25,
+                        filter_source,
+                        effective_server_filter.as_deref(),
+                    ),
+                });
+                payload["available_servers"] = serde_json::json!(visible_server_names);
+            }
             if !connectable.is_empty() {
                 payload["connectable"] = serde_json::json!(connectable);
             }
@@ -1680,10 +1688,15 @@ impl ProxyServer {
                         })
                         .collect();
                     let live_results = live_discover_results(filter, &tools, query, top_k);
-                    let text = serde_json::to_string(&serde_json::json!({
+                    let mut payload = serde_json::json!({
                         "query": query,
                         "server_filter": filter,
-                        "routing": DiscoverRoutingInfo {
+                        "total_indexed": tools.len(),
+                        "total_servers": 1,
+                        "source": "live_server_lookup",
+                    });
+                    if debug || live_results.is_empty() {
+                        payload["routing"] = serde_json::json!(DiscoverRoutingInfo {
                             strategy: DiscoverRouteStrategy::LiveServerLookup,
                             filter_source,
                             server_filter: Some(filter.clone()),
@@ -1692,14 +1705,11 @@ impl ProxyServer {
                                 filter_source,
                                 Some(filter),
                             ),
-                        },
-                        "total_indexed": tools.len(),
-                        "total_servers": 1,
-                        "available_servers": [filter],
-                        "source": "live_server_lookup",
-                        "results": live_results,
-                    }))
-                    .unwrap();
+                        });
+                        payload["available_servers"] = serde_json::json!([filter]);
+                    }
+                    payload["results"] = serde_json::json!(live_results);
+                    let text = serde_json::to_string(&payload).unwrap();
 
                     self.record_discover_route(
                         DiscoverRouteStrategy::LiveServerLookup,
@@ -3757,6 +3767,22 @@ fn infer_server_filter(query: &str, server_names: &[String]) -> Option<String> {
     }
 }
 
+/// Coupe un texte à `limit` caractères au plus, sur la dernière limite de mot : un mot n'est
+/// jamais coupé en deux, sauf un mot unique plus long que la limite.
+fn cut_on_word(text: &str, limit: usize) -> &str {
+    let Some((end, _)) = text.char_indices().nth(limit) else {
+        return text;
+    };
+    let head = &text[..end];
+    if text[end..].starts_with(char::is_whitespace) {
+        return head.trim_end();
+    }
+    match head.rfind(char::is_whitespace) {
+        Some(space) => head[..space].trim_end(),
+        None => head,
+    }
+}
+
 pub(crate) fn infer_discover_server_filter(
     query: &str,
     explicit_server_filter: Option<&str>,
@@ -3894,7 +3920,7 @@ fn live_discover_results(
             serde_json::json!({
                 "server": server_name,
                 "tool": tool.name,
-                "description": tool.description.chars().take(200).collect::<String>(),
+                "description": cut_on_word(&tool.description, 200),
                 "inputSchema": strip_schema(&tool.input_schema),
             })
         })
@@ -4943,6 +4969,18 @@ done
             assert_eq!(error.code, -32602);
             assert!(error.message.contains("policy"), "{}", error.message);
         }
+    }
+
+    #[test]
+    fn cut_on_word_ne_coupe_pas_un_mot() {
+        // Coupe sur la dernière limite de mot, comptée en caractères (pas en octets).
+        assert_eq!(cut_on_word("Créer une page éditée", 13), "Créer une");
+        assert_eq!(cut_on_word("Créer une page", 9), "Créer une");
+        assert_eq!(cut_on_word("court", 120), "court");
+        assert_eq!(cut_on_word("exactement", 10), "exactement");
+        // Un mot unique plus long que la limite est coupé net.
+        assert_eq!(cut_on_word("anticonstitutionnellement", 6), "antico");
+        assert_eq!(cut_on_word("搜索工具 很好", 3), "搜索工");
     }
 
     #[test]

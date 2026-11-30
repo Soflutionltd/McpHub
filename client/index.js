@@ -1321,7 +1321,7 @@ function filterSearchResult(result, projectName, projectConfig, workingDirectory
 
   const visible = serverVisibility(projectConfig, workingDirectory);
   payload.results = (payload.results ?? []).filter((item) => visible(item.server));
-  payload.available_servers = (payload.available_servers ?? []).filter(visible);
+  if (Array.isArray(payload.available_servers)) payload.available_servers = payload.available_servers.filter(visible);
   if (!projectConfig) return textResult(payload);
   payload.project = {
     name: projectName,
@@ -1750,6 +1750,10 @@ registerHubTool(
       expand: z.boolean().optional().default(false),
       top_k: z.number().int().min(1).max(50).optional(),
       offset: z.number().int().min(0).optional(),
+      debug: z
+        .boolean()
+        .optional()
+        .describe('Also return the server list and how the search was routed (always returned when nothing matches).'),
       ...projectFields
     }
   },

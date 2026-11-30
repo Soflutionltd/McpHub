@@ -1288,3 +1288,49 @@ fn un_appel_long_continue_et_se_relit() {
     assert!(unknown.get("error").is_some());
     hub.finish();
 }
+
+#[test]
+fn recherche_sans_diagnostic_par_defaut() {
+    let fx = Fixture::new("search-lean");
+    let mut hub = fx.start();
+    let search = |hub: &mut Hub, args: Value| -> Value {
+        let resp = hub.request(
+            "tools/call",
+            json!({ "name": "mcphub_search", "arguments": args }),
+        );
+        let text = resp["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        serde_json::from_str(&text).unwrap_or(json!({ "text": text }))
+    };
+    let lean = |payload: &Value| {
+        payload.get("available_servers").is_none() && payload.get("routing").is_none()
+    };
+
+    // Recherche en direct sur un serveur pas encore indexé : des résultats, pas de diagnostic.
+    let live = search(&mut hub, json!({ "query": "identity", "server": "svc" }));
+    assert_eq!(live["results"][0]["tool"], "get_identity", "{}", live);
+    assert!(lean(&live), "{}", live);
+    hub.finish();
+
+    // Recherche indexée avec résultats (catalogue en cache) : pas de diagnostic non plus.
+    let tool = json!({ "name": "get_identity", "description": "Identity", "inputSchema": { "type": "object" } });
+    std::fs::write(
+        fx.hub.join("schema-cache.json"),
+        json!({ "version": "test", "servers": { "svc": [tool], "other": [] } }).to_string(),
+    )
+    .unwrap();
+    let mut hub = fx.start();
+    let indexed = search(&mut hub, json!({ "query": "identity" }));
+    assert_eq!(indexed["results"][0]["tool"], "get_identity", "{}", indexed);
+    assert!(lean(&indexed), "{}", indexed);
+    // debug=true le rend.
+    let debug = search(&mut hub, json!({ "query": "identity", "debug": true }));
+    assert!(debug["available_servers"].is_array(), "{}", debug);
+    assert!(debug["routing"].is_object(), "{}", debug);
+    // Aucun résultat : la liste des serveurs aide à reformuler.
+    let empty = search(&mut hub, json!({ "query": "zzqx" }));
+    assert!(empty["available_servers"].is_array(), "{}", empty);
+    hub.finish();
+}
