@@ -2685,7 +2685,16 @@ async fn handle_connection(
             }
         };
         if let Some(sse_mgr) = &sse {
-            sse_mgr.handle_connect(stream, profile, proxy.clone()).await;
+            // La conversation que le client McpHub déclare en se connectant (`?session=`).
+            let conversation = query_param(&req.path, "session").and_then(|id| {
+                crate::tenant::CallOrigin::from_args(
+                    &json!({ "_mcphub_context": { "session": id } }),
+                )
+                .session
+            });
+            sse_mgr
+                .handle_connect(stream, profile, conversation, proxy.clone())
+                .await;
             return; // Connection handled, don't close
         } else {
             let resp = json_err(503, "SSE not available in dashboard-only mode");

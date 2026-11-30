@@ -46,7 +46,14 @@ const authTokenPath = join(hubDirectory, 'auth-token');
 const hubBinaryPath = process.env.MCPHUB_BINARY ?? join(homedir(), '.local', 'bin', 'McpHub');
 const daemonBaseUrl =
   process.env.MCPHUB_DAEMON_URL ?? `http://127.0.0.1:${process.env.MCPHUB_PORT || 24680}`;
+// Cette conversation : un client McpHub est lancé par conversation (ou par fenêtre, selon
+// l'application de l'agent). Le démon la transmet aux serveurs qu'il partage entre toutes, pour
+// qu'un navigateur piloté sache à quelle conversation est chaque onglet.
+const sessionId = randomUUID();
+// Déclarée dès la connexion : le démon sait qu'elle vit toujours après une reconnexion, même
+// sans nouvel appel d'outil, et n'annonce pas sa fin aux serveurs.
 const daemonSseUrl = new URL('/sse', daemonBaseUrl);
+daemonSseUrl.searchParams.set('session', sessionId);
 const daemonApiUrl = new URL('/api/servers', daemonBaseUrl);
 
 // Cursor limite un appel d'outil à quelques minutes ; on laisse une marge large
@@ -1163,11 +1170,6 @@ async function daemonEnforcesRunPolicy() {
   }
   return connection.enforcesRunPolicy;
 }
-
-// Cette conversation : un client McpHub est lancé par conversation (ou par fenêtre, selon
-// l'application de l'agent). Le démon la transmet aux serveurs qu'il partage entre toutes, pour
-// qu'un navigateur piloté sache à quelle conversation est chaque onglet.
-const sessionId = randomUUID();
 
 // Dossiers et conversation de l'appelant, transmis au démon avec chaque appel : c'est lui qui déduit
 // le tenant (comptes d'un client) des dossiers et refuse tout ce qui sort de son périmètre.

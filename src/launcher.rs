@@ -404,16 +404,21 @@ impl Launcher {
     /// Traite `com.soflution.mcphub/launch` : la réponse JSON-RPC (`result`, ou code et message
     /// d'erreur), et une ligne au journal d'audit dans tous les cas.
     pub async fn handle(&self, server: &str, params: &Value) -> Result<Value, (i64, String)> {
-        let decision = decide(&self.config, params).and_then(|launch| {
-            if self.within_limit(Instant::now()) {
-                Ok(launch)
-            } else {
-                Err(format!(
-                    "too many launches (at most {} per minute for one server)",
-                    MAX_LAUNCHES_PER_MINUTE
-                ))
-            }
-        });
+        let decision = decide(&self.config, params)
+            .map_err(|reason| (-32602, reason))
+            .and_then(|launch| {
+                if self.within_limit(Instant::now()) {
+                    Ok(launch)
+                } else {
+                    Err((
+                        -32000,
+                        format!(
+                            "too many launches (at most {} per minute for one server)",
+                            MAX_LAUNCHES_PER_MINUTE
+                        ),
+                    ))
+                }
+            });
         let asked = params
             .get("app")
             .and_then(Value::as_str)
@@ -434,12 +439,12 @@ impl Launcher {
             ..Default::default()
         };
         let outcome = match decision {
-            Err(reason) => {
+            Err((code, reason)) => {
                 entry.decision = "deny";
                 entry.status = "blocked";
                 entry.error = Some(reason.clone());
                 eprintln!("[McpHub][LAUNCH] {} : refuse ({})", server, reason);
-                Err((-32602, reason))
+                Err((code, reason))
             }
             Ok(launch) => {
                 entry.decision = "allow";
@@ -644,6 +649,7 @@ mod tests {
             .handle("srv", &json!({"app": "notes"}))
             .await
             .expect_err("limite");
+        assert_eq!(limited.0, -32000);
         assert!(limited.1.contains("too many launches"), "{}", limited.1);
     }
 }

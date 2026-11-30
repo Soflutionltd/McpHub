@@ -255,7 +255,9 @@ fn entry_kind(entry: &Value) -> EntryKind {
         .unwrap_or_default();
     if file_stem_is(command, "mcphub") && args == ["client"] {
         EntryKind::Current
-    } else if file_stem_is(command, "node") && args.iter().any(|a| names_client(a)) {
+    // Le client seul : une entrée qui passe d'autres arguments à Node n'est pas réécrite, ils
+    // seraient perdus.
+    } else if file_stem_is(command, "node") && args.len() == 1 && names_client(args[0]) {
         EntryKind::Legacy
     } else {
         EntryKind::Other
@@ -457,6 +459,9 @@ fn rewrite_config(text: &str, hub_binary: &str) -> Result<Rewrite, String> {
 /// Remplace le fichier d'un agent : copie de sauvegarde à côté, écriture dans un fichier voisin
 /// puis renommage. Refusé si l'agent a modifié son fichier entre la lecture et l'écriture.
 fn replace_file(path: &Path, original: &str, new_text: &str) -> Result<PathBuf, String> {
+    // Un fichier de config tenu par un lien symbolique (dotfiles) : c'est la cible qui est
+    // réécrite, le lien reste un lien.
+    let path = &std::fs::canonicalize(path).map_err(|e| e.to_string())?;
     let name = path
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -615,6 +620,7 @@ mod tests {
             json!({"command": "npx", "args": ["-y", "mcphub-client.mjs"]}),
             json!({"url": "http://127.0.0.1:24680/mcp"}),
             json!({"command": HUB, "args": ["stdio"]}),
+            json!({"command": "node", "args": ["--inspect", "/nulle/part/McpHub/client/index.js"]}),
         ] {
             assert_eq!(entry_kind(&other), EntryKind::Other, "{}", other);
         }

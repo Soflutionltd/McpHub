@@ -350,7 +350,7 @@ When the McpHub client of a conversation has been gone for 30 seconds (the agent
   "params": { "id": "0b6f41c2-...", "client": "claude-code" } }
 ```
 
-`id` is the one of `com.soflution.mcphub/session` in `_meta`. A client that reconnects within the 30 seconds (network cut, daemon restart) keeps its conversation and nothing is sent. Keep your own expiry as a safety net: an agent wired straight to the daemon's `/mcp` endpoint, without the McpHub client, declares no conversation, and a server restarted in between has nothing left to hear about. Never sent to remote servers.
+`id` is the one of `com.soflution.mcphub/session` in `_meta`. A client that reconnects within the 30 seconds (network cut) keeps its conversation and nothing is sent. Keep your own expiry as a safety net: an agent wired straight to the daemon's `/mcp` endpoint, without the McpHub client, declares no conversation, and a server restarted in between has nothing left to hear about. Never sent to remote servers.
 
 #### Holding state: do not stop me now
 
@@ -375,7 +375,7 @@ Under the sandbox your server cannot run `open` (`spawn EPERM`). Ask McpHub to o
   "params": { "app": "browser", "args": ["--profile-directory=Default"], "url": "http://127.0.0.1:9222" } }
 ```
 
-The answer is `{ "launched": true }`, or an error whose message says what the user has to allow (`-32602`: outside the list; `-32000`: the app did not start). McpHub announces what it offers at `initialize`, in its capabilities: `experimental["com.soflution.mcphub/launch"].apps` lists the ids you may ask for (absent when the user allowed none), and `experimental["com.soflution.mcphub/state"]` says it listens to the state notification above. Without these keys you are not behind McpHub: launch the app yourself as before.
+The answer is `{ "launched": true }`, or an error whose message says what the user has to allow (`-32602`: outside the list; `-32000`: the app did not start, or more than 10 launches in a minute). McpHub announces what it offers at `initialize`, in its capabilities: `experimental["com.soflution.mcphub/launch"].apps` lists the ids you may ask for (absent when the user allowed none), and `experimental["com.soflution.mcphub/state"]` says it listens to the state notification above. Without these keys you are not behind McpHub: launch the app yourself as before.
 
 ## 🧠 Code mode
 
@@ -468,7 +468,7 @@ There is no pop-up: blocked tools are listed under `securityAlerts` in `mcphub_s
 
 Per server: `"sandbox": false`, `"strict"` (no writes outside temp folders and caches), or `{ "mode": "strict", "network": false, "allowWrite": ["~/data"], "allowExec": ["open"] }`.
 
-**When the sandbox is the cause.** A server refused by the sandbox only sees a bare `EPERM`, and the agent has no way to guess McpHub is behind it. When a tool call of an isolated server fails with `EPERM`, `EACCES`, "Operation not permitted" or "Permission denied", McpHub adds a line after the server's own error: the server runs in the McpHub sandbox, and which setting would lift the refusal (`allowExec` with the program's name when a blocked program is named, `allowRead` when a protected path is, the possible settings otherwise). It says "may" when it cannot tell: such an error can have another cause. Nothing is added for a server that is not isolated.
+**When the sandbox is the cause.** A server refused by the sandbox only sees a bare `EPERM`, and the agent has no way to guess McpHub is behind it. When a tool call of an isolated server fails with `EPERM` or "Operation not permitted" (or with "Permission denied" on a blocked program or a protected path), McpHub adds a line after the server's own error: the server runs in the McpHub sandbox, and which setting would lift the refusal (`allowExec` with the program's name when a blocked program is named, `allowRead` when a protected path is, the possible settings otherwise). It says "may" when it cannot tell: such an error can have another cause. Nothing is added for a server that is not isolated.
 
 **Opening an app from an isolated server.** `allowExec: ["open"]` hands the server the whole `open` command: any app, any file, any URL, because the macOS sandbox cannot filter a program's arguments. Prefer a `launch` list on the server: McpHub, outside the sandbox, opens the app for it, and only what you wrote.
 

@@ -67,6 +67,7 @@ impl SseManager {
         &self,
         mut stream: TcpStream,
         profile: Option<String>,
+        conversation: Option<crate::child::CallSession>,
         proxy: Option<Arc<ProxyServer>>,
     ) {
         let session_id = generate_session_id();
@@ -102,7 +103,15 @@ impl SseManager {
 
         // Create channel for this session (bounded: backpressure if client is slow)
         let (tx, mut rx) = mpsc::channel::<String>(64);
+        // La conversation déclarée à la connexion : un client reconnecté la porte tout de suite,
+        // sans attendre son prochain appel d'outil.
         let conversations = Conversations::default();
+        if let Some(conversation) = conversation {
+            conversations
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(conversation.id.clone(), conversation);
+        }
 
         {
             let mut sessions = self.sessions.lock().await;

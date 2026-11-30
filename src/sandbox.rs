@@ -591,22 +591,33 @@ fn unavailable(
     ))
 }
 
-/// Commande enveloppée : `/usr/bin/sandbox-exec -p PROFIL commande args...` (macOS) ou
+/// L'isolation demandée est-elle réellement appliquée sur cette machine ? Faux quand l'outil
+/// manque et que l'utilisateur a choisi de lancer quand même (`"ifUnavailable": "run"`).
+pub fn active() -> bool {
+    if cfg!(target_os = "linux") {
+        bwrap_path().is_some()
+    } else {
+        cfg!(target_os = "macos") && Path::new("/usr/bin/sandbox-exec").exists()
+    }
+}
+
 /// Le texte d'une erreur ressemble-t-il à un refus du système ? Si oui, la ligne qui dit à
 /// l'agent que ce serveur est isolé par McpHub et quel réglage lèverait le refus : `allowExec`
 /// quand un programme interdit est cité, `allowRead` quand c'est un chemin protégé, sinon les
 /// réglages possibles. « may » : un `EPERM` peut avoir une autre cause, McpHub ne l'affirme pas.
 pub fn denial_hint(spec: &SandboxSpec, server: &str, error: &str, home: &str) -> Option<String> {
     let lower = error.to_lowercase();
-    let denied = [
+    let has = |markers: &[&str]| markers.iter().any(|marker| lower.contains(marker));
+    // Ce que rend un refus du bac à sable : EPERM sur macOS, système en lecture seule sous bwrap.
+    let sandbox_like = has(&[
         "eperm",
-        "eacces",
         "operation not permitted",
-        "permission denied",
-    ]
-    .iter()
-    .any(|marker| lower.contains(marker));
-    if !denied {
+        "erofs",
+        "read-only file system",
+    ]);
+    // « Permission denied » seul est trop courant ailleurs (base de données, git, API) : il ne
+    // compte que si l'erreur cite un programme interdit ou un chemin protégé.
+    if !sandbox_like && !has(&["eacces", "permission denied"]) {
         return None;
     }
     let mode = spec.mode.label();
@@ -645,6 +656,9 @@ pub fn denial_hint(spec: &SandboxSpec, server: &str, error: &str, home: &str) ->
             mode, relative, setting
         ));
     }
+    if !sandbox_like {
+        return None;
+    }
     let strict = match (spec.mode, spec.network) {
         (SandboxMode::Strict, false) => {
             " In strict mode it also refuses writes outside temp folders and caches, and this server has no network (\"network\": false)."
@@ -660,6 +674,7 @@ pub fn denial_hint(spec: &SandboxSpec, server: &str, error: &str, home: &str) ->
     ))
 }
 
+/// Commande enveloppée : `/usr/bin/sandbox-exec -p PROFIL commande args...` (macOS) ou
 /// `bwrap ... -- commande args...` (Linux). Sans l'un ni l'autre, une isolation demandée
 /// empêche le démarrage (sauf `"ifUnavailable": "run"`).
 pub fn wrap(
@@ -729,6 +744,13 @@ mod tests {
         // Rien qui ressemble à un refus : pas un mot.
         assert_eq!(hint(&shield, "project not found"), None);
         assert_eq!(hint(&shield, "ECONNREFUSED 127.0.0.1:5432"), None);
+        // « Permission denied » sans programme ni chemin protégé : une base, git, une API.
+        assert_eq!(hint(&shield, "permission denied for table invoices"), None);
+        assert_eq!(
+            hint(&shield, "git@github.com: Permission denied (publickey)."),
+            None
+        );
+        assert!(hint(&shield, "EROFS: read-only file system, open '/x'").is_some());
         // Programme interdit : le réglage exact, et le lanceur pour `open`.
         let open = hint(&shield, "Error: spawn /usr/bin/open EPERM").unwrap();
         assert!(
@@ -760,7 +782,7 @@ mod tests {
         );
         // Mode strict sans réseau : dit.
         let strict = spec(json!({"mode": "strict", "network": false}));
-        let message = hint(&strict, "Permission denied (os error 13)").unwrap();
+        let message = hint(&strict, "Operation not permitted (os error 1)").unwrap();
         assert!(
             message.contains("(strict)") && message.contains(r#""network": false"#),
             "{}",

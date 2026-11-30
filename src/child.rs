@@ -754,10 +754,15 @@ impl ServerPool {
             .iter()
             .any(|p| p.session_events.load(Ordering::SeqCst))
         {
-            self.sessions
+            let mut sessions = self
+                .sessions
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(session.id.clone());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Borné : une conversation dont la fin n'arrive jamais (agent branché sans le client
+            // McpHub) ne fait pas grossir la liste sans fin.
+            if sessions.len() < 4096 {
+                sessions.insert(session.id.clone());
+            }
         }
     }
 
@@ -1498,7 +1503,7 @@ impl ChildManager {
                 Err(self.describe_tool_error(server_name, tool_name, e))
             }
         };
-        match &sandbox {
+        match sandbox.as_ref().filter(|_| crate::sandbox::active()) {
             Some(spec) => explain_sandbox_denial(spec, base_server(server_name), outcome),
             None => outcome,
         }
@@ -2586,10 +2591,10 @@ done
         let failed = explain_sandbox_denial(
             &spec,
             "nav",
-            Err("MCP error: EACCES: permission denied, open '/x'".into()),
+            Err("MCP error: EPERM: operation not permitted, open '/x'".into()),
         )
         .unwrap_err();
-        assert!(failed.starts_with("MCP error: EACCES") && failed.contains("allowRead"));
+        assert!(failed.starts_with("MCP error: EPERM") && failed.contains("allowRead"));
         // Un succès qui cite EPERM, une erreur sans rapport : rien n'est ajouté.
         let fine = serde_json::json!({"content": [{"type": "text", "text": "EPERM explained"}]});
         assert_eq!(
