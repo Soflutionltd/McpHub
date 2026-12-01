@@ -1939,11 +1939,19 @@ impl ProxyServer {
             let reply = match kind {
                 "call" => {
                     calls += 1;
+                    // Règles du projet contrôlées sur le nom canonique, celui qui sera appelé
+                    // (casse, `-` et `_` résolus ici ; un nom inconnu est refusé plus loin).
+                    let raw_server = msg.get("server").and_then(|v| v.as_str()).unwrap_or("");
+                    let call_server = self
+                        .child_manager
+                        .resolve_name(raw_server)
+                        .await
+                        .unwrap_or_else(|| raw_server.to_string());
                     if calls > cfg.max_calls {
                         serde_json::json!({"id": req_id, "ok": false, "error": format!("limite de {} appels atteinte", cfg.max_calls)})
                     } else if let Some(Err(refusal)) = policy.as_ref().map(|p| {
                         p.check_call(
-                            msg.get("server").and_then(|v| v.as_str()).unwrap_or(""),
+                            &call_server,
                             msg.get("args").unwrap_or(&serde_json::Value::Null),
                         )
                     }) {
@@ -1951,7 +1959,7 @@ impl ProxyServer {
                     } else {
                         let call_args = serde_json::json!({
                             "_mcphub_context": run_origin.clone(),
-                            "server": msg.get("server").cloned().unwrap_or_default(),
+                            "server": call_server,
                             "tool": msg.get("tool").cloned().unwrap_or_default(),
                             "arguments": msg.get("args").cloned().unwrap_or(serde_json::json!({})),
                         });
@@ -2001,7 +2009,16 @@ impl ProxyServer {
                 }
                 "search" => {
                     const SEARCH_RESULTS: usize = 10;
-                    let server_filter = msg.get("server").and_then(|v| v.as_str());
+                    let server_filter = match msg.get("server").and_then(|v| v.as_str()) {
+                        Some(raw) => Some(
+                            self.child_manager
+                                .resolve_name(raw)
+                                .await
+                                .unwrap_or_else(|| raw.to_string()),
+                        ),
+                        None => None,
+                    };
+                    let server_filter = server_filter.as_deref();
                     let refusal = policy
                         .as_ref()
                         .zip(server_filter)
@@ -2903,30 +2920,36 @@ impl ProxyServer {
             let token = args.get("confirmation_token").and_then(|v| v.as_str());
             return self.handle_hub_tool(id, &tool, arguments, token).await;
         }
-        // Nom mal tapé (`supabaze`) : corrigé vers le seul serveur proche, et signalé.
-        let mut server_note = None;
-        let server = match self.child_manager.resolve_name(&server).await {
-            Some(_) => server,
-            // Seulement vers un serveur que ce contexte peut utiliser : un compte client ne doit
+        // Nom mal tapé (`supabaze`) : jamais exécuté sous un autre nom (les règles du projet ont
+        // été vérifiées sur le nom reçu) ; le serveur proche est seulement suggéré.
+        if self.child_manager.resolve_name(&server).await.is_none() {
+            // Seulement un serveur que ce contexte peut utiliser : un compte client ne doit
             // pas découvrir par approximation un serveur qui ne lui est pas ouvert.
-            None => match self
+            if let Some(close) = self
                 .child_manager
                 .closest_name(&server)
                 .await
                 .filter(|close| {
                     crate::tenant::route(&ctx, close).is_ok()
                         && crate::toolguard::server_visible(close, current_profile().as_deref())
-                }) {
-                Some(close) => {
-                    server_note = Some(format!(
-                        "server name corrected by McpHub: \"{}\" -> \"{}\"",
+                })
+            {
+                return JsonRpcResponse::error_with_data(
+                    id,
+                    -32602,
+                    format!(
+                        "Unknown server '{}' (serveur inconnu) : vouliez-vous dire '{}' ? Rien n'a ete execute.",
                         server, close
-                    ));
-                    close
-                }
-                None => server,
-            },
-        };
+                    ),
+                    serde_json::json!({
+                        "server": server,
+                        "tool": tool,
+                        "did_you_mean": close,
+                        "hint": "Rappeler avec le nom exact du serveur."
+                    }),
+                );
+            }
+        }
         // Cloisonnement des tenants : décidé avant tout le reste, sur le nom canonique.
         let canonical = self
             .child_manager
@@ -3260,11 +3283,8 @@ impl ProxyServer {
                             ..audit_base
                         })
                         .await;
-                        let mut reply =
+                        let reply =
                             crate::jobs::running_value(&handle, &server, &tool, defer_after);
-                        if let Some(note) = &server_note {
-                            reply["server_corrected"] = serde_json::json!(note);
-                        }
                         return JsonRpcResponse::success(
                             id,
                             serde_json::json!({ "content": [{ "type": "text", "text": reply.to_string() }] }),
@@ -3287,10 +3307,7 @@ impl ProxyServer {
                         cache_generation,
                     );
                 }
-                let mut normalized = present_result(normalized, tool_untrusted, &process_key);
-                if let (Some(note), Some(obj)) = (&server_note, normalized.as_object_mut()) {
-                    obj.insert("_server_corrected".into(), serde_json::json!(note));
-                }
+                let normalized = present_result(normalized, tool_untrusted, &process_key);
                 JsonRpcResponse::success(id, normalized)
             }
             Err(e) => {
@@ -4801,6 +4818,64 @@ done
             },
             ..Default::default()
         })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nom_mal_tape_jamais_execute_sous_un_autre_nom() {
+        let hub = preload_hub(
+            "faute",
+            &["supabase"],
+            crate::config::Preload::None,
+            300_000,
+        );
+        let response = hub
+            .handle_execute(
+                Some(json!(1)),
+                json!({"server": "supabse", "tool": "read_x", "arguments": {"project_id": "AUTRE"}}),
+            )
+            .await;
+        let error = response.error.expect("nom mal tape refuse");
+        assert!(
+            error.message.contains("vouliez-vous dire 'supabase'"),
+            "{}",
+            error.message
+        );
+        assert!(
+            !hub.child_manager.is_running("supabase").await,
+            "rien ne doit partir vers le serveur corrige"
+        );
+        hub.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn code_mode_ne_corrige_jamais_un_nom_vers_un_serveur_epingle() {
+        let hub = preload_hub(
+            "canon",
+            &["supabase"],
+            crate::config::Preload::None,
+            300_000,
+        );
+        if crate::codemode::find_node(&hub.config.lock().await.code_mode).is_none() {
+            return;
+        }
+        let response = hub
+            .handle_run(
+                Some(json!(1)),
+                json!({
+                    "code": "try { await mcp.call('supabse', 'read_x', {project_id: 'AUTRE'}); return 'parti'; } catch (e) { return String(e.message || e); }",
+                    "policy": {"pinned_args": {"supabase": {"project_id": "xyz"}}}
+                }),
+            )
+            .await;
+        let text = response.result.expect("resultat")["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(text.contains("vouliez-vous dire"), "{}", text);
+        assert!(!hub.child_manager.is_running("supabase").await);
+        hub.shutdown().await;
     }
 
     #[cfg(unix)]
