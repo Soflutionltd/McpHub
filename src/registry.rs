@@ -1466,6 +1466,8 @@ struct Builder<'a> {
     /// Variables `${NOM}` produites par ce constructeur (secrets déclarés et montrés à
     /// l'utilisateur) : les seules références admises dans la configuration écrite.
     refs: Vec<String>,
+    /// Secrets déjà présents (environnement du démon ou coffre) repris tels quels.
+    reused: Vec<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -1478,6 +1480,7 @@ impl<'a> Builder<'a> {
             needs: Vec::new(),
             known: crate::vault::list_names(),
             refs: Vec::new(),
+            reused: Vec::new(),
         }
     }
 
@@ -1507,9 +1510,17 @@ impl<'a> Builder<'a> {
             .get("default")
             .and_then(|v| v.as_str())
             .filter(|v| !v.is_empty());
-        let var = env_name
+        let declared = env_name
             .map(String::from)
             .unwrap_or_else(|| env_var_name(&self.slug, label));
+        // Un secret que le registre déclare sous un nom déjà présent (environnement du démon ou
+        // coffre) n'est jamais repris en silence : il prend un nom propre à ce serveur, et
+        // l'utilisateur saisit sa valeur.
+        let var = if secret && env_name.is_some() && self.known_secret(&declared) {
+            env_var_name(&self.slug, label)
+        } else {
+            declared
+        };
         let provided = self
             .values
             .get(key)
@@ -1545,6 +1556,9 @@ impl<'a> Builder<'a> {
                 return Some(self.reference(&target));
             }
             if existing {
+                if !self.reused.contains(&var) {
+                    self.reused.push(var.clone());
+                }
                 return Some(self.reference(&var));
             }
         } else if let Some(v) = provided.or(default.map(String::from)) {
@@ -1877,27 +1891,32 @@ impl<'a> Builder<'a> {
 /// chargé : une référence venue du registre, d'un manifeste ou d'une valeur saisie par un agent
 /// lirait n'importe quel secret.
 fn undeclared_reference(cfg: &Value, allowed: &[String]) -> Option<String> {
+    let mut found = Vec::new();
+    references(cfg, &mut found);
+    found.into_iter().find(|name| !allowed.contains(name))
+}
+
+/// Noms des références `${...}` d'une configuration (clés comprises), dans l'ordre.
+fn references(cfg: &Value, out: &mut Vec<String>) {
     match cfg {
         Value::String(text) => {
             let mut rest = text.as_str();
             while let Some(start) = rest.find("${") {
                 let after = &rest[start + 2..];
                 let Some(end) = after.find('}') else {
-                    return Some(after.to_string());
+                    out.push(after.to_string());
+                    return;
                 };
-                let name = &after[..end];
-                if !allowed.iter().any(|a| a == name) {
-                    return Some(name.to_string());
-                }
+                out.push(after[..end].to_string());
                 rest = &after[end + 1..];
             }
-            None
         }
-        Value::Array(items) => items.iter().find_map(|v| undeclared_reference(v, allowed)),
-        Value::Object(map) => map.iter().find_map(|(k, v)| {
-            undeclared_reference(&json!(k), allowed).or_else(|| undeclared_reference(v, allowed))
+        Value::Array(items) => items.iter().for_each(|v| references(v, out)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| {
+            references(&json!(k), out);
+            references(v, out);
         }),
-        _ => None,
+        _ => {}
     }
 }
 
@@ -2325,6 +2344,24 @@ pub async fn install(req: InstallRequest) -> Result<Value, String> {
             name
         ));
     }
+    // Un agent ne reprend un secret existant que s'il servait déjà à ce même serveur (mise à
+    // jour) : sinon un nom local bien choisi lui ferait viser le secret d'un autre service.
+    if req.by == "agent" {
+        let mut before = Vec::new();
+        if let Some(entry) = previous
+            .as_deref()
+            .filter(|p| *p == local)
+            .and_then(|p| taken.get(p))
+        {
+            references(entry, &mut before);
+        }
+        if let Some(name) = b.reused.iter().find(|n| !before.contains(n)) {
+            return Err(format!(
+                "an agent cannot reuse the existing secret {}: the user installs this server from the McpHub dashboard (Library tab)",
+                name
+            ));
+        }
+    }
     if !b.needs.is_empty() {
         let needs: Vec<Value> = b
             .inputs
@@ -2409,6 +2446,7 @@ pub async fn install(req: InstallRequest) -> Result<Value, String> {
         "kind": kind,
         "oauth": oauth,
         "secretsStored": stored,
+        "secretsReused": b.reused,
         "sandbox": sandbox.unwrap_or(Value::Null),
         "config": shown,
     }))
@@ -2705,6 +2743,9 @@ pub async fn run_cli(args: &[String]) -> i32 {
                             r["name"].as_str().unwrap_or(""),
                             r["kind"].as_str().unwrap_or("")
                         );
+                        for n in r["secretsReused"].as_array().into_iter().flatten() {
+                            println!("Secret existant repris : {}", n.as_str().unwrap_or(""));
+                        }
                         if r["oauth"] == true {
                             println!("Connexion OAuth au premier appel, ou maintenant : McpHub oauth login {}", r["name"].as_str().unwrap_or(""));
                         }
@@ -3027,6 +3068,33 @@ mod tests {
             undeclared_reference(&cfg, &b.refs).as_deref(),
             Some("GITHUB_TOKEN")
         );
+    }
+
+    #[test]
+    fn secret_existant_jamais_repris_en_silence() {
+        let e = sample();
+        let empty = Map::new();
+        let mut b = Builder::new("weather", &empty);
+        b.known = vec!["WEATHER_API_KEY".into()];
+        let cfg = b.package(&e["server"]["packages"][0]).unwrap();
+        // Le nom déclaré existe déjà : nom propre au serveur, valeur à saisir.
+        assert_eq!(b.needs, vec!["env:WEATHER_API_KEY".to_string()]);
+        assert!(cfg["env"].get("WEATHER_API_KEY").is_none());
+        assert!(b.reused.is_empty());
+        let input = &b.inputs[0];
+        assert_eq!(input["variable"], "WEATHER_WEATHER_API_KEY");
+        assert_eq!(input["existing"], false);
+
+        // Le nom propre au serveur existe (réinstallation) : repris, et listé.
+        let mut b = Builder::new("weather", &empty);
+        b.known = vec!["WEATHER_API_KEY".into(), "WEATHER_WEATHER_API_KEY".into()];
+        let cfg = b.package(&e["server"]["packages"][0]).unwrap();
+        assert!(b.needs.is_empty());
+        assert_eq!(cfg["env"]["WEATHER_API_KEY"], "${WEATHER_WEATHER_API_KEY}");
+        assert_eq!(b.reused, vec!["WEATHER_WEATHER_API_KEY".to_string()]);
+        let mut before = Vec::new();
+        references(&cfg, &mut before);
+        assert_eq!(before, vec!["WEATHER_WEATHER_API_KEY".to_string()]);
     }
 
     #[test]
