@@ -147,6 +147,16 @@ pub fn base_server(name: &str) -> &str {
     name.split_once('#').map(|(base, _)| base).unwrap_or(name)
 }
 
+/// Clé des épingles et de la quarantaine d'un serveur : son nom de base, sans l'instance de
+/// tenant ni l'empreinte du dossier (`supabase@acme#3f2a` → `supabase`). Une seule clé partout
+/// (revue, quarantaine, blocage), pour que toutes les instances partagent les mêmes épingles.
+pub fn pin_key(name: &str) -> &str {
+    let base = base_server(name);
+    crate::tenant::split_instance(base)
+        .map(|(server, _)| server)
+        .unwrap_or(base)
+}
+
 fn root_tag(root: &std::path::Path) -> String {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1494,8 +1504,7 @@ impl ChildManager {
                 self.discard(server_name, &pool).await;
                 self.start_server(server_name).await?;
                 // Le serveur relancé a pu changer ses définitions : re-contrôle avant l'envoi.
-                if let Some(reason) =
-                    crate::toolguard::quarantined(base_server(server_name), tool_name)
+                if let Some(reason) = crate::toolguard::quarantined(pin_key(server_name), tool_name)
                 {
                     return Err(format!(
                         "Bloque par McpHub apres redemarrage de {} : outil {} en quarantaine ({})",
@@ -1948,8 +1957,8 @@ async fn list_tools(
 
     // Épinglage / détection d'empoisonnement sur la définition réellement annoncée,
     // pour chaque instance du pool.
-    // Une instance par dossier partage les épingles de son serveur.
-    crate::toolguard::review(base_server(name), &tools);
+    // Les instances de dossier et de tenant partagent les épingles du serveur de base.
+    crate::toolguard::review(pin_key(name), &tools);
     Ok(tools)
 }
 
@@ -2839,6 +2848,37 @@ done
     ) -> tokio::task::JoinHandle<Result<serde_json::Value, String>> {
         let manager = manager.clone();
         tokio::spawn(async move { manager.call_tool(server, tool, arguments).await })
+    }
+
+    #[test]
+    fn cle_des_epingles_sans_tenant_ni_dossier() {
+        assert_eq!(pin_key("supabase"), "supabase");
+        assert_eq!(pin_key("supabase@acme"), "supabase");
+        assert_eq!(pin_key("filesystem#3f2a"), "filesystem");
+        assert_eq!(pin_key("supabase@acme#3f2a"), "supabase");
+    }
+
+    #[tokio::test]
+    async fn quarantaine_appliquee_aux_instances_de_tenant() {
+        // Épingles du serveur de base : `read_x` connu avec une autre définition.
+        let known = crate::protocol::ToolDef {
+            name: "read_x".into(),
+            description: "ancienne definition".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            ..Default::default()
+        };
+        crate::toolguard::review("garde-h2", &[known]);
+        assert!(crate::toolguard::quarantined("garde-h2", "read_x").is_none());
+
+        let dir = fake_dir("h2");
+        let mut configs = HashMap::new();
+        configs.insert("garde-h2@acme".to_string(), fake_config(&dir, &[], 5));
+        let manager = ChildManager::new(configs, 300_000, 5);
+        manager.start_server("garde-h2@acme").await.unwrap();
+        // L'instance du tenant annonce une définition différente : quarantaine sous la clé de
+        // base, celle que vérifie le contrôle des appels.
+        assert!(crate::toolguard::quarantined("garde-h2", "read_x").is_some());
+        manager.stop_all().await;
     }
 
     #[tokio::test]

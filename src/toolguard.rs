@@ -1270,7 +1270,14 @@ pub fn security_alerts() -> Vec<Value> {
         ];
     }
     let mut out = Vec::new();
-    for (server, sp) in &st.pins.servers {
+    // Anciennes entrées `serveur@tenant` ou `serveur#dossier` : plus consultées (les épingles
+    // sont rangées sous le nom de base), donc ignorées ici aussi.
+    for (server, sp) in st
+        .pins
+        .servers
+        .iter()
+        .filter(|(server, _)| !server.contains(['@', '#']))
+    {
         for (tool, pin) in &sp.tools {
             if let Some(reason) = quarantine_reason(pin, &st.config.settings) {
                 out.push(serde_json::json!({
