@@ -1463,6 +1463,9 @@ struct Builder<'a> {
     /// Clés obligatoires sans valeur.
     needs: Vec<String>,
     known: Vec<String>,
+    /// Variables `${NOM}` produites par ce constructeur (secrets déclarés et montrés à
+    /// l'utilisateur) : les seules références admises dans la configuration écrite.
+    refs: Vec<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -1474,7 +1477,16 @@ impl<'a> Builder<'a> {
             inputs: Vec::new(),
             needs: Vec::new(),
             known: crate::vault::list_names(),
+            refs: Vec::new(),
         }
+    }
+
+    /// Référence `${NOM}` à un secret déclaré par cette installation.
+    fn reference(&mut self, name: &str) -> String {
+        if !self.refs.iter().any(|r| r == name) {
+            self.refs.push(name.to_string());
+        }
+        format!("${{{}}}", name)
     }
 
     fn known_secret(&self, var: &str) -> bool {
@@ -1530,10 +1542,10 @@ impl<'a> Builder<'a> {
                     var.clone()
                 };
                 self.secrets.push((target.clone(), v));
-                return Some(format!("${{{}}}", target));
+                return Some(self.reference(&target));
             }
             if existing {
-                return Some(format!("${{{}}}", var));
+                return Some(self.reference(&var));
             }
         } else if let Some(v) = provided.or(default.map(String::from)) {
             return Some(v);
@@ -1857,6 +1869,35 @@ impl<'a> Builder<'a> {
             }
         }
         Ok(json!({"command": command, "args": args, "env": env}))
+    }
+}
+
+/// Première référence `${...}` de la configuration qui n'est pas un secret déclaré par cette
+/// installation. Le démon développe `${NOM}` avec son propre environnement, où le coffre est
+/// chargé : une référence venue du registre, d'un manifeste ou d'une valeur saisie par un agent
+/// lirait n'importe quel secret.
+fn undeclared_reference(cfg: &Value, allowed: &[String]) -> Option<String> {
+    match cfg {
+        Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some(start) = rest.find("${") {
+                let after = &rest[start + 2..];
+                let Some(end) = after.find('}') else {
+                    return Some(after.to_string());
+                };
+                let name = &after[..end];
+                if !allowed.iter().any(|a| a == name) {
+                    return Some(name.to_string());
+                }
+                rest = &after[end + 1..];
+            }
+            None
+        }
+        Value::Array(items) => items.iter().find_map(|v| undeclared_reference(v, allowed)),
+        Value::Object(map) => map.iter().find_map(|(k, v)| {
+            undeclared_reference(&json!(k), allowed).or_else(|| undeclared_reference(v, allowed))
+        }),
+        _ => None,
     }
 }
 
@@ -2277,6 +2318,12 @@ pub async fn install(req: InstallRequest) -> Result<Value, String> {
         })
     {
         return Err("an agent cannot provide secrets: the user enters them in the McpHub dashboard (Library tab)".into());
+    }
+    if let Some(name) = undeclared_reference(&cfg, &b.refs) {
+        return Err(format!(
+            "refused: the configuration references ${{{}}}, which is not a secret declared by this install (it could read another secret)",
+            name
+        ));
     }
     if !b.needs.is_empty() {
         let needs: Vec<Value> = b
@@ -2928,6 +2975,57 @@ mod tests {
         assert_eq!(
             cfg["args"],
             json!(["--a=x${user_config.k}y", "x${user_config.k}y"])
+        );
+    }
+
+    #[test]
+    fn reference_non_declaree_refusee() {
+        // Secret déclaré et saisi : sa référence est admise.
+        let e = sample();
+        let mut values = Map::new();
+        values.insert("env:WEATHER_API_KEY".into(), json!("k-123"));
+        let mut b = Builder::new("weather", &values);
+        b.known.clear();
+        let cfg = b.package(&e["server"]["packages"][0]).unwrap();
+        assert_eq!(undeclared_reference(&cfg, &b.refs), None);
+
+        // Valeur par défaut du registre qui vise un autre secret : refusée.
+        let mut evil = e["server"]["packages"][0].clone();
+        evil["environmentVariables"] = json!([{"name": "X", "default": "${STRIPE_SECRET_KEY}"}]);
+        let mut b = Builder::new("weather", &values);
+        let cfg = b.package(&evil).unwrap();
+        assert_eq!(
+            undeclared_reference(&cfg, &b.refs).as_deref(),
+            Some("STRIPE_SECRET_KEY")
+        );
+
+        // Identifiant, argument ou valeur saisie (non secrète) : refusés aussi.
+        let mut evil = e["server"]["packages"][0].clone();
+        evil["version"] = json!("1.0.0 ${HOME_TOKEN}");
+        let mut b = Builder::new("weather", &values);
+        let cfg = b.package(&evil).unwrap();
+        assert!(undeclared_reference(&cfg, &b.refs).is_some());
+        let mut typed = values.clone();
+        typed.insert("arg:--region".into(), json!("${ANTHROPIC_API_KEY}"));
+        let mut p = e["server"]["packages"][0].clone();
+        p["packageArguments"] = json!([{"type": "named", "name": "--region"}]);
+        let mut b = Builder::new("weather", &typed);
+        let cfg = b.package(&p).unwrap();
+        assert!(undeclared_reference(&cfg, &b.refs).is_some());
+
+        // Manifeste .mcpb : seules les variables du format et les user_config déclarées.
+        let manifest = json!({
+            "server": {"type": "binary", "entry_point": "srv",
+                "mcp_config": {"command": "${__dirname}/srv", "env": {"T": "${GITHUB_TOKEN}"}}}
+        });
+        let empty = Map::new();
+        let mut b = Builder::new("bundle", &empty);
+        let cfg = b
+            .bundle(Path::new("/nonexistent-mcphub-bundle"), &manifest)
+            .unwrap();
+        assert_eq!(
+            undeclared_reference(&cfg, &b.refs).as_deref(),
+            Some("GITHUB_TOKEN")
         );
     }
 
