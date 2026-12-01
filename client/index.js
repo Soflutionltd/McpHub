@@ -21,9 +21,12 @@ import { resultTokens } from './tokens.js';
 
 // Instance nommée (un McpHub par client) : mêmes règles que le moteur Rust.
 const instanceName = process.env.MCPHUB_INSTANCE || undefined;
-if (instanceName && !/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(instanceName)) {
+if (
+  instanceName &&
+  (!/^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$/.test(instanceName) || instanceName.startsWith('tenant'))
+) {
   throw new Error(
-    `MCPHUB_INSTANCE="${instanceName}" is invalid: use 1 to 32 lowercase letters, digits or dashes.`
+    `MCPHUB_INSTANCE="${instanceName}" is invalid: use 1 to 32 lowercase letters, digits or dashes, not starting with "tenant".`
   );
 }
 if (instanceName && !process.env.MCPHUB_PORT) {

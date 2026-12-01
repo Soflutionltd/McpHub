@@ -59,8 +59,11 @@ impl Instance {
     }
 }
 
+/// Un nom qui commence par `tenant` donnerait le service du Trousseau d'un tenant
+/// (`McpHub-tenant-<id>`) : il est refusé.
 fn valid_name(name: &str) -> bool {
-    (1..=32).contains(&name.len())
+    !name.starts_with("tenant")
+        && (1..=32).contains(&name.len())
         && !name.starts_with('-')
         && !name.ends_with('-')
         && name
@@ -75,7 +78,7 @@ pub fn resolve(env: impl Fn(&str) -> Option<String>, home: &Path) -> Result<Inst
     if let Some(name) = &name {
         if !valid_name(name) {
             return Err(format!(
-                "MCPHUB_INSTANCE=\"{}\" is invalid: use 1 to 32 lowercase letters, digits or dashes",
+                "MCPHUB_INSTANCE=\"{}\" is invalid: use 1 to 32 lowercase letters, digits or dashes, not starting with \"tenant\"",
                 name
             ));
         }
@@ -255,6 +258,14 @@ mod tests {
             resolve_with(&[("MCPHUB_INSTANCE", "Acme Corp"), ("MCPHUB_PORT", "24690")]).is_err()
         );
         assert!(resolve_with(&[("MCPHUB_INSTANCE", "../x"), ("MCPHUB_PORT", "24690")]).is_err());
+        // "tenant-acme" prendrait le service du Trousseau du tenant acme (McpHub-tenant-acme).
+        assert!(
+            resolve_with(&[("MCPHUB_INSTANCE", "tenant-acme"), ("MCPHUB_PORT", "24690")]).is_err()
+        );
+        assert!(resolve_with(&[("MCPHUB_INSTANCE", "tenant"), ("MCPHUB_PORT", "24690")]).is_err());
+        assert!(
+            resolve_with(&[("MCPHUB_INSTANCE", "my-tenant"), ("MCPHUB_PORT", "24690")]).is_ok()
+        );
         assert!(resolve_with(&[("MCPHUB_PORT", "80")]).is_err());
         assert!(resolve_with(&[("MCPHUB_PORT", "abc")]).is_err());
     }
