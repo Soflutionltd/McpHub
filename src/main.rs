@@ -61,6 +61,8 @@ USAGE:
   McpHub serve        Start HTTP-only server (SSE transport, no stdio)
   McpHub generate     Start all servers, index tools, save cache
   McpHub dashboard    Open web dashboard on http://127.0.0.1:24680
+  McpHub setup        Finish an installation: auto-start at login, and McpHub added to Claude Code,
+                      Cursor and Claude Desktop (--dry-run: only show it; --no-daemon: agents only)
   McpHub install      Register McpHub to auto-start at login
   McpHub uninstall    Remove auto-start registration
   McpHub status       Show detected servers, cache, and health config
@@ -375,6 +377,7 @@ async fn main() {
         Some("dashboard") | Some("ui") | Some("web") => dashboard::start_dashboard().await,
         Some("install") => install::install(),
         Some("uninstall") => install::uninstall(),
+        Some("setup") => std::process::exit(client::setup(&args[2..])),
         Some("client") => std::process::exit(client::run_cli(&args[2..]).await),
         Some("update") => update::run(args.iter().skip(2).any(|a| a == "--check")).await,
         Some("serve") => cmd_serve().await,
