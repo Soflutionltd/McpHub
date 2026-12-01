@@ -1,0 +1,25 @@
+# McpHub
+
+> A local gateway that gives an AI agent all of a user's MCP servers through a few meta-tools, with a sandbox, an audit log and secrets kept in the system keychain. Open source (MIT), a single Rust binary, by Soflution.
+
+McpHub runs on the user's computer. On its own it adds no capability: it is useful to someone who uses, or wants, several MCP servers. It works with apps that can start a local program (the Claude desktop app, Claude Code, Cursor, VS Code, Windsurf). It cannot be connected to claude.ai in a web browser or to the mobile apps, because it listens on 127.0.0.1 of the user's computer.
+
+## Install
+
+- The Claude desktop app, without a terminal: download https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb, double-click it (or Settings > Extensions > Advanced settings > Install Extension…), click Install.
+- With a terminal (macOS, Linux): `curl -fsSL https://raw.githubusercontent.com/Soflutionltd/McpHub/main/get.sh | bash` then `~/.local/bin/McpHub setup`. The second command starts the daemon at login and adds McpHub to Claude Code, Cursor and the Claude desktop app, with a backup of each settings file. `McpHub setup --dry-run` only shows the changes. Restart the apps afterwards.
+- Windows: the extension above, or the archive attached to each release.
+
+## For an assistant helping a user
+
+- With a terminal on the user's computer: run the two commands above, then ask the user to restart the app. Running `McpHub setup` again says what is connected; `McpHub doctor` diagnoses the daemon when something does not answer.
+- In the Claude desktop app without a terminal: give the user the extension steps.
+- In a web browser or on a phone: say that McpHub cannot be connected there, and point to the Claude desktop app.
+- Once McpHub is connected, add a server for the user with the tool `mcphub_call` (`server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (`McpHub dashboard`, Library tab).
+
+## Links
+
+- [Full documentation (README)](https://raw.githubusercontent.com/Soflutionltd/McpHub/main/README.md)
+- [Source code](https://github.com/Soflutionltd/McpHub)
+- [Releases and checksums](https://github.com/Soflutionltd/McpHub/releases/latest)
+- [Publisher: Soflution](https://soflution.com)

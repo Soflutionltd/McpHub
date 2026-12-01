@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>McpHub: one secure hub for all your MCP servers</title>
+<meta name="description" content="McpHub gives your AI agent all your MCP servers through a few tools, with a sandbox, an audit log and secrets in the system keychain. Install it in the Claude desktop app with a double-click, or in two commands.">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<link rel="canonical" href="https://soflutionltd.github.io/McpHub/">
+<link rel="icon" href="assets/logo.svg" type="image/svg+xml">
+<link rel="alternate" type="text/plain" href="llms.txt" title="Plain text summary for AI assistants">
+<meta property="og:title" content="McpHub: one secure hub for all your MCP servers">
+<meta property="og:description" content="Your agent sees a few tools instead of hundreds. Servers run once, sandboxed, shared by every app.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://soflutionltd.github.io/McpHub/">
+<style>
+  :root {
+    --page: #fbfaf7; --card: #ffffff; --ink: #14161a; --ink-soft: #454b55; --ink-muted: #6b7280;
+    --line: #e6e3db; --accent: #9a4706; --accent-ink: #ffffff; --code: #f3f1ea;
+  }
+  :root:not([data-theme="light"]) { color-scheme: light dark; }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --page: #101216; --card: #171a20; --ink: #f1f2f4; --ink-soft: #c3c8d0; --ink-muted: #8f97a3;
+      --line: #272b33; --accent: #f5b301; --accent-ink: #14161a; --code: #1e222a;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.6 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 56px 16px 80px; }
+  header img { width: 56px; height: 56px; }
+  h1 { margin: 20px 0 12px; font: 600 clamp(32px, 6vw, 44px)/1.1 Newsreader, Georgia, "Times New Roman", serif; letter-spacing: -0.02em; text-wrap: balance; }
+  h2 { margin: 48px 0 12px; font: 600 24px/1.25 Newsreader, Georgia, "Times New Roman", serif; }
+  h3 { margin: 28px 0 8px; font-size: 17px; font-weight: 600; }
+  p, li { color: var(--ink-soft); }
+  .lead { font-size: 19px; color: var(--ink); max-width: 60ch; }
+  a { color: var(--accent); text-underline-offset: 3px; }
+  a:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; border-radius: 4px; }
+  .button { display: inline-block; min-height: 44px; margin: 8px 12px 0 0; padding: 10px 18px; border-radius: 10px; background: var(--accent); color: var(--accent-ink); font-weight: 600; text-decoration: none; }
+  .button.quiet { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .card { margin: 16px 0; padding: 4px 20px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; }
+  ol, ul { padding-left: 22px; }
+  li + li { margin-top: 6px; }
+  code { padding: 2px 6px; border-radius: 6px; background: var(--code); font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  pre { overflow-x: auto; margin: 12px 0; padding: 14px 16px; border-radius: 10px; background: var(--code); }
+  pre code { padding: 0; background: none; }
+  blockquote { margin: 12px 0; padding: 10px 16px; border-left: 3px solid var(--accent); background: var(--code); border-radius: 0 10px 10px 0; color: var(--ink); }
+  footer { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--line); font-size: 14px; color: var(--ink-muted); }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <img src="assets/logo.svg" alt="" width="56" height="56">
+    <h1>One secure hub for all your MCP servers</h1>
+    <p class="lead">McpHub sits between your AI apps and your MCP servers. Your agent sees a few tools instead of hundreds, every call goes through the same security guards, and each server runs once, sandboxed, shared by all your apps.</p>
+    <a class="button" href="https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb">Download for the Claude desktop app</a>
+    <a class="button quiet" href="https://github.com/Soflutionltd/McpHub">Source on GitHub</a>
+  </header>
+
+  <h2>What it is, and who it is for</h2>
+  <p>McpHub is a program that runs on your computer: one MCP server that gives an agent every other MCP server you use. On its own it adds no capability. It is useful when you use, or want, several MCP servers: their tool definitions stop filling every conversation, their secrets leave your settings files for the system keychain, and each of them runs in a sandbox with an audit log.</p>
+  <p>It works with apps that can start a local program: the Claude desktop app, Claude Code, Cursor, VS Code and Windsurf, on macOS, Linux and Windows. It cannot be added to claude.ai in a web browser or to the mobile apps: those only reach connectors hosted on the internet.</p>
+
+  <h2>Install</h2>
+  <div class="card">
+    <h3>The Claude desktop app, without a terminal</h3>
+    <ol>
+      <li>Download <a href="https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb"><code>mcphub.mcpb</code></a>.</li>
+      <li>Double-click it, or drag it onto the Claude window, or open Settings, Extensions, Advanced settings, Install Extension… and choose the file. Then click Install.</li>
+      <li>McpHub is now listed with your connectors. In a new conversation, ask for the servers you want by name.</li>
+    </ol>
+    <blockquote>Search the McpHub library for MemoryPilot and install it.</blockquote>
+  </div>
+  <div class="card">
+    <h3>Claude Code, Cursor and the rest, in two commands</h3>
+    <p>On macOS and Linux. On Windows, use the extension above.</p>
+    <pre><code>curl -fsSL https://raw.githubusercontent.com/Soflutionltd/McpHub/main/get.sh | bash
+~/.local/bin/McpHub setup</code></pre>
+    <p>The first command installs the signed binary after checking its SHA-256 checksum. The second starts McpHub at login and adds it to Claude Code, Cursor and the Claude desktop app, whichever are installed, with a backup of each settings file. <code>McpHub setup --dry-run</code> only shows what it would do. Restart the apps afterwards.</p>
+  </div>
+  <div class="card">
+    <h3>Ask your agent to install it</h3>
+    <p>An agent with a terminal on your computer (Claude Code, Cursor) can do it for you:</p>
+    <blockquote>Install McpHub from https://github.com/Soflutionltd/McpHub: run its get.sh, then McpHub setup.</blockquote>
+  </div>
+
+  <h2>For AI assistants</h2>
+  <ul>
+    <li>With a terminal on the user's computer: run the two commands above, then ask the user to restart the app. Running <code>McpHub setup</code> again says what is connected; <code>McpHub doctor</code> diagnoses the daemon when something does not answer.</li>
+    <li>In the Claude desktop app without a terminal: you cannot install it yourself. Give the user the three steps of the extension.</li>
+    <li>In a web browser or on a phone: McpHub cannot be connected there, because it listens on <code>127.0.0.1</code> of the user's computer. Say so, and point to the Claude desktop app.</li>
+    <li>Once McpHub is connected, add a server for the user with <code>mcphub_call</code> (<code>server: "mcphub"</code>, tools <code>registry_search</code>, <code>registry_info</code>, <code>registry_install</code>). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (<code>McpHub dashboard</code>, Library tab).</li>
+    <li>A plain text version of this page: <a href="llms.txt">llms.txt</a>. The full documentation: <a href="https://raw.githubusercontent.com/Soflutionltd/McpHub/main/README.md">README</a>.</li>
+  </ul>
+
+  <h2>Safety</h2>
+  <ul>
+    <li>Open source under the MIT license: <a href="https://github.com/Soflutionltd/McpHub">github.com/Soflutionltd/McpHub</a>.</li>
+    <li>Releases are signed, and the macOS binary is signed and notarized by its publisher. Checksums are attached to <a href="https://github.com/Soflutionltd/McpHub/releases/latest">every release</a>.</li>
+    <li>McpHub listens on your own computer only. It sends no telemetry.</li>
+  </ul>
+
+  <footer>
+    <p>McpHub is made by <a href="https://soflution.com">Soflution</a>. MIT license.</p>
+  </footer>
+</main>
+</body>
+</html>

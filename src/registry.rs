@@ -160,8 +160,34 @@ fn s<'a>(v: &'a Value, key: &str) -> &'a str {
 // ~/.McpHub/registry-cache/catalog.jsonl (une fiche par ligne), puis ne récupère que les fiches
 // modifiées (updated_since) au plus une fois par jour. La recherche lit ce fichier à la volée :
 // instantanée, hors ligne, et rien ne reste en mémoire entre deux recherches.
+//
+// La mise à jour ne se reprend pas après une interruption (elle tient en mémoire jusqu'à la fin) :
+// elle doit rester courte. Le registre modifie environ 2 000 fiches par jour ; au-delà de quelques
+// jours de retard, c'est le catalogue entier qui est retéléchargé, page par page et avec reprise,
+// pendant que la recherche continue sur l'ancien.
 
 const SYNC_EVERY_SECS: u64 = 24 * 3600;
+const FULL_AGAIN_AFTER_SECS: u64 = 3 * 24 * 3600;
+
+/// Le catalogue entier est à télécharger : il manque, son téléchargement n'est pas fini (le
+/// premier, ou un nouveau entamé puis interrompu), ou il a trop de retard pour une mise à jour.
+fn needs_full_download(complete: bool, resuming: bool, age_secs: u64) -> bool {
+    !complete || resuming || age_secs > FULL_AGAIN_AFTER_SECS
+}
+
+/// Les fiches modifiées depuis `since` : la dernière version de chaque serveur seulement, sinon le
+/// registre renvoie toutes les versions de chacun (des centaines pour certains).
+fn update_url(since: &str, cursor: Option<&str>) -> String {
+    let mut url = format!(
+        "{}?version=latest&limit=100&updated_since={}",
+        API,
+        enc(since)
+    );
+    if let Some(c) = cursor {
+        url.push_str(&format!("&cursor={}", enc(c)));
+    }
+    url
+}
 static SYNC_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SYNC_DONE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -383,8 +409,11 @@ async fn sync_catalog() -> Result<usize, String> {
         .unwrap_or(false)
         && catalog_path().exists();
     SYNC_DONE.store(0, std::sync::atomic::Ordering::SeqCst);
+    let age =
+        now_secs().saturating_sub(st.get("syncedEpoch").and_then(|v| v.as_u64()).unwrap_or(0));
+    let resuming = st.get("cursor").and_then(|v| v.as_str()).is_some();
 
-    if !complete {
+    if needs_full_download(complete, resuming, age) {
         let mut cursor = st.get("cursor").and_then(|v| v.as_str()).map(String::from);
         if cursor.is_none() {
             let _ = std::fs::remove_file(partial_path());
@@ -474,11 +503,7 @@ async fn sync_catalog() -> Result<usize, String> {
     let mut changed: HashMap<String, Value> = HashMap::new();
     let mut cursor: Option<String> = None;
     loop {
-        let mut url = format!("{}?limit=100&updated_since={}", API, enc(&since));
-        if let Some(c) = &cursor {
-            url.push_str(&format!("&cursor={}", enc(c)));
-        }
-        let page = fetch_page(&url).await?;
+        let page = fetch_page(&update_url(&since, cursor.as_deref())).await?;
         for e in page
             .get("servers")
             .and_then(|v| v.as_array())
@@ -3068,6 +3093,38 @@ mod tests {
         assert_eq!(
             install_sandbox("remote", "agent", "x", &json!({}), None).unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn catalogue_en_retard_retelecharge_en_entier() {
+        let day = 24 * 3600;
+        // À jour ou en retard de peu : seulement les fiches modifiées.
+        assert!(!needs_full_download(true, false, day));
+        assert!(!needs_full_download(true, false, FULL_AGAIN_AFTER_SECS));
+        // Trop de retard (un démon arrêté une semaine) : la mise à jour ne finirait jamais.
+        assert!(needs_full_download(true, false, FULL_AGAIN_AFTER_SECS + 1));
+        assert!(needs_full_download(true, false, 36 * day));
+        // Jamais téléchargé, ou un téléchargement entamé : on le termine avant toute mise à jour.
+        assert!(needs_full_download(false, false, 0));
+        assert!(needs_full_download(true, true, 0));
+    }
+
+    #[test]
+    fn mise_a_jour_dernieres_versions_seulement() {
+        let url = update_url("2026-10-26T17:17:47.081Z", None);
+        assert!(url.contains("version=latest"), "{}", url);
+        assert!(
+            url.contains("updated_since=2026-10-26T17%3A17%3A47.081Z"),
+            "{}",
+            url
+        );
+        assert!(!url.contains("cursor="), "{}", url);
+        let next = update_url("2026-10-26T17:17:47.081Z", Some("ai.example/a b:1.0.0"));
+        assert!(
+            next.contains("version=latest") && next.contains("&cursor=ai.example%2Fa%20b%3A1.0.0"),
+            "{}",
+            next
         );
     }
 
