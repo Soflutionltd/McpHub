@@ -80,6 +80,21 @@ pub fn call_session() -> Option<CallSession> {
         .flatten()
 }
 
+/// Vrai pour un serveur joint par une adresse hors de cette machine. Un serveur lancé ici, ou joint
+/// par une adresse de bouclage écrite en chiffres (`127.0.0.1`, `[::1]`), tourne sur cette machine :
+/// le dossier et la conversation de l'appel n'en sortent pas. Un nom, `localhost` compris, peut être
+/// résolu ailleurs : il compte comme distant.
+fn leaves_this_machine(url: Option<&str>) -> bool {
+    let Some(url) = url else {
+        return false;
+    };
+    let address = reqwest::Url::parse(url).ok().and_then(|url| {
+        url.host_str()
+            .and_then(|host| host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+    });
+    !address.is_some_and(|address| address.is_loopback())
+}
+
 /// Le `_meta` d'un `tools/call` : le dossier et la conversation de l'appel en cours, s'ils sont connus.
 /// Jamais pour un serveur distant : le chemin d'un dossier de cette machine (nom d'utilisateur, nom du
 /// projet) et un identifiant de conversation ne sortent pas vers le service d'un tiers.
@@ -1583,7 +1598,7 @@ impl ChildManager {
             let configs = self.configs.lock().await;
             let config = configs.get(server_name);
             (
-                config.is_some_and(|config| config.url.is_some()),
+                config.is_some_and(|config| leaves_this_machine(config.url.as_deref())),
                 config.and_then(|config| config.sandbox.clone()),
             )
         };
@@ -3229,6 +3244,19 @@ done
             )
         );
         assert_eq!(distant, None);
+        // Seule une adresse de bouclage écrite en chiffres reste sur cette machine.
+        for local in [None, Some("http://127.0.0.1:7437/mcp"), Some("http://[::1]:7437/mcp")] {
+            assert!(!leaves_this_machine(local), "{:?}", local);
+        }
+        for distant in [
+            "https://mcp.example.com/mcp",
+            "http://localhost:7437/mcp",
+            "http://127.0.0.1.example.com/mcp",
+            "http://192.168.1.20:7437/mcp",
+            "pas une adresse",
+        ] {
+            assert!(leaves_this_machine(Some(distant)), "{}", distant);
+        }
         kill_fake(&dir);
     }
 

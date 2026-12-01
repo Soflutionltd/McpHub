@@ -333,7 +333,7 @@ McpHub runs one process of your server for every agent on the machine, so two co
 - `com.soflution.mcphub/roots`: the project folder of the calling agent, in the shape of a `roots/list` answer.
 - `com.soflution.mcphub/session`: the conversation. `id` is the same for every call of one agent connection (one conversation in Claude Code; one window in apps that share a connection between their chats) and never reused; `client` is the agent app's name as it gave it at `initialize`, when it gave one.
 
-A server that keeps state (open tabs, a simulator, a shell) can keep each conversation's state apart with `id`; a server that ignores `_meta` works as before. Any hub may send the same keys. They are **never sent to remote servers**: a folder path of this machine and a conversation id do not leave it for a third party's service. They identify, they do not authenticate: do not grant rights on them.
+A server that keeps state (open tabs, a simulator, a shell) can keep each conversation's state apart with `id`; a server that ignores `_meta` works as before. Any hub may send the same keys. They are **never sent to remote servers**: a folder path of this machine and a conversation id do not leave it for a third party's service. A server reached at a loopback address written in digits (`http://127.0.0.1:…`, `http://[::1]:…`) runs on this machine and receives them; a name, `localhost` included, counts as remote. They identify, they do not authenticate: do not grant rights on them.
 
 #### When a conversation ends
 
