@@ -1030,17 +1030,26 @@ function insideWorkspace(candidate, workspace) {
   return candidate === root || candidate.startsWith(root + sep);
 }
 
+// Le dossier (working_dir, sinon le dossier courant du client) l'emporte : le
+// paramètre `project` ne sert qu'hors de tout projet, sinon il contournerait
+// allowedServers et les identifiants épinglés du projet du dossier.
 function resolveProject(projectName, workingDirectory) {
+  const candidate = normalize(workingDirectory || process.cwd());
+  const fromDirectory = Object.entries(projectsConfig.projects).find(([, config]) =>
+    config.workspaces.some((workspace) => insideWorkspace(candidate, workspace))
+  );
+  if (fromDirectory) {
+    if (projectName && projectName !== fromDirectory[0]) {
+      throw new Error(
+        `Project "${projectName}" refused: ${candidate} belongs to project "${fromDirectory[0]}". Omit project, or pass working_dir inside "${projectName}".`
+      );
+    }
+    return fromDirectory;
+  }
   if (projectName && projectsConfig.projects[projectName]) {
     return [projectName, projectsConfig.projects[projectName]];
   }
-
-  const candidate = normalize(workingDirectory || process.cwd());
-  return (
-    Object.entries(projectsConfig.projects).find(([, config]) =>
-      config.workspaces.some((workspace) => insideWorkspace(candidate, workspace))
-    ) ?? [null, null]
-  );
+  return [null, null];
 }
 
 // allowedServers: ["*"] laisse passer tous les serveurs : le projet ne garde que

@@ -434,6 +434,20 @@ try {
     pinned_args: { supabase: { project_id: 'ref-acme' } }
   });
 
+  // The folder decides the project: `project` cannot swap a project's rules for another's.
+  const swapped = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'mail', tool: 'read_row', arguments: {}, project: 'open', working_dir: acme }
+  });
+  assert.equal(swapped.isError, true);
+  assert.match(text(swapped), /Project "open" refused: .* belongs to project "acme"/);
+  assert.equal(received.filter((item) => item.server === 'mail' && item.tool === 'read_row').length, 0);
+  const same = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'db', tool: 'read_row', arguments: {}, project: 'acme', working_dir: acme }
+  });
+  assert.equal(text(same), 'done read_row');
+
   // allowedServers ["*"] opens every server and keeps the pinned identifiers.
   const open = join(home, 'open');
   const anyServer = await client.callTool({
