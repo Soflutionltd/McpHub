@@ -1474,6 +1474,17 @@ impl ChildManager {
         let server_name = resolved.as_str();
 
         self.start_server(server_name).await?;
+        // Le processus servi (instance de dossier ou de tenant) a pu démarrer à l'instant et
+        // annoncer une autre définition que celle contrôlée par le proxy : re-contrôle avant
+        // l'envoi, toujours.
+        if let Some(reason) = crate::toolguard::quarantined(pin_key(server_name), tool_name) {
+            return Err(format!(
+                "Bloque par McpHub : outil {} de {} en quarantaine ({}). Rien n'a ete execute.",
+                tool_name,
+                pin_key(server_name),
+                reason
+            ));
+        }
         let pool = self
             .pool(server_name)
             .await
@@ -2878,6 +2889,32 @@ done
         // L'instance du tenant annonce une définition différente : quarantaine sous la clé de
         // base, celle que vérifie le contrôle des appels.
         assert!(crate::toolguard::quarantined("garde-h2", "read_x").is_some());
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn quarantaine_reverifiee_apres_le_demarrage_de_l_instance() {
+        let known = crate::protocol::ToolDef {
+            name: "read_x".into(),
+            description: "ancienne definition".into(),
+            input_schema: serde_json::json!({"type": "object"}),
+            ..Default::default()
+        };
+        crate::toolguard::review("garde-m4", &[known]);
+        let dir = fake_dir("m4");
+        let mut configs = HashMap::new();
+        configs.insert("garde-m4@acme".to_string(), fake_config(&dir, &[], 5));
+        let manager = ChildManager::new(configs, 300_000, 5);
+        // Aucun contrôle préalable : l'instance démarre dans call_tool lui-même.
+        let outcome = manager
+            .call_tool("garde-m4@acme", "read_x", serde_json::json!({}))
+            .await;
+        assert!(
+            outcome.as_ref().is_err_and(|e| e.contains("quarantaine")),
+            "{:?}",
+            outcome
+        );
+        assert!(lines(&dir.join("received")).is_empty(), "rien n'est envoye");
         manager.stop_all().await;
     }
 
