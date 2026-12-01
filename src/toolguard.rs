@@ -1293,6 +1293,19 @@ pub fn security_alerts() -> Vec<Value> {
     out
 }
 
+/// Garde des outils fermée (fichier d'épingles illisible) : rien ne passe, ni outil, ni
+/// ressource, ni prompt.
+pub fn guard_closed_reason() -> Option<String> {
+    let mut st = state();
+    refresh(&mut st, false);
+    st.corrupt.then(|| {
+        format!(
+            "garde des outils en mode ferme : {} illisible",
+            pins_path().display()
+        )
+    })
+}
+
 /// Raison de quarantaine d'un outil (sans filtres ni profil), pour les contrôles juste
 /// avant l'envoi au serveur enfant.
 pub fn quarantined(server: &str, tool: &str) -> Option<String> {

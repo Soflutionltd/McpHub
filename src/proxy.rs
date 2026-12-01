@@ -3449,6 +3449,85 @@ impl ProxyServer {
         }
     }
 
+    /// `prompts/get` et `resources/read` : mêmes contrôles de serveur qu'un appel d'outil.
+    /// Jamais une instance (`serveur@tenant`, `serveur#dossier`) désignée par son nom ; nom
+    /// canonique ; profil ; serveur interdit par les permissions ; garde des outils fermée.
+    async fn read_method_gate(
+        &self,
+        id: &Option<serde_json::Value>,
+        raw: &str,
+        method: &'static str,
+    ) -> Result<String, Box<JsonRpcResponse>> {
+        if let Err(reason) = crate::tenant::route(&Context::Hub, raw) {
+            return Err(Box::new(
+                self.refuse_for_tenant(id.clone(), None, raw, method, reason)
+                    .await,
+            ));
+        }
+        let Some(canonical) = self.child_manager.resolve_name(raw).await else {
+            return Err(Box::new(JsonRpcResponse::error(
+                id.clone(),
+                -32602,
+                format!("Unknown server: {}", raw),
+            )));
+        };
+        if !crate::toolguard::server_visible(&canonical, current_profile().as_deref()) {
+            return Err(Box::new(JsonRpcResponse::error(
+                id.clone(),
+                -32001,
+                format!("Serveur {} hors du profil McpHub", canonical),
+            )));
+        }
+        let permissions = self.config.lock().await.permissions.clone();
+        let blocked = if permissions.denies_server(&canonical) {
+            Some("serveur interdit par la politique McpHub".to_string())
+        } else {
+            crate::toolguard::guard_closed_reason()
+        };
+        if let Some(reason) = blocked {
+            self.record_audit(AuditEntry {
+                server: canonical.clone(),
+                tool: method.to_string(),
+                mode: "passthrough",
+                decision: "deny",
+                status: "blocked",
+                policy: "permissions".into(),
+                ..Default::default()
+            })
+            .await;
+            return Err(Box::new(JsonRpcResponse::error(
+                id.clone(),
+                -32001,
+                format!(
+                    "Bloque par McpHub : {} ({}) : {}",
+                    canonical, method, reason
+                ),
+            )));
+        }
+        Ok(canonical)
+    }
+
+    async fn audit_read_method(
+        &self,
+        server: &str,
+        method: &'static str,
+        started: Instant,
+        outcome: &Result<serde_json::Value, String>,
+    ) {
+        self.record_audit(AuditEntry {
+            server: server.to_string(),
+            tool: method.to_string(),
+            mode: "passthrough",
+            decision: "allow",
+            policy: "permissions".into(),
+            status: audit_status(outcome),
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            error: audit_error(outcome),
+            ..Default::default()
+        })
+        .await;
+    }
+
     async fn handle_prompts_list(&self, id: Option<serde_json::Value>) -> JsonRpcResponse {
         JsonRpcResponse::success(id, serde_json::json!({ "prompts": [] }))
     }
@@ -3463,29 +3542,24 @@ impl ProxyServer {
         if parts.len() != 2 {
             return JsonRpcResponse::error(id, -32602, "Invalid prompt name format".into());
         }
-        let canonical = self
-            .child_manager
-            .resolve_name(parts[0])
-            .await
-            .unwrap_or_else(|| parts[0].to_string());
-        if !crate::toolguard::server_visible(&canonical, current_profile().as_deref()) {
-            return JsonRpcResponse::error(
-                id,
-                -32001,
-                format!("Serveur {} hors du profil McpHub", canonical),
-            );
-        }
+        let canonical = match self.read_method_gate(&id, parts[0], "prompts/get").await {
+            Ok(canonical) => canonical,
+            Err(response) => return *response,
+        };
         let server = canonical.as_str();
         let prompt_name = parts[1];
 
         let mut new_args = args.clone();
         new_args["name"] = serde_json::json!(prompt_name);
 
-        match self
+        let started = Instant::now();
+        let outcome = self
             .child_manager
             .call_method(server, "prompts/get", new_args)
-            .await
-        {
+            .await;
+        self.audit_read_method(server, "prompts/get", started, &outcome)
+            .await;
+        match outcome {
             Ok(res) => {
                 let normalized = self.normalize_result_for_profile(res).await;
                 JsonRpcResponse::success(id, normalized)
@@ -3515,29 +3589,24 @@ impl ProxyServer {
         if parts.len() != 2 {
             return JsonRpcResponse::error(id, -32602, "Invalid resource uri format".into());
         }
-        let canonical = self
-            .child_manager
-            .resolve_name(parts[0])
-            .await
-            .unwrap_or_else(|| parts[0].to_string());
-        if !crate::toolguard::server_visible(&canonical, current_profile().as_deref()) {
-            return JsonRpcResponse::error(
-                id,
-                -32001,
-                format!("Serveur {} hors du profil McpHub", canonical),
-            );
-        }
+        let canonical = match self.read_method_gate(&id, parts[0], "resources/read").await {
+            Ok(canonical) => canonical,
+            Err(response) => return *response,
+        };
         let server = canonical.as_str();
         let actual_uri = parts[1];
 
         let mut new_args = args.clone();
         new_args["uri"] = serde_json::json!(actual_uri);
 
-        match self
+        let started = Instant::now();
+        let outcome = self
             .child_manager
             .call_method(server, "resources/read", new_args)
-            .await
-        {
+            .await;
+        self.audit_read_method(server, "resources/read", started, &outcome)
+            .await;
+        match outcome {
             Ok(res) => {
                 let normalized = self.normalize_result_for_profile(res).await;
                 JsonRpcResponse::success(id, normalized)
@@ -4922,6 +4991,72 @@ done
             .to_string();
         assert!(text.contains("vouliez-vous dire"), "{}", text);
         assert!(!hub.child_manager.is_running("supabase").await);
+        hub.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ressources_et_prompts_passent_par_les_controles_des_serveurs() {
+        let hub = preload_hub(
+            "lecture",
+            &["alpha", "ferme"],
+            crate::config::Preload::None,
+            300_000,
+        );
+        hub.child_manager
+            .set_instance_config(
+                "alpha@acme",
+                hub.config.lock().await.servers["alpha"].clone(),
+            )
+            .await;
+        for uri in ["alpha@acme__file:///x", "alpha#1234__file:///x"] {
+            let error = hub
+                .handle_resources_read(Some(json!(1)), json!({ "uri": uri }))
+                .await
+                .error
+                .expect("instance refusee");
+            assert!(
+                error.message.contains("tenants"),
+                "{}: {}",
+                uri,
+                error.message
+            );
+            let error = hub
+                .handle_prompts_get(
+                    Some(json!(1)),
+                    json!({ "name": uri.replace("file:///x", "p") }),
+                )
+                .await
+                .error
+                .expect("instance refusee");
+            assert!(
+                error.message.contains("tenants"),
+                "{}: {}",
+                uri,
+                error.message
+            );
+        }
+        assert!(!hub.child_manager.is_running("alpha@acme").await);
+        let error = hub
+            .handle_resources_read(Some(json!(1)), json!({ "uri": "Ferme__file:///x" }))
+            .await
+            .error
+            .expect("serveur interdit");
+        assert!(
+            error.message.contains("Bloque par McpHub"),
+            "{}",
+            error.message
+        );
+        let error = hub
+            .handle_prompts_get(Some(json!(1)), json!({ "name": "ferme__p" }))
+            .await
+            .error
+            .expect("serveur interdit");
+        assert!(
+            error.message.contains("Bloque par McpHub"),
+            "{}",
+            error.message
+        );
         hub.shutdown().await;
     }
 
