@@ -1812,7 +1812,11 @@ impl<'a> Builder<'a> {
                 .replace("${HOME}", &home)
                 .replace("${pathSeparator}", sep)
                 .replace("${/}", sep);
-            while let Some(start) = out.find("${user_config.") {
+            // La recherche reprend après la valeur insérée : une valeur qui contient elle-même
+            // "${user_config." n'est jamais relue (sinon boucle sans fin).
+            let mut from = 0;
+            while let Some(rel) = out[from..].find("${user_config.") {
+                let start = from + rel;
                 let Some(end_rel) = out[start..].find('}') else {
                     break;
                 };
@@ -1833,6 +1837,7 @@ impl<'a> Builder<'a> {
                     .input(&format!("user:{}", key), &label, &spec, None)
                     .unwrap_or_default();
                 out.replace_range(start..start + end_rel + 1, &v);
+                from = start + v.len();
             }
             out
         };
@@ -2904,6 +2909,26 @@ mod tests {
         assert_eq!(cfg["headers"]["Authorization"], "Bearer ${WEATHER_TOKEN}");
         assert_eq!(cfg["auth"], "none");
         assert_eq!(b.secrets[0].0, "WEATHER_TOKEN");
+    }
+
+    #[test]
+    fn bundle_valeur_qui_contient_une_reference() {
+        // Une valeur saisie qui contient "${user_config.x}" n'est pas relue : pas de boucle.
+        let manifest = json!({
+            "server": {"type": "binary", "entry_point": "srv",
+                "mcp_config": {"command": "${__dirname}/srv", "args": ["--a=${user_config.k}", "${user_config.k}"]}},
+            "user_config": {"k": {"type": "string", "title": "K"}}
+        });
+        let mut values = Map::new();
+        values.insert("user:k".into(), json!("x${user_config.k}y"));
+        let mut b = Builder::new("bundle", &values);
+        let cfg = b
+            .bundle(Path::new("/nonexistent-mcphub-bundle"), &manifest)
+            .unwrap();
+        assert_eq!(
+            cfg["args"],
+            json!(["--a=x${user_config.k}y", "x${user_config.k}y"])
+        );
     }
 
     #[test]
