@@ -1,6 +1,6 @@
 [package]
 name = "mcp-hub"
-version = "5.19.0"
+version = "5.20.0"
 edition = "2021"
 authors = ["Soflution"]
 description = "Local MCP hub: BM25 tool discovery, SSE transport, auto-start. Single binary; code mode needs Node."
