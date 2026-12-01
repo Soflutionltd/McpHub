@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Mutex};
 
@@ -441,15 +441,35 @@ impl Drop for Registered<'_> {
     }
 }
 
+/// Plus longue ligne acceptée d'un serveur enfant : au-delà, il est arrêté (une ligne sans fin
+/// ferait tomber le démon faute de mémoire).
+#[cfg(not(test))]
+const MAX_CHILD_LINE: usize = 256 * 1024 * 1024;
+#[cfg(test)]
+const MAX_CHILD_LINE: usize = 1024 * 1024;
+
 /// Tâche lectrice : une par processus, jusqu'à la fermeture de stdout.
 async fn read_replies(
     shared: Arc<StdioShared>,
-    mut stdout_lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    mut stdout: BufReader<tokio::process::ChildStdout>,
+    pid: Option<u32>,
 ) {
     let reason = loop {
-        match stdout_lines.next_line().await {
+        match crate::codemode::read_line_limited(&mut stdout, MAX_CHILD_LINE).await {
             Ok(Some(line)) => shared.dispatch(line.trim()),
             Ok(None) => break "Server closed connection".to_string(),
+            Err(e) if e == crate::codemode::LINE_TOO_LONG => {
+                if let Some(pid) = pid {
+                    kill_group(pid);
+                }
+                let reason = format!(
+                    "{} : message de plus de {} Mo sur stdout, serveur arrete",
+                    shared.server_name,
+                    MAX_CHILD_LINE / (1024 * 1024)
+                );
+                eprintln!("[McpHub][ERROR] {}", reason);
+                break reason;
+            }
             Err(e) => break format!("Read error: {}", e),
         }
     };
@@ -502,7 +522,8 @@ impl StdioProcess {
             holds_state: AtomicBool::new(false),
             launcher: crate::launcher::Launcher::new(launch),
         });
-        tokio::spawn(read_replies(shared.clone(), BufReader::new(stdout).lines()));
+        let pid = child.id();
+        tokio::spawn(read_replies(shared.clone(), BufReader::new(stdout), pid));
         Self {
             shared,
             child: Mutex::new(child),
@@ -2134,6 +2155,9 @@ while IFS= read -r line; do
       ( sleep 3; printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"late"}]}}\n' "$id" ) & ;;
     *'"name":"hang"'*)
       echo "hang $id" >> "$FAKE_DIR/received" ;;
+    *'"name":"huge"'*)
+      head -c 2000000 /dev/zero | tr '\0' 'a'
+      sleep 30 ;;
     *'"name":"stall"'*)
       echo "stall $id" >> "$FAKE_DIR/received"
       sleep 30 ;;
@@ -2915,6 +2939,29 @@ done
             outcome
         );
         assert!(lines(&dir.join("received")).is_empty(), "rien n'est envoye");
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn ligne_geante_arrete_le_serveur_sans_faire_tomber_le_demon() {
+        let dir = fake_dir("huge");
+        let manager = started(&dir, "fake-huge", 10);
+        let outcome = manager
+            .call_tool("fake-huge", "huge", serde_json::json!({}))
+            .await;
+        assert!(
+            outcome
+                .as_ref()
+                .is_err_and(|e| e.contains("serveur arrete")),
+            "{:?}",
+            outcome
+        );
+        let pid = lines(&dir.join("pids")).pop().expect("un processus lance");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(&pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!alive(&pid), "le serveur fautif est arrete");
         manager.stop_all().await;
     }
 

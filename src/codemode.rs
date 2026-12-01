@@ -48,6 +48,9 @@ fn sandbox_profile() -> String {
 /// Taille maximale d'une ligne de protocole venant du code (4 Mo).
 pub const MAX_LINE: usize = 4 * 1024 * 1024;
 
+/// Erreur de `read_line_limited` quand une ligne dépasse le plafond.
+pub const LINE_TOO_LONG: &str = "ligne trop longue";
+
 /// Lit une ligne sans jamais dépasser `max` octets (protège la mémoire du démon).
 pub async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
     r: &mut R,
@@ -66,7 +69,7 @@ pub async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
         }
         if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
             if out.len() + pos > max {
-                return Err("ligne trop longue".into());
+                return Err(LINE_TOO_LONG.into());
             }
             out.extend_from_slice(&buf[..pos]);
             r.consume(pos + 1);
@@ -74,7 +77,7 @@ pub async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
         }
         let n = buf.len();
         if out.len() + n > max {
-            return Err("ligne trop longue".into());
+            return Err(LINE_TOO_LONG.into());
         }
         out.extend_from_slice(buf);
         r.consume(n);
