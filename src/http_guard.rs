@@ -98,20 +98,115 @@ pub fn bearer_matches(headers: &HashMap<String, String>, expected: &str) -> bool
     bearer_token(headers).is_some_and(|t| token_matches(t, expected))
 }
 
-/// Secret de session du tableau de bord : aléatoire, propre à ce processus, distinct du
-/// jeton principal et valable seulement pour /api.
-pub fn session_secret() -> &'static str {
-    static SECRET: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SECRET.get_or_init(|| {
-        random_token()
-            .map(|t| t.replacen("mcphub_", "dash_", 1))
-            .unwrap_or_else(|| {
-                format!(
-                    "dash_{:x}",
-                    std::process::id() as u128 * 0x9E37_79B9_7F4A_7C15
-                )
-            })
-    })
+fn session_path() -> std::path::PathBuf {
+    crate::instance::hub_dir().join("dashboard-session")
+}
+
+/// Un secret de session au format attendu : `dash_` suivi de 64 chiffres hexadécimaux.
+fn session_is_valid(t: &str) -> bool {
+    t.len() == 5 + 64 && t.starts_with("dash_") && t[5..].bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Écrit le secret dans un fichier que seul l'utilisateur peut lire (créé sous un autre nom
+/// puis renommé : jamais de fichier à moitié écrit, jamais un instant lisible par d'autres).
+fn store_session(path: &std::path::Path, secret: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(&tmp)?;
+    f.write_all(secret.as_bytes())?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+/// Le secret gardé dans `path`, sinon un nouveau, écrit à cet endroit. `None` quand le système
+/// ne donne pas d'aléa : aucune session ne peut alors être ouverte.
+fn load_or_create_session(path: &std::path::Path) -> Option<String> {
+    if let Ok(saved) = std::fs::read_to_string(path) {
+        let saved = saved.trim();
+        if session_is_valid(saved) {
+            return Some(saved.to_string());
+        }
+    }
+    let secret = random_token()?.replacen("mcphub_", "dash_", 1);
+    if let Err(e) = store_session(path, &secret) {
+        // Sans fichier, la session tient jusqu'à l'arrêt du démon, comme avant.
+        eprintln!(
+            "[McpHub][WARN] Session du tableau de bord non enregistree ({}) : elle sera redemandee au prochain demarrage",
+            e
+        );
+    }
+    Some(secret)
+}
+
+fn session_cell() -> &'static std::sync::RwLock<Option<String>> {
+    static SECRET: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+        std::sync::OnceLock::new();
+    SECRET.get_or_init(|| std::sync::RwLock::new(load_or_create_session(&session_path())))
+}
+
+/// Secret de session du tableau de bord : aléatoire, distinct du jeton principal et valable
+/// seulement pour /api. Gardé d'un démarrage à l'autre (`dashboard-session`, mode 600), pour
+/// qu'un navigateur déjà ouvert sur le tableau de bord le reste ; `rotate_session` le change.
+/// Vide quand le système ne donne pas d'aléa : rien ne lui est alors égal.
+pub fn session_secret() -> String {
+    session_cell()
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_default()
+}
+
+/// Change le secret : chaque navigateur ouvert sur le tableau de bord doit le rouvrir.
+pub fn rotate_session() -> Result<(), String> {
+    let secret = random_token()
+        .ok_or("no randomness from the system")?
+        .replacen("mcphub_", "dash_", 1);
+    store_session(&session_path(), &secret).map_err(|e| e.to_string())?;
+    *session_cell().write().unwrap_or_else(|e| e.into_inner()) = Some(secret);
+    Ok(())
+}
+
+/// Une seule demande d'ouverture du tableau de bord à la fois : une page ne peut pas empiler
+/// les fenêtres de confirmation.
+pub struct OpenRequest;
+
+static OPEN_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl OpenRequest {
+    pub fn begin() -> Option<OpenRequest> {
+        OPEN_PENDING
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .ok()
+            .map(|_| OpenRequest)
+    }
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        OPEN_PENDING.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Le secret de session, comparé en temps constant. Un secret vide (pas d'aléa) n'est égal à rien.
+pub fn session_matches(candidate: &str) -> bool {
+    let secret = session_secret();
+    !secret.is_empty() && token_matches(candidate, &secret)
 }
 
 /// Jeton principal, ou secret de session (Bearer, ou `session=` pour EventSource qui ne
@@ -122,11 +217,11 @@ pub fn api_authorized(
     master: &str,
 ) -> bool {
     if let Some(t) = bearer_token(headers) {
-        if token_matches(t, master) || token_matches(t, session_secret()) {
+        if token_matches(t, master) || session_matches(t) {
             return true;
         }
     }
-    query_session.is_some_and(|t| token_matches(t, session_secret()))
+    query_session.is_some_and(session_matches)
 }
 
 /// Jeton au format actuel (32 octets aléatoires) ; sinon il est régénéré.
@@ -253,7 +348,7 @@ mod tests {
             None,
             tok
         ));
-        assert!(api_authorized(&h(&[]), Some(session_secret()), tok));
+        assert!(api_authorized(&h(&[]), Some(&session_secret()), tok));
         assert!(
             !api_authorized(&h(&[]), Some(tok), tok),
             "le jeton principal ne passe pas en URL"
@@ -299,5 +394,47 @@ mod tests {
         let b = random_token().unwrap();
         assert_eq!(a.len(), 7 + 64);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn dashboard_session_survives_a_restart_and_changes_only_on_request() {
+        let dir = std::env::temp_dir().join(format!("mcphub-session-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("dashboard-session");
+        // Premier démarrage : créé, au bon format, lisible par l'utilisateur seul.
+        let first = load_or_create_session(&path).expect("a secret");
+        assert!(session_is_valid(&first), "{}", first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        // Redémarrage : le même, un navigateur déjà ouvert le reste.
+        assert_eq!(
+            load_or_create_session(&path).as_deref(),
+            Some(first.as_str())
+        );
+        // Un fichier abîmé ou d'un autre format n'est jamais accepté tel quel.
+        for bad in [
+            "",
+            "dash_short",
+            "mcphub_0000",
+            &format!("dash_{}", "z".repeat(64)),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            let renewed = load_or_create_session(&path).expect("a secret");
+            assert!(session_is_valid(&renewed) && renewed != bad, "{:?}", bad);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_open_request_at_a_time() {
+        let first = OpenRequest::begin();
+        assert!(first.is_some());
+        assert!(OpenRequest::begin().is_none());
+        drop(first);
+        assert!(OpenRequest::begin().is_some());
     }
 }

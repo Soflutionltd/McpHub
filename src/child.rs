@@ -89,8 +89,11 @@ fn leaves_this_machine(url: Option<&str>) -> bool {
         return false;
     };
     let address = reqwest::Url::parse(url).ok().and_then(|url| {
-        url.host_str()
-            .and_then(|host| host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok())
+        url.host_str().and_then(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
     });
     !address.is_some_and(|address| address.is_loopback())
 }
@@ -3245,7 +3248,11 @@ done
         );
         assert_eq!(distant, None);
         // Seule une adresse de bouclage écrite en chiffres reste sur cette machine.
-        for local in [None, Some("http://127.0.0.1:7437/mcp"), Some("http://[::1]:7437/mcp")] {
+        for local in [
+            None,
+            Some("http://127.0.0.1:7437/mcp"),
+            Some("http://[::1]:7437/mcp"),
+        ] {
             assert!(!leaves_this_machine(local), "{:?}", local);
         }
         for distant in [

@@ -744,9 +744,7 @@ async fn handle_get_metrics(
 /// La requête vient de la page du tableau de bord : elle porte le secret de session remis par le
 /// lien à usage unique, pas le jeton des clients MCP.
 fn from_dashboard_page(req: &HttpRequest) -> bool {
-    crate::http_guard::bearer_token(&req.headers).is_some_and(|token| {
-        crate::http_guard::token_matches(token, crate::http_guard::session_secret())
-    })
+    crate::http_guard::bearer_token(&req.headers).is_some_and(crate::http_guard::session_matches)
 }
 
 /// Valeurs effectives des réglages et état des confirmations, pour la vue Settings.
@@ -2392,9 +2390,47 @@ async fn route(
         }
         ("GET", "/api/tenants") => handle_get_tenants(proxy).await,
         ("POST", "/api/tenants") => handle_add_tenant(proxy, &req.body).await,
+        ("POST", "/open") => {
+            // Bouton « Open the dashboard » de la page d'attente : la personne confirme dans une
+            // fenêtre native, qu'aucune page web ne peut cliquer, puis la page reçoit un lien de
+            // connexion à usage unique. Sans session : c'est justement ce qu'on vient chercher.
+            // L'en-tête Origin est exigé, et déjà contrôlé plus haut : seul un navigateur ouvert
+            // sur cette page arrive ici, jamais un site tiers.
+            if !req.headers.contains_key("origin") {
+                json_err(403, "Forbidden")
+            } else {
+                match crate::http_guard::OpenRequest::begin() {
+                    None => json_err(429, "A confirmation window is already open: answer it first."),
+                    Some(_pending) => {
+                        let message = "Ouvrir le tableau de bord McpHub dans ce navigateur ?\n\nIl y restera ouvert : ce navigateur pourra voir et regler McpHub sans redemander.".to_string();
+                        match crate::proxy::ask_human(message, 120).await {
+                            crate::confirm_dialog::DialogAnswer::Allow => match crate::http_guard::create_login_nonce() {
+                                Some(nonce) => json_ok(json!({ "url": format!("/login?nonce={}", nonce) })),
+                                None => json_err(500, "McpHub could not create a sign-in link."),
+                            },
+                            crate::confirm_dialog::DialogAnswer::Deny => json_err(403, "You declined in the confirmation window."),
+                            crate::confirm_dialog::DialogAnswer::Timeout => json_err(408, "No answer in the confirmation window."),
+                            crate::confirm_dialog::DialogAnswer::Unavailable => json_err(501, "No confirmation window on this system: run `McpHub dashboard` in a terminal."),
+                        }
+                    }
+                }
+            }
+        }
+        ("POST", "/api/session/rotate") => {
+            // Ferme le tableau de bord dans tous les navigateurs. Réservé à la page elle-même.
+            if !from_dashboard_page(req) {
+                json_err(403, "Only the dashboard page can do this.")
+            } else {
+                match crate::http_guard::rotate_session() {
+                    Ok(()) => json_ok(json!({ "ok": true })),
+                    Err(e) => json_err(500, &format!("The session could not be renewed: {}", e)),
+                }
+            }
+        }
         ("GET", "/login") => {
-            // Lien à usage unique créé par `McpHub dashboard` : remet le secret de session au
-            // tableau de bord (sessionStorage, propre à cette origine), puis efface l'URL.
+            // Lien à usage unique créé par `McpHub dashboard` ou par le bouton de la page d'attente :
+            // remet le secret de session au tableau de bord (localStorage, propre à cette origine,
+            // gardé d'une visite à l'autre), puis efface l'URL.
             let headers = "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\n";
             let ok = query_param(&req.path, "nonce")
                 .map(|n| crate::http_guard::consume_login_nonce(&n))
@@ -2411,7 +2447,7 @@ async fn route(
                     .map(|n| format!("#{}", n))
                     .unwrap_or_default();
                 let body = format!(
-                    "<!doctype html><meta charset=utf-8><title>McpHub</title><script>try{{sessionStorage.setItem('mcphub_session','{}')}}catch(e){{}}location.replace('/{}');</script>",
+                    "<!doctype html><meta charset=utf-8><title>McpHub</title><script>try{{localStorage.setItem('mcphub_session','{}');sessionStorage.removeItem('mcphub_session')}}catch(e){{}}location.replace('/{}');</script>",
                     crate::http_guard::session_secret(),
                     next
                 );
