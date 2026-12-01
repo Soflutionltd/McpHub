@@ -90,6 +90,26 @@ pub fn is_valid_name(name: &str) -> bool {
     chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// Noms qui changeraient le comportement du démon ou des programmes qu'il lance s'ils
+/// entraient dans son environnement (chargeur dynamique, interpréteurs, chemins) : jamais
+/// des noms de secret. Les jetons OAuth (`MCPHUB_OAUTH_*`) ne sont pas chargés comme variables.
+pub fn is_reserved_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "SHELL"
+            | "TMPDIR"
+            | "NODE_OPTIONS"
+            | "PYTHONPATH"
+            | "PYTHONSTARTUP"
+    ) || upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+        || (upper.starts_with("MCPHUB_") && !upper.starts_with(crate::oauth::VAULT_PREFIX))
+}
+
 // ---------------------------------------------------------------------------
 // Index des noms (jamais les valeurs)
 // ---------------------------------------------------------------------------
@@ -300,6 +320,12 @@ pub fn set_in(scope: &Scope, name: &str, value: &str) -> Result<(), String> {
     if !is_valid_name(name) {
         return Err(format!("nom invalide: {}", name));
     }
+    if is_reserved_name(name) {
+        return Err(format!(
+            "nom reserve: {} (variable systeme ou de McpHub, jamais un secret)",
+            name
+        ));
+    }
     if value.is_empty() {
         return Err("valeur vide".into());
     }
@@ -437,6 +463,16 @@ pub fn load_into_env() -> (usize, Vec<String>) {
     let names_to_read: Vec<String> = list_names()
         .into_iter()
         .filter(|name| !name.starts_with(crate::oauth::VAULT_PREFIX))
+        .filter(|name| {
+            let reserved = is_reserved_name(name);
+            if reserved {
+                eprintln!(
+                    "[McpHub][WARN] Trousseau: secret {} ignore (nom reserve)",
+                    name
+                );
+            }
+            !reserved
+        })
         .filter(|name| std::env::var(name).is_err())
         .collect();
     // Chaque lecture lance `/usr/bin/security` (~300 ms, bien plus sur un Mac chargé) :
@@ -893,6 +929,38 @@ mod tests {
         assert_eq!(mode, 0o700);
         fs::write(dir.join("f"), "x").unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reserved_names_are_refused() {
+        for name in [
+            "PATH",
+            "HOME",
+            "USER",
+            "SHELL",
+            "TMPDIR",
+            "MCPHUB_PORT",
+            "MCPHUB_HOME",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "path",
+        ] {
+            assert!(is_reserved_name(name), "{name}");
+            assert!(set_in(&Scope::Hub, name, "x")
+                .unwrap_err()
+                .contains("reserve"));
+        }
+        for name in [
+            "GITHUB_TOKEN",
+            "MCPHUB_OAUTH_NOTION",
+            "HOMEBREW_TOKEN",
+            "PATH_TOKEN",
+        ] {
+            assert!(!is_reserved_name(name), "{name}");
+        }
     }
 
     #[test]

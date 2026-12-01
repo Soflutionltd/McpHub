@@ -226,6 +226,10 @@ fn load_secrets_env() {
                 {
                     v = &v[1..v.len() - 1];
                 }
+                if crate::vault::is_reserved_name(k) {
+                    eprintln!("[McpHub][WARN] secrets.env : {} ignore (nom reserve)", k);
+                    continue;
+                }
                 if !k.is_empty() && std::env::var(k).is_err() {
                     std::env::set_var(k, v);
                     n += 1;
