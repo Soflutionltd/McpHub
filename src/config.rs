@@ -100,6 +100,9 @@ pub struct ProxyConfig {
     pub auto_update: bool,
     /// Cache des lectures (`settings.responseCache`).
     pub response_cache: crate::response_cache::CacheSettings,
+    /// Serveurs déclarés capables de piloter l'ordinateur (`"controlsComputer": true`) : mis en
+    /// pause pendant une fenêtre de confirmation, en plus de ceux reconnus à leur nom.
+    pub controls_computer: std::collections::HashSet<String>,
 }
 
 impl Default for ProxyConfig {
@@ -126,6 +129,7 @@ impl Default for ProxyConfig {
             code_mode: crate::codemode::CodeModeConfig::default(),
             auto_update: true,
             response_cache: crate::response_cache::CacheSettings::default(),
+            controls_computer: std::collections::HashSet::new(),
         }
     }
 }
@@ -329,6 +333,24 @@ fn parse_servers(json: &Value) -> Result<HashMap<String, ServerConfig>, String> 
         result.insert(name.clone(), server);
     }
     Ok(result)
+}
+
+/// Noms des serveurs marqués `"controlsComputer": true` dans la config.
+fn computer_servers(json: &Value) -> std::collections::HashSet<String> {
+    json.get("mcpServers")
+        .or_else(|| json.get("servers"))
+        .unwrap_or(json)
+        .as_object()
+        .map(|servers| {
+            servers
+                .iter()
+                .filter(|(_, config)| {
+                    config.get("controlsComputer").and_then(|v| v.as_bool()) == Some(true)
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn expand_string_map(
@@ -698,6 +720,7 @@ fn config_from_json(json: &Value, source_path: Option<&Path>) -> Result<ProxyCon
         servers,
         guard: crate::toolguard::parse_guard_config(json),
         code_mode: crate::codemode::parse(json.get("settings")),
+        controls_computer: computer_servers(json),
         ..Default::default()
     };
     if let Some(settings) = json.get("settings") {
@@ -998,6 +1021,23 @@ mod tests {
             let error = parse(json!({"command": "x", "idleTimeout": invalid})).unwrap_err();
             assert!(error.contains("idleTimeout"), "{}", error);
         }
+    }
+
+    #[test]
+    fn serveurs_declares_capables_de_piloter_l_ordinateur() {
+        let config = config_from_json(
+            &json!({ "mcpServers": {
+                "robot": { "command": "x", "controlsComputer": true },
+                "base": { "command": "x", "controlsComputer": false },
+                "autre": { "command": "x" }
+            }}),
+            None,
+        )
+        .expect("config valide");
+        assert_eq!(
+            config.controls_computer,
+            std::collections::HashSet::from(["robot".to_string()])
+        );
     }
 
     #[test]

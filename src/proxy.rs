@@ -69,18 +69,22 @@ impl Drop for DialogOpen {
     }
 }
 
-fn controls_computer(server: &str) -> bool {
+/// Serveur capable de piloter l'ordinateur : reconnu à son nom, ou déclaré dans sa config
+/// (`"controlsComputer": true`, liste `declared`).
+fn controls_computer(server: &str, declared: &HashSet<String>) -> bool {
     let s = server.to_ascii_lowercase();
-    [
-        "desktop-commander",
-        "computer",
-        "applescript",
-        "osascript",
-        "macos-automator",
-        "peekaboo",
-    ]
-    .iter()
-    .any(|k| s.contains(k))
+    declared.contains(server)
+        || [
+            "desktop-commander",
+            "computer",
+            "applescript",
+            "osascript",
+            "macos-automator",
+            "peekaboo",
+            "phonesimulator",
+        ]
+        .iter()
+        .any(|k| s.contains(k))
 }
 
 /// Refus récents (empreinte de l'appel) : on ne redemande pas la même chose pendant 5 minutes.
@@ -563,7 +567,9 @@ impl ProxyServer {
             tool,
             arguments,
         } = target;
-        if DIALOG_OPEN.load(std::sync::atomic::Ordering::SeqCst) > 0 && controls_computer(server) {
+        if DIALOG_OPEN.load(std::sync::atomic::Ordering::SeqCst) > 0
+            && controls_computer(server, &self.config.lock().await.controls_computer)
+        {
             return PolicyGate::Respond(JsonRpcResponse::error(
                 id.clone(),
                 -32001,
@@ -4694,6 +4700,16 @@ mod tests {
         );
     }
     use serde_json::json;
+
+    #[test]
+    fn serveurs_qui_pilotent_l_ordinateur() {
+        let declared = HashSet::from(["mon-robot".to_string()]);
+        assert!(controls_computer("phonesimulator", &declared));
+        assert!(controls_computer("PhoneSimulator", &HashSet::new()));
+        assert!(controls_computer("mon-robot", &declared));
+        assert!(!controls_computer("mon-robot", &HashSet::new()));
+        assert!(!controls_computer("supabase", &declared));
+    }
 
     #[tokio::test]
     async fn fenetre_abandonnee_leve_la_pause() {
