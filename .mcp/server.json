@@ -4,7 +4,7 @@
   "title": "McpHub",
   "description": "One MCP endpoint for all your servers: a few meta-tools, Keychain secrets, sandbox, audit, OAuth.",
   "version": "0.0.0",
-  "websiteUrl": "https://github.com/Soflutionltd/McpHub",
+  "websiteUrl": "https://soflutionltd.github.io/McpHub/",
   "repository": {
     "url": "https://github.com/Soflutionltd/McpHub",
     "source": "github"
