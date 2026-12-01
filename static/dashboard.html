@@ -1,508 +1,823 @@
-<!DOCTYPE html>
-<html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<!doctype html>
+<html lang="en" translate="no">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="google" content="notranslate">
 <title>McpHub</title>
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Ccircle cx='14' cy='14' r='4.5' fill='%23fbbf24'/%3E%3Ccircle cx='5' cy='5' r='2' fill='%23fbbf24' opacity='.5'/%3E%3Ccircle cx='23' cy='5' r='2' fill='%23fbbf24' opacity='.5'/%3E%3Ccircle cx='5' cy='23' r='2' fill='%23fbbf24' opacity='.5'/%3E%3Ccircle cx='23' cy='23' r='2' fill='%23fbbf24' opacity='.5'/%3E%3Ccircle cx='14' cy='2.5' r='1.5' fill='%23fbbf24' opacity='.4'/%3E%3Ccircle cx='25.5' cy='14' r='1.5' fill='%23fbbf24' opacity='.4'/%3E%3Ccircle cx='2.5' cy='14' r='1.5' fill='%23fbbf24' opacity='.4'/%3E%3Cline x1='5' y1='5' x2='11' y2='11.5' stroke='%23fbbf24' stroke-width='.8' opacity='.3'/%3E%3Cline x1='23' y1='5' x2='17' y2='11.5' stroke='%23fbbf24' stroke-width='.8' opacity='.3'/%3E%3Cline x1='5' y1='23' x2='11' y2='16.5' stroke='%23fbbf24' stroke-width='.8' opacity='.3'/%3E%3Cline x1='23' y1='23' x2='17' y2='16.5' stroke='%23fbbf24' stroke-width='.8' opacity='.3'/%3E%3Cline x1='14' y1='2.5' x2='14' y2='9.5' stroke='%23fbbf24' stroke-width='.8' opacity='.3'/%3E%3Cline x1='25.5' y1='14' x2='18.5' y2='14' stroke='%23fbbf24' stroke-width='.8' opacity='.3'/%3E%3Cline x1='2.5' y1='14' x2='9.5' y2='14' stroke='%23fbbf24' stroke-width='.8' opacity='.3'/%3E%3C/svg%3E">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='%230066cc' stroke-width='1.8' stroke-linecap='round'%3E%3Ccircle cx='10' cy='10' r='2.4'/%3E%3Cpath d='M10 2.5v3M10 14.5v3M2.5 10h3M14.5 10h3M4.7 4.7l2.1 2.1M13.2 13.2l2.1 2.1M15.3 4.7l-2.1 2.1M6.8 13.2l-2.1 2.1'/%3E%3C/svg%3E">
 <style>
-*{margin:0;padding:0;box-sizing:border-box}
-:root{--bg:#0a0a0f;--surface:#12121a;--card:#16161f;--border:#1e1e2e;--text:#e2e2e6;--text-dim:#6b6b80;--accent:#fbbf24;--accent-dim:rgba(251,191,36,.08);--danger:#ef4444;--ok:#22c55e;--blue:#3b82f6}
-body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg);color:var(--text);min-height:100vh;opacity:0;transition:opacity .3s}
-body.ready{opacity:1}
+  /* Scene: a developer at a desk in daylight, between two tasks, checking or changing one server.
+     White ground, one accent kept for actions and the current selection. */
+  :root {
+    --ground: #ffffff;
+    --panel: #f5f5f7;
+    --panel-strong: #ececef;
+    --row-hover: #fafafb;
+    --hairline: rgba(0, 0, 0, 0.08);
+    --hairline-strong: rgba(0, 0, 0, 0.14);
+    --ink: #1d1d1f;
+    --ink-soft: #424245;
+    --ink-muted: #6e6e73;
+    --accent: #0066cc;
+    --accent-press: #004f9e;
+    --accent-wash: rgba(0, 102, 204, 0.08);
+    --good: #1a7f37;
+    --good-wash: rgba(26, 127, 55, 0.07);
+    --fair: #8a5a00;
+    --bad: #b3261e;
+    --bad-press: #8c1d17;
+    --bad-wash: rgba(179, 38, 30, 0.06);
+    --bad-line: rgba(179, 38, 30, 0.28);
+    --radius: 12px;
+    --ease: cubic-bezier(0.16, 1, 0.3, 1);
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+    --lift: 0 1px 2px rgba(0, 0, 0, 0.08), 0 2px 6px rgba(0, 0, 0, 0.06);
+    --float: 0 2px 8px rgba(0, 0, 0, 0.08), 0 16px 48px rgba(0, 0, 0, 0.16);
+    color-scheme: light;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
+  body {
+    margin: 0;
+    background: var(--ground);
+    color: var(--ink);
+    font: 0.9375rem/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    caret-color: var(--accent);
+    accent-color: var(--accent);
+  }
+  ::selection { background: rgba(0, 102, 204, 0.18); }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 8px; }
+  button, input, select, textarea { font: inherit; color: inherit; }
+  button { cursor: pointer; }
+  button:disabled { cursor: default; }
+  h1, h2, p, ul, ol, dl, dd { margin: 0; padding: 0; }
+  ul, ol { list-style: none; }
+  a { color: var(--accent); text-decoration: none; text-underline-offset: 3px; }
+  a:hover { text-decoration: underline; }
+  code, .mono { font-family: var(--mono); font-size: 0.8125rem; }
+  code { padding: 1px 5px; border-radius: 5px; background: var(--panel); }
+  .num, table, dd { font-variant-numeric: tabular-nums; }
+  .hidden { display: none !important; }
+  .muted { color: var(--ink-muted); }
+  .is-good { color: var(--good); }
+  .is-bad { color: var(--bad); }
+  .is-fair { color: var(--fair); }
+  .scroll { scrollbar-width: thin; scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
+  svg.ic { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
+
+  /* Top bar: the one translucent surface, because the content scrolls under it. */
+  .bar {
+    position: sticky; top: 0; z-index: 10;
+    display: flex; align-items: center; gap: 20px;
+    height: 52px; padding: 0 24px;
+    background: rgba(255, 255, 255, 0.78);
+    -webkit-backdrop-filter: saturate(180%) blur(20px);
+    backdrop-filter: saturate(180%) blur(20px);
+    border-bottom: 1px solid var(--hairline);
+  }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; letter-spacing: -0.01em; }
+  .brand svg { width: 20px; height: 20px; }
+  .nav { display: flex; gap: 2px; margin-left: 8px; overflow-x: auto; scrollbar-width: none; }
+  .nav::-webkit-scrollbar { display: none; }
+  .nav button {
+    flex: none; min-height: 32px; padding: 0 12px; border: 0; border-radius: 8px; background: none;
+    color: var(--ink-soft); font-size: 0.875rem; white-space: nowrap;
+    transition: background-color 160ms var(--ease), color 160ms var(--ease);
+  }
+  .nav button:hover { background: var(--panel); color: var(--ink); }
+  .nav button:active { background: var(--panel-strong); }
+  .nav button[aria-current="page"] { background: var(--panel-strong); color: var(--ink); font-weight: 600; }
+  .status { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--ink-muted); white-space: nowrap; }
+  .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--good); }
+  .dot.bad { background: var(--bad); }
+  .dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-muted); }
+
+  main { max-width: 1040px; margin: 0 auto; padding: 36px 24px 96px; }
+  h1 { font-size: 1.75rem; line-height: 1.15; font-weight: 600; letter-spacing: -0.022em; }
+  h2 { margin: 40px 0 4px; font-size: 1.0625rem; line-height: 1.3; font-weight: 600; letter-spacing: -0.012em; }
+  .lede { margin-top: 8px; max-width: 68ch; color: var(--ink-muted); }
+  .note { font-size: 0.8125rem; color: var(--ink-muted); }
+
+  /* Buttons: one pill shape, four roles. */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    min-height: 32px; padding: 0 14px; border-radius: 999px;
+    border: 1px solid var(--hairline-strong); background: var(--ground); color: var(--ink);
+    font-size: 0.8125rem; font-weight: 500; white-space: nowrap;
+    transition: background-color 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease), transform 120ms var(--ease);
+  }
+  .btn:hover { background: var(--panel); }
+  .btn:active { background: var(--panel-strong); transform: scale(0.97); }
+  .btn:disabled { opacity: 0.5; transform: none; }
+  .btn-primary { border-color: transparent; background: var(--accent); color: #fff; font-weight: 600; }
+  .btn-primary:hover { background: #0059b3; }
+  .btn-primary:active { background: var(--accent-press); }
+  .btn-tint { border-color: transparent; background: var(--accent-wash); color: var(--accent); font-weight: 600; }
+  .btn-tint:hover { background: var(--accent); color: #fff; }
+  .btn-tint:active { background: var(--accent-press); color: #fff; }
+  .btn-danger { color: var(--bad); }
+  .btn-danger:hover { background: var(--bad-wash); border-color: var(--bad-line); }
+  .btn-danger:active { background: var(--bad); border-color: var(--bad); color: #fff; }
+  .btn-danger.solid { border-color: transparent; background: var(--bad); color: #fff; font-weight: 600; }
+  .btn-danger.solid:hover { background: var(--bad-press); }
+  .btn.busy::before {
+    content: ""; width: 12px; height: 12px; border-radius: 50%;
+    border: 1.6px solid currentColor; border-top-color: transparent; animation: spin 700ms linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .link {
+    display: inline-flex; align-items: center; min-height: 32px; padding: 0 8px; margin: 0 -8px;
+    border: 0; border-radius: 8px; background: none; color: var(--accent); font-size: 0.8125rem;
+    transition: background-color 160ms var(--ease);
+  }
+  .link:hover { background: var(--accent-wash); }
+  .link:active { background: rgba(0, 102, 204, 0.16); }
+  .link.danger { color: var(--bad); }
+  .link.danger:hover { background: var(--bad-wash); }
+  .links { display: flex; flex-wrap: wrap; align-items: center; gap: 0 20px; padding: 0 8px; }
+
+  /* Text fields */
+  .search {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 8px;
+    min-height: 44px; padding: 4px 8px 4px 14px;
+    background: var(--panel); border: 1px solid transparent; border-radius: var(--radius);
+    transition: border-color 160ms var(--ease), background-color 160ms var(--ease), box-shadow 160ms var(--ease);
+  }
+  .search:hover { background: var(--panel-strong); }
+  .search:focus-within { background: var(--ground); border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-wash); }
+  .search > svg { width: 17px; height: 17px; color: var(--ink-muted); }
+  .search input { flex: 1; min-width: 140px; height: 34px; border: 0; background: none; outline: none; }
+  .search input::placeholder, .inp::placeholder, textarea::placeholder { color: var(--ink-muted); opacity: 1; }
+  .search input::-webkit-search-cancel-button { -webkit-appearance: none; }
+  .search.big { min-height: 48px; margin-top: 28px; padding: 6px 8px 6px 14px; }
+  .inp {
+    width: 100%; min-height: 36px; padding: 6px 10px; border-radius: 8px;
+    border: 1px solid var(--hairline-strong); background: var(--ground); outline: none;
+    transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease);
+  }
+  .inp:hover { border-color: rgba(0, 0, 0, 0.3); }
+  .inp:focus { border-color: var(--accent); box-shadow: 0 0 0 4px var(--accent-wash); }
+  .inp[readonly] { background: var(--panel); }
+  select.inp { width: auto; max-width: 100%; padding-right: 28px; }
+  .inp.sm { min-height: 32px; padding: 4px 8px; font-size: 0.8125rem; }
+  .field { margin-top: 16px; }
+  .field > label, .field > .label { display: block; margin-bottom: 4px; font-size: 0.8125rem; font-weight: 600; }
+  .field .hint { margin-bottom: 6px; font-size: 0.8125rem; color: var(--ink-muted); }
+  .field.missing .inp { border-color: var(--bad); }
+  .inline { display: flex; gap: 8px; }
+  .inline .inp { flex: 1; min-width: 0; }
+
+  .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 24px; }
+  .toolbar .search { flex: 1 1 260px; }
+  .toolbar .push { margin-left: auto; }
+  .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; margin-top: 24px; }
+  .segmented { display: inline-flex; max-width: 100%; padding: 3px; border-radius: 10px; background: var(--panel); overflow-x: auto; scrollbar-width: none; }
+  .segmented::-webkit-scrollbar { display: none; }
+  .segmented button {
+    flex: none; min-height: 32px; padding: 0 14px; border: 0; border-radius: 7px; background: none;
+    font-size: 0.8125rem; color: var(--ink-soft); white-space: nowrap;
+    transition: background-color 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
+  }
+  .segmented button:hover { color: var(--ink); }
+  .segmented button[aria-selected="true"] { background: var(--ground); color: var(--ink); font-weight: 600; box-shadow: var(--lift); }
+  .segmented button:active { transform: scale(0.98); }
+  .segmented .n { margin-left: 6px; font-weight: 400; color: var(--ink-muted); }
+  .facets { display: flex; flex-wrap: wrap; gap: 6px; }
+  .facet {
+    min-height: 32px; padding: 0 12px; border-radius: 999px;
+    border: 1px solid var(--hairline-strong); background: var(--ground);
+    font-size: 0.8125rem; color: var(--ink-soft);
+    transition: background-color 160ms var(--ease), border-color 160ms var(--ease), color 160ms var(--ease);
+  }
+  .facet:hover { background: var(--panel); color: var(--ink); }
+  .facet:active { background: var(--panel-strong); }
+  .facet[aria-pressed="true"] { background: var(--ink); border-color: var(--ink); color: #fff; }
+  .count { margin-left: auto; font-size: 0.8125rem; color: var(--ink-muted); }
+  .token {
+    display: inline-flex; align-items: center; gap: 4px;
+    height: 28px; padding: 0 4px 0 10px; border-radius: 8px;
+    background: var(--ground); border: 1px solid var(--hairline-strong);
+    font-size: 0.8125rem; white-space: nowrap;
+  }
+  .search:focus-within .token { background: var(--panel); }
+  .token button {
+    display: grid; place-items: center; width: 22px; height: 22px; padding: 0;
+    border: 0; border-radius: 6px; background: none; color: var(--ink-muted);
+  }
+  .token button:hover { background: var(--panel-strong); color: var(--ink); }
+  .token button svg { width: 10px; height: 10px; }
+  .understood { margin: 10px 2px 0; font-size: 0.8125rem; color: var(--ink-muted); }
+  .understood b { font-weight: 500; color: var(--ink-soft); }
+  .tries { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: 4px; vertical-align: middle; }
+  .try {
+    min-height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--hairline-strong);
+    background: var(--ground); font-size: 0.8125rem; color: var(--ink-soft);
+    transition: background-color 160ms var(--ease);
+  }
+  .try:hover { background: var(--panel); color: var(--ink); }
+  .try:active { background: var(--panel-strong); }
+
+  /* Figures: a quiet line of numbers, not a wall of tiles. */
+  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); gap: 16px 24px; margin-top: 24px; padding: 16px 0; border-top: 1px solid var(--hairline); border-bottom: 1px solid var(--hairline); }
+  .stats dt { font-size: 0.8125rem; color: var(--ink-muted); }
+  .stats dd { margin-top: 2px; font-size: 1.0625rem; font-weight: 600; letter-spacing: -0.01em; }
+  .stats dd small { font-size: 0.8125rem; font-weight: 400; color: var(--ink-muted); }
+
+  /* Notices */
+  .panel { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--hairline-strong); border-radius: var(--radius); font-size: 0.875rem; }
+  .panel-title { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+  .panel-text { margin-top: 2px; color: var(--ink-soft); overflow-wrap: anywhere; }
+  .panel.bad { border-color: var(--bad-line); background: var(--bad-wash); }
+  .panel.bad .panel-title { color: var(--bad); }
+  .panel.good { border-color: rgba(26, 127, 55, 0.24); background: var(--good-wash); }
+  .panel.good .panel-title { color: var(--good); }
+  .panel.quiet { border-color: transparent; background: var(--panel); }
+  .panel pre { margin: 8px 0 0; padding: 8px 10px; max-height: 140px; overflow: auto; border-radius: 8px; background: var(--ground); border: 1px solid var(--hairline); font: 0.75rem/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+  .panel .btn { margin-top: 10px; }
+  .alert-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+  .alert-row + .alert-row { margin-top: 6px; }
+  .alert-row .what { flex: 1 1 220px; }
+  .alert-row .level { font-size: 0.8125rem; font-weight: 600; }
+  .alert-row .btn { margin-top: 0; }
+  .connect { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 16px; font-size: 0.875rem; }
+  .connect .svc { display: inline-flex; align-items: center; gap: 8px; padding: 3px 3px 3px 12px; border: 1px solid var(--hairline-strong); border-radius: 999px; }
+
+  /* Lists: rows separated by hairlines. */
+  .rows { margin-top: 16px; border-top: 1px solid var(--hairline); }
+  .row {
+    display: grid; align-items: center; column-gap: 14px;
+    padding: 14px 8px; border-bottom: 1px solid var(--hairline);
+    transition: background-color 140ms var(--ease);
+  }
+  .row:hover { background: var(--row-hover); }
+  .mark {
+    display: grid; place-items: center; width: 40px; height: 40px; border-radius: 10px;
+    background: var(--panel); border: 1px solid var(--hairline);
+    font-size: 0.9375rem; font-weight: 600; color: var(--ink-soft); letter-spacing: -0.01em;
+  }
+  .mark.sm { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; font-size: 0.6875rem; vertical-align: middle; margin-right: 8px; }
+  .what { min-width: 0; }
+  .name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
+  .name button {
+    min-height: 32px; margin: -5px 0; padding: 0; border: 0; background: none; text-align: left; overflow-wrap: anywhere;
+    color: var(--ink); font-weight: 600; letter-spacing: -0.008em;
+    transition: color 160ms var(--ease);
+  }
+  .name button:hover { color: var(--accent); }
+  .name button:active { color: var(--accent-press); }
+  .by { font-size: 0.8125rem; color: var(--ink-muted); overflow-wrap: anywhere; }
+  .desc { margin-top: 2px; color: var(--ink-soft); font-size: 0.875rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .meta { display: flex; gap: 2px 12px; flex-wrap: wrap; margin-top: 4px; font-size: 0.8125rem; color: var(--ink-muted); }
+  .problem { display: flex; align-items: flex-start; gap: 6px; margin-top: 4px; font-size: 0.8125rem; color: var(--bad); overflow-wrap: anywhere; }
+  .problem svg { margin-top: 2px; }
+  .state { display: inline-flex; align-items: center; gap: 7px; font-size: 0.8125rem; color: var(--ink-soft); white-space: nowrap; }
+  .state.bad { color: var(--bad); font-weight: 600; }
+  .act { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+  .confirm { grid-column: 1 / -1; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--hairline); font-size: 0.875rem; }
+  .confirm span { flex: 1 1 240px; }
+
+  .servers .row { grid-template-columns: 40px minmax(0, 1fr) auto auto; }
+  .servers .row.asleep .mark { background: var(--ground); border-style: dashed; border-color: var(--hairline-strong); color: var(--ink-muted); }
+  .switch { position: relative; display: grid; place-items: center; width: 48px; height: 32px; cursor: pointer; }
+  .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+  .switch i { position: relative; width: 38px; height: 22px; border-radius: 11px; background: rgba(0, 0, 0, 0.22); transition: background-color 200ms var(--ease); }
+  .switch i::after { content: ""; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25); transition: transform 200ms var(--ease); }
+  .switch input:checked + i { background: var(--accent); }
+  .switch input:checked + i::after { transform: translateX(16px); }
+  .switch:hover i { filter: brightness(0.94); }
+  .switch input:active + i::after { width: 21px; }
+  .switch input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* Library: a ranked list. The rank is information here, it is the order of the stars. */
+  .chart .row { grid-template-columns: 28px 40px minmax(0, 1fr) 92px 112px 92px; }
+  .chart.plain .row { grid-template-columns: 40px minmax(0, 1fr) 92px 112px 92px; }
+  .rank { color: var(--ink-muted); font-size: 0.8125rem; text-align: right; }
+  .stars { display: flex; align-items: center; justify-content: flex-end; gap: 5px; font-size: 0.875rem; color: var(--ink-soft); }
+  .stars svg { width: 13px; height: 13px; color: var(--ink-muted); }
+  .trust { font-size: 0.8125rem; color: var(--ink-soft); }
+  .trust span { display: block; font-size: 0.75rem; color: var(--ink-muted); }
+  .trust strong { font-weight: 600; }
+  .trust.high strong { color: var(--good); }
+  .trust.medium strong { color: var(--fair); }
+  .trust.low strong { color: var(--bad); }
+  .add, .have { min-width: 76px; }
+  .have { color: var(--ink-muted); }
+  .have svg { width: 12px; height: 12px; }
+  .foot { margin-top: 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; font-size: 0.8125rem; color: var(--ink-muted); }
+  .foot + .foot { margin-top: 12px; }
+
+  /* Empty, loading */
+  .empty { padding: 40px 8px; border-bottom: 1px solid var(--hairline); }
+  .empty strong { display: block; font-weight: 600; }
+  .empty p { margin-top: 4px; max-width: 62ch; color: var(--ink-muted); }
+  .empty .act { justify-content: flex-start; margin-top: 14px; }
+  .sk { display: block; height: 12px; border-radius: 6px; background: var(--panel-strong); animation: pulse 1200ms ease-in-out infinite; }
+  .sk.box { width: 40px; height: 40px; border-radius: 10px; }
+  .sk-row { display: grid; grid-template-columns: 40px minmax(0, 1fr); align-items: center; column-gap: 14px; padding: 14px 8px; border-bottom: 1px solid var(--hairline); }
+  .sk-row div { display: grid; gap: 8px; }
+  @keyframes pulse { 50% { opacity: 0.45; } }
+
+  /* Tables */
+  .tbl-wrap { margin-top: 12px; overflow-x: auto; scrollbar-width: thin; scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
+  table { width: 100%; border-collapse: collapse; font-size: 0.8125rem; text-align: left; }
+  th { padding: 8px; border-bottom: 1px solid var(--hairline-strong); color: var(--ink-muted); font-weight: 500; white-space: nowrap; }
+  td { padding: 10px 8px; border-bottom: 1px solid var(--hairline); vertical-align: top; }
+  tbody tr:hover { background: var(--row-hover); }
+  th.r, td.r { text-align: right; }
+  td .mono { overflow-wrap: anywhere; }
+  .tools .row { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); padding: 10px 8px; }
+  .tools .tool { font-family: var(--mono); font-size: 0.8125rem; overflow-wrap: anywhere; }
+  .tools .from { font-size: 0.8125rem; color: var(--ink-soft); overflow-wrap: anywhere; }
+
+  /* Client accounts */
+  .client { margin-top: 32px; padding-top: 24px; border-top: 1px solid var(--hairline-strong); }
+  .client-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 12px; }
+  .client-head h2 { margin: 0; }
+  .folders { margin-top: 10px; font-family: var(--mono); font-size: 0.8125rem; color: var(--ink-soft); overflow-wrap: anywhere; }
+  .label { margin: 20px 0 6px; font-size: 0.8125rem; font-weight: 600; }
+  .chip { display: inline-block; margin: 0 6px 6px 0; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--hairline-strong); font-size: 0.8125rem; overflow-wrap: anywhere; }
+  .secret { display: flex; flex-wrap: wrap; align-items: center; gap: 0 14px; }
+  .clip { max-width: 260px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .browser { display: flex; align-items: center; gap: 8px; margin-top: 8px; font-size: 0.8125rem; color: var(--ink-muted); }
+  .pick { margin-top: 8px; padding: 12px 0; border-top: 1px solid var(--hairline); }
+  .pick-head { display: flex; align-items: center; gap: 10px; }
+  .pick-name { flex: 1; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+  .vars { display: flex; flex-wrap: wrap; gap: 4px 16px; margin: 8px 0; font-size: 0.8125rem; }
+  .vars label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-family: var(--mono); }
+  .tag { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--hairline-strong); font-size: 0.75rem; font-weight: 500; color: var(--ink-soft); vertical-align: middle; }
+  .tag.bad { border-color: var(--bad-line); color: var(--bad); }
+  .steps { margin-top: 12px; padding: 12px 14px; border-radius: var(--radius); background: var(--panel); font-size: 0.875rem; color: var(--ink-soft); }
+  .steps .act { justify-content: flex-start; margin: 8px 0; }
+  .code { margin: 16px 0 12px; padding: 14px; border: 1px dashed var(--hairline-strong); border-radius: var(--radius); font: 600 1.75rem/1.2 var(--mono); letter-spacing: 0.14em; text-align: center; overflow-wrap: anywhere; }
+
+  /* Settings */
+  .setting { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 16px 0; border-bottom: 1px solid var(--hairline); }
+  .setting:first-of-type { margin-top: 24px; border-top: 1px solid var(--hairline); }
+  .setting > div:first-child { flex: 1 1 280px; }
+  .setting label, .setting .title { font-weight: 600; }
+  .setting p { margin-top: 2px; font-size: 0.8125rem; color: var(--ink-muted); }
+  .setting .inp { width: 168px; }
+
+  /* Logs: monospace because every line is machine output. */
+  .log { margin-top: 16px; height: 440px; padding: 12px 14px; overflow: auto; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--hairline); font: 0.75rem/1.6 var(--mono); color: var(--ink-soft); overflow-wrap: anywhere; scrollbar-width: thin; scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
+  .log.short { height: auto; max-height: 220px; }
+  .log .err { color: var(--bad); }
+  .log .warn { color: var(--fair); }
+  .log .ok { color: var(--good); }
+  .log .sys { color: var(--ink-muted); font-family: inherit; }
+
+  /* Dialogs: kept for the actions that need protected focus (config edits, secrets, sign-in). */
+  .overlay { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px; background: rgba(0, 0, 0, 0.32); animation: fade 180ms var(--ease); }
+  .modal { width: min(560px, 100%); max-height: min(86vh, 760px); overflow-y: auto; padding: 24px; border-radius: 16px; background: var(--ground); box-shadow: var(--float); animation: rise 220ms var(--ease); scrollbar-width: thin; scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
+  .modal.wide { width: min(640px, 100%); }
+  @keyframes fade { from { opacity: 0; } }
+  @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+  .modal-head h2 { margin: 0; overflow-wrap: anywhere; }
+  .x { display: grid; place-items: center; flex: none; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; background: var(--panel); color: var(--ink-soft); transition: background-color 160ms var(--ease); }
+  .x:hover { background: var(--panel-strong); color: var(--ink); }
+  .x:active { background: rgba(0, 0, 0, 0.14); }
+  .x svg { width: 12px; height: 12px; }
+  .modal p.note { font-size: 0.875rem; }
+  .modal-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-top: 24px; }
+  .modal-actions .left { margin-right: auto; }
+  .error { margin-top: 10px; padding: 8px 12px; border: 1px solid var(--bad-line); border-radius: 8px; background: var(--bad-wash); color: var(--bad); font-size: 0.8125rem; overflow-wrap: anywhere; }
+  .url { margin: 16px 0; padding: 12px 14px; border-radius: var(--radius); background: var(--panel); font-family: var(--mono); font-size: 0.9375rem; font-weight: 600; overflow-wrap: anywhere; }
+
+  /* JSON editor: a transparent textarea over its highlighted copy. */
+  .json { position: relative; margin-top: 12px; border: 1px solid var(--hairline-strong); border-radius: var(--radius); background: var(--panel); overflow: hidden; transition: border-color 160ms var(--ease), box-shadow 160ms var(--ease), background-color 160ms var(--ease); }
+  .json:focus-within { border-color: var(--accent); background: var(--ground); box-shadow: 0 0 0 4px var(--accent-wash); }
+  .json pre, .json textarea { margin: 0; padding: 14px; font: 0.75rem/1.6 var(--mono); white-space: pre-wrap; overflow-wrap: break-word; tab-size: 2; }
+  .json pre { position: absolute; inset: 0; overflow: hidden; pointer-events: none; color: var(--ink-soft); }
+  .json textarea { position: relative; display: block; width: 100%; min-height: 220px; resize: vertical; border: 0; outline: none; background: transparent; color: var(--ink); -webkit-text-fill-color: transparent; }
+  .json textarea::placeholder { -webkit-text-fill-color: var(--ink-muted); }
+  .json .jk { color: var(--ink); }
+  .json .js { color: var(--good); }
+  .json .jn { color: var(--fair); }
+  .json .jt { color: var(--bad); background: var(--bad-wash); border-radius: 3px; }
+
+  /* Library detail */
+  .signal { display: flex; gap: 12px; padding: 6px 0; border-bottom: 1px solid var(--hairline); font-size: 0.8125rem; }
+  .signal b { flex: none; width: 32px; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .facts { font-size: 0.8125rem; color: var(--ink-soft); }
+  .facts li { display: flex; align-items: flex-start; gap: 6px; padding: 3px 0; }
+  .facts li svg { margin-top: 2px; }
+  .facts li.warn { color: var(--bad); }
+  .option { display: flex; align-items: flex-start; gap: 10px; min-height: 44px; margin-top: 6px; padding: 10px 12px; border: 1px solid var(--hairline-strong); border-radius: var(--radius); font-size: 0.875rem; cursor: pointer; transition: background-color 160ms var(--ease), border-color 160ms var(--ease); }
+  .option:hover { background: var(--panel); }
+  .option:has(input:checked) { border-color: var(--accent); background: var(--accent-wash); }
+  .option.off { cursor: default; color: var(--ink-muted); background: var(--panel); }
+  .option input { margin: 3px 0 0; }
+  .option small { display: block; font-size: 0.8125rem; color: var(--ink-muted); }
+
+  .toast { position: fixed; left: 50%; bottom: 24px; z-index: 200; max-width: calc(100vw - 32px); padding: 10px 18px; border-radius: 999px; background: var(--ink); color: #fff; font-size: 0.875rem; font-weight: 500; box-shadow: var(--float); transform: translateX(-50%); transition: opacity 200ms var(--ease), transform 200ms var(--ease); }
+  .toast.danger { background: var(--bad); }
+  .toast.gone { opacity: 0; transform: translate(-50%, 8px); pointer-events: none; }
+  .gate { max-width: 560px; margin: 0 auto; padding: 56px 24px; }
+  .gate pre { margin: 16px 0; padding: 12px 14px; border-radius: var(--radius); background: var(--panel); font: 0.875rem/1.5 var(--mono); }
+
+  @media (max-width: 860px) {
+    .chart .row { grid-template-columns: 22px 36px minmax(0, 1fr) auto; row-gap: 8px; }
+    .chart.plain .row { grid-template-columns: 36px minmax(0, 1fr) auto; }
+    .chart .mark { width: 36px; height: 36px; }
+    .chart .stars, .chart .trust { grid-column: 3; justify-content: flex-start; }
+    .chart.plain .stars, .chart.plain .trust { grid-column: 2; }
+    .chart .trust { display: flex; gap: 6px; align-items: baseline; }
+    .chart .trust span { display: inline; }
+    .chart .act { grid-column: 4; grid-row: 1; }
+    .chart.plain .act { grid-column: 3; }
+    .desc { white-space: normal; }
+    .status span { display: none; }
+  }
+  @media (max-width: 560px) {
+    .bar { padding: 0 16px; gap: 12px; }
+    .status { display: none; }
+    main { padding: 28px 16px 72px; }
+    h1 { font-size: 1.5rem; }
+    .count { margin-left: 0; width: 100%; }
+    .nav button { min-height: 36px; }
+    .btn { min-height: 36px; }
+    .btn-primary, .btn-tint { min-height: 44px; padding: 0 18px; }
+    .segmented button { min-height: 36px; }
+    .facet, .try { min-height: 36px; }
+    .servers .row { grid-template-columns: 36px minmax(0, 1fr) auto; row-gap: 8px; }
+    .servers .mark { width: 36px; height: 36px; }
+    .servers .state { grid-column: 2; grid-row: 2; }
+    .servers .state:not(.bad) { display: none; }
+    .connect .btn { min-height: 36px; padding: 0 14px; }
+    .servers .act { grid-column: 3; grid-row: 1; }
+    .servers .row.asleep .act { grid-column: 2 / -1; grid-row: 2; justify-content: flex-start; }
+    .tools .row { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
+    .modal { padding: 20px 16px; }
+    .modal-actions .btn { flex: 1 1 auto; }
+    .setting .inp { width: 100%; }
+    .code { font-size: 1.375rem; }
+    .toast { border-radius: 16px; text-align: center; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+  @media (prefers-reduced-transparency: reduce) { .bar { background: #fff; -webkit-backdrop-filter: none; backdrop-filter: none; } }
+  @media (prefers-contrast: more) { :root { --hairline: rgba(0, 0, 0, 0.3); --hairline-strong: rgba(0, 0, 0, 0.5); --ink-muted: #424245; } }
 </style>
-<style>
-.container{max-width:1100px;margin:0 auto;padding:20px 24px}
-header{display:flex;align-items:center;justify-content:space-between;padding:16px 0;border-bottom:1px solid var(--border);margin-bottom:24px}
-.logo{font-size:18px;font-weight:700;letter-spacing:-.3px}.logo span{color:var(--accent)}
-.tabs{display:flex;gap:2px;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:3px}
-.tab{padding:7px 18px;border-radius:8px;font-size:12px;font-weight:600;color:var(--text-dim);cursor:pointer;transition:all .2s}
-.tab.active{background:var(--accent-dim);color:var(--accent)}
-.tab:hover:not(.active){color:var(--text)}
-.stats{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:24px}
-.stat{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:16px;text-align:center}
-.stat-val{font-size:28px;font-weight:700;color:var(--accent)}.stat-val small{font-size:14px;color:var(--text-dim);font-weight:400}
-.stat-label{font-size:12px;color:var(--text-dim);margin-top:4px;text-transform:uppercase;letter-spacing:.5px}
-.toolbar{display:flex;gap:10px;margin-bottom:18px;align-items:center}
-.search{flex:1;position:relative}
-.search input{width:100%;background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:10px 36px 10px 14px;color:var(--text);font-size:13px;outline:none;transition:border-color .2s}
-.search input:focus{border-color:var(--accent)}
-.search-clear{position:absolute;right:10px;top:50%;transform:translateY(-50%);color:var(--text-dim);cursor:pointer;font-size:14px}
-.btn{padding:9px 18px;border-radius:10px;font-size:12px;font-weight:600;cursor:pointer;transition:all .15s;border:1px solid transparent}
-.btn-primary{background:var(--accent);color:#000}.btn-primary:hover{filter:brightness(1.1)}
-.btn-ghost{background:transparent;border-color:var(--border);color:var(--text-dim)}.btn-ghost:hover{border-color:var(--text-dim)}
-.btn-danger{background:rgba(239,68,68,.08);color:var(--danger);border-color:rgba(239,68,68,.2)}.btn-danger:hover{background:rgba(239,68,68,.15)}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:12px}
-.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;cursor:pointer;transition:all .15s}
-.card:hover{border-color:rgba(251,191,36,.25);transform:translateY(-1px)}
-.card-head{display:flex;align-items:center;gap:10px;margin-bottom:10px}
-.card-icon{font-size:22px;width:38px;height:38px;display:flex;align-items:center;justify-content:center;background:var(--accent-dim);border-radius:10px}
-.card-name{font-weight:600;font-size:14px;flex:1}
-.card-dot{width:8px;height:8px;border-radius:50%}.dot-ok{background:var(--ok)}.dot-fail{background:var(--danger)}
-.card.disabled{opacity:.45;filter:grayscale(.4)}
-.card.disabled:hover{opacity:.6}
-.toggle{position:relative;width:36px;height:20px;flex-shrink:0}
-.toggle input{opacity:0;width:0;height:0;position:absolute}
-.toggle-track{position:absolute;inset:0;background:var(--border);border-radius:10px;transition:background .2s;cursor:pointer}
-.toggle input:checked+.toggle-track{background:var(--ok)}
-.toggle-knob{position:absolute;top:2px;left:2px;width:16px;height:16px;background:#fff;border-radius:50%;transition:transform .2s}
-.toggle input:checked~.toggle-knob{transform:translateX(16px)}
-.card-meta{font-size:12px;color:var(--text-dim);display:flex;gap:12px}
-.card-cat{display:inline-block;font-size:12px;padding:2px 8px;border-radius:6px;background:var(--accent-dim);color:var(--accent);margin-top:8px;font-weight:500}
-</style>
-<style>
-/* Modal */
-.overlay{position:fixed;inset:0;background:rgba(0,0,0,.65);display:flex;align-items:center;justify-content:center;z-index:100;backdrop-filter:blur(4px)}
-.modal{background:var(--surface);border:1px solid var(--border);border-radius:16px;padding:24px;width:540px;max-height:85vh;overflow-y:auto;animation:slideUp .2s}
-@keyframes slideUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
-.modal-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:18px}
-.modal-title{font-size:16px;font-weight:700}
-.modal-close{color:var(--text-dim);font-size:18px;cursor:pointer;background:none;border:none}
-.modal-actions{display:flex;gap:8px;justify-content:flex-end;margin-top:20px}
-.modal-actions-between{justify-content:space-between}
-
-/* JSON Editor with overlay highlighting */
-.json-editor{position:relative;border-radius:10px;overflow:hidden;border:1px solid var(--border);background:#0d0d14;transition:border-color .2s}
-.json-editor:focus-within{border-color:var(--accent)}
-.json-highlight,.json-input{font-family:'SF Mono',Monaco,Consolas,monospace;font-size:12px;line-height:1.6;padding:14px;white-space:pre-wrap;word-wrap:break-word;tab-size:2}
-.json-highlight{position:absolute;inset:0;pointer-events:none;overflow:hidden;color:transparent}
-.json-input{width:100%;min-height:220px;resize:vertical;background:transparent;color:var(--text);border:none;outline:none;caret-color:var(--accent);-webkit-text-fill-color:transparent}
-.json-highlight .jk{color:#7dd3fc} /* keys */
-.json-highlight .js{color:#a5b4fc} /* string values */
-.json-highlight .jn{color:var(--accent)} /* numbers */
-.json-highlight .jt{color:#fca5a5;font-weight:600;background:rgba(252,165,165,.08);border-radius:3px;padding:0 2px} /* tokens/secrets */
-.json-highlight .jp{color:var(--text-dim)} /* punctuation */
-.json-error{font-size:12px;color:var(--danger);padding:8px 12px;background:rgba(239,68,68,.06);border:1px solid rgba(239,68,68,.15);border-radius:8px;margin-top:8px}
-.json-hint{font-size:12px;color:var(--text-dim);margin-bottom:10px;line-height:1.5}
-
-/* Icon picker */
-.icon-picker{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:14px}
-.icon-opt{width:36px;height:36px;display:flex;align-items:center;justify-content:center;font-size:18px;border-radius:8px;cursor:pointer;border:2px solid transparent;background:var(--card);transition:all .15s}
-.icon-opt:hover{border-color:var(--border)}
-.icon-opt.active{border-color:var(--accent);background:var(--accent-dim)}
-
-/* Info box */
-.info-box{padding:10px 14px;border-radius:10px;margin-top:12px;font-size:12px}
-.info-ok{background:rgba(34,197,94,.06);border:1px solid rgba(34,197,94,.15);color:var(--ok)}
-.info-fail{background:rgba(239,68,68,.06);border:1px solid rgba(239,68,68,.15);color:var(--danger)}
-.info-title{font-weight:600}.info-desc{color:var(--text-dim);margin-top:2px}
-
-/* Toast */
-.toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);padding:10px 24px;border-radius:10px;font-size:13px;font-weight:500;background:var(--ok);color:#fff;z-index:200;transition:opacity .3s}
-.toast.toast-danger{background:var(--danger)}
-.toast.hidden{opacity:0;pointer-events:none}
-
-/* Gen log */
-.gen-log{margin-top:14px;background:var(--card);border:1px solid var(--border);border-radius:10px;padding:12px;max-height:200px;overflow-y:auto}
-.gl{font-size:12px;padding:3px 0;font-family:monospace}.gl-ok{color:var(--ok)}.gl-err{color:var(--danger)}.gl-info{color:var(--blue)}
-
-/* Settings */
-.setting-row{display:flex;align-items:center;gap:16px;padding:14px 0;border-bottom:1px solid var(--border)}
-.setting-label{flex:1}.setting-name{font-weight:600;font-size:13px}.setting-desc{font-size:12px;color:var(--text-dim);margin-top:2px}
-.setting-input select,.setting-input input{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px 12px;color:var(--text);font-size:13px;outline:none}
-.setting-input select:focus,.setting-input input:focus{border-color:var(--accent)}
-
-/* Tools view */
-.tool-list{display:flex;flex-direction:column;gap:6px}
-.tool-row{display:flex;align-items:center;gap:12px;padding:10px 14px;background:var(--card);border:1px solid var(--border);border-radius:10px;font-size:12px}
-.tool-name{font-weight:600;color:var(--accent);min-width:180px;font-family:monospace}
-.tool-server{color:var(--text-dim);min-width:120px}
-.tool-desc{color:var(--text-dim);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-
-.spinner{display:inline-block;width:14px;height:14px;border:2px solid rgba(0,0,0,.2);border-top-color:#000;border-radius:50%;animation:spin .6s linear infinite;margin-right:6px;vertical-align:middle}
-@keyframes spin{to{transform:rotate(360deg)}}
-.hidden{display:none!important}
-.pill{font-size:12px;padding:1px 7px;border-radius:6px;font-weight:600;margin-left:6px}
-.pill-red{background:rgba(239,68,68,.1);color:var(--danger)}
-</style>
-<style>
-/* Library */
-.lib-head{display:flex;align-items:center;gap:10px;margin-bottom:6px}
-.lib-sync{font-size:12px;color:var(--text-dim);margin:0 0 14px 2px;min-height:14px}
-.lib-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:14px;display:flex;flex-direction:column;gap:8px;cursor:pointer;transition:all .15s}
-.lib-card:hover{border-color:rgba(251,191,36,.25);transform:translateY(-1px)}
-.lib-top{display:flex;gap:10px;align-items:flex-start}
-.lib-icon{width:36px;height:36px;border-radius:9px;background:var(--accent-dim);display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0;overflow:hidden}
-.lib-icon img{width:100%;height:100%;object-fit:cover}
-.lib-title{font-weight:600;font-size:13px;line-height:1.3;word-break:break-word}
-.lib-name{font-size:12px;color:var(--text-dim);font-family:'SF Mono',Monaco,monospace;word-break:break-all}
-.lib-desc{font-size:12px;color:var(--text-dim);line-height:1.45;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;min-height:34px}
-.lib-foot{display:flex;align-items:center;gap:6px;margin-top:auto;flex-wrap:wrap}
-.trust{font-size:12px;font-weight:700;padding:2px 8px;border-radius:6px}
-.trust-high{background:rgba(34,197,94,.12);color:var(--ok)}
-.trust-medium{background:rgba(251,191,36,.12);color:var(--accent)}
-.trust-low{background:rgba(239,68,68,.12);color:var(--danger)}
-.kind{font-size:12px;padding:2px 7px;border-radius:6px;background:var(--surface);border:1px solid var(--border);color:var(--text-dim)}
-.lib-installed{font-size:12px;font-weight:700;color:var(--ok);margin-left:auto}
-.lib-more{display:flex;justify-content:center;margin:18px 0}
-.sig{display:flex;gap:10px;font-size:12px;padding:4px 0;border-bottom:1px solid var(--border)}
-.sig-pts{width:34px;text-align:right;font-weight:700;font-family:monospace}
-.sig-pos{color:var(--ok)}.sig-neg{color:var(--danger)}.sig-zero{color:var(--text-dim)}
-.lib-section{font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-dim);margin:16px 0 8px}
-.lib-warn{font-size:12px;color:var(--danger);padding:3px 0}
-.lib-cap{font-size:12px;color:var(--text-dim);padding:3px 0}
-.lib-opt{display:flex;gap:8px;align-items:flex-start;padding:8px 10px;border:1px solid var(--border);border-radius:10px;margin-bottom:6px;font-size:12px;cursor:pointer}
-.lib-opt.disabled{opacity:.45;cursor:default}
-.lib-opt input{margin-top:2px}
-.lib-field{margin-bottom:10px}
-.lib-field label{display:block;font-size:12px;font-weight:600;margin-bottom:4px}
-.lib-field .hint{font-size:12px;color:var(--text-dim);margin-bottom:4px}
-.lib-field input{width:100%;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px 10px;color:var(--text);font-size:13px;outline:none}
-.lib-field input:focus{border-color:var(--accent)}
-.lib-field.missing input{border-color:var(--danger)}
-.lib-links a{color:var(--blue);font-size:12px;margin-right:12px;text-decoration:none}
-</style>
-<style>
-/* Client accounts */
-#view-clients .btn{white-space:nowrap}
-.cl-path{flex:1;min-width:0;font-size:12px;color:var(--text-dim);text-align:right;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl}
-.cl-intro{font-size:12px;color:var(--text-dim);line-height:1.5;margin-bottom:16px;max-width:760px}
-.cl-card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:18px;margin-bottom:14px}
-.cl-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:10px;flex-wrap:wrap}
-.cl-title{font-size:16px;font-weight:700;color:var(--accent)}
-.cl-actions{display:flex;gap:8px;flex-wrap:wrap}
-.cl-folders{font-size:12px;color:var(--text-dim);font-family:'SF Mono',Monaco,monospace;margin-bottom:12px;word-break:break-all}
-.cl-table-wrap{overflow-x:auto}
-.cl-table{width:100%;border-collapse:collapse;font-size:12px;text-align:left}
-.cl-table th{color:var(--text-dim);font-weight:600;padding:6px 8px;border-bottom:1px solid var(--border);white-space:nowrap}
-.cl-table td{padding:8px;border-bottom:1px solid var(--border);vertical-align:top}
-.cl-server{font-weight:600;white-space:nowrap}
-.cl-dim{color:var(--text-dim)}
-.cl-ok{color:var(--ok);font-weight:600}
-.cl-miss{color:var(--danger);font-weight:600}
-.cl-err{color:var(--danger);margin-top:3px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cl-dot{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:5px;vertical-align:middle}
-.cl-off{background:var(--border)}
-.cl-secret{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:2px 0}
-.cl-name{font-family:'SF Mono',Monaco,monospace}
-.cl-link{background:none;border:none;color:var(--blue);font-size:12px;cursor:pointer;padding:0}
-.cl-link:hover{text-decoration:underline}
-.cl-link-danger{color:var(--danger)}
-.cl-check{max-width:260px;word-break:break-word}
-.cl-section{font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-dim);margin:14px 0 6px}
-.cl-chip{display:inline-block;font-size:12px;padding:2px 8px;border-radius:6px;background:var(--surface);border:1px solid var(--border);margin:0 4px 4px 0}
-.cl-warn{font-size:12px;color:var(--accent);margin-top:6px}
-.cl-row{border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-bottom:6px}
-.cl-row-head{display:flex;align-items:center;gap:10px}
-.cl-row-name{flex:1;font-weight:600;font-size:13px;word-break:break-all}
-.cl-row select,.cl-input{background:var(--card);border:1px solid var(--border);border-radius:8px;padding:6px 10px;color:var(--text);font-size:12px;outline:none}
-.cl-row select:focus,.cl-input:focus{border-color:var(--accent)}
-.cl-vars{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:8px;font-size:12px}
-.cl-vars label{display:flex;align-items:center;gap:5px;font-family:'SF Mono',Monaco,monospace}
-.cl-url{width:100%;font-family:'SF Mono',Monaco,monospace;font-size:12px}
-.cn-line{display:flex;flex-wrap:wrap;gap:4px 10px;margin-top:6px;font-size:12px}
-.cn-steps{border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:12px 0;font-size:12px;color:var(--text-dim);line-height:1.5}
-.cn-steps .cl-actions{margin:8px 0}
-.cn-row{display:flex;gap:6px}
-.cn-row input{flex:1}
-.cn-code{font-family:'SF Mono',Monaco,monospace;font-size:28px;font-weight:700;letter-spacing:4px;text-align:center;padding:14px;margin:12px 0;border:1px dashed var(--border);border-radius:10px;color:var(--text)}
-.cn-error{color:var(--danger)}
-.ta-box{border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:13px}
-.ta-box.ta-bad{border-color:var(--danger)}
-.ta-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:3px 0}
-.ta-row .ta-msg{flex:1;min-width:200px}
-.cat-box{border:1px solid var(--border);border-radius:10px;padding:10px 14px;margin-bottom:14px}
-.cat-title{font-size:12px;text-transform:uppercase;letter-spacing:.5px;color:var(--text-dim);margin-bottom:8px}
-.cat-list{display:flex;flex-wrap:wrap;gap:8px}
-.cat-item{display:flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:8px;padding:4px 6px 4px 10px;font-size:13px}
-.cl-browser{margin-top:6px;font-size:12px;color:var(--text-dim);display:flex;align-items:center;gap:6px}
-</style>
-</head><body>
-<div class="container" id="main-content">
-  <header>
-    <div class="logo"><svg width="28" height="28" viewBox="0 0 28 28" fill="none" style="vertical-align:middle;margin-right:8px"><circle cx="14" cy="14" r="4.5" fill="#fbbf24"/><circle cx="5" cy="5" r="2" fill="#fbbf24" opacity=".5"/><circle cx="23" cy="5" r="2" fill="#fbbf24" opacity=".5"/><circle cx="5" cy="23" r="2" fill="#fbbf24" opacity=".5"/><circle cx="23" cy="23" r="2" fill="#fbbf24" opacity=".5"/><circle cx="14" cy="2.5" r="1.5" fill="#fbbf24" opacity=".4"/><circle cx="25.5" cy="14" r="1.5" fill="#fbbf24" opacity=".4"/><circle cx="2.5" cy="14" r="1.5" fill="#fbbf24" opacity=".4"/><line x1="5" y1="5" x2="11" y2="11.5" stroke="#fbbf24" stroke-width=".8" opacity=".3"/><line x1="23" y1="5" x2="17" y2="11.5" stroke="#fbbf24" stroke-width=".8" opacity=".3"/><line x1="5" y1="23" x2="11" y2="16.5" stroke="#fbbf24" stroke-width=".8" opacity=".3"/><line x1="23" y1="23" x2="17" y2="16.5" stroke="#fbbf24" stroke-width=".8" opacity=".3"/><line x1="14" y1="2.5" x2="14" y2="9.5" stroke="#fbbf24" stroke-width=".8" opacity=".3"/><line x1="25.5" y1="14" x2="18.5" y2="14" stroke="#fbbf24" stroke-width=".8" opacity=".3"/><line x1="2.5" y1="14" x2="9.5" y2="14" stroke="#fbbf24" stroke-width=".8" opacity=".3"/></svg>Mcp<span>Hub</span></div>
-    <div class="tabs">
-      <div class="tab active" data-view="servers" onclick="switchView('servers')">Servers</div>
-      <div class="tab" data-view="library" onclick="switchView('library')">Library</div>
-      <div class="tab" data-view="tools" onclick="switchView('tools')">Tools</div>
-      <div class="tab" data-view="clients" onclick="switchView('clients')">Client accounts</div>
-      <div class="tab" data-view="metrics" onclick="switchView('metrics')">Metrics</div>
-      <div class="tab" data-view="logs" onclick="switchView('logs')">Logs</div>
-      <div class="tab" data-view="settings" onclick="switchView('settings')">Settings</div>
-    </div>
-  </header>
-
-  <div class="stats">
-    <div class="stat"><div class="stat-val" id="stat-servers">0</div><div class="stat-label">Servers</div></div>
-    <div class="stat"><div class="stat-val" id="stat-tools">0</div><div class="stat-label">Tools Indexed</div></div>
-    <div class="stat"><div class="stat-val"><span id="online-count" style="color:var(--ok)">0</span><span style="color:var(--text-dim);font-size:18px;margin:0 4px">/</span><span id="fail-count" style="color:var(--ok)">0</span></div><div class="stat-label">Cached / Failed</div></div>
-    <div class="stat"><div class="stat-val" id="stat-tokens-saved">—</div><div class="stat-label">Tokens Saved</div></div>
-    <div class="stat"><div class="stat-val" id="stat-savings-pct">—</div><div class="stat-label">Context Saved</div></div>
+</head>
+<body>
+<header class="bar">
+  <div class="brand">
+    <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><circle cx="10" cy="10" r="2.4"/><path d="M10 2.5v3M10 14.5v3M2.5 10h3M14.5 10h3M4.7 4.7l2.1 2.1M13.2 13.2l2.1 2.1M15.3 4.7l-2.1 2.1M6.8 13.2l-2.1 2.1"/></svg>
+    McpHub
   </div>
-  <!-- Servers View -->
+  <nav class="nav" aria-label="Sections">
+    <button type="button" data-view="servers" aria-current="page" onclick="switchView('servers')">Servers</button>
+    <button type="button" data-view="library" onclick="switchView('library')">Library</button>
+    <button type="button" data-view="tools" onclick="switchView('tools')">Tools</button>
+    <button type="button" data-view="clients" onclick="switchView('clients')">Client accounts</button>
+    <button type="button" data-view="metrics" onclick="switchView('metrics')">Metrics</button>
+    <button type="button" data-view="logs" onclick="switchView('logs')">Logs</button>
+    <button type="button" data-view="settings" onclick="switchView('settings')">Settings</button>
+  </nav>
+  <div class="status" id="hub-status" role="status"></div>
+</header>
+
+<main id="main-content">
   <div id="token-alerts"></div>
-  <div id="view-servers">
+
+  <!-- Servers -->
+  <section id="view-servers">
+    <h1>Servers</h1>
+    <p class="lede">The MCP servers behind your agents. An active server answers calls. An asleep one is stopped and hidden from agents until you wake it up.</p>
+    <dl class="stats">
+      <div><dt>Active servers</dt><dd id="stat-servers">0</dd></div>
+      <div><dt>Tools indexed</dt><dd id="stat-tools">0</dd></div>
+      <div><dt>Cached, failing</dt><dd><span id="online-count">0</span><small>, </small><span id="fail-count">0</span></dd></div>
+      <div><dt>Tokens saved</dt><dd id="stat-tokens-saved">n/a</dd></div>
+      <div><dt>Context saved</dt><dd id="stat-savings-pct">n/a</dd></div>
+    </dl>
     <div class="toolbar">
-      <div class="search"><input id="search-input" placeholder="Search servers..." oninput="renderGrid()"><span class="search-clear hidden" id="search-clear" onclick="document.getElementById('search-input').value='';renderGrid()">✕</span></div>
-      <button class="btn btn-primary" onclick="showAddModal()">+ Add Server</button>
-      <button class="btn btn-ghost" id="rebuild-btn" onclick="regenerateCache()">↻ Rebuild Cache</button>
+      <div class="search" role="search">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8.6" cy="8.6" r="5.6"/><path d="m13 13 4 4"/></svg>
+        <input type="search" id="search-input" aria-label="Search your servers" placeholder="Search your servers" oninput="renderGrid()">
+      </div>
+      <button type="button" class="btn btn-primary" onclick="showAddModal()">Add server</button>
+      <button type="button" class="btn" id="rebuild-btn" onclick="regenerateCache()">Rebuild cache</button>
     </div>
     <div id="catalog-box"></div>
-    <div class="grid" id="server-grid"></div>
-    <div class="gen-log hidden" id="gen-log"></div>
-  </div>
-
-  <!-- Library View -->
-  <div id="view-library" class="hidden">
-    <div class="lib-head">
-      <div class="search" style="flex:1"><input id="lib-search" placeholder="Search the official MCP Registry (GitHub, Postgres, Notion, Stripe...)" oninput="libSearchSoon()"></div>
-      <button class="btn btn-ghost" onclick="libSync()" title="Refresh the local copy of the catalog">↻ Update catalog</button>
-    </div>
-    <div class="lib-sync" id="lib-sync"></div>
-    <div class="grid" id="lib-grid"></div>
-    <div class="lib-more hidden" id="lib-more"><button class="btn btn-ghost" onclick="libLoadMore()">Load more</button></div>
-  </div>
-
-  <!-- Tools View -->
-  <div id="view-tools" class="hidden">
-    <div class="toolbar"><div class="search"><input id="tool-search" placeholder="Search tools..." oninput="renderTools()"></div></div>
-    <div class="tool-list" id="tool-list"></div>
-  </div>
-
-  <!-- Client accounts View -->
-  <div id="view-clients" class="hidden">
-    <div class="toolbar">
-      <button class="btn btn-primary" onclick="clientAddOpen()">+ Add client</button>
-      <button class="btn btn-ghost" onclick="fetchClients()">↻ Refresh</button>
-      <div class="cl-path" id="clients-path"></div>
-    </div>
-    <div class="cl-intro">Each client account has its own tokens (in its own Keychain item), its own server instances and its own isolated HOME. It is used automatically when an agent works in one of its folders. Token values are write-only here: they are never shown or sent back to this page.</div>
-    <div id="clients-list"></div>
-  </div>
-
-  <!-- Metrics View -->
-  <div id="view-metrics" class="hidden">
-    <div style="background:var(--card);border:1px solid var(--border);border-radius:14px;padding:20px;margin-bottom:16px">
-      <h3 style="margin-bottom:16px;font-size:15px">Global Metrics</h3>
-      <div style="display:flex;gap:32px">
-        <div>
-          <div style="font-size:12px;color:var(--text-dim);text-transform:uppercase;margin-bottom:4px">Total Requests</div>
-          <div style="font-size:24px;font-weight:700;color:var(--accent)" id="metric-total-req">0</div>
-        </div>
-        <div>
-          <div style="font-size:12px;color:var(--text-dim);text-transform:uppercase;margin-bottom:4px">Active Sessions</div>
-          <div style="font-size:24px;font-weight:700;color:var(--ok)" id="metric-sessions">0</div>
-        </div>
-        <div>
-          <div style="font-size:12px;color:var(--text-dim);text-transform:uppercase;margin-bottom:4px">Uptime</div>
-          <div style="font-size:24px;font-weight:700;color:var(--blue)" id="metric-uptime">0s</div>
-        </div>
+    <div class="controls">
+      <div class="segmented" role="tablist" aria-label="Server state">
+        <button type="button" role="tab" id="tab-active" aria-selected="true" aria-controls="server-grid" onclick="setServerTab('active')">Active<span class="n num" id="count-active">0</span></button>
+        <button type="button" role="tab" id="tab-asleep" aria-selected="false" aria-controls="server-grid" onclick="setServerTab('asleep')">Asleep<span class="n num" id="count-asleep">0</span></button>
       </div>
     </div>
-    
-    <h3 style="margin-bottom:12px;font-size:15px">Server Metrics</h3>
-    <div class="grid" id="metrics-grid"></div>
+    <ul class="rows servers" id="server-grid" role="tabpanel" aria-live="polite"></ul>
+    <div class="log short scroll hidden" id="gen-log" role="status"></div>
+  </section>
 
-    <h3 style="margin:20px 0 12px;font-size:15px">Tool Metrics</h3>
-    <div id="tool-metrics" style="font-size:12px"></div>
+  <!-- Library -->
+  <section id="view-library" class="hidden">
+    <h1>Library</h1>
+    <p class="lede" id="lib-lede">Every server of the official MCP Registry. Each one is scored before you add it. Once added, its tools are pinned and every call is audited.</p>
+    <div class="search big" role="search" id="lib-field">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8.6" cy="8.6" r="5.6"/><path d="m13 13 4 4"/></svg>
+      <span id="lib-tokens" style="display:contents"></span>
+      <input type="search" id="lib-search" aria-label="Search the library" aria-describedby="lib-understood" placeholder="A name, a service, or what it should do" oninput="libInput(false)" onkeydown="libKey(event)">
+    </div>
+    <p class="understood" id="lib-understood">These words become filters: <b>remote</b>, <b>local</b>, <b>trusted</b>, <b>installed</b>, <b>not installed</b>. The rest is searched as text. Try
+      <span class="tries">
+        <button type="button" class="try" onclick="libTry('browser, remote')">browser, remote</button>
+        <button type="button" class="try" onclick="libTry('database, local')">database, local</button>
+        <button type="button" class="try" onclick="libTry('docs, trusted')">docs, trusted</button>
+      </span>
+    </p>
+    <div class="controls">
+      <div class="segmented" role="tablist" aria-label="Order" id="lib-order">
+        <button type="button" role="tab" data-sort="popular" aria-selected="true" onclick="libSetSort('popular')">Popular</button>
+        <button type="button" role="tab" data-sort="recent" aria-selected="false" onclick="libSetSort('recent')">Recently updated</button>
+        <button type="button" role="tab" data-sort="trusted" aria-selected="false" onclick="libSetSort('trusted')">Most trusted</button>
+        <button type="button" role="tab" data-sort="az" aria-selected="false" onclick="libSetSort('az')">A to Z</button>
+      </div>
+      <div class="facets" role="group" aria-label="Narrow down" id="lib-facets">
+        <button type="button" class="facet" data-filter="remote" aria-pressed="false" onclick="libToggleFilter('remote')">Remote</button>
+        <button type="button" class="facet" data-filter="local" aria-pressed="false" onclick="libToggleFilter('local')">Runs locally</button>
+        <button type="button" class="facet" data-filter="trust80" aria-pressed="false" onclick="libToggleFilter('trust80')">Trust 80+</button>
+        <button type="button" class="facet" data-filter="not-installed" aria-pressed="false" onclick="libToggleFilter('not-installed')">Not installed</button>
+      </div>
+    </div>
+    <p class="note" id="lib-caption" style="margin-top:14px" role="status"></p>
+    <ol class="rows chart" id="lib-grid" style="margin-top:10px"></ol>
+    <div class="foot">
+      <span class="num" id="lib-shown"></span>
+      <button type="button" class="btn hidden" id="lib-more" onclick="libLoadMore()">Show 30 more</button>
+    </div>
+    <div class="foot">
+      <span id="lib-sync"></span>
+      <button type="button" class="btn" onclick="libSync()">Update catalog</button>
+    </div>
+  </section>
 
-  </div>
-
-  <!-- Logs View -->
-  <div id="view-logs" class="hidden">
+  <!-- Tools -->
+  <section id="view-tools" class="hidden">
+    <h1>Tools</h1>
+    <p class="lede">Every tool indexed from your active servers. Agents find them through McpHub search instead of loading each definition.</p>
     <div class="toolbar">
-      <button class="btn btn-ghost" onclick="clearLogs()">🚫 Clear View</button>
-      <button class="btn btn-primary" id="btn-toggle-logs" onclick="toggleLogs()">▶️ Connect Stream</button>
-      <div style="flex:1"></div>
-      <div style="font-size:12px;color:var(--text-dim)">Streaming from ~/.McpHub/mcphub.log</div>
+      <div class="search" role="search">
+        <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8.6" cy="8.6" r="5.6"/><path d="m13 13 4 4"/></svg>
+        <input type="search" id="tool-search" aria-label="Search tools" placeholder="A tool or a server name" oninput="renderTools()">
+      </div>
     </div>
-    <div id="live-logs" style="background:#0d0d14;border:1px solid var(--border);border-radius:10px;padding:12px;height:400px;overflow-y:auto;font-family:monospace;font-size:12px;line-height:1.5">
-      <div style="color:var(--text-dim)">Click 'Connect Stream' to start tailing logs...</div>
-    </div>
-  </div>
+    <p class="note" id="tool-count" style="margin-top:14px" role="status"></p>
+    <ul class="rows tools" id="tool-list" style="margin-top:10px"></ul>
+  </section>
 
-  <!-- Settings View -->
-  <div id="view-settings" class="hidden">
-    <div class="setting-row"><div class="setting-label"><div class="setting-name">Mode</div><div class="setting-desc">discover = 2 meta-tools, passthrough = all tools exposed</div></div><div class="setting-input"><select id="setting-mode"><option value="discover">discover</option><option value="passthrough">passthrough</option></select></div></div>
-    <div class="setting-row"><div class="setting-label"><div class="setting-name">Idle Timeout (seconds)</div><div class="setting-desc">Kill idle server processes after this duration</div></div><div class="setting-input"><input type="number" id="setting-timeout" value="300" min="30" max="3600"></div></div>
-    <div class="setting-row"><div class="setting-label"><div class="setting-name">Cache</div><div class="setting-desc" id="cache-info">No cache</div></div><div><button class="btn btn-ghost" id="settings-rebuild" onclick="regenerateCache()">↻ Rebuild</button></div></div>
-    <div style="margin-top:20px"><button class="btn btn-primary" onclick="saveSettings()">Save Settings</button></div>
-  </div>
-  <!-- Add Modal -->
-  <div class="overlay hidden" id="add-modal" onclick="hideAddModal()">
-    <div class="modal" onclick="event.stopPropagation()">
-      <div class="modal-head"><h2 class="modal-title">Add MCP Server</h2><button class="modal-close" onclick="hideAddModal()">✕</button></div>
-      <div class="json-hint">Paste JSON from any MCP server README or Cursor config. Single or multiple servers accepted. Supports <code>mcpServers</code> wrapper.</div>
-      <div class="json-editor">
-        <div class="json-highlight" id="add-highlight"></div>
-        <textarea class="json-input" id="add-json" spellcheck="false" oninput="syncHighlight('add')" onscroll="syncScroll('add')" placeholder='{
+  <!-- Client accounts -->
+  <section id="view-clients" class="hidden">
+    <h1>Client accounts</h1>
+    <p class="lede">Each client account has its own tokens (in its own Keychain item), its own server instances and its own isolated HOME. It is used automatically when an agent works in one of its folders. Token values are write-only here: they are never shown or sent back to this page.</p>
+    <div class="toolbar">
+      <button type="button" class="btn btn-primary" onclick="clientAddOpen()">Add client</button>
+      <button type="button" class="btn" onclick="fetchClients()">Refresh</button>
+      <span class="note mono push" id="clients-path"></span>
+    </div>
+    <div id="clients-list"></div>
+  </section>
+
+  <!-- Metrics -->
+  <section id="view-metrics" class="hidden">
+    <h1>Metrics</h1>
+    <p class="lede">Calls that went through McpHub since it started.</p>
+    <dl class="stats">
+      <div><dt>Total requests</dt><dd id="metric-total-req">0</dd></div>
+      <div><dt>Active sessions</dt><dd id="metric-sessions">0</dd></div>
+      <div><dt>Uptime</dt><dd id="metric-uptime">0s</dd></div>
+    </dl>
+    <h2>Servers</h2>
+    <div id="metrics-grid"></div>
+    <h2>Tools</h2>
+    <div id="tool-metrics"></div>
+  </section>
+
+  <!-- Logs -->
+  <section id="view-logs" class="hidden">
+    <h1>Logs</h1>
+    <p class="lede">The live tail of mcphub.log, the file McpHub writes in its own folder.</p>
+    <div class="toolbar">
+      <button type="button" class="btn btn-primary" id="btn-toggle-logs" onclick="toggleLogs()">Connect stream</button>
+      <button type="button" class="btn" onclick="clearLogs()">Clear view</button>
+    </div>
+    <div class="log scroll" id="live-logs" role="log" aria-label="McpHub log" tabindex="0"><div class="sys">Connect the stream to follow the log as it is written.</div></div>
+  </section>
+
+  <!-- Settings -->
+  <section id="view-settings" class="hidden">
+    <h1>Settings</h1>
+    <div class="setting">
+      <div><label for="setting-mode">Mode</label><p>discover exposes a few meta-tools and lets agents search the rest. passthrough exposes every tool of every server.</p></div>
+      <select class="inp" id="setting-mode"><option value="discover">discover</option><option value="passthrough">passthrough</option></select>
+    </div>
+    <div class="setting">
+      <div><label for="setting-timeout">Idle timeout, in seconds</label><p>A server process is stopped after this long without a call.</p></div>
+      <input class="inp num" type="number" id="setting-timeout" value="300" min="30" max="3600">
+    </div>
+    <div class="setting">
+      <div><div class="title">Cache</div><p id="cache-info">No cache</p></div>
+      <button type="button" class="btn" id="settings-rebuild" onclick="regenerateCache()">Rebuild</button>
+    </div>
+    <div class="toolbar"><button type="button" class="btn btn-primary" onclick="saveSettings()">Save settings</button></div>
+  </section>
+</main>
+
+<!-- Add server -->
+<div class="overlay hidden" id="add-modal" onclick="hideAddModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="add-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="add-title">Add a server</h2><button type="button" class="x" aria-label="Close" onclick="hideAddModal()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <p class="note">Paste the JSON from any MCP server README or Cursor config. One server or several, with or without the <code>mcpServers</code> wrapper.</p>
+    <div class="json">
+      <pre id="add-highlight" aria-hidden="true"></pre>
+      <textarea id="add-json" aria-label="Server configuration, JSON" spellcheck="false" oninput="syncHighlight('add')" onscroll="syncScroll('add')" placeholder='{
   "github": {
     "command": "npx",
     "args": ["-y", "@modelcontextprotocol/server-github"],
     "env": { "GITHUB_TOKEN": "your-token-here" }
   }
 }'></textarea>
-      </div>
-      <div class="json-error hidden" id="add-json-error"></div>
-      <div class="modal-actions"><button class="btn btn-ghost" onclick="hideAddModal()">Cancel</button><button class="btn btn-primary" onclick="addServer()">Add Server</button></div>
     </div>
+    <div class="error hidden" id="add-json-error" role="alert"></div>
+    <div class="modal-actions"><button type="button" class="btn" onclick="hideAddModal()">Cancel</button><button type="button" class="btn btn-primary" onclick="addServer()">Add server</button></div>
   </div>
+</div>
 
-  <!-- Edit Modal -->
-  <div class="overlay hidden" id="edit-modal" onclick="hideEditModal()">
-    <div class="modal" onclick="event.stopPropagation()">
-      <div class="modal-head"><h2 class="modal-title" id="edit-title">Edit Server</h2><button class="modal-close" onclick="hideEditModal()">✕</button></div>
-      <div class="json-editor">
-        <div class="json-highlight" id="edit-highlight"></div>
-        <textarea class="json-input" id="edit-json" spellcheck="false" oninput="syncHighlight('edit')" onscroll="syncScroll('edit')"></textarea>
-      </div>
-      <div class="json-error hidden" id="edit-json-error"></div>
-      <div id="edit-info-box"></div>
-      <div id="repair-section"></div>
-      <div class="modal-actions modal-actions-between">
-        <button class="btn btn-danger" onclick="deleteCurrentServer()">Delete</button>
-        <div style="display:flex;gap:8px">
-          <button class="btn btn-ghost" id="repair-btn" onclick="repairServer()" style="display:none">🔧 Repair</button>
-          <button class="btn btn-ghost" onclick="hideEditModal()">Cancel</button>
-          <button class="btn btn-primary" onclick="updateServer()">Save</button>
-        </div>
-      </div>
+<!-- Edit server -->
+<div class="overlay hidden" id="edit-modal" onclick="hideEditModal()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="edit-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="edit-title">Edit server</h2><button type="button" class="x" aria-label="Close" onclick="hideEditModal()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <div class="json">
+      <pre id="edit-highlight" aria-hidden="true"></pre>
+      <textarea id="edit-json" aria-label="Server configuration, JSON" spellcheck="false" oninput="syncHighlight('edit')" onscroll="syncScroll('edit')"></textarea>
     </div>
-  </div>
-
-  <!-- Library detail modal -->
-  <div class="overlay hidden" id="lib-modal" onclick="libClose()">
-    <div class="modal" onclick="event.stopPropagation()" style="width:600px">
-      <div class="modal-head"><h2 class="modal-title" id="lib-m-title">Server</h2><button class="modal-close" onclick="libClose()">✕</button></div>
-      <div id="lib-m-body"></div>
-      <div class="json-error hidden" id="lib-m-error"></div>
-      <div id="lib-m-result"></div>
-      <div class="modal-actions"><button class="btn btn-ghost" onclick="libClose()">Close</button><button class="btn btn-primary" id="lib-m-add" onclick="libInstall()">Add to McpHub</button></div>
-    </div>
-  </div>
-
-  <!-- Client accounts modals -->
-  <div class="overlay hidden" id="client-add-modal" onclick="clientHide('client-add-modal')">
-    <div class="modal" onclick="event.stopPropagation()">
-      <div class="modal-head"><h2 class="modal-title">Add client account</h2><button class="modal-close" aria-label="Close" onclick="clientHide('client-add-modal')">✕</button></div>
-      <div class="lib-field"><label for="client-add-id">Id</label><div class="hint">1 to 32 lowercase letters, digits or dashes, for example acme.</div><input id="client-add-id" autocomplete="off" spellcheck="false"></div>
-      <div class="lib-field"><label for="client-add-dir">Folder</label><div class="hint">Absolute path of the client's work folder. Agents working in it use this account.</div><input id="client-add-dir" autocomplete="off" spellcheck="false" placeholder="/Users/me/Clients/Acme"></div>
-      <div class="lib-field"><label for="client-add-project">Project (optional)</label><div class="hint">Project name in projects.json. An existing project keeps its settings; defaults to the id.</div><input id="client-add-project" autocomplete="off" spellcheck="false"></div>
-      <div class="modal-actions"><button class="btn btn-ghost" onclick="clientHide('client-add-modal')">Cancel</button><button class="btn btn-primary" onclick="clientAddSubmit()">Add</button></div>
-    </div>
-  </div>
-  <div class="overlay hidden" id="client-servers-modal" onclick="clientHide('client-servers-modal')">
-    <div class="modal" style="width:640px" onclick="event.stopPropagation()">
-      <div class="modal-head"><h2 class="modal-title" id="client-servers-title">Servers</h2><button class="modal-close" aria-label="Close" onclick="clientHide('client-servers-modal')">✕</button></div>
-      <div class="json-hint"><b>Own tokens</b>: an isolated instance runs with this client's tokens; choose the variables it gets from the client's Keychain. <b>Shared</b>: the server is used as is (documentation, tools without an account). Any other server is refused in the client's folders.</div>
-      <div class="search" style="margin-bottom:10px"><input id="client-servers-filter" placeholder="Filter servers..." oninput="clientServersRender()" aria-label="Filter servers"></div>
-      <div id="client-servers-rows"></div>
-      <div class="modal-actions"><button class="btn btn-ghost" onclick="clientHide('client-servers-modal')">Cancel</button><button class="btn btn-primary" onclick="clientServersSave()">Save</button></div>
-    </div>
-  </div>
-  <div class="overlay hidden" id="key-modal" onclick="keyClose()">
-    <div class="modal" onclick="event.stopPropagation()">
-      <div class="modal-head"><h2 class="modal-title" id="key-title">Set secret</h2><button class="modal-close" aria-label="Close" onclick="keyClose()">✕</button></div>
-      <div class="json-hint" id="key-hint"></div>
-      <div id="key-create"></div>
-      <div class="lib-field"><label for="key-value" id="key-label">Value</label><div class="cn-row"><input id="key-value" type="password" autocomplete="new-password" spellcheck="false" onkeydown="if(event.key==='Enter')keySubmit(true)"><button class="btn btn-ghost" onclick="keyPaste()">Paste</button></div></div>
-      <div class="lib-field"><label for="key-expires">Expires on (optional)</label><div class="hint">For reminders 14 and 3 days before. Leave empty when the service reports it: Cloudflare and GitHub do.</div><input id="key-expires" type="date"></div>
-      <div class="json-hint" id="key-status"></div>
-      <div class="modal-actions"><button class="btn btn-ghost" onclick="keyClose()">Cancel</button><button class="btn btn-ghost hidden" id="key-force" onclick="keySubmit(false)">Save without checking</button><button class="btn btn-primary" onclick="keySubmit(true)">Save to Keychain</button></div>
-    </div>
-  </div>
-  <div class="overlay hidden" id="device-modal" onclick="deviceClose()">
-    <div class="modal" onclick="event.stopPropagation()">
-      <div class="modal-head"><h2 class="modal-title" id="device-title">Sign in with GitHub</h2><button class="modal-close" aria-label="Close" onclick="deviceClose()">✕</button></div>
-      <div class="json-hint">Copy this code, then approve McpHub on GitHub with the account that owns the repositories. The token goes straight to the Keychain.</div>
-      <div class="cn-code" id="device-code">-</div>
-      <div class="json-hint" id="device-status">Waiting for the approval on GitHub...</div>
-      <div class="modal-actions"><button class="btn btn-ghost" onclick="deviceClose()">Close</button><button class="btn btn-primary" onclick="deviceCopyOpen()">Copy code and open GitHub</button></div>
-    </div>
-  </div>
-  <div class="overlay hidden" id="client-oauth-modal" onclick="clientOauthClose()">
-    <div class="modal" onclick="event.stopPropagation()">
-      <div class="modal-head"><h2 class="modal-title" id="client-oauth-title">Connect</h2><button class="modal-close" aria-label="Close" onclick="clientOauthClose()">✕</button></div>
-      <div class="info-box info-fail" style="margin-top:0"><div class="info-title">Approve with the client's account</div><div class="info-desc">The access is saved for whichever account approves it. Choose the client's browser profile on their card and McpHub opens the page there.</div></div>
-      <div class="lib-field" style="margin-top:14px"><label for="client-oauth-url">Sign-in address</label><input id="client-oauth-url" class="cl-input cl-url" readonly onclick="this.select()"></div>
-      <div class="lib-field"><label for="client-oauth-return">Client on another computer?</label><div class="hint">Send them the address. After Authorize, their browser shows a connection error: they send you the address of that page, paste it here.</div><div class="cn-row"><input id="client-oauth-return" class="cl-input cl-url" autocomplete="off" spellcheck="false" placeholder="http://localhost:24680/oauth/callback?code=..."><button class="btn btn-ghost" onclick="clientOauthReturn()">Finish</button></div></div>
-      <div class="json-hint" id="client-oauth-status">Waiting for the sign-in to complete...</div>
-      <div class="modal-actions"><button class="btn btn-ghost" onclick="clientOauthClose()">Close</button><button class="btn btn-ghost" onclick="clientOauthCopy()">Copy address</button><button class="btn btn-primary" id="client-oauth-open" onclick="clientOauthOpen()">Open</button></div>
-    </div>
-  </div>
-  <div class="toast hidden" id="toast"></div>
-
-  <!-- Welcome popup (first visit) -->
-  <div class="overlay hidden" id="welcome-modal">
-    <div class="modal" onclick="event.stopPropagation()" style="text-align:center">
-      <div style="font-size:48px;margin-bottom:12px">🎉</div>
-      <h2 style="font-size:20px;font-weight:700;margin-bottom:8px">Welcome to McpHub</h2>
-      <p style="color:var(--text-dim);font-size:13px;line-height:1.6;margin-bottom:16px">
-        All your MCP servers are now managed from this dashboard.<br>
-        Add, remove, enable/disable servers. Rebuild cache in one click.
-      </p>
-      <div style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:16px">
-        <div style="font-size:12px;color:var(--text-dim);margin-bottom:6px">★ BOOKMARK THIS URL</div>
-        <div style="font-size:16px;font-weight:700;color:var(--accent);font-family:monospace" id="welcome-url">http://127.0.0.1:24680</div>
-      </div>
-      <p style="color:var(--text-dim);font-size:12px;margin-bottom:18px">
-        Run <code style="background:var(--card);padding:2px 6px;border-radius:4px">McpHub dashboard</code> anytime to reopen.
-      </p>
-      <button class="btn btn-primary" onclick="dismissWelcome()" style="width:100%;padding:12px">Got it, let's go!</button>
+    <div class="error hidden" id="edit-json-error" role="alert"></div>
+    <div id="edit-info-box"></div>
+    <div id="repair-section"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn btn-danger left" onclick="deleteCurrentServer()">Delete</button>
+      <button type="button" class="btn hidden" id="repair-btn" onclick="repairServer()">Repair</button>
+      <button type="button" class="btn" onclick="hideEditModal()">Cancel</button>
+      <button type="button" class="btn btn-primary" onclick="updateServer()">Save</button>
     </div>
   </div>
 </div>
+
+<!-- Library detail -->
+<div class="overlay hidden" id="lib-modal" onclick="libClose()">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="lib-m-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="lib-m-title">Server</h2><button type="button" class="x" aria-label="Close" onclick="libClose()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <div id="lib-m-body"></div>
+    <div class="error hidden" id="lib-m-error" role="alert"></div>
+    <div id="lib-m-result"></div>
+    <div class="modal-actions"><button type="button" class="btn" onclick="libClose()">Close</button><button type="button" class="btn btn-primary" id="lib-m-add" onclick="libInstall()">Add to McpHub</button></div>
+  </div>
+</div>
+
+<!-- Client accounts -->
+<div class="overlay hidden" id="client-add-modal" onclick="clientHide('client-add-modal')">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="client-add-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="client-add-title">Add a client account</h2><button type="button" class="x" aria-label="Close" onclick="clientHide('client-add-modal')"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <div class="field"><label for="client-add-id">Id</label><div class="hint">1 to 32 lowercase letters, digits or dashes, for example acme.</div><input class="inp" id="client-add-id" autocomplete="off" spellcheck="false"></div>
+    <div class="field"><label for="client-add-dir">Folder</label><div class="hint">Absolute path of the client's work folder. Agents working in it use this account.</div><input class="inp" id="client-add-dir" autocomplete="off" spellcheck="false" placeholder="/Users/me/Clients/Acme"></div>
+    <div class="field"><label for="client-add-project">Project (optional)</label><div class="hint">Project name in projects.json. An existing project keeps its settings. Defaults to the id.</div><input class="inp" id="client-add-project" autocomplete="off" spellcheck="false"></div>
+    <div class="modal-actions"><button type="button" class="btn" onclick="clientHide('client-add-modal')">Cancel</button><button type="button" class="btn btn-primary" onclick="clientAddSubmit()">Add</button></div>
+  </div>
+</div>
+<div class="overlay hidden" id="client-servers-modal" onclick="clientHide('client-servers-modal')">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="client-servers-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="client-servers-title">Servers</h2><button type="button" class="x" aria-label="Close" onclick="clientHide('client-servers-modal')"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <p class="note"><b>Own tokens</b>: an isolated instance runs with this client's tokens. Choose the variables it gets from the client's Keychain. <b>Shared</b>: the server is used as is (documentation, tools without an account). Any other server is refused in the client's folders.</p>
+    <div class="search" role="search" style="margin-top:12px">
+      <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8.6" cy="8.6" r="5.6"/><path d="m13 13 4 4"/></svg>
+      <input type="search" id="client-servers-filter" placeholder="Filter servers" oninput="clientServersRender()" aria-label="Filter servers">
+    </div>
+    <div id="client-servers-rows"></div>
+    <div class="modal-actions"><button type="button" class="btn" onclick="clientHide('client-servers-modal')">Cancel</button><button type="button" class="btn btn-primary" onclick="clientServersSave()">Save</button></div>
+  </div>
+</div>
+<div class="overlay hidden" id="key-modal" onclick="keyClose()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="key-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="key-title">Set secret</h2><button type="button" class="x" aria-label="Close" onclick="keyClose()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <p class="note" id="key-hint"></p>
+    <div id="key-create"></div>
+    <div class="field"><label for="key-value" id="key-label">Value</label><div class="inline"><input class="inp" id="key-value" type="password" autocomplete="new-password" spellcheck="false" onkeydown="if(event.key==='Enter')keySubmit(true)"><button type="button" class="btn" onclick="keyPaste()">Paste</button></div></div>
+    <div class="field"><label for="key-expires">Expires on (optional)</label><div class="hint">For reminders 14 and 3 days before. Leave empty when the service reports it: Cloudflare and GitHub do.</div><input class="inp" id="key-expires" type="date"></div>
+    <p class="note" id="key-status" role="status" style="margin-top:12px"></p>
+    <div class="modal-actions"><button type="button" class="btn" onclick="keyClose()">Cancel</button><button type="button" class="btn hidden" id="key-force" onclick="keySubmit(false)">Save without checking</button><button type="button" class="btn btn-primary" onclick="keySubmit(true)">Save to Keychain</button></div>
+  </div>
+</div>
+<div class="overlay hidden" id="device-modal" onclick="deviceClose()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="device-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="device-title">Sign in with GitHub</h2><button type="button" class="x" aria-label="Close" onclick="deviceClose()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <p class="note">Copy this code, then approve McpHub on GitHub with the account that owns the repositories. The token goes straight to the Keychain.</p>
+    <div class="code" id="device-code">-</div>
+    <p class="note" id="device-status" role="status">Waiting for the approval on GitHub...</p>
+    <div class="modal-actions"><button type="button" class="btn" onclick="deviceClose()">Close</button><button type="button" class="btn btn-primary" onclick="deviceCopyOpen()">Copy code and open GitHub</button></div>
+  </div>
+</div>
+<div class="overlay hidden" id="client-oauth-modal" onclick="clientOauthClose()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="client-oauth-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="client-oauth-title">Connect</h2><button type="button" class="x" aria-label="Close" onclick="clientOauthClose()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <div class="panel bad" style="margin-top:0"><div class="panel-title">Approve with the client's account</div><div class="panel-text">The access is saved for whichever account approves it. Choose the client's browser profile on their card and McpHub opens the page there.</div></div>
+    <div class="field"><label for="client-oauth-url">Sign-in address</label><input id="client-oauth-url" class="inp mono" readonly onclick="this.select()"></div>
+    <div class="field"><label for="client-oauth-return">Client on another computer?</label><div class="hint">Send them the address. After Authorize, their browser shows a connection error: they send you the address of that page, paste it here.</div><div class="inline"><input id="client-oauth-return" class="inp mono" autocomplete="off" spellcheck="false" placeholder="http://localhost:24680/oauth/callback?code=..."><button type="button" class="btn" onclick="clientOauthReturn()">Finish</button></div></div>
+    <p class="note" id="client-oauth-status" role="status" style="margin-top:12px">Waiting for the sign-in to complete...</p>
+    <div class="modal-actions"><button type="button" class="btn" onclick="clientOauthClose()">Close</button><button type="button" class="btn" onclick="clientOauthCopy()">Copy address</button><button type="button" class="btn btn-primary" id="client-oauth-open" onclick="clientOauthOpen()">Open</button></div>
+  </div>
+</div>
+
+<!-- Welcome (first visit) -->
+<div class="overlay hidden" id="welcome-modal">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title" onclick="event.stopPropagation()">
+    <h2 id="welcome-title" style="margin:0">Welcome to McpHub</h2>
+    <p class="lede">All your MCP servers are managed from this page: add one, put one to sleep, wake it up, remove it, and rebuild the cache in one click.</p>
+    <p class="note" style="margin-top:16px">Bookmark this address:</p>
+    <div class="url" id="welcome-url" style="margin-top:6px">http://127.0.0.1:24680</div>
+    <p class="note">Run <code>McpHub dashboard</code> anytime to open it again.</p>
+    <div class="modal-actions"><button type="button" class="btn btn-primary" onclick="dismissWelcome()">Got it</button></div>
+  </div>
+</div>
+<div class="toast gone" id="toast" role="status" aria-live="polite"></div>
 <script>
 // Session du tableau de bord : obtenue par le lien à usage unique de `McpHub dashboard`,
 // gardée dans sessionStorage (propre à cette origine) et envoyée en Authorization.
 const MCPHUB_SESSION = (()=>{try{return sessionStorage.getItem('mcphub_session')||''}catch(e){return ''}})();
-if(!MCPHUB_SESSION){document.addEventListener('DOMContentLoaded',()=>{document.body.innerHTML='<div style="font-family:system-ui;padding:40px;max-width:560px;margin:auto"><h2>McpHub</h2><p>Pour ouvrir le tableau de bord, lancez dans un Terminal :</p><pre style="background:#111;color:#eee;padding:12px;border-radius:8px">McpHub dashboard</pre><p>Le lien de connexion est à usage unique et valable 2 minutes.</p></div>';});}
+if(!MCPHUB_SESSION){document.addEventListener('DOMContentLoaded',()=>{document.body.innerHTML='<div class="gate"><h1>McpHub</h1><p class="lede">Pour ouvrir le tableau de bord, lancez dans un Terminal :</p><pre>McpHub dashboard</pre><p class="note">Le lien de connexion est à usage unique et valable 2 minutes.</p></div>';});}
 const __mcphubFetch = window.fetch.bind(window);
 window.fetch = (url, opts = {}) => { opts = Object.assign({}, opts); opts.headers = Object.assign({}, opts.headers || {}, { 'Authorization': 'Bearer ' + MCPHUB_SESSION }); return __mcphubFetch(url, opts); };
 
-let servers=[], settings={mode:'discover',idleTimeout:300}, totalTools=0, cacheExists=false;
-let currentView='servers', editingServerName=null;
+let servers=[], serversLoaded=false, serversError=null, settings={mode:'discover',idleTimeout:300}, totalTools=0, cacheExists=false;
+let currentView='servers', editingServerName=null, serverTab='active', pendingRemove=null;
 
-const ICONS={'github':'🐙','filesystem':'📁','supabase':'⚡','stripe':'💳','playwright':'🎭','firecrawl':'🔥','deepcrawl':'🕷️','MemoryPilot':'🧠','memory':'🧠','openmemory':'🧠','chrome-devtools':'🔧','desktop-commander':'🖥️','resend':'📧','lighthouse':'💡','magic':'✨','sequential-thinking':'🔗','context7':'📚','svelte':'🟠','browserbase':'🌐','browser-mcp':'🌐','cloudflare':'☁️','cloudflare-docs':'☁️','cloudflare-agents-docs':'☁️','app-store-connect':'🍎','xcodemcp':'📱','task-master':'📋','brandcheck':'🔍','depsonar':'📡','stitch':'🧵','recraft':'🎨'};
+// Everything shown here can come from third parties: always escaped.
+function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
+function count(n){return Number(n||0).toLocaleString('en-US')}
+function plural(n,word){return count(n)+' '+word+(n===1?'':'s')}
+
+// Icons: drawn at one stroke weight, never a glyph.
+const SVG=(box,body)=>`<svg class="ic" viewBox="0 0 ${box} ${box}" aria-hidden="true">${body}</svg>`;
+const IC={
+  x:SVG(12,'<path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/>'),
+  check:SVG(12,'<path d="m2.5 6.5 2.4 2.4 4.6-5.4"/>'),
+  star:SVG(16,'<path d="M8 1.9l1.9 3.9 4.2.6-3 3 .7 4.2L8 11.6l-3.8 2 .7-4.2-3-3 4.2-.6z"/>'),
+  alert:SVG(16,'<circle cx="8" cy="8" r="6"/><path d="M8 4.9v3.6M8 11h.01"/>'),
+  lock:SVG(16,'<rect x="3.5" y="7" width="9" height="6.5" rx="1.5"/><path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2"/>'),
+  dot:SVG(16,'<circle cx="8" cy="8" r="2"/>'),
+};
+
+// A server's mark: two characters taken from its name, the way a monogram would be.
+function initials(label){
+  const words=String(label||'').replace(/([a-z0-9])([A-Z])/g,'$1 $2').split(/[^A-Za-z0-9]+/).filter(Boolean);
+  if(!words.length)return '?';
+  const first=words[0][0].toUpperCase();
+  if(words.length>1)return first+words[1][0].toLowerCase();
+  const digit=words[0].slice(1).match(/\d/);
+  return first+(digit?digit[0]:(words[0][1]||'').toLowerCase());
+}
+function mark(label,cls){return `<span class="mark${cls?' '+cls:''}" aria-hidden="true">${esc(initials(label))}</span>`}
+
 const CATS={'github':'DevOps','filesystem':'System','supabase':'Database','stripe':'Payments','playwright':'Testing','firecrawl':'Web Scraping','deepcrawl':'Web Scraping','MemoryPilot':'AI','memory':'AI','openmemory':'AI','chrome-devtools':'DevTools','desktop-commander':'System','resend':'Email','lighthouse':'Performance','magic':'AI','sequential-thinking':'AI','context7':'Docs','svelte':'Frontend','browserbase':'Testing','browser-mcp':'Browser','cloudflare':'Infra','cloudflare-docs':'Infra','cloudflare-agents-docs':'Infra','app-store-connect':'Mobile','xcodemcp':'Mobile','task-master':'Project','brandcheck':'Tools','depsonar':'Tools','stitch':'Design','recraft':'Design'};
-function icon(n){return ICONS[n]||'🔌'}
 function cat(n){return CATS[n]||'Custom'}
-
-// Token patterns to highlight differently
-const TOKEN_PATTERNS = /("(?:TOKEN|KEY|SECRET|PASSWORD|API_KEY|APIKEY|AUTH|CREDENTIALS?|PRIVATE)[^"]*"\s*:\s*)"([^"]+)"/gi;
-const ENV_KEY_PATTERN = /("(?:GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY|SUPABASE_[A-Z_]+|STRIPE_[A-Z_]+|RESEND_[A-Z_]+|FIRECRAWL_[A-Z_]+|BROWSERBASE_[A-Z_]+|[A-Z_]*(?:TOKEN|KEY|SECRET|PASSWORD|API_KEY)[A-Z_]*)"\s*:\s*)"([^"]+)"/gi;
 
 function highlightJson(text){
   if(!text)return '';
-  // Escape HTML
   let h=text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-  // Highlight tokens/secrets first (env values)
+  // Secrets first (values of keys that look like tokens), then keys, strings and numbers.
   h=h.replace(/(&quot;|")((?:[A-Z_]*(?:TOKEN|KEY|SECRET|PASSWORD|API_KEY|APIKEY|AUTH)[A-Z_]*))\1(\s*:\s*)(&quot;|")([^"&]*)\4/gi,
     '<span class="jk">"$2"</span>$3<span class="jt">"$5"</span>');
-  // Keys
   h=h.replace(/("([^"\\]|\\.)*")\s*:/g,'<span class="jk">$1</span>:');
-  // String values (not already highlighted)
   h=h.replace(/:(\s*)"(([^"\\]|\\.)*)"/g,':<span class="js">$1"$2"</span>');
-  // Numbers
   h=h.replace(/:\s*(\d+\.?\d*)/g,': <span class="jn">$1</span>');
-  // Punctuation
-  h=h.replace(/([{}\[\],])/g,'<span class="jp">$1</span>');
   return h;
 }
 function syncHighlight(prefix){
-  const ta=document.getElementById(prefix+'-json');
-  const hi=document.getElementById(prefix+'-highlight');
-  hi.innerHTML=highlightJson(ta.value)+'\n';
+  document.getElementById(prefix+'-highlight').innerHTML=highlightJson(document.getElementById(prefix+'-json').value)+'\n';
 }
 function syncScroll(prefix){
-  const ta=document.getElementById(prefix+'-json');
-  const hi=document.getElementById(prefix+'-highlight');
+  const ta=document.getElementById(prefix+'-json'),hi=document.getElementById(prefix+'-highlight');
   hi.scrollTop=ta.scrollTop;hi.scrollLeft=ta.scrollLeft;
 }
 
+let toastTimer=null;
 function notify(msg,type='success'){
   const t=document.getElementById('toast');t.textContent=msg;
-  t.className='toast'+(type==='danger'?' toast-danger':'');
-  setTimeout(()=>t.classList.add('hidden'),3000);
+  t.className='toast'+(type==='danger'?' danger':'');
+  clearTimeout(toastTimer);toastTimer=setTimeout(()=>t.classList.add('gone'),3200);
 }
+function busy(btn,label){btn.disabled=true;btn.classList.add('busy');btn.textContent=label}
+function idle(btn,label){btn.disabled=false;btn.classList.remove('busy');btn.textContent=label}
+function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" aria-hidden="true"><span class="sk box"></span><div><span class="sk" style="width:${34-i*4}%"></span><span class="sk" style="width:${62-i*7}%"></span></div></li>`).join('')}
+function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
+function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
+const VIEWS=['servers','library','tools','clients','metrics','logs','settings'];
 function switchView(view){
   currentView=view;
-  document.querySelectorAll('.tab').forEach(t=>t.classList.toggle('active',t.dataset.view===view));
-  document.getElementById('view-servers').classList.toggle('hidden',view!=='servers');
-  document.getElementById('view-tools').classList.toggle('hidden',view!=='tools');
-  document.getElementById('view-library').classList.toggle('hidden',view!=='library');
-  document.getElementById('view-metrics').classList.toggle('hidden',view!=='metrics');
-  document.getElementById('view-logs').classList.toggle('hidden',view!=='logs');
-  document.getElementById('view-settings').classList.toggle('hidden',view!=='settings');
-  document.getElementById('view-clients').classList.toggle('hidden',view!=='clients');
+  document.querySelectorAll('.nav button').forEach(b=>{if(b.dataset.view===view)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
+  VIEWS.forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==view));
   if(view==='tools')renderTools();
   if(view==='metrics')fetchMetrics();
   if(view==='clients')fetchClients();
@@ -511,9 +826,12 @@ function switchView(view){
 async function fetchServers(){
   try{
     const res=await fetch('/api/servers');const data=await res.json();
+    if(!res.ok)throw new Error(data.error||('HTTP '+res.status));
     servers=data.servers||[];settings=data.settings||settings;totalTools=data.totalTools||0;cacheExists=data.cacheExists||false;
-    renderAll();
-  }catch(e){console.error(e)}
+    serversError=null;
+  }catch(e){serversError=e.message}
+  serversLoaded=true;
+  renderAll();
 }
 
 function renderAll(){
@@ -521,73 +839,119 @@ function renderAll(){
   const enabled=servers.filter(s=>!s.disabled);
   const active=enabled.filter(s=>s.status==='cached').length;
   const failed=enabled.filter(s=>s.status!=='cached').length;
-  document.getElementById('online-count').textContent=active;
-  document.getElementById('fail-count').textContent=failed;
-  document.getElementById('fail-count').style.color=failed>0?'var(--danger)':'var(--ok)';
-  document.getElementById('stat-servers').textContent=enabled.length;
-  document.getElementById('stat-tools').textContent=totalTools;
+  document.getElementById('online-count').textContent=count(active);
+  const failEl=document.getElementById('fail-count');
+  failEl.textContent=count(failed);failEl.className=failed>0?'is-bad':'';
+  document.getElementById('stat-servers').textContent=count(enabled.length);
+  document.getElementById('stat-tools').textContent=count(totalTools);
+  document.getElementById('hub-status').innerHTML=serversError
+    ?'<i class="dot bad" aria-hidden="true"></i><span>Not responding</span>'
+    :`<i class="dot${failed>0?' bad':''}" aria-hidden="true"></i><span>Running, ${plural(enabled.length,'server')}${failed>0?', '+count(failed)+' failing':''}</span>`;
   // Coût réel des définitions d'outils (taille JSON / 4), contre les 3 outils de McpHub.
   const DISCOVER_OVERHEAD=920;
   const mode=settings.mode||'discover';
   const passthroughCost=enabled.reduce((a,s)=>a+(s.schemaTokens||s.tools*80),0);
-  const discoverCost=DISCOVER_OVERHEAD;
+  const savedEl=document.getElementById('stat-tokens-saved'),pctEl=document.getElementById('stat-savings-pct');
   if(mode==='discover'&&totalTools>0){
-    const saved=passthroughCost-discoverCost;
+    const saved=passthroughCost-DISCOVER_OVERHEAD;
     const pct=Math.round((saved/passthroughCost)*100);
-    document.getElementById('stat-tokens-saved').innerHTML=saved>=1e6?(saved/1e6).toFixed(2)+'<small>M</small>':saved>1000?Math.round(saved/1000)+'<small>k</small>':saved.toString();
-    const pctTxt=saved/passthroughCost>=0.999?'99.9':pct;
-    document.getElementById('stat-savings-pct').innerHTML=pctTxt+'<small>%</small>';
+    savedEl.innerHTML=saved>=1e6?(saved/1e6).toFixed(2)+'<small> M</small>':saved>1000?Math.round(saved/1000)+'<small> k</small>':saved.toString();
+    pctEl.innerHTML=(saved/passthroughCost>=0.999?'99.9':pct)+'<small> %</small>';
   }else if(mode==='passthrough'){
-    document.getElementById('stat-tokens-saved').innerHTML='0';
-    document.getElementById('stat-savings-pct').innerHTML='<small>passthrough</small>';
+    savedEl.textContent='0';
+    pctEl.innerHTML='<small>passthrough</small>';
   }else{
-    document.getElementById('stat-tokens-saved').innerHTML='—';
-    document.getElementById('stat-savings-pct').innerHTML='—';
+    savedEl.textContent='n/a';
+    pctEl.textContent='n/a';
   }
   document.getElementById('setting-mode').value=settings.mode||'discover';
   document.getElementById('setting-timeout').value=settings.idleTimeout||300;
-  document.getElementById('cache-info').textContent=cacheExists?totalTools+' tools cached':'No cache';
+  document.getElementById('cache-info').textContent=cacheExists?plural(totalTools,'tool')+' cached':'No cache';
   renderGrid();
+  if(currentView==='tools')renderTools();
 }
 
+// ─── Servers: Active and Asleep ───
+function setServerTab(tab){serverTab=tab;pendingRemove=null;renderGrid()}
+function serverName(el){return el.closest('.row').dataset.name}
+function activeRow(s){
+  const ok=s.status==='cached',n=esc(s.name);
+  const err=s.error||'Not cached yet. Rebuild the cache, or diagnose this server.';
+  const state=ok?'<span class="state"><i class="dot" aria-hidden="true"></i>Ready</span>'
+    :`<span class="state bad">${IC.alert}${s.status==='error'?'Failing':'Not cached'}</span>`;
+  return `<li class="row" data-name="${n}">
+    ${mark(s.name)}
+    <div class="what">
+      <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button><span class="by">${esc(cat(s.name))}</span></div>
+      ${ok?`<div class="meta"><span class="num">${plural(s.tools,'tool')}</span></div>`
+        :`<div class="problem" title="${esc(s.error||'')}">${IC.alert}<span>${esc(err.length>180?err.slice(0,177)+'...':err)}</span></div>`}
+      ${connLine(s,ok?'':'<button type="button" class="link" onclick="openEdit(serverName(this))">Diagnose</button>')}
+    </div>
+    ${state}
+    <div class="act"><label class="switch" title="Put to sleep"><input type="checkbox" role="switch" checked aria-label="${n} is active. Turn off to put it to sleep." onchange="toggleServer(serverName(this),this.checked)"><i></i></label></div>
+  </li>`;
+}
+function asleepRow(s){
+  const n=esc(s.name);
+  const ask=pendingRemove===s.name?`<div class="confirm" role="alert"><span>Remove <b>${n}</b> for good? Its configuration is deleted from McpHub. This cannot be undone.</span><button type="button" class="btn" onclick="removeCancel()">Keep it</button><button type="button" class="btn btn-danger solid" onclick="deleteServer(serverName(this))">Remove ${n}</button></div>`:'';
+  return `<li class="row asleep" data-name="${n}">
+    ${mark(s.name)}
+    <div class="what">
+      <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button><span class="by">${esc(cat(s.name))}</span></div>
+      <div class="meta"><span>Stopped and hidden from agents. Configuration and connections kept.</span></div>
+    </div>
+    <span class="state"><i class="dot off" aria-hidden="true"></i>Asleep</span>
+    <div class="act"><button type="button" class="btn btn-tint" onclick="toggleServer(serverName(this),true)">Wake up</button><button type="button" class="btn btn-danger" ${ask?'disabled':''} onclick="removeAsk(serverName(this))">Remove</button></div>
+    ${ask}
+  </li>`;
+}
+function removeAsk(name){pendingRemove=name;renderGrid();const b=document.querySelector('#server-grid .confirm .btn');if(b)b.focus()}
+function removeCancel(){pendingRemove=null;renderGrid()}
 function renderGrid(){
-  const q=(document.getElementById('search-input').value||'').toLowerCase();
-  document.getElementById('search-clear').classList.toggle('hidden',!q);
-  const filtered=servers.filter(s=>!q||s.name.toLowerCase().includes(q)||cat(s.name).toLowerCase().includes(q));
+  const raw=document.getElementById('search-input').value.trim(),q=raw.toLowerCase();
+  const match=s=>!q||s.name.toLowerCase().includes(q)||cat(s.name).toLowerCase().includes(q);
+  const active=servers.filter(s=>!s.disabled),asleep=servers.filter(s=>s.disabled);
+  document.getElementById('count-active').textContent=count(active.length);
+  document.getElementById('count-asleep').textContent=count(asleep.length);
+  document.getElementById('tab-active').setAttribute('aria-selected',serverTab==='active');
+  document.getElementById('tab-asleep').setAttribute('aria-selected',serverTab==='asleep');
   const grid=document.getElementById('server-grid');
-  grid.innerHTML=filtered.map(s=>{
-    const errText=s.error||'';
-    const shortErr=errText.length>60?errText.slice(0,57)+'...':errText;
-    return `
-    <div class="card${s.disabled?' disabled':''}" data-name="${esc(s.name)}" onclick="openEdit(this.dataset.name)">
-      <div class="card-head">
-        <div class="card-icon">${icon(s.name)}</div>
-        <div class="card-name">${esc(s.name)}</div>
-        <div class="card-dot ${s.status==='cached'?'dot-ok':'dot-fail'}"></div>
-        <label class="toggle" onclick="event.stopPropagation()" title="${s.disabled?'Disabled':'Enabled'}">
-          <input type="checkbox" ${s.disabled?'':'checked'} onchange="toggleServer(this.closest('.card').dataset.name,this.checked)">
-          <div class="toggle-track"></div>
-          <div class="toggle-knob"></div>
-        </label>
-      </div>
-      <div class="card-meta">${s.disabled
-        ?`<span style="color:var(--text-dim);font-size:12px">Disabled</span>`
-        :s.status==='cached'
-        ?`<span>${esc(s.tools)} tools</span>`
-        :`<span style="color:var(--danger);font-size:12px">${esc(shortErr||'Not cached')}</span>`
-      }</div>
-      ${connLine(s)}
-      ${s.status!=='cached'&&!s.disabled?'<div style="font-size:12px;color:var(--accent);margin-top:4px;cursor:pointer">🔧 Click to diagnose</div>':''}
-      <div class="card-cat">${cat(s.name)}</div>
-    </div>`}).join('');
+  if(!serversLoaded){grid.innerHTML=skeleton(4);return}
+  if(serversError&&!servers.length){grid.innerHTML=`<li>${problemPanel('Servers unavailable',serversError+'. Check that McpHub is running, then reload this page.')}</li>`;return}
+  const isAsleep=serverTab==='asleep',pool=isAsleep?asleep:active,other=isAsleep?active:asleep,list=pool.filter(match);
+  if(pendingRemove&&!asleep.some(s=>s.name===pendingRemove))pendingRemove=null;
+  if(list.length){grid.innerHTML=list.map(isAsleep?asleepRow:activeRow).join('');return}
+  if(q){
+    const elsewhere=other.filter(match).length;
+    grid.innerHTML=emptyState(`No ${isAsleep?'asleep':'active'} server matches “${esc(raw)}”`,
+      elsewhere?`${plural(elsewhere,'server')} under ${isAsleep?'Active':'Asleep'} ${elsewhere===1?'does':'do'}.`:'Search looks at the name and the category of your servers. The Library has thousands more.',
+      elsewhere?`<button type="button" class="btn" onclick="setServerTab('${isAsleep?'active':'asleep'}')">Show ${isAsleep?'active':'asleep'}</button>`:`<button type="button" class="btn" onclick="switchView('library')">Open the Library</button>`);
+  }else if(!servers.length){
+    grid.innerHTML=emptyState('No server yet','Paste the JSON of a server from its README, or pick one from the Library, where each server is scored before you add it.',
+      '<button type="button" class="btn btn-primary" onclick="showAddModal()">Add server</button><button type="button" class="btn" onclick="switchView(\'library\')">Open the Library</button>');
+  }else if(isAsleep){
+    grid.innerHTML=emptyState('No server is asleep','Putting a server to sleep stops it and hides its tools from your agents. It keeps its configuration and its connections, so waking it up brings it back as it was. Use the switch of a server under Active.');
+  }else{
+    grid.innerHTML=emptyState('Every server is asleep','Your agents have no tool to call. Wake a server up to bring its tools back.',
+      '<button type="button" class="btn" onclick="setServerTab(\'asleep\')">Show asleep</button>');
+  }
 }
 function renderTools(){
-  const q=(document.getElementById('tool-search').value||'').toLowerCase();
+  const raw=document.getElementById('tool-search').value.trim(),q=raw.toLowerCase();
   let tools=[];
-  servers.forEach(s=>(s.toolNames||[]).forEach(t=>tools.push({name:t,server:s.name,desc:''})));
+  servers.forEach(s=>(s.toolNames||[]).forEach(t=>tools.push({name:t,server:s.name})));
+  const all=tools.length;
   if(q)tools=tools.filter(t=>t.name.toLowerCase().includes(q)||t.server.toLowerCase().includes(q));
-  document.getElementById('tool-list').innerHTML=tools.slice(0,200).map(t=>`
-    <div class="tool-row"><span class="tool-name">${esc(t.name)}</span><span class="tool-server">${icon(t.server)} ${esc(t.server)}</span></div>`).join('');
+  const list=document.getElementById('tool-list'),note=document.getElementById('tool-count');
+  if(!tools.length){
+    note.textContent='';
+    list.innerHTML=!serversLoaded?skeleton(4):all
+      ?emptyState(`No tool matches “${esc(raw)}”`,'Search looks at tool names and server names.')
+      :emptyState('No tool indexed yet','Tools appear here once an active server is cached. Add a server, or rebuild the cache from Servers.','<button type="button" class="btn" onclick="switchView(\'servers\')">Open Servers</button>');
+    return;
+  }
+  note.textContent=tools.length>200?`Showing the first 200 of ${plural(tools.length,'tool')}. Narrow the search to see the rest.`:plural(tools.length,'tool');
+  list.innerHTML=tools.slice(0,200).map(t=>`<li class="row"><span class="tool">${esc(t.name)}</span><span class="from">${mark(t.server,'sm')}${esc(t.server)}</span></li>`).join('');
 }
 
 function parseJsonInput(raw){
@@ -605,6 +969,7 @@ function parseJsonInput(raw){
   if(!Object.keys(results).length)throw new Error('No servers found in JSON');
   return results;
 }
+function showError(id,msg){const el=document.getElementById(id);el.textContent=msg;el.classList.remove('hidden')}
 
 function showAddModal(){
   document.getElementById('add-json').value='';
@@ -616,10 +981,9 @@ function showAddModal(){
 function hideAddModal(){document.getElementById('add-modal').classList.add('hidden')}
 async function addServer(){
   const raw=document.getElementById('add-json').value;
-  const errEl=document.getElementById('add-json-error');
-  errEl.classList.add('hidden');
+  document.getElementById('add-json-error').classList.add('hidden');
   let parsed;
-  try{parsed=parseJsonInput(raw)}catch(e){errEl.textContent=e.message;errEl.classList.remove('hidden');return}
+  try{parsed=parseJsonInput(raw)}catch(e){showError('add-json-error',e.message);return}
   let ok=0;
   for(const[name,cfg] of Object.entries(parsed)){
     const res=await fetch('/api/servers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,command:cfg.command,args:cfg.args,env:cfg.env})});
@@ -633,31 +997,31 @@ async function addServer(){
 function openEdit(name){
   const s=servers.find(x=>x.name===name);if(!s)return;
   editingServerName=name;
-  document.getElementById('edit-title').textContent=icon(s.name)+' '+s.name;
+  document.getElementById('edit-title').innerHTML=mark(s.name,'sm')+esc(s.name);
   const obj={};obj[s.name]={command:s.command,args:s.args||[],env:s.env||{}};
-  const json=JSON.stringify(obj,null,2);
-  document.getElementById('edit-json').value=json;
+  document.getElementById('edit-json').value=JSON.stringify(obj,null,2);
   syncHighlight('edit');
   document.getElementById('edit-json-error').classList.add('hidden');
   const ib=document.getElementById('edit-info-box');
   const rb=document.getElementById('repair-btn');
-  const rs=document.getElementById('repair-section');
-  rs.innerHTML='';
+  document.getElementById('repair-section').innerHTML='';
   if(s.status==='cached'){
     ib.innerHTML=cachedToolsBox(s);
-    rb.style.display='none';
+    rb.classList.add('hidden');
   }else{
-    ib.innerHTML=`<div class="info-box info-fail"><div class="info-title">✗ Not Cached</div><div class="info-desc">Running diagnostics...</div></div>`;
-    rb.style.display='inline-flex';
-    // Auto-trigger diagnosis for failed servers
-    setTimeout(()=>repairServer(),200);
+    ib.innerHTML=s.disabled
+      ?'<div class="panel quiet"><div class="panel-title">Asleep</div><div class="panel-text">This server is stopped. Wake it up to index its tools.</div></div>'
+      :`<div class="panel bad"><div class="panel-title">${IC.alert}Not cached</div><div class="panel-text">${esc(s.error||'McpHub has not read the tools of this server yet.')}</div></div>`;
+    rb.classList.toggle('hidden',!!s.disabled);
+    // Diagnose a failing server straight away. An asleep one is not failing: nothing to repair.
+    if(!s.disabled)setTimeout(()=>repairServer(),200);
   }
   document.getElementById('edit-modal').classList.remove('hidden');
 }
 function hideEditModal(){document.getElementById('edit-modal').classList.add('hidden');editingServerName=null}
 function cachedToolsBox(s){
   const names=s.toolNames||[];
-  return `<div class="info-box info-ok"><div class="info-title">✓ ${esc(s.tools)} Tools Cached</div><div class="info-desc">${names.slice(0,8).map(esc).join(', ')}${names.length>8?' + '+(names.length-8)+' more':''}</div></div>`;
+  return `<div class="panel good"><div class="panel-title">${IC.check}${plural(s.tools,'tool')} cached</div><div class="panel-text">${names.slice(0,8).map(esc).join(', ')}${names.length>8?' and '+(names.length-8)+' more':''}</div></div>`;
 }
 let pendingFix=null;
 
@@ -665,46 +1029,42 @@ async function repairServer(){
   if(!editingServerName)return;
   const rb=document.getElementById('repair-btn');
   const rs=document.getElementById('repair-section');
-  rb.disabled=true;rb.innerHTML='<span class="spinner"></span>Diagnosing...';
-  rs.innerHTML='<div class="info-box" style="background:var(--accent-dim);border-color:rgba(251,191,36,.2);color:var(--accent)"><div class="info-title">⏳ Running diagnostics...</div><div class="info-desc">Testing command, dependencies, network, auth...</div></div>';
-  
+  busy(rb,'Diagnosing...');
+  rs.innerHTML='<div class="panel quiet" role="status"><div class="panel-title">Running diagnostics...</div><div class="panel-text">Testing command, dependencies, network, auth.</div></div>';
   try{
     const res=await fetch('/api/servers/'+encodeURIComponent(editingServerName)+'/repair',{method:'POST'});
     const data=await res.json();
-    
     if(data.ok){
-      rs.innerHTML=`<div class="info-box info-ok"><div class="info-title">✓ ${esc(data.message||'Repaired!')}</div><div class="info-desc">Cache rebuilt successfully. Refresh to see changes.</div></div>`;
-      notify('Server repaired!');
+      rs.innerHTML=`<div class="panel good"><div class="panel-title">${IC.check}${esc(data.message||'Repaired')}</div><div class="panel-text">The cache was rebuilt for this server.</div></div>`;
+      notify('Server repaired');
       await fetchServers();
-      // Update the edit modal info
       const s=servers.find(x=>x.name===editingServerName);
       if(s&&s.status==='cached'){
         document.getElementById('edit-info-box').innerHTML=cachedToolsBox(s);
-        rb.style.display='none';
+        rb.classList.add('hidden');
       }
     }else{
       const step=String(data.step||'error');
-      let html=`<div class="info-box info-fail"><div class="info-title">✗ ${esc(step.replace(/_/g,' ').toUpperCase())}</div><div class="info-desc">${esc(data.error||'Unknown error')}</div>`;
-      if(data.detail)html+=`<pre style="margin-top:8px;font-size:12px;color:var(--text-dim);white-space:pre-wrap;font-family:monospace;background:var(--bg);padding:8px;border-radius:6px;max-height:120px;overflow-y:auto">${esc(data.detail)}</pre>`;
-      if(data.suggestion)html+=`<div style="margin-top:6px;font-size:12px;color:var(--accent)">💡 ${esc(data.suggestion)}</div>`;
+      let html=`<div class="panel bad"><div class="panel-title">${IC.alert}${esc(step.replace(/_/g,' '))}</div><div class="panel-text">${esc(data.error||'Unknown error')}</div>`;
+      if(data.detail)html+=`<pre class="scroll">${esc(data.detail)}</pre>`;
+      if(data.suggestion)html+=`<div class="panel-text"><b>Suggestion:</b> ${esc(data.suggestion)}</div>`;
       pendingFix=null;
       if(data.auto_fixable&&data.fix_command){
         pendingFix={name:editingServerName,command:data.fix_command};
-        html+=`<button class="btn btn-primary" style="margin-top:10px;font-size:12px" onclick="pendingFix&&autoFixCommand(pendingFix.name,pendingFix.command)">⚡ Auto-fix: Update command path</button>`;
+        html+='<button type="button" class="btn btn-primary" onclick="pendingFix&&autoFixCommand(pendingFix.name,pendingFix.command)">Fix it: update the command path</button>';
       }
       html+='</div>';
       rs.innerHTML=html;
-      notify('Repair failed: '+step,'danger');
+      notify('Repair failed: '+step.replace(/_/g,' '),'danger');
     }
   }catch(e){
-    rs.innerHTML=`<div class="info-box info-fail"><div class="info-title">✗ Error</div><div class="info-desc">${esc(e.message)}</div></div>`;
+    rs.innerHTML=problemPanel('Diagnostics did not run',e.message);
   }finally{
-    rb.disabled=false;rb.innerHTML='🔧 Repair';
+    idle(rb,'Repair');
   }
 }
 
 async function autoFixCommand(name,newCommand){
-  // Read current config, update command path, save
   const s=servers.find(x=>x.name===name);if(!s)return;
   const res=await fetch('/api/servers/'+encodeURIComponent(name),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({command:newCommand})});
   if(res.ok){
@@ -716,12 +1076,11 @@ async function autoFixCommand(name,newCommand){
 async function updateServer(){
   if(!editingServerName)return;
   const raw=document.getElementById('edit-json').value;
-  const errEl=document.getElementById('edit-json-error');
-  errEl.classList.add('hidden');
+  document.getElementById('edit-json-error').classList.add('hidden');
   let parsed;
-  try{parsed=parseJsonInput(raw)}catch(e){errEl.textContent=e.message;errEl.classList.remove('hidden');return}
+  try{parsed=parseJsonInput(raw)}catch(e){showError('edit-json-error',e.message);return}
   const names=Object.keys(parsed);
-  if(names.length!==1){errEl.textContent='Edit one server at a time';errEl.classList.remove('hidden');return}
+  if(names.length!==1){showError('edit-json-error','Edit one server at a time');return}
   const newName=names[0];const cfg=parsed[newName];
   const res=await fetch('/api/servers/'+encodeURIComponent(editingServerName),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({newName,command:cfg.command,args:cfg.args,env:cfg.env})});
   if(res.ok){notify(newName+' updated');hideEditModal();await fetchServers()}
@@ -729,31 +1088,33 @@ async function updateServer(){
 
 async function deleteServer(name){
   const res=await fetch('/api/servers/'+encodeURIComponent(name),{method:'DELETE'});
-  if(res.ok){notify(name+' removed','danger');hideEditModal();await fetchServers()}
+  if(res.ok){pendingRemove=null;notify(name+' removed','danger');hideEditModal();await fetchServers()}
+  else notify('Could not remove '+name,'danger');
 }
 function deleteCurrentServer(){if(editingServerName&&confirm('Delete '+editingServerName+'?'))deleteServer(editingServerName)}
 
 async function toggleServer(name,enabled){
   const res=await fetch('/api/servers/'+encodeURIComponent(name)+'/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({disabled:!enabled})});
-  if(res.ok){notify(name+(enabled?' enabled':' disabled'));await fetchServers()}
+  if(res.ok)notify(name+(enabled?' is awake':' is asleep'));
+  else notify('Could not '+(enabled?'wake up ':'put to sleep ')+name,'danger');
+  await fetchServers();
 }
 
 async function regenerateCache(){
   const btn=document.getElementById('rebuild-btn');
   const btn2=document.getElementById('settings-rebuild');
-  btn.disabled=true;btn.innerHTML='<span class="spinner"></span>Generating...';
-  if(btn2)btn2.disabled=true;
+  busy(btn,'Rebuilding...');btn2.disabled=true;
   const log=document.getElementById('gen-log');
   log.classList.remove('hidden');
-  log.innerHTML='<div class="gl gl-info">Starting cache generation...</div>';
+  log.innerHTML='<div class="sys">Starting every active server to read its tools...</div>';
   try{
     const res=await fetch('/api/generate',{method:'POST'});const data=await res.json();
     let html='';
-    if(data.servers)for(const s of data.servers)html+=`<div class="gl ${s.ok?'gl-ok':'gl-err'}">${s.ok?'✓':'✗'} ${esc(s.name)} — ${s.ok?esc(s.tools)+' tools':'FAILED'}</div>`;
-    if(data.summary)html+=`<div class="gl gl-info">Done: ${esc(data.summary.ok)} OK, ${esc(data.summary.failed)} failed, ${esc(data.summary.totalTools)} tools</div>`;
-    log.innerHTML=html;notify('Cache regenerated');await fetchServers();
-  }catch(e){log.innerHTML=`<div class="gl gl-err">Error: ${esc(e.message)}</div>`}
-  finally{btn.disabled=false;btn.innerHTML='↻ Rebuild Cache';if(btn2)btn2.disabled=false}
+    if(data.servers)for(const s of data.servers)html+=`<div class="${s.ok?'ok':'err'}">${s.ok?'ok    ':'FAILED'} ${esc(s.name)}${s.ok?', '+esc(s.tools)+' tools':''}</div>`;
+    if(data.summary)html+=`<div>Done: ${esc(data.summary.ok)} ok, ${esc(data.summary.failed)} failed, ${esc(data.summary.totalTools)} tools</div>`;
+    log.innerHTML=html;notify('Cache rebuilt');await fetchServers();
+  }catch(e){log.innerHTML=`<div class="err">Error: ${esc(e.message)}</div>`}
+  finally{idle(btn,'Rebuild cache');btn2.disabled=false}
 }
 
 async function saveSettings(){
@@ -774,6 +1135,14 @@ function checkWelcome(){
   }
 }
 
+// Escape closes the dialog on top, the way its Close button does.
+const DIALOGS={'add-modal':hideAddModal,'edit-modal':hideEditModal,'lib-modal':()=>libClose(),'client-add-modal':()=>clientHide('client-add-modal'),'client-servers-modal':()=>clientHide('client-servers-modal'),'key-modal':()=>keyClose(),'device-modal':()=>deviceClose(),'client-oauth-modal':()=>clientOauthClose(),'welcome-modal':dismissWelcome};
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Escape')return;
+  const open=[...document.querySelectorAll('.overlay:not(.hidden)')].pop();
+  if(open&&DIALOGS[open.id]){e.preventDefault();DIALOGS[open.id]()}
+});
+
 // Clé d'instance `serveur@tenant` (ou `serveur@tenant__outil`) : nom et tenant séparés.
 function splitTenant(key){
   const [head,...tool]=key.split('__');
@@ -783,172 +1152,288 @@ function splitTenant(key){
   return{name,tenant:head.slice(at+1)};
 }
 
+const NO_CALLS='<ul class="rows">'+emptyState('No call recorded yet','Figures appear here after the first tool call that goes through McpHub.')+'</ul>';
 async function fetchMetrics(){
+  const grid=document.getElementById('metrics-grid'),toolBox=document.getElementById('tool-metrics');
   try{
     const res=await fetch('/api/metrics');
-    if(!res.ok)return;
     const m=await res.json();
-    document.getElementById('metric-total-req').textContent=m.total_requests;
-    document.getElementById('metric-sessions').textContent=m.active_sse_sessions;
-    
-    // Rust SystemTime serialization usually gives an object {secs_since_epoch, nanos_since_epoch}
-    let uptime = 0;
-    if (m.start_time && m.start_time.secs_since_epoch) {
-      uptime = Math.floor(Date.now()/1000) - m.start_time.secs_since_epoch;
-    }
-    
-    const h = Math.floor(uptime/3600);
-    const min = Math.floor((uptime%3600)/60);
-    const s = uptime%60;
-    document.getElementById('metric-uptime').textContent = h>0?`${h}h ${min}m`:(min>0?`${min}m ${s}s`:`${s}s`);
-    
-    const ms=v=>v===null||v===undefined?'-':`${v}ms`;
-    const toolRows=Object.entries(m.tools||{}).sort((a,b)=>(b[1].calls+b[1].cache_hits)-(a[1].calls+a[1].cache_hits));
-    document.getElementById('tool-metrics').innerHTML=toolRows.length===0
-      ?'<div style="color:var(--text-dim)">No calls recorded yet.</div>'
-      :`<table style="width:100%;border-collapse:collapse;text-align:left">
-        <thead><tr style="color:var(--text-dim)"><th scope="col">Tool</th><th scope="col">Tenant</th><th scope="col">Calls</th><th scope="col">Errors</th><th scope="col">Cache hits</th><th scope="col">p50</th><th scope="col">p95</th></tr></thead>
-        <tbody>${toolRows.map(([name,t])=>{const k=splitTenant(name);return `<tr><td>${esc(k.name)}</td><td>${k.tenant?esc(k.tenant):'-'}</td><td>${t.calls}</td><td>${t.errors}</td><td>${t.cache_hits}</td><td>${ms(t.p50_ms)}</td><td>${ms(t.p95_ms)}</td></tr>`}).join('')}</tbody>
-      </table>`;
+    if(!res.ok)throw new Error(m.error||('HTTP '+res.status));
+    document.getElementById('metric-total-req').textContent=count(m.total_requests);
+    document.getElementById('metric-sessions').textContent=count(m.active_sse_sessions);
+    // SystemTime de Rust sérialisé en {secs_since_epoch, nanos_since_epoch}.
+    let uptime=0;
+    if(m.start_time&&m.start_time.secs_since_epoch)uptime=Math.floor(Date.now()/1000)-m.start_time.secs_since_epoch;
+    const h=Math.floor(uptime/3600),min=Math.floor((uptime%3600)/60),s=uptime%60;
+    document.getElementById('metric-uptime').textContent=h>0?`${h}h ${min}m`:(min>0?`${min}m ${s}s`:`${s}s`);
 
-    const grid=document.getElementById('metrics-grid');
-    if(Object.keys(m.servers).length===0) {
-      grid.innerHTML='<div style="color:var(--text-dim);font-size:12px">No calls recorded yet.</div>';
-      return;
-    }
-    
-    grid.innerHTML=Object.entries(m.servers).map(([name,s])=>{
-      const errRate=s.call_count>0?Math.round((s.error_count/s.call_count)*100):0;
-      const avgLat=s.call_count>0?Math.round(s.total_latency_ms/s.call_count):0;
-      return `<div class="card" style="cursor:default">
-        <div style="font-weight:600;font-size:14px;color:var(--accent);margin-bottom:8px">${icon(splitTenant(name).name)} ${esc(splitTenant(name).name)}${splitTenant(name).tenant?` <span style="font-size:12px;font-weight:400;color:var(--text-dim)">tenant ${esc(splitTenant(name).tenant)}</span>`:''}</div>
-        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-size:12px">
-          <div><div style="color:var(--text-dim)">Calls</div><div style="font-size:14px;font-weight:600">${s.call_count}</div></div>
-          <div><div style="color:var(--text-dim)">Errors</div><div style="font-size:14px;font-weight:600;color:${s.error_count>0?'var(--danger)':'var(--ok)'}">${s.error_count} <span style="font-size:12px;font-weight:400;opacity:0.8">(${errRate}%)</span></div></div>
-          <div style="grid-column:1/3;margin-top:4px"><div style="color:var(--text-dim)">Avg Latency</div><div style="font-size:14px;font-weight:600">${avgLat}ms</div></div>
-        </div>
-      </div>`;
-    }).join('');
-  }catch(e){console.error(e)}
+    const ms=v=>v===null||v===undefined?'-':`${count(v)} ms`;
+    const who=name=>{const k=splitTenant(name);return `<td>${esc(k.name)}</td><td>${k.tenant?esc(k.tenant):'<span class="muted">-</span>'}</td>`};
+    const toolRows=Object.entries(m.tools||{}).sort((a,b)=>(b[1].calls+b[1].cache_hits)-(a[1].calls+a[1].cache_hits));
+    const serverRows=Object.entries(m.servers||{});
+    toolBox.innerHTML=toolRows.length===0?(serverRows.length?NO_CALLS:'<p class="note" style="margin-top:12px">No call recorded yet.</p>')
+      :`<div class="tbl-wrap"><table>
+        <thead><tr><th scope="col">Tool</th><th scope="col">Tenant</th><th scope="col" class="r">Calls</th><th scope="col" class="r">Errors</th><th scope="col" class="r">Cache hits</th><th scope="col" class="r">p50</th><th scope="col" class="r">p95</th></tr></thead>
+        <tbody>${toolRows.map(([name,t])=>`<tr>${who(name)}<td class="r">${count(t.calls)}</td><td class="r${t.errors>0?' is-bad':''}">${count(t.errors)}</td><td class="r">${count(t.cache_hits)}</td><td class="r">${ms(t.p50_ms)}</td><td class="r">${ms(t.p95_ms)}</td></tr>`).join('')}</tbody>
+      </table></div>`;
+
+    grid.innerHTML=serverRows.length===0?NO_CALLS
+      :`<div class="tbl-wrap"><table>
+        <thead><tr><th scope="col">Server</th><th scope="col">Tenant</th><th scope="col" class="r">Calls</th><th scope="col" class="r">Errors</th><th scope="col" class="r">Error rate</th><th scope="col" class="r">Average latency</th></tr></thead>
+        <tbody>${serverRows.map(([name,s])=>{
+          const errRate=s.call_count>0?Math.round((s.error_count/s.call_count)*100):0;
+          const avgLat=s.call_count>0?Math.round(s.total_latency_ms/s.call_count):0;
+          return `<tr>${who(name)}<td class="r">${count(s.call_count)}</td><td class="r${s.error_count>0?' is-bad':''}">${count(s.error_count)}</td><td class="r">${errRate} %</td><td class="r">${count(avgLat)} ms</td></tr>`;
+        }).join('')}</tbody>
+      </table></div>`;
+  }catch(e){
+    grid.innerHTML=problemPanel('Metrics unavailable',e.message);
+    toolBox.innerHTML='';
+  }
 }
 
 let logsSource=null;
+function logLine(html,cls){
+  const box=document.getElementById('live-logs');
+  box.insertAdjacentHTML('beforeend',`<div${cls?` class="${cls}"`:''}>${html}</div>`);
+  box.scrollTop=box.scrollHeight;
+}
 function toggleLogs(){
   const btn=document.getElementById('btn-toggle-logs');
-  const box=document.getElementById('live-logs');
   if(logsSource){
     logsSource.close();logsSource=null;
-    btn.textContent='▶️ Connect Stream';
-    btn.classList.add('btn-primary');btn.classList.remove('btn-danger');
-    box.innerHTML+='<div style="color:var(--text-dim)">[Disconnected]</div>';
+    btn.textContent='Connect stream';btn.classList.add('btn-primary');
+    logLine('Disconnected.','sys');
   }else{
-    box.innerHTML='';
+    document.getElementById('live-logs').innerHTML='';
+    logLine('Connected. New lines appear as McpHub writes them.','sys');
     logsSource=new EventSource('/api/logs-stream?session='+encodeURIComponent(MCPHUB_SESSION));
     logsSource.onmessage=e=>{
-      try{
-        const d=JSON.parse(e.data);
-        if(d.line){
-          let l=d.line.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
-          if(l.includes('[ERROR]')||l.includes('[FATAL]'))l=`<span style="color:var(--danger)">${l}</span>`;
-          else if(l.includes('[WARN]'))l=`<span style="color:var(--accent)">${l}</span>`;
-          else if(l.includes('[INFO]'))l=`<span style="color:var(--blue)">${l}</span>`;
-          box.innerHTML+=`<div>${l}</div>`;
-          box.scrollTop=box.scrollHeight;
-        }else if(d.error){
-          box.innerHTML+=`<div style="color:var(--danger)">${esc(d.error)}</div>`;
-        }
-      }catch(err){}
+      let d;
+      try{d=JSON.parse(e.data)}catch(err){return}
+      if(d.line)logLine(esc(d.line),d.line.includes('[ERROR]')||d.line.includes('[FATAL]')?'err':d.line.includes('[WARN]')?'warn':'');
+      else if(d.error)logLine(esc(d.error),'err');
     };
-    btn.textContent='⏸️ Disconnect';
-    btn.classList.remove('btn-primary');btn.classList.add('btn-danger');
+    btn.textContent='Disconnect';btn.classList.remove('btn-primary');
   }
 }
-function clearLogs(){document.getElementById('live-logs').innerHTML=''}
+function clearLogs(){document.getElementById('live-logs').innerHTML=logsSource?'':'<div class="sys">Connect the stream to follow the log as it is written.</div>'}
 
 // ─── Library (official MCP Registry) ───
-// Everything shown here comes from third parties: always escaped.
-function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-let libReq=0,libLoaded=false,libItems=[],libCursor=null,libTimer=null,libSyncTimer=null,libCurrent=null,libMissing=[];
+let libReq=0,libLoaded=false,libItems=[],libCursor=null,libTotal=0,libTimer=null,libSyncTimer=null,libCurrent=null,libMissing=[];
+// Order used while browsing, and the one chosen by hand while a text search is on (none: relevance).
+let libOrder='popular',libTextOrder=null,libShownSort='popular';
+// Active filters, and the ones that came from a word typed in the field (shown as tokens).
+const libFilters=new Set(),libTyped=new Set();
 const KIND_LABEL={remote:'Remote',npm:'npm',pypi:'Python',oci:'Docker',mcpb:'Bundle',nuget:'.NET'};
-function libSearchSoon(){clearTimeout(libTimer);libTimer=setTimeout(()=>libSearch(),250)}
-function trustBadge(t){if(!t)return'';const lvl=t.level||'low';return `<span class="trust trust-${esc(lvl)}" title="Trust score${t.complete?'':' (partial: repository not checked yet)'}">${esc(t.score)}${t.complete?'':'*'}</span>`}
-function libIcon(x){return x.icon&&/^https:\/\//.test(x.icon)?`<img src="${esc(x.icon)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">`:'🔌'}
+// The whole vocabulary of the search field: these words, typed as whole words, become filters.
+// Anything else is searched as text. "not installed" is listed before "installed" on purpose.
+const LIB_WORDS=[['not installed','not-installed'],['remote','remote'],['local','local'],['trusted','trust80'],['installed','installed']];
+const LIB_FILTER_LABEL={remote:'Remote','local':'Runs locally',trust80:'Trust 80+','not-installed':'Not installed',installed:'Installed'};
+const LIB_EXCLUSIVE={'installed':'not-installed','not-installed':'installed'};
+
+function libAddFilter(id,typed){
+  const rival=LIB_EXCLUSIVE[id];
+  if(rival){libFilters.delete(rival);libTyped.delete(rival)}
+  libFilters.add(id);if(typed)libTyped.add(id);
+}
+function libRemoveFilter(id){libFilters.delete(id);libTyped.delete(id)}
+function libToggleFilter(id){if(libFilters.has(id))libRemoveFilter(id);else libAddFilter(id,false);libControls();libSearch()}
+function libDropToken(id){libRemoveFilter(id);libControls();libSearch();document.getElementById('lib-search').focus()}
+// Splits what was typed into the known words (as filter ids) and the rest.
+function libParse(text){
+  let rest=' '+text.replace(/[,\s]+/g,' ')+' ';const found=[];
+  for(const [word,id] of LIB_WORDS){
+    const re=new RegExp(' '+word+' ','i');
+    while(re.test(rest)){rest=rest.replace(re,' ');found.push(id)}
+  }
+  return {found,rest:rest.trim()};
+}
+// Words become filters once they are complete: followed by a space or a comma, or on Enter.
+function libInput(final){
+  const input=document.getElementById('lib-search'),value=input.value;
+  const cut=final?value.length:Math.max(value.lastIndexOf(' '),value.lastIndexOf(','))+1;
+  const parsed=libParse(value.slice(0,cut)),tail=value.slice(cut);
+  if(parsed.found.length){
+    parsed.found.forEach(id=>libAddFilter(id,true));
+    input.value=parsed.rest+(parsed.rest&&(tail||!final)?' ':'')+tail;
+  }
+  if(!libText())libTextOrder=null;
+  libControls();
+  libSearchSoon(final?0:250);
+}
+function libKey(e){
+  const input=e.target;
+  if(e.key==='Enter'){e.preventDefault();libInput(true)}
+  else if(e.key==='Backspace'&&!input.value&&libTyped.size){libDropToken([...libTyped].pop())}
+}
+function libTry(example){
+  libFilters.clear();libTyped.clear();
+  document.getElementById('lib-search').value=example;
+  libInput(true);
+  libControls();
+}
+function libText(){return document.getElementById('lib-search').value.replace(/[,\s]+/g,' ').trim()}
+function libSort(){return libText()?(libTextOrder||'relevance'):libOrder}
+function libSetSort(sort){if(libText())libTextOrder=sort;else libOrder=sort;libControls();libSearch()}
+function libClearAll(){libFilters.clear();libTyped.clear();document.getElementById('lib-search').value='';libTextOrder=null;libControls();libSearch()}
+function libControls(){
+  const sort=libSort();
+  document.querySelectorAll('#lib-order button').forEach(b=>b.setAttribute('aria-selected',b.dataset.sort===sort));
+  document.querySelectorAll('#lib-facets .facet').forEach(b=>b.setAttribute('aria-pressed',libFilters.has(b.dataset.filter)));
+  document.getElementById('lib-tokens').innerHTML=[...libTyped].map(id=>`<span class="token">${esc(LIB_FILTER_LABEL[id])}<button type="button" aria-label="Remove the filter ${esc(LIB_FILTER_LABEL[id])}" onclick="libDropToken('${id}')">${IC.x}</button></span>`).join('');
+}
+function libSearchSoon(delay){clearTimeout(libTimer);libTimer=setTimeout(()=>libSearch(),delay)}
 function libSyncText(sync,source){
   const el=document.getElementById('lib-sync');if(!el)return;
   if(!sync){el.textContent='';return}
-  if(sync.running)el.textContent=`Downloading the registry catalog once for instant search: ${sync.downloaded||0} servers so far${source==='live'?' (meanwhile, searches go to the registry directly and can be slow)':''}...`;
-  else if(sync.complete)el.textContent=`${sync.count} servers in the local catalog${sync.syncedAt?', updated '+new Date(sync.syncedAt).toLocaleString():''}. Search runs locally; McpHub adds no tool to your agent's context.`;
+  if(sync.running)el.textContent=`Downloading the registry catalog once for instant search: ${count(sync.downloaded)} servers so far${source==='live'?' (meanwhile, searches go to the registry directly and can be slow)':''}...`;
+  else if(sync.complete){
+    el.textContent=`${count(sync.count)} servers in the local catalog${sync.syncedAt?', updated '+new Date(sync.syncedAt).toLocaleString():''}. Search runs locally. McpHub adds no tool to your agent's context.`;
+    document.getElementById('lib-lede').textContent=`Every server of the official MCP Registry, ${count(sync.count)} today. Each one is scored before you add it. Once added, its tools are pinned and every call is audited.`;
+  }
   else if(sync.error)el.textContent='Catalog download paused: '+sync.error+'. It resumes automatically.';
   clearTimeout(libSyncTimer);
   if(sync.running)libSyncTimer=setTimeout(async()=>{try{const r=await fetch('/api/registry/status');const s=await r.json();libSyncText(s,source);if(!s.running&&s.complete)libSearch()}catch(e){}},4000);
 }
+function libCaption(data){
+  const text=libText(),n=count(libTotal);
+  if(data.ordered===false)return 'The catalog is still downloading: results come straight from the registry, so the order and the filters do not apply yet.';
+  const by={
+    popular:libFilters.size||text
+      ?`Ranked by GitHub stars: ${n} match. Only servers whose star count is known appear in this order.`
+      :`Ranked by GitHub stars. Only the ${n} servers whose star count is known appear in this order.`,
+    recent:`${plural(libTotal,'server')}, the most recently updated first.`,
+    trusted:`${plural(libTotal,'server')}, the highest trust score first.`,
+    az:`${plural(libTotal,'server')}, from A to Z.`,
+    relevance:`${plural(libTotal,'server')} for “${text}”, the best match first.`,
+  };
+  return by[libShownSort]||'';
+}
 async function libSearch(more){
-  const q=document.getElementById('lib-search').value.trim();
+  clearTimeout(libTimer);
+  const text=libText(),sort=libSort();
   const grid=document.getElementById('lib-grid');
-  if(!more){libItems=[];libCursor=null;grid.innerHTML='<div style="color:var(--text-dim);font-size:12px"><span class="spinner" style="border-color:rgba(255,255,255,.15);border-top-color:var(--accent)"></span>Searching...</div>'}
+  if(!more){
+    libItems=[];libCursor=null;
+    grid.innerHTML=skeleton(6);grid.setAttribute('aria-busy','true');
+    document.getElementById('lib-caption').textContent='';
+    document.getElementById('lib-shown').textContent='';
+    document.getElementById('lib-more').classList.add('hidden');
+  }
+  const moreBtn=document.getElementById('lib-more');
+  if(more)busy(moreBtn,'Loading...');
   const my=++libReq;
   try{
-    const url='/api/registry/search?limit=30&q='+encodeURIComponent(q)+(more&&libCursor?'&cursor='+encodeURIComponent(libCursor):'');
+    const url='/api/registry/search?limit=30&q='+encodeURIComponent(text)+'&sort='+sort+'&filters='+encodeURIComponent([...libFilters].join(','))+(more&&libCursor?'&cursor='+encodeURIComponent(libCursor):'');
     const res=await fetch(url);const data=await res.json();
     if(my!==libReq)return; // a newer search is on its way
     if(!res.ok)throw new Error(data.error||'Registry unavailable');
     libLoaded=true;libItems=libItems.concat(data.servers||[]);libCursor=data.nextCursor||null;
-    libRender();libSyncText(data.sync,data.source);
-  }catch(e){if(my!==libReq)return;grid.innerHTML=`<div class="info-box info-fail"><div class="info-title">Registry unavailable</div><div class="info-desc">${esc(e.message)}</div></div>`}
+    libTotal=data.total==null?libItems.length:data.total;libShownSort=sort;
+    libRender();
+    document.getElementById('lib-caption').textContent=libItems.length?libCaption(data):'';
+    libSyncText(data.sync,data.source);
+  }catch(e){
+    if(my!==libReq)return;
+    grid.innerHTML=`<li>${problemPanel('Registry unavailable',e.message)}<div class="act" style="justify-content:flex-start;margin:12px 0"><button type="button" class="btn" onclick="libSearch()">Try again</button></div></li>`;
+  }finally{
+    if(my===libReq){grid.removeAttribute('aria-busy');idle(moreBtn,'Show 30 more')}
+  }
 }
 function libLoadMore(){libSearch(true)}
+function libPublisher(name){
+  const ns=String(name||'').split('/')[0];
+  if(ns.startsWith('io.github.'))return ns.slice(10);
+  return ns.includes('.')?ns.split('.').reverse().join('.'):ns;
+}
+function libWhere(kinds){
+  const local=(kinds||[]).filter(k=>k!=='remote').map(k=>KIND_LABEL[k]||k).join(', ');
+  if((kinds||[]).includes('remote'))return local?'Remote or local, '+local:'Remote server';
+  return local?'Runs locally, '+local:'';
+}
+const TRUST_LEVEL={high:'High trust',medium:'Medium trust',low:'Low trust'};
+function trustCell(t){
+  if(!t)return '<div class="trust"></div>';
+  const lvl=TRUST_LEVEL[t.level]?t.level:'low';
+  return `<div class="trust ${lvl} num"${t.complete?'':' title="Partial score: the repository has not been checked yet"'}><strong>${esc(t.score)}</strong> / 100<span>${t.complete?TRUST_LEVEL[lvl]:TRUST_LEVEL[lvl].replace(' trust',', partial')}</span></div>`;
+}
+function libRow(x,i,ranked){
+  const updated=x.updatedAt?new Date(x.updatedAt):null;
+  const meta=[libWhere(x.kinds),x.needsKey?'Asks for a key':'',updated&&!isNaN(updated)?'Updated '+updated.toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'}):''].filter(Boolean);
+  return `<li class="row">
+    ${ranked?`<span class="rank num">${i+1}</span>`:''}
+    ${mark(x.title)}
+    <div class="what">
+      <div class="name"><button type="button" onclick="libOpen(${i})">${esc(x.title)}</button><span class="by">${esc(libPublisher(x.name))}</span></div>
+      <p class="desc">${esc(x.description)}</p>
+      <div class="meta">${meta.map(m=>`<span>${esc(m)}</span>`).join('')}${x.status==='deprecated'?'<span class="is-bad">Deprecated</span>':''}</div>
+    </div>
+    <div class="stars num">${x.stars==null?'':IC.star+count(x.stars)}</div>
+    ${trustCell(x.trust)}
+    <div class="act">${x.installed
+      ?`<button type="button" class="btn have" title="Added as ${esc(x.installed)}" onclick="libOpen(${i})">${IC.check}Added</button>`
+      :`<button type="button" class="btn btn-tint add" aria-label="Add ${esc(x.title)}" onclick="libOpen(${i})">Add</button>`}</div>
+  </li>`;
+}
 function libRender(){
   const grid=document.getElementById('lib-grid');
-  if(!libItems.length){grid.innerHTML='<div style="color:var(--text-dim);font-size:12px">No server found.</div>'}
-  else grid.innerHTML=libItems.map((x,i)=>`
-    <div class="lib-card" onclick="libOpen(${i})">
-      <div class="lib-top"><div class="lib-icon">${libIcon(x)}</div><div style="min-width:0"><div class="lib-title">${esc(x.title)}</div><div class="lib-name">${esc(x.name)}</div></div></div>
-      <div class="lib-desc">${esc(x.description)}</div>
-      <div class="lib-foot">${trustBadge(x.trust)}${(x.kinds||[]).map(k=>`<span class="kind">${esc(KIND_LABEL[k]||k)}</span>`).join('')}${x.installed?`<span class="lib-installed">✓ ${esc(x.installed)}</span>`:''}</div>
-    </div>`).join('');
+  // The rank is shown where the order itself is the information: stars and trust.
+  const ranked=libShownSort==='popular'||libShownSort==='trusted';
+  grid.classList.toggle('plain',!ranked);
+  if(!libItems.length){
+    const text=libText(),narrowed=libFilters.size>0;
+    grid.innerHTML=emptyState(text?`No server matches “${esc(text)}”${narrowed?' with these filters':''}`:'No server passes these filters',
+      (libShownSort==='popular'?'Popular only lists servers whose GitHub star count is known. ':'')+(narrowed?'Remove a filter, or try fewer words.':'Try fewer words, or another name for the service.'),
+      (narrowed||text?'<button type="button" class="btn" onclick="libClearAll()">Clear search and filters</button>':'')+(libShownSort==='popular'?'<button type="button" class="btn" onclick="libSetSort(\'recent\')">Show every server</button>':''));
+  }
+  else grid.innerHTML=libItems.map((x,i)=>libRow(x,i,ranked)).join('');
+  document.getElementById('lib-shown').textContent=libItems.length?`${count(libItems.length)} of ${count(libTotal)} shown`:'';
   document.getElementById('lib-more').classList.toggle('hidden',!libCursor);
 }
 async function libSync(){try{const r=await fetch('/api/registry/sync',{method:'POST'});libSyncText(await r.json(),'local');notify('Catalog update started')}catch(e){notify(e.message,'danger')}}
 function libClose(){document.getElementById('lib-modal').classList.add('hidden');libCurrent=null}
 async function libOpen(i){
   const x=libItems[i];if(!x)return;
-  document.getElementById('lib-m-title').innerHTML=esc(x.title);
-  document.getElementById('lib-m-body').innerHTML='<div style="color:var(--text-dim);font-size:12px">Checking publisher, repository and permissions...</div>';
+  const add=document.getElementById('lib-m-add');
+  document.getElementById('lib-m-title').innerHTML=mark(x.title,'sm')+esc(x.title);
+  document.getElementById('lib-m-body').innerHTML='<p class="note" role="status">Checking publisher, repository and permissions...</p><ul>'+skeleton(2)+'</ul>';
   document.getElementById('lib-m-result').innerHTML='';
   document.getElementById('lib-m-error').classList.add('hidden');
-  document.getElementById('lib-m-add').classList.remove('hidden');
-  document.getElementById('lib-m-add').disabled=true;libCurrent=null;
+  add.classList.remove('hidden');add.disabled=true;libCurrent=null;
   document.getElementById('lib-modal').classList.remove('hidden');
   libMissing=[];
   try{
     const r=await fetch('/api/registry/server?name='+encodeURIComponent(x.name));const d=await r.json();
     if(!r.ok)throw new Error(d.error||'Registry unavailable');
     libCurrent=d;libRenderDetail();
-  }catch(e){document.getElementById('lib-m-body').innerHTML=`<div class="info-box info-fail"><div class="info-desc">${esc(e.message)}</div></div>`;document.getElementById('lib-m-add').classList.add('hidden')}
+  }catch(e){document.getElementById('lib-m-body').innerHTML=problemPanel('This server could not be checked',e.message);add.classList.add('hidden')}
 }
 function libRenderDetail(){
   const d=libCurrent;const t=d.trust||{};
-  const links=[d.repository?`<a href="${esc(d.repository)}" target="_blank" rel="noopener noreferrer">Source code</a>`:'',d.website&&d.website!==d.repository?`<a href="${esc(d.website)}" target="_blank" rel="noopener noreferrer">Website</a>`:''].join('');
-  const repo=d.repo?`<div class="lib-cap">${esc(d.repo.stars)} stars${d.repo.license?' · '+esc(d.repo.license):''}${d.repo.archived?' · archived':''}</div>`:'';
-  const sigs=(t.signals||[]).map(s=>`<div class="sig"><span class="sig-pts ${s.points>0?'sig-pos':s.points<0?'sig-neg':'sig-zero'}">${s.points>0?'+':''}${esc(s.points)}</span><span>${esc(s.label)}</span></div>`).join('');
-  const warns=(t.warnings||[]).map(w=>`<div class="lib-warn">⚠ ${esc(w)}</div>`).join('');
-  const caps=(t.capabilities||[]).map(c=>`<div class="lib-cap">• ${esc(c)}</div>`).join('');
+  const links=[d.repository?`<a href="${esc(d.repository)}" target="_blank" rel="noopener noreferrer">Source code</a>`:'',d.website&&d.website!==d.repository?`<a href="${esc(d.website)}" target="_blank" rel="noopener noreferrer">Website</a>`:''].filter(Boolean).join('');
+  const repo=d.repo?`<p class="note num">${count(d.repo.stars)} stars${d.repo.license?', '+esc(d.repo.license):''}${d.repo.archived?', archived':''}</p>`:'';
+  const sigs=(t.signals||[]).map(s=>`<div class="signal"><b class="${s.points>0?'is-good':s.points<0?'is-bad':'muted'}">${s.points>0?'+':''}${esc(s.points)}</b><span>${esc(s.label)}</span></div>`).join('');
+  const warns=(t.warnings||[]).map(w=>`<li class="warn">${IC.alert}<span>${esc(w)}</span></li>`).join('');
+  const caps=(t.capabilities||[]).map(c=>`<li>${IC.dot}<span>${esc(c)}</span></li>`).join('');
   const opts=(d.options||[]);
   const firstOk=opts.find(o=>o.available);
-  const optHtml=opts.map(o=>`<label class="lib-opt${o.available?'':' disabled'}"><input type="radio" name="lib-opt" value="${esc(o.id)}" ${o.available?'':'disabled'} ${firstOk&&o.id===firstOk.id?'checked':''} onchange="libRenderInputs()"><span><b>${esc(o.label)}</b>${o.reason?`<br><span style="color:var(--text-dim)">${esc(o.reason)}</span>`:''}</span></label>`).join('');
+  const optHtml=opts.map(o=>`<label class="option${o.available?'':' off'}"><input type="radio" name="lib-opt" value="${esc(o.id)}" ${o.available?'':'disabled'} ${firstOk&&o.id===firstOk.id?'checked':''} onchange="libRenderInputs()"><span><b>${esc(o.label)}</b>${o.reason?`<small>${esc(o.reason)}</small>`:''}</span></label>`).join('');
+  const lvl=TRUST_LEVEL[t.level]?t.level:'low';
   document.getElementById('lib-m-body').innerHTML=`
-    <div class="lib-name" style="margin-bottom:6px">${esc(d.name)} · v${esc(d.version)}</div>
-    <div style="font-size:13px;line-height:1.5;margin-bottom:8px">${esc(d.description)}</div>
-    <div class="lib-links">${links}</div>${repo}
-    <div class="lib-section">Trust ${trustBadge(t)} <span style="text-transform:none;letter-spacing:0">${t.level==='high'?'High':t.level==='medium'?'Medium':'Low'}</span></div>
-    ${sigs}${warns}
-    ${caps?`<div class="lib-section">Permission scan</div>${caps}<div class="lib-cap" style="margin-top:4px">After install, every tool description is scanned and pinned (changes are quarantined).</div>`:''}
-    <div class="lib-section">Install</div>
-    ${optHtml||'<div class="lib-cap">Nothing installable on this machine.</div>'}
+    <p class="note mono">${esc(d.name)}, v${esc(d.version)}</p>
+    <p style="margin-top:8px">${esc(d.description)}</p>
+    ${links?`<div class="links" style="padding:0;margin-top:8px">${links}</div>`:''}${repo}
+    <div class="label">Trust: <span class="trust ${lvl} num" style="font-size:inherit"><strong>${esc(t.score)}</strong> / 100</span>, ${TRUST_LEVEL[lvl].toLowerCase()}${t.complete?'':' (partial: repository not checked yet)'}</div>
+    ${sigs}${warns?`<ul class="facts" style="margin-top:8px">${warns}</ul>`:''}
+    ${caps?`<div class="label">Permission scan</div><ul class="facts">${caps}</ul><p class="note" style="margin-top:4px">After install, every tool description is scanned and pinned (changes are quarantined).</p>`:''}
+    <div class="label">Install</div>
+    ${optHtml||'<p class="note">Nothing installable on this machine.</p>'}
     <div id="lib-inputs"></div>
-    <div class="lib-field" style="margin-top:14px"><label>Name in McpHub</label><input id="lib-local" placeholder="${esc(d.installed||'')}" value="${esc(d.installed||'')}"></div>`;
-  document.getElementById('lib-m-add').textContent=d.installed?'Update in McpHub':'Add to McpHub';
-  document.getElementById('lib-m-add').disabled=!firstOk;
+    <div class="field"><label for="lib-local">Name in McpHub</label><input class="inp" id="lib-local" autocomplete="off" spellcheck="false" placeholder="${esc(d.installed||'')}" value="${esc(d.installed||'')}"></div>`;
+  const add=document.getElementById('lib-m-add');
+  add.textContent=d.installed?'Update in McpHub':'Add to McpHub';
+  add.disabled=!firstOk;
   libRenderInputs();
 }
 function libSelectedOption(){const el=document.querySelector('input[name="lib-opt"]:checked');return el?el.value:null}
@@ -957,15 +1442,15 @@ function libRenderInputs(){
   const o=(d.options||[]).find(x=>x.id===libSelectedOption());
   const box=document.getElementById('lib-inputs');if(!box)return;
   const inputs=(o&&o.inputs)||[];
-  if(o&&o.kind==='mcpb'&&!inputs.length){box.innerHTML='<div class="lib-cap">The bundle is downloaded and its SHA-256 checked; settings it needs are asked next.</div>';return}
-  box.innerHTML=inputs.map(i=>`<div class="lib-field${libMissing.includes(i.key)?' missing':''}"><label>${esc(i.label)}${i.required?' *':''}${i.secret?' 🔒':''}</label>${i.description?`<div class="hint">${esc(i.description)}</div>`:''}${i.secret?`<div class="hint">${i.existing?'Already in the vault: leave empty to reuse it.':'Stored in the Keychain (secrets.env, mode 600, on Linux), never in config.json.'}</div>`:''}<input data-key="${esc(i.key)}" type="${i.secret?'password':'text'}" autocomplete="off" placeholder="${esc(i.default||'')}"></div>`).join('');
+  if(o&&o.kind==='mcpb'&&!inputs.length){box.innerHTML='<p class="note" style="margin-top:10px">The bundle is downloaded and its SHA-256 checked. The settings it needs are asked next.</p>';return}
+  box.innerHTML=inputs.map((i,n)=>`<div class="field${libMissing.includes(i.key)?' missing':''}"><label for="lib-in-${n}">${esc(i.label)}${i.required?' (required)':''}${i.secret?' '+IC.lock:''}</label>${i.description?`<div class="hint">${esc(i.description)}</div>`:''}${i.secret?`<div class="hint">${i.existing?'Already in the vault: leave empty to reuse it.':'Stored in the Keychain (secrets.env, mode 600, on Linux), never in config.json.'}</div>`:''}<input class="inp" id="lib-in-${n}" data-key="${esc(i.key)}" type="${i.secret?'password':'text'}" autocomplete="off" placeholder="${esc(i.default||'')}"></div>`).join('');
 }
 async function libInstall(){
   const d=libCurrent;if(!d)return;
   const btn=document.getElementById('lib-m-add');const err=document.getElementById('lib-m-error');err.classList.add('hidden');
   const values={};document.querySelectorAll('#lib-inputs input[data-key]').forEach(el=>{if(el.value)values[el.dataset.key]=el.value});
   const body={name:d.name,option:libSelectedOption(),values,localName:document.getElementById('lib-local').value.trim()||null};
-  btn.disabled=true;btn.innerHTML='<span class="spinner"></span>Installing...';
+  busy(btn,'Installing...');
   try{
     const r=await fetch('/api/registry/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});const res=await r.json();
     if(!r.ok)throw new Error(res.error||'Install failed');
@@ -974,21 +1459,22 @@ async function libInstall(){
       const o=(d.options||[]).find(x=>x.id===res.option);if(o&&res.inputs)o.inputs=res.inputs;
       libMissing=(res.needs||[]).map(n=>n.key);libRenderInputs();
       document.querySelectorAll('#lib-inputs input[data-key]').forEach(el=>{if(values[el.dataset.key])el.value=values[el.dataset.key]});
-      err.textContent=res.message||'Some values are required';err.classList.remove('hidden');return;
+      showError('lib-m-error',res.message||'Some values are required');return;
     }
-    const oauth=res.oauth?`<button class="btn btn-primary" style="margin-top:10px;font-size:12px" data-server="${esc(res.name)}" onclick="libOauth(this.dataset.server)">Sign in (OAuth)</button>`:'';
-    document.getElementById('lib-m-result').innerHTML=`<div class="info-box info-ok"><div class="info-title">✓ Added as ${esc(res.name)}</div><div class="info-desc">${res.kind==='remote'?'Remote server, no local code.':res.sandbox==='shield'?'Runs in the McpHub sandbox (shield): no access to your keys, browsers or editor configs.':res.kind==='oci'?'Runs in its Docker container.':'Runs with your global sandbox settings.'} Tools are pinned on first contact, every call is audited.${(res.secretsStored||[]).length?' Secrets stored: '+res.secretsStored.map(esc).join(', ')+'.':''}</div>${oauth}</div>`;
+    const oauth=res.oauth?`<button type="button" class="btn btn-primary" data-server="${esc(res.name)}" onclick="libOauth(this.dataset.server)">Sign in (OAuth)</button>`:'';
+    document.getElementById('lib-m-result').innerHTML=`<div class="panel good"><div class="panel-title">${IC.check}Added as ${esc(res.name)}</div><div class="panel-text">${res.kind==='remote'?'Remote server, no local code.':res.sandbox==='shield'?'Runs in the McpHub sandbox (shield): no access to your keys, browsers or editor configs.':res.kind==='oci'?'Runs in its Docker container.':'Runs with your global sandbox settings.'} Tools are pinned on first contact, every call is audited.${(res.secretsStored||[]).length?' Secrets stored: '+res.secretsStored.map(esc).join(', ')+'.':''}</div>${oauth}</div>`;
     btn.classList.add('hidden');notify(res.name+' added');libMissing=[];
     d.installed=res.name;const it=libItems.find(x=>x.name===d.name);if(it)it.installed=res.name;libRender();
     setTimeout(fetchServers,1500);
-  }catch(e){err.textContent=e.message;err.classList.remove('hidden')}
-  finally{btn.disabled=false;if(!btn.classList.contains('hidden'))btn.textContent=d.installed?'Update in McpHub':'Add to McpHub'}
+  }catch(e){showError('lib-m-error',e.message)}
+  finally{idle(btn,d.installed?'Update in McpHub':'Add to McpHub')}
 }
 async function libOauth(server){try{await fetch('/api/oauth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({server})});notify('Sign-in page opened in your browser')}catch(e){notify(e.message,'danger')}}
 
 fetchServers();
 checkWelcome();
-setTimeout(()=>document.body.classList.add('ready'),80);
+renderGrid();
+libControls();
 
 // ─── Client accounts (tenants) ───────────────────────────────
 // Écran en écriture seule pour les secrets : aucune valeur n'est jamais lue ici.
@@ -1006,63 +1492,63 @@ function clientHide(id){document.getElementById(id).classList.add('hidden')}
 function tenantUrl(t,suffix){return '/api/tenants/'+encodeURIComponent(t.id)+(suffix||'')}
 async function fetchClients(){
   const box=document.getElementById('clients-list');
+  if(!clients)box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';
   try{
     [clients,browsers]=await Promise.all([api('GET','/api/tenants'),api('GET','/api/browsers').then(d=>d.profiles).catch(()=>[])]);
-    // Marques gauche-à-droite : le chemin reste lisible malgré l'ellipse à gauche (direction rtl).
-    document.getElementById('clients-path').textContent=clients.projects_path?'\u200E'+clients.projects_path+'\u200E':'';
+    document.getElementById('clients-path').textContent=clients.projects_path||'';
     renderClients();
   }catch(e){
     clients=null;
-    box.innerHTML=`<div class="info-box info-fail"><div class="info-title">Client accounts unavailable</div><div class="info-desc">${esc(e.message)}</div></div>`;
+    box.innerHTML=problemPanel('Client accounts unavailable',e.message);
   }
 }
-function fmtExpiry(ms){return ms?' · token valid until '+new Date(ms).toLocaleString():''}
+function fmtExpiry(ms){return ms?', token valid until '+new Date(ms).toLocaleString():''}
 function renderClients(){
   const box=document.getElementById('clients-list');
   let html='';
-  if(clients.config_error)html+=`<div class="info-box info-fail" style="margin-bottom:12px"><div class="info-title">config.json unreadable</div><div class="info-desc">${esc(clients.config_error)}</div></div>`;
-  if(!clients.tenants.length)html+='<div class="cl-card cl-dim">No client account yet.</div>';
+  if(clients.config_error)html+=problemPanel('config.json unreadable',clients.config_error);
+  if(!clients.tenants.length)html+='<ul class="rows">'+emptyState('No client account yet','Add one when you work for someone else: their tokens stay in their own Keychain item and are only used in their folders.','<button type="button" class="btn btn-primary" onclick="clientAddOpen()">Add client</button>')+'</ul>';
   html+=clients.tenants.map(clientCard).join('');
   box.innerHTML=html;
 }
 function clientServerRow(t,ti,s,si){
   const checks=clientChecks[t.id]||{};
-  const run=s.running?'<span class="cl-dot dot-ok"></span>running':'<span class="cl-dot cl-off"></span>stopped';
-  const m=s.metrics?`<div class="cl-dim">${s.metrics.calls} calls, ${s.metrics.errors} errors</div>`:'';
-  const lastErr=s.metrics&&s.metrics.last_error?`<div class="cl-err" title="${esc(s.metrics.last_error)}">${esc(s.metrics.last_error)}</div>`:'';
-  const missingCfg=s.in_config?'':'<div class="cl-err">Not in config.json (or disabled)</div>';
-  const secrets=s.secrets.length?s.secrets.map((k,ki)=>`<div class="cl-secret"><span class="cl-name" title="${esc(k.var)}">${esc(k.name)}</span>${k.present?'<span class="cl-ok">present</span>':'<span class="cl-miss">missing</span>'}<button class="cl-link" onclick="clientSecretOpen(${ti},${si},${ki})">${k.present?'Replace':(k.connector?'Connect '+esc(k.connector.label):'Set')}</button>${k.present?`<button class="cl-link cl-link-danger" onclick="clientSecretDelete(${ti},${si},${ki})">Delete</button>`:''}</div>`).join(''):'<span class="cl-dim">none</span>';
+  const run=s.running?'<span class="state"><i class="dot" aria-hidden="true"></i>running</span>':'<span class="state"><i class="dot off" aria-hidden="true"></i>stopped</span>';
+  const m=s.metrics?`<div class="muted num">${count(s.metrics.calls)} calls, ${count(s.metrics.errors)} errors</div>`:'';
+  const lastErr=s.metrics&&s.metrics.last_error?`<div class="is-bad clip" title="${esc(s.metrics.last_error)}">${esc(s.metrics.last_error)}</div>`:'';
+  const missingCfg=s.in_config?'':'<div class="is-bad">Not in config.json (or asleep)</div>';
+  const secrets=s.secrets.length?s.secrets.map((k,ki)=>`<div class="secret"><span class="mono" title="${esc(k.var)}">${esc(k.name)}</span>${k.present?'<span class="is-good">present</span>':'<span class="is-bad">missing</span>'}<button type="button" class="link" onclick="clientSecretOpen(${ti},${si},${ki})">${k.present?'Replace':(k.connector?'Connect '+esc(k.connector.label):'Set')}</button>${k.present?`<button type="button" class="link danger" onclick="clientSecretDelete(${ti},${si},${ki})">Delete</button>`:''}</div>`).join(''):'<span class="muted">none</span>';
   const o=s.oauth;
-  let oauth='<span class="cl-dim">n/a</span>';
-  if(o.connected)oauth=`<span class="cl-ok">connected</span><span class="cl-dim">${fmtExpiry(o.expires_at)}</span><div><button class="cl-link" onclick="clientOauthConnect(${ti},${si})">Reconnect</button> <button class="cl-link cl-link-danger" onclick="clientOauthLogout(${ti},${si})">Disconnect</button></div>`;
-  else if(o.capable)oauth=`<span class="cl-miss">not connected</span><div><button class="cl-link" onclick="clientOauthConnect(${ti},${si})">Connect</button></div>`;
+  let oauth='<span class="muted">n/a</span>';
+  if(o.connected)oauth=`<span class="is-good">connected</span><span class="muted">${fmtExpiry(o.expires_at)}</span><div class="secret"><button type="button" class="link" onclick="clientOauthConnect(${ti},${si})">Reconnect</button><button type="button" class="link danger" onclick="clientOauthLogout(${ti},${si})">Disconnect</button></div>`;
+  else if(o.capable)oauth=`<span class="is-bad">not connected</span><div class="secret"><button type="button" class="link" onclick="clientOauthConnect(${ti},${si})">Connect</button></div>`;
   const c=checks[s.server];
-  const check=c?`<span class="${c.ok?'cl-ok':'cl-miss'}">${esc(c.message)}</span>`:'<span class="cl-dim">-</span>';
-  return `<tr><td><div class="cl-server">${icon(s.server)} ${esc(s.server)}</div>${missingCfg}</td><td>${run}${m}${lastErr}</td><td>${secrets}</td><td>${oauth}</td><td class="cl-check">${check}</td></tr>`;
+  const check=c?`<span class="${c.ok?'is-good':'is-bad'}">${esc(c.message)}</span>`:'<span class="muted">-</span>';
+  return `<tr><td><b>${esc(s.server)}</b>${missingCfg}</td><td>${run}${m}${lastErr}</td><td>${secrets}</td><td>${oauth}</td><td style="max-width:260px;overflow-wrap:anywhere">${check}</td></tr>`;
 }
 function clientCfBlock(t){
   const cf=t.cf||{projects:[]};
   const declared=(t.servers.find(s=>s.server==='cf-orchestrator')||{secrets:[]}).secrets.map(k=>k.var);
   const missing=['CLOUDFLARE_API_TOKEN','CLOUDFLARE_ACCOUNT_ID'].filter(v=>!declared.includes(v));
-  let html='<div class="cl-section">Cloudflare deploys (cf-orchestrator, read only)</div>';
-  if(cf.error)return html+`<div class="cl-err" style="white-space:normal;max-width:none">${esc(cf.error)}</div>`;
-  if(!cf.projects.length)return html+'<div class="cl-dim" style="font-size:12px">No cf-orchestrator project marked with this client.</div>';
-  html+=cf.projects.map(p=>`<span class="cl-chip">${esc(p.name)}${p.cf_project_name?` <span class="cl-dim">→ ${esc(p.cf_project_name)}</span>`:''}</span>`).join('');
-  if(missing.length)html+=`<div class="cl-warn">cf-orchestrator needs ${missing.map(esc).join(' and ')} from this client's tokens: add cf-orchestrator under Servers, otherwise these deploys are refused.</div>`;
+  let html='<div class="label">Cloudflare deploys (cf-orchestrator, read only)</div>';
+  if(cf.error)return html+`<p class="note is-bad">${esc(cf.error)}</p>`;
+  if(!cf.projects.length)return html+'<p class="note">No cf-orchestrator project marked with this client.</p>';
+  html+=cf.projects.map(p=>`<span class="chip">${esc(p.name)}${p.cf_project_name?` <span class="muted">to ${esc(p.cf_project_name)}</span>`:''}</span>`).join('');
+  if(missing.length)html+=`<p class="note is-fair">cf-orchestrator needs ${missing.map(esc).join(' and ')} from this client's tokens: add cf-orchestrator under Servers, otherwise these deploys are refused.</p>`;
   return html;
 }
 function clientCard(t,ti){
   const rows=t.servers.map((s,si)=>clientServerRow(t,ti,s,si)).join('');
-  const table=t.servers.length?`<div class="cl-table-wrap"><table class="cl-table"><thead><tr><th scope="col">Server</th><th scope="col">Instance</th><th scope="col">Secrets</th><th scope="col">OAuth</th><th scope="col">Check</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<div class="cl-dim" style="font-size:12px">No server with this client\'s own tokens yet: choose them under Servers.</div>';
-  const shared=t.shared_servers.length?t.shared_servers.map(s=>`<span class="cl-chip">${esc(s)}</span>`).join(''):'<span class="cl-dim" style="font-size:12px">none</span>';
-  return `<div class="cl-card">
-    <div class="cl-head"><div><div class="cl-title">${esc(t.id)}</div><div class="cl-dim" style="font-size:12px">project ${esc(t.project)}</div>${clientBrowserSelect(t,ti)}</div>
-      <div class="cl-actions"><button class="btn btn-ghost" onclick="clientServersOpen(${ti})">Servers</button><button class="btn btn-ghost" onclick="clientCheck(${ti})">Check</button><button class="btn btn-danger" onclick="clientRemove(${ti})">Remove</button></div></div>
-    <div class="cl-folders">${t.workspaces.map(esc).join('<br>')}</div>
+  const table=t.servers.length?`<div class="tbl-wrap"><table style="min-width:680px"><thead><tr><th scope="col">Server</th><th scope="col">Instance</th><th scope="col">Secrets</th><th scope="col">OAuth</th><th scope="col">Check</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<p class="note" style="margin-top:12px">No server with this client\'s own tokens yet: choose them under Servers.</p>';
+  const shared=t.shared_servers.length?t.shared_servers.map(s=>`<span class="chip">${esc(s)}</span>`).join(''):'<span class="note">none</span>';
+  return `<section class="client">
+    <div class="client-head"><div><h2>${esc(t.id)}</h2><p class="note">project ${esc(t.project)}</p>${clientBrowserSelect(t,ti)}</div>
+      <div class="act"><button type="button" class="btn" onclick="clientServersOpen(${ti})">Servers</button><button type="button" class="btn" onclick="clientCheck(${ti})">Check</button><button type="button" class="btn btn-danger" onclick="clientRemove(${ti})">Remove</button></div></div>
+    <div class="folders">${t.workspaces.map(esc).join('<br>')}</div>
     ${table}
-    <div class="cl-section">Shared servers</div>${shared}
+    <div class="label">Shared servers</div>${shared}
     ${clientCfBlock(t)}
-  </div>`;
+  </section>`;
 }
 function clientAddOpen(){
   ['client-add-id','client-add-dir','client-add-project'].forEach(id=>document.getElementById(id).value='');
@@ -1099,17 +1585,18 @@ function clientServersOpen(ti){
 }
 function clientServersRender(){
   const q=document.getElementById('client-servers-filter').value.toLowerCase();
-  document.getElementById('client-servers-rows').innerHTML=srvEdit.map((r,ri)=>{
+  const html=srvEdit.map((r,ri)=>{
     if(q&&!r.name.toLowerCase().includes(q)&&r.mode==='none')return '';
-    const vars=r.mode==='own'?`<div class="cl-vars">${r.vars.length?r.vars.map((v,vi)=>`<label><input type="checkbox" ${v.checked?'checked':''} onchange="srvEdit[${ri}].vars[${vi}].checked=this.checked">${esc(v.name)}${v.required?'':' <span class="cl-dim">(optional)</span>'}</label>`).join(''):`<span class="cl-dim">${r.oauth?'No variable: OAuth sign-in only.':'No variable in its config.'}</span>`}</div>
-      <input class="cl-input" style="margin-top:8px;width:100%" placeholder="Other variables, comma separated" aria-label="Other variables for ${esc(r.name)}" value="${esc(r.extra)}" oninput="srvEdit[${ri}].extra=this.value">`:'';
-    return `<div class="cl-row"><div class="cl-row-head"><div class="cl-row-name">${icon(r.name)} ${esc(r.name)}${r.oauth?'<span class="pill" style="background:var(--accent-dim);color:var(--accent)">OAuth</span>':''}${r.unknown?'<span class="pill pill-red">not in config.json</span>':''}</div>
-      <select aria-label="Use of ${esc(r.name)}" onchange="srvEdit[${ri}].mode=this.value;clientServersRender()">
+    const vars=r.mode==='own'?`<div class="vars">${r.vars.length?r.vars.map((v,vi)=>`<label><input type="checkbox" ${v.checked?'checked':''} onchange="srvEdit[${ri}].vars[${vi}].checked=this.checked">${esc(v.name)}${v.required?'':' <span class="muted">(optional)</span>'}</label>`).join(''):`<span class="muted">${r.oauth?'No variable: OAuth sign-in only.':'No variable in its config.'}</span>`}</div>
+      <input class="inp sm" placeholder="Other variables, comma separated" aria-label="Other variables for ${esc(r.name)}" value="${esc(r.extra)}" oninput="srvEdit[${ri}].extra=this.value">`:'';
+    return `<div class="pick"><div class="pick-head"><div class="pick-name">${esc(r.name)}${r.oauth?'<span class="tag">OAuth</span>':''}${r.unknown?'<span class="tag bad">not in config.json</span>':''}</div>
+      <select class="inp sm" aria-label="Use of ${esc(r.name)}" onchange="srvEdit[${ri}].mode=this.value;clientServersRender()">
         <option value="none" ${r.mode==='none'?'selected':''}>Not used</option>
         <option value="own" ${r.mode==='own'?'selected':''}>Own tokens</option>
         <option value="shared" ${r.mode==='shared'?'selected':''}>Shared</option>
       </select></div>${vars}</div>`;
   }).join('');
+  document.getElementById('client-servers-rows').innerHTML=html||'<p class="note" style="margin-top:16px">No server matches this filter. Servers in use always stay listed.</p>';
 }
 async function clientServersSave(){
   const servers={},shared=[];
@@ -1208,9 +1695,9 @@ function keyOpen(target){
   document.getElementById('key-title').textContent=(c&&!target.present?'Connect '+c.label:(target.present?'Replace ':'Set ')+target.name)+(target.tenant?' for '+target.tenant:'');
   document.getElementById('key-hint').textContent='Saved as '+target.name+' in the Keychain of '+who+'. It is never shown again, never sent back to this page and never logged.';
   document.getElementById('key-label').textContent=c?c.label+' token':'Value';
-  document.getElementById('key-create').innerHTML=c?`<div class="cn-steps"><b>1.</b> Create the token${target.tenant?' signed in as the client':''}.<div class="cl-actions"><button class="btn btn-ghost" onclick="keyOpenPage()">Open pre-filled ${esc(c.label)} page</button>${c.device?'<button class="btn btn-primary" onclick="deviceStart()">Sign in with GitHub instead</button>':''}</div>${esc(c.steps)}<br><b>2.</b> Copy the token, then paste it below. McpHub checks it with ${esc(c.label)} before saving${c.id==='cloudflare'?' and fills the account ID itself':''}.</div>`:'';
-  document.getElementById('key-status').textContent='';
-  document.getElementById('key-status').classList.remove('cn-error');
+  document.getElementById('key-create').innerHTML=c?`<div class="steps"><b>1.</b> Create the token${target.tenant?' signed in as the client':''}.<div class="act"><button type="button" class="btn" onclick="keyOpenPage()">Open pre-filled ${esc(c.label)} page</button>${c.device?'<button type="button" class="btn btn-tint" onclick="deviceStart()">Sign in with GitHub instead</button>':''}</div>${esc(c.steps)}<br><b>2.</b> Copy the token, then paste it below. McpHub checks it with ${esc(c.label)} before saving${c.id==='cloudflare'?' and fills the account ID itself':''}.</div>`:'';
+  const status=document.getElementById('key-status');
+  status.textContent='';status.classList.remove('is-bad');
   document.getElementById('key-force').classList.add('hidden');
   document.getElementById('key-expires').value='';
   const input=document.getElementById('key-value');input.value='';
@@ -1232,7 +1719,7 @@ async function keySubmit(verify){
   let r,d={};
   try{r=await fetch(url,{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({value,verify,expires_on:document.getElementById('key-expires').value||undefined})});try{d=await r.json()}catch(e){d={}}}
   catch(e){status.textContent=e.message;return}
-  status.classList.toggle('cn-error',!r.ok);
+  status.classList.toggle('is-bad',!r.ok);
   if(!r.ok){
     status.textContent=d.error||('HTTP '+r.status);
     document.getElementById('key-force').classList.toggle('hidden',!d.unreachable);
@@ -1241,7 +1728,7 @@ async function keySubmit(verify){
   input.value='';
   // Le jeton ne doit pas traîner dans le presse-papiers.
   try{await navigator.clipboard.writeText('')}catch(e){}
-  notify('Saved: '+(d.written||[t.name]).join(', ')+(d.detail?' · '+d.detail:'')+(d.expires_at?' · expires '+new Date(d.expires_at).toLocaleDateString():''));
+  notify('Saved: '+(d.written||[t.name]).join(', ')+(d.detail?', '+d.detail:'')+(d.expires_at?', expires '+new Date(d.expires_at).toLocaleDateString():''));
   keyClose();
   fetchTokenAlerts();
   if(t.tenant)fetchClients();else fetchServers();
@@ -1263,11 +1750,11 @@ async function deviceStart(){
         const st=await api('GET','/api/connect/device?id='+encodeURIComponent(d.id));
         if(st.state==='pending')return;
         clearInterval(devicePoll);devicePoll=null;
-        if(st.state==='done'){notify('GitHub connected · '+st.detail);deviceClose();if(t.tenant)fetchClients();else fetchServers()}
+        if(st.state==='done'){notify('GitHub connected, '+st.detail);deviceClose();if(t.tenant)fetchClients();else fetchServers()}
         else document.getElementById('device-status').textContent=st.error;
       }catch(e){document.getElementById('device-status').textContent=e.message}
     },3000);
-  }catch(e){const st=document.getElementById('key-status');st.textContent=e.message;st.classList.add('cn-error')}
+  }catch(e){const st=document.getElementById('key-status');st.textContent=e.message;st.classList.add('is-bad')}
 }
 async function deviceCopyOpen(){
   if(!deviceTarget)return;
@@ -1275,18 +1762,18 @@ async function deviceCopyOpen(){
   openPage(deviceTarget.uri,deviceTarget.tenant);
 }
 function deviceClose(){clearInterval(devicePoll);devicePoll=null;deviceTarget=null;clientHide('device-modal')}
-function connLine(s){
-  if(s.disabled)return '';
-  const parts=[],n=esc(s.name);
+// Liens de connexion d'un serveur actif (OAuth, jetons), suivis d'un lien propre à la ligne.
+function connLine(s,extra){
+  const parts=extra?[extra]:[],n=esc(s.name);
   if(s.oauth&&s.oauth.capable)parts.push(s.oauth.connected
-    ?`<span class="cl-ok">Connected</span><button class="cl-link" data-name="${n}" onclick="event.stopPropagation();hubOauth(this.dataset.name)">Reconnect</button>`
-    :`<button class="cl-link" data-name="${n}" onclick="event.stopPropagation();hubOauth(this.dataset.name)">Connect</button>`);
+    ?`<span class="note is-good">Connected</span><button type="button" class="link" data-name="${n}" onclick="hubOauth(this.dataset.name)">Reconnect</button>`
+    :`<button type="button" class="link" data-name="${n}" onclick="hubOauth(this.dataset.name)">Connect</button>`);
   (s.keys||[]).forEach(k=>{
     const v=esc(k.var),label=k.connector?esc(k.connector.label):v;
-    if(!k.present)parts.push(`<button class="cl-link cl-link-danger" data-name="${n}" data-var="${v}" onclick="event.stopPropagation();hubKeyOpen(this.dataset.name,this.dataset.var)">${k.connector?'Connect '+label:'Set '+v}</button>`);
-    else if(k.connector)parts.push(`<button class="cl-link" data-name="${n}" data-var="${v}" onclick="event.stopPropagation();hubKeyOpen(this.dataset.name,this.dataset.var)" title="${v}">Replace ${label} token</button>`);
+    if(!k.present)parts.push(`<button type="button" class="link danger" data-name="${n}" data-var="${v}" onclick="hubKeyOpen(this.dataset.name,this.dataset.var)">${k.connector?'Connect '+label:'Set '+v}</button>`);
+    else if(k.connector)parts.push(`<button type="button" class="link" data-name="${n}" data-var="${v}" onclick="hubKeyOpen(this.dataset.name,this.dataset.var)" title="${v}">Replace ${label} token</button>`);
   });
-  return parts.length?`<div class="cn-line">${parts.join('')}</div>`:'';
+  return parts.length?`<div class="links">${parts.join('')}</div>`:'';
 }
 function hubKeyOpen(name,v){
   const s=servers.find(x=>x.name===name),k=s&&(s.keys||[]).find(x=>x.var===v);
@@ -1309,7 +1796,7 @@ async function hubOauth(name){
 function clientBrowserSelect(t,ti){
   const cur=t.browser?t.browser.app+'|'+t.browser.dir:'';
   const opts=browsers.map(p=>{const v=p.app+'|'+p.dir;return `<option value="${esc(v)}" ${v===cur?'selected':''}>${esc(p.app)}: ${esc(p.name)}</option>`}).join('');
-  return `<label class="cl-browser">Browser <select class="cl-input" onchange="clientBrowserSet(${ti},this.value)" aria-label="Browser profile for ${esc(t.id)}"><option value="">Default browser</option>${opts}</select></label>`;
+  return `<label class="browser">Browser <select class="inp sm" onchange="clientBrowserSet(${ti},this.value)" aria-label="Browser profile for ${esc(t.id)}"><option value="">Default browser</option>${opts}</select></label>`;
 }
 async function clientBrowserSet(ti,value){
   const t=clients.tenants[ti];
@@ -1328,7 +1815,7 @@ function renderTokenAlerts(){
   const box=document.getElementById('token-alerts');
   if(!tokenAlerts.length){box.innerHTML='';return}
   const bad=tokenAlerts.some(a=>a.level!=='soon');
-  box.innerHTML=`<div class="ta-box${bad?' ta-bad':''}" role="status">${tokenAlerts.map((a,i)=>`<div class="ta-row"><span class="${a.level==='soon'?'cl-dim':'cl-miss'}">${a.level==='soon'?'Expires soon':'Action needed'}</span><span class="ta-msg">${esc(a.message)}</span><button class="btn btn-ghost" onclick="tokenAlertRenew(${i})">${a.service==='oauth'?'Reconnect':'Renew'}</button></div>`).join('')}</div>`;
+  box.innerHTML=`<div class="panel${bad?' bad':''}" role="status" style="margin:0 0 28px">${tokenAlerts.map((a,i)=>`<div class="alert-row"><span class="level ${a.level==='soon'?'is-fair':'is-bad'}">${a.level==='soon'?'Expires soon':'Action needed'}</span><span class="what">${esc(a.message)}</span><button type="button" class="btn" onclick="tokenAlertRenew(${i})">${a.service==='oauth'?'Reconnect':'Renew'}</button></div>`).join('')}</div>`;
 }
 function tokenAlertRenew(i){
   const a=tokenAlerts[i];if(!a)return;
@@ -1352,13 +1839,13 @@ function renderCatalog(){
   const box=document.getElementById('catalog-box');
   const todo=catalogServices.filter(s=>!s.installed);
   if(!todo.length){box.innerHTML='';return}
-  box.innerHTML=`<div class="cat-box"><div class="cat-title">Connect a service</div><div class="cat-list">${todo.map(s=>`<div class="cat-item" title="${esc(s.description)}">${icon(s.name)} ${esc(s.label)}<button class="btn btn-ghost" data-name="${esc(s.name)}" onclick="catalogConnect(this.dataset.name)">Connect</button></div>`).join('')}</div></div>`;
+  box.innerHTML=`<div class="connect"><span class="muted">Connect a service</span>${todo.map(s=>`<span class="svc" title="${esc(s.description)}">${esc(s.label)}<button type="button" class="btn btn-tint" data-name="${esc(s.name)}" aria-label="Connect ${esc(s.label)}" onclick="catalogConnect(this.dataset.name)">Connect</button></span>`).join('')}</div>`;
 }
 async function catalogConnect(name){
   let d;
   try{d=await api('POST','/api/catalog/connect',{name})}catch(e){notify(e.message,'danger');return}
   await fetchServers();fetchCatalog();
-  if(d.status==='ready'){notify(d.label+' connected · '+d.tools+' tools');return}
+  if(d.status==='ready'){notify(d.label+' connected, '+d.tools+' tools');return}
   if(d.status==='needs_token'){hubKeyOpen(d.server,d.var);return}
   if(d.status==='waiting_authorization'){
     notify(d.label+': click Authorize in the browser tab opened in the background');
@@ -1380,4 +1867,6 @@ async function catalogFromHash(){
 }
 fetchCatalog();
 catalogFromHash();
-</script></body></html>
+</script>
+</body>
+</html>
