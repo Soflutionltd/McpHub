@@ -1521,7 +1521,51 @@ fn confirm_removal(id: &str) -> bool {
     line.trim() == id
 }
 
+/// Démon en marche : lui demander d'arrêter les instances du tenant (comme le tableau de bord
+/// avant un retrait). Démon arrêté (ou jamais lancé, sans jeton) : rien à faire.
+fn stop_daemon_instances(id: &str) {
+    if !is_valid_id(id) {
+        return;
+    }
+    let Ok(token) = std::fs::read_to_string(crate::instance::hub_dir().join("auth-token")) else {
+        return;
+    };
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let url = format!(
+        "http://127.0.0.1:{}/api/tenants/{}/stop",
+        crate::instance::port(),
+        id
+    );
+    let sent = tokio::task::block_in_place(|| {
+        runtime.block_on(
+            reqwest::Client::new()
+                .post(&url)
+                .bearer_auth(token.trim())
+                .timeout(std::time::Duration::from_secs(10))
+                .send(),
+        )
+    });
+    match sent {
+        Ok(r) if r.status().is_success() => {
+            println!("Instances du tenant {} arretees dans le demon.", id)
+        }
+        Ok(r) => println!(
+            "Avertissement : le demon n'a pas arrete les instances du tenant {} (HTTP {}) : le redemarrer apres le retrait.",
+            id,
+            r.status().as_u16()
+        ),
+        Err(e) if e.is_connect() => {}
+        Err(e) => println!(
+            "Avertissement : demon injoignable ({}) : le redemarrer apres le retrait.",
+            e
+        ),
+    }
+}
+
 fn remove_cli(path: &Path, id: &str) -> i32 {
+    stop_daemon_instances(id);
     match purge_tenant(path, id, None) {
         Ok(report) => {
             for line in report {

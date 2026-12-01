@@ -2167,10 +2167,15 @@ async fn route_tenant(req: &HttpRequest, rest: &str, proxy: Option<Arc<ProxyServ
         ("DELETE", []) => handle_remove_tenant(proxy, id, query_param(&req.path, "version")).await,
         ("PUT", ["servers"]) => handle_set_tenant_servers(proxy, id, &req.body).await,
         ("POST", ["check"]) => handle_check_tenant(id).await,
+        // `McpHub tenant rm` en Terminal : arrêter ses instances avant d'effacer son coffre.
+        ("POST", ["stop"]) => {
+            reset_tenant(&proxy, id).await;
+            json_ok(json!({ "ok": true }))
+        }
         ("PUT", ["secrets", name]) => handle_set_tenant_secret(proxy, id, name, &req.body).await,
         ("PUT", ["browser"]) => handle_set_tenant_browser(proxy, id, &req.body).await,
         ("DELETE", ["secrets", name]) => handle_delete_tenant_secret(proxy, id, name).await,
-        (_, [] | ["servers"] | ["check"] | ["secrets", _] | ["browser"]) => {
+        (_, [] | ["servers"] | ["check"] | ["stop"] | ["secrets", _] | ["browser"]) => {
             json_err(405, "Method not allowed")
         }
         _ => json_err(404, "Not found"),

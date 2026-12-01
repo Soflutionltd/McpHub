@@ -1334,3 +1334,44 @@ fn recherche_sans_diagnostic_par_defaut() {
     assert!(empty["available_servers"].is_array(), "{}", empty);
     hub.finish();
 }
+
+#[test]
+fn tenant_rm_en_terminal_arrete_les_instances_du_demon() {
+    let fx = Fixture::new("rm-demon");
+    let daemon = Daemon::start(&fx);
+    let out = fx
+        .command()
+        .args(["tenant", "rm", "acme", "--yes"])
+        .env("MCPHUB_INSTANCE", "clienthttp")
+        .env("MCPHUB_PORT", daemon.port.to_string())
+        .output()
+        .expect("McpHub tenant rm");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", text);
+    assert!(
+        text.contains("Instances du tenant acme arretees dans le demon"),
+        "{}",
+        text
+    );
+    assert!(!fx.hub.join("tenants").join("acme").exists());
+
+    // Démon arrêté : le retrait se fait quand même, sans message sur le démon.
+    drop(daemon);
+    let fx = Fixture::new("rm-sans-demon");
+    std::fs::write(fx.hub.join("auth-token"), "jeton").unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let out = fx
+        .command()
+        .args(["tenant", "rm", "acme", "--yes"])
+        .env("MCPHUB_INSTANCE", "clienthttp")
+        .env("MCPHUB_PORT", port.to_string())
+        .output()
+        .expect("McpHub tenant rm");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{}", text);
+    assert!(!text.contains("le demon"), "{}", text);
+}
