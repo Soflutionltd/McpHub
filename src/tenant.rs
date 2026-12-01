@@ -728,7 +728,7 @@ pub fn derive_from_vault(tenant: &TenantDef, server: &str) -> Result<ServerConfi
     if config.url.is_none() {
         let home = tenant_home(&tenant.id);
         std::fs::create_dir_all(&home).map_err(|e| format!("{} : {}", home.display(), e))?;
-        crate::vault::restrict_permissions(&home);
+        crate::vault::restrict_dir_permissions(&home);
     }
     Ok(config)
 }

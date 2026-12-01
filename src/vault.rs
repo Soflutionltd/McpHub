@@ -189,6 +189,16 @@ pub fn restrict_permissions(path: &std::path::Path) {
 #[cfg(not(unix))]
 pub fn restrict_permissions(_path: &std::path::Path) {}
 
+/// Dossier réservé au propriétaire (0700) : 0600 lui retirerait le droit de le traverser.
+#[cfg(unix)]
+pub fn restrict_dir_permissions(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+pub fn restrict_dir_permissions(_path: &std::path::Path) {}
+
 // ---------------------------------------------------------------------------
 // Accès au Trousseau
 // ---------------------------------------------------------------------------
@@ -870,6 +880,19 @@ mod tests {
     fn quotes_for_security_interactive_mode() {
         assert_eq!(quote_for_security("a b"), "\"a b\"");
         assert_eq!(quote_for_security("x\"y\\z"), "\"x\\\"y\\\\z\"");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_dir_stays_usable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("mcphub-home-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        restrict_dir_permissions(&dir);
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        fs::write(dir.join("f"), "x").unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
