@@ -763,7 +763,21 @@ impl ProxyServer {
                         ))
                     }
                     None => {
-                        let token = self.confirmations.issue(&fp, permissions.confirm_ttl_secs);
+                        let Some(token) =
+                            self.confirmations.issue(&fp, permissions.confirm_ttl_secs)
+                        else {
+                            self.record_audit(AuditEntry {
+                                decision: "deny",
+                                status: "blocked",
+                                ..base_entry()
+                            })
+                            .await;
+                            return PolicyGate::Respond(JsonRpcResponse::error(
+                                id.clone(),
+                                -32001,
+                                "Confirmation impossible : aucune source d'alea du systeme (/dev/urandom illisible). Rien n'a ete execute.".into(),
+                            ));
+                        };
                         self.record_audit(AuditEntry {
                             decision: "confirm_requested",
                             status: "pending",

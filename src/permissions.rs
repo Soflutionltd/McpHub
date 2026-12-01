@@ -375,14 +375,15 @@ impl ConfirmStore {
         }
     }
 
-    pub fn issue(&self, fingerprint: &str, ttl_secs: u64) -> String {
-        let token = random_token();
+    /// `None` si le système ne fournit pas d'aléa : aucun jeton devinable n'est émis.
+    pub fn issue(&self, fingerprint: &str, ttl_secs: u64) -> Option<String> {
+        let token = random_token()?;
         let expires = Instant::now() + Duration::from_secs(ttl_secs);
         let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
         map.retain(|_, (_, exp)| *exp > now);
         map.insert(token.clone(), (fingerprint.to_string(), expires));
-        token
+        Some(token)
     }
 
     /// Consomme le jeton s'il est valide pour exactement cet appel.
@@ -413,22 +414,15 @@ pub fn fingerprint(server: &str, tool: &str, arguments: &Value) -> String {
     )
 }
 
-fn random_token() -> String {
+/// 16 octets de /dev/urandom en hexadécimal. Illisible : `None` (échec fermé), jamais un jeton
+/// déduit de l'heure ou du pid, qui se devinerait.
+fn random_token() -> Option<String> {
     use std::io::Read;
     let mut buf = [0u8; 16];
-    let ok = std::fs::File::open("/dev/urandom")
+    std::fs::File::open("/dev/urandom")
         .and_then(|mut f| f.read_exact(&mut buf))
-        .is_ok();
-    if !ok {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let addr = &buf as *const _ as usize as u128;
-        let mixed = nanos ^ (addr << 17) ^ (std::process::id() as u128) << 64;
-        buf.copy_from_slice(&mixed.to_le_bytes());
-    }
-    buf.iter().map(|b| format!("{:02x}", b)).collect()
+        .ok()?;
+    Some(buf.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
 /// `McpHub policy test SERVEUR OUTIL` : affiche la décision sans rien appeler.
@@ -613,8 +607,9 @@ mod tests {
         let same = fingerprint("GitHub", "delete_repo", &json!({"a": 1, "name": "x"}));
         assert_eq!(fp, same);
         let other = fingerprint("github", "delete_repo", &json!({"name": "y", "a": 1}));
-        let token = store.issue(&fp, 300);
+        let token = store.issue(&fp, 300).expect("alea du systeme");
         assert_eq!(token.len(), 32);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!store.consume(&token, &other));
         assert!(store.consume(&token, &fp));
         assert!(!store.consume(&token, &fp));
