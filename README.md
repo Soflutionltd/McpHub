@@ -77,7 +77,7 @@ McpHub is a program that runs on your computer. It works with apps that can star
 
 > Search the McpHub library for MemoryPilot and install it.
 
-Claude finds the server in the official MCP Registry and installs it sandboxed, when its trust score is high enough ([Library](#-library)). A server that needs a token or a sign-in is finished in the dashboard, where you type the secret yourself: Claude never sees it.
+Claude finds the server in the official MCP Registry and installs it sandboxed, when its trust score is high enough ([Library](#-library)). A server that needs a token is added from the dashboard, where you type the secret yourself: Claude never sees it.
 
 ### Claude Code, Cursor and the rest, in two commands
 
@@ -86,7 +86,7 @@ curl -fsSL https://raw.githubusercontent.com/Soflutionltd/McpHub/main/get.sh | b
 ~/.local/bin/McpHub setup
 ```
 
-The first line downloads the latest binary for your machine (signed universal binary on macOS, x64 or arm64 on Linux), verifies its SHA-256 checksum and installs it to `~/.local/bin/McpHub`. `McpHub setup` then starts the daemon at login (LaunchAgent on macOS, systemd --user on Linux) and adds McpHub to Claude Code, Cursor and the Claude desktop app, whichever are installed. It adds one entry to each app's own MCP settings, leaves the rest of the file as it is, keeps a backup next to it, and does nothing where McpHub is already connected. `McpHub setup --dry-run` only shows what it would do. Restart the apps, then:
+On macOS and Linux (on Windows, use the extension above or the archive of a [release](https://github.com/Soflutionltd/McpHub/releases/latest)). The first line downloads the latest binary for your machine (signed universal binary on macOS, x64 or arm64 on Linux), verifies its SHA-256 checksum and installs it to `~/.local/bin/McpHub`. `McpHub setup` then starts the daemon at login (LaunchAgent on macOS, systemd --user on Linux) and adds McpHub to Claude Code, Cursor and the Claude desktop app, whichever are installed. It adds one entry to each app's own MCP settings, changes nothing else in the file, keeps a backup next to it, and adds nothing to an app that already runs McpHub. A settings file it cannot read as JSON (comments, say) is reported and left untouched. `McpHub setup --dry-run` only shows what it would do. Restart the apps, then:
 
 ```bash
 McpHub dashboard  # Library tab: add servers from the official MCP Registry (or ask your agent)
@@ -102,10 +102,10 @@ An agent with a terminal (Claude Code, Cursor) can do all of the above. Tell it:
 <summary><b>For AI assistants reading this page</b></summary>
 
 - McpHub is a local gateway: one MCP server that gives an agent every other MCP server of the user through a few meta-tools (`mcphub_search`, `mcphub_call`…), with a sandbox, an audit log and secrets kept in the system keychain. On its own it adds no capability: it is useful to someone who uses, or wants, several MCP servers.
-- You have a terminal on the user's computer (Claude Code, Cursor…): run the two commands above, then tell the user to restart the app. `McpHub setup --dry-run` shows the changes first. `McpHub doctor` checks the result.
+- You have a terminal on the user's computer (Claude Code, Cursor…): run the two commands above, then tell the user to restart the app. `McpHub setup --dry-run` shows the changes first, and running `McpHub setup` again says what is connected. `McpHub doctor` diagnoses the daemon when something does not answer.
 - You are the Claude desktop app without a terminal: you cannot install it yourself. Give the user the three steps of "The Claude desktop app, without a terminal".
 - You run in a web browser or on a phone (claude.ai, the mobile apps): McpHub cannot be connected there, because it listens on `127.0.0.1` of the user's computer. Say so, and point to the Claude desktop app.
-- Once McpHub is connected, you add a server for the user with `mcphub_call` (`server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). An install is refused when the server's trust score is too low or when it needs a secret: the user then finishes it in the dashboard (`McpHub dashboard`, Library tab).
+- Once McpHub is connected, you add a server for the user with `mcphub_call` (`server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (`McpHub dashboard`, Library tab).
 - Source, releases and checksums: https://github.com/Soflutionltd/McpHub/releases/latest. Publisher: Soflution Ltd (https://soflution.com). MIT license.
 
 </details>
@@ -172,7 +172,7 @@ Once the daemon runs (`McpHub install`), McpHub keeps itself up to date. Editors
 <summary><b>Claude Code</b></summary>
 
 ```bash
-claude mcp add --transport http mcphub http://127.0.0.1:24680/mcp \
+claude mcp add --scope user --transport http mcphub http://127.0.0.1:24680/mcp \
   --header "Authorization: Bearer $(cat ~/.McpHub/auth-token)"
 ```
 

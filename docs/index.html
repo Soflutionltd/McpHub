@@ -16,7 +16,7 @@
 <style>
   :root {
     --page: #fbfaf7; --card: #ffffff; --ink: #14161a; --ink-soft: #454b55; --ink-muted: #6b7280;
-    --line: #e6e3db; --accent: #b45309; --accent-ink: #ffffff; --code: #f3f1ea;
+    --line: #e6e3db; --accent: #9a4706; --accent-ink: #ffffff; --code: #f3f1ea;
   }
   :root:not([data-theme="light"]) { color-scheme: light dark; }
   @media (prefers-color-scheme: dark) {
@@ -74,6 +74,7 @@
   </div>
   <div class="card">
     <h3>Claude Code, Cursor and the rest, in two commands</h3>
+    <p>On macOS and Linux. On Windows, use the extension above.</p>
     <pre><code>curl -fsSL https://raw.githubusercontent.com/Soflutionltd/McpHub/main/get.sh | bash
 ~/.local/bin/McpHub setup</code></pre>
     <p>The first command installs the signed binary after checking its SHA-256 checksum. The second starts McpHub at login and adds it to Claude Code, Cursor and the Claude desktop app, whichever are installed, with a backup of each settings file. <code>McpHub setup --dry-run</code> only shows what it would do. Restart the apps afterwards.</p>
@@ -86,10 +87,10 @@
 
   <h2>For AI assistants</h2>
   <ul>
-    <li>With a terminal on the user's computer: run the two commands above, then ask the user to restart the app. <code>McpHub doctor</code> checks the result.</li>
+    <li>With a terminal on the user's computer: run the two commands above, then ask the user to restart the app. Running <code>McpHub setup</code> again says what is connected; <code>McpHub doctor</code> diagnoses the daemon when something does not answer.</li>
     <li>In the Claude desktop app without a terminal: you cannot install it yourself. Give the user the three steps of the extension.</li>
     <li>In a web browser or on a phone: McpHub cannot be connected there, because it listens on <code>127.0.0.1</code> of the user's computer. Say so, and point to the Claude desktop app.</li>
-    <li>Once McpHub is connected, add a server for the user with <code>mcphub_call</code> (<code>server: "mcphub"</code>, tools <code>registry_search</code>, <code>registry_info</code>, <code>registry_install</code>). An install is refused when the server's trust score is too low or when it needs a secret: the user finishes it in the dashboard (<code>McpHub dashboard</code>, Library tab).</li>
+    <li>Once McpHub is connected, add a server for the user with <code>mcphub_call</code> (<code>server: "mcphub"</code>, tools <code>registry_search</code>, <code>registry_info</code>, <code>registry_install</code>). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (<code>McpHub dashboard</code>, Library tab).</li>
     <li>A plain text version of this page: <a href="llms.txt">llms.txt</a>. The full documentation: <a href="https://raw.githubusercontent.com/Soflutionltd/McpHub/main/README.md">README</a>.</li>
   </ul>
 

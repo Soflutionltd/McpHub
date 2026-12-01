@@ -587,8 +587,12 @@ fn migrate(dry_run: bool) -> i32 {
 const HUB_ENTRY: &str = "McpHub";
 
 /// Une entrée de serveur MCP qui mène déjà à McpHub : le binaire (quel que soit son mode), le
-/// client lancé par Node, l'adresse du démon, ou une entrée qui porte son nom.
+/// client lancé par Node, l'adresse du démon, ou une entrée active qui porte son nom.
 fn reaches_hub(name: &str, entry: &Value, port: u16) -> bool {
+    // Une entrée que l'agent ne lance pas ne branche rien.
+    if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
     if name.eq_ignore_ascii_case(HUB_ENTRY) || entry_kind(entry) != EntryKind::Other {
         return true;
     }
@@ -625,6 +629,13 @@ enum Connect {
 /// Ajoute `mcpServers.McpHub` à la config d'un agent, sans toucher au reste du fichier (ni son
 /// ordre, ni sa mise en page). Rien n'est ajouté quand une entrée mène déjà à McpHub.
 fn connect_config(text: &str, entry: &Value, port: u16) -> Result<Connect, String> {
+    // Une marque d'ordre d'octets en tête (éditeurs Windows) est gardée telle quelle.
+    if let Some(body) = text.strip_prefix('\u{feff}') {
+        return Ok(match connect_config(body, entry, port)? {
+            Connect::Add(new_text) => Connect::Add(format!("\u{feff}{}", new_text)),
+            already => already,
+        });
+    }
     if text.trim().is_empty() {
         let fresh = serde_json::json!({ "mcpServers": { HUB_ENTRY: entry } });
         let pretty = serde_json::to_string_pretty(&fresh).map_err(|e| e.to_string())?;
@@ -634,9 +645,12 @@ fn connect_config(text: &str, entry: &Value, port: u16) -> Result<Connect, Strin
     let root = config
         .as_object()
         .ok_or("the config is not a JSON object")?;
-    if let Some((path, _)) = server_entries(&config).into_iter().find(|(path, entry)| {
-        reaches_hub(path.last().map(String::as_str).unwrap_or(""), entry, port)
-    }) {
+    // Les serveurs de l'utilisateur seulement : une entrée propre à un projet de Claude Code
+    // (`projects.<dossier>.mcpServers`) ne branche McpHub que dans ce dossier.
+    if let Some((path, _)) = server_entries(&config)
+        .into_iter()
+        .find(|(path, entry)| path.len() == 2 && reaches_hub(&path[1], entry, port))
+    {
         return Ok(Connect::Already(path.join(".")));
     }
     // Où insérer : en tête de `mcpServers` s'il existe, sinon en tête du fichier.
@@ -681,20 +695,23 @@ fn connect_config(text: &str, entry: &Value, port: u16) -> Result<Connect, Strin
         .map_err(|e| e.to_string())?
         .replace('\n', &format!("\n{}", indent));
     let key_text = serde_json::to_string(key).map_err(|e| e.to_string())?;
+    // Les fins de ligne du fichier (CRLF sous Windows) valent aussi pour ce qui est ajouté.
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let lines = |block: String| block.replace('\n', newline);
     let mut new_text = text.to_string();
     if holder_is_empty {
         // `{}` ou `{ }` : l'objet entier est réécrit.
         new_text.replace_range(
             span,
-            &format!(
+            &lines(format!(
                 "{{\n{}{}: {}\n{}}}",
                 indent, key_text, pretty, holder_indent
-            ),
+            )),
         );
     } else {
         new_text.insert_str(
             span.start + 1,
-            &format!("\n{}{}: {},", indent, key_text, pretty),
+            &lines(format!("\n{}{}: {},", indent, key_text, pretty)),
         );
     }
     // Garde-fou : le fichier produit dit exactement ce qui était voulu, rien d'autre n'a bougé.
@@ -743,6 +760,22 @@ fn agent_present(config: &AgentConfig) -> bool {
     }
 }
 
+/// Le démon écoute sur son port : essayé une fois par seconde, `seconds` fois au plus.
+fn daemon_answers(port: u16, seconds: u64) -> bool {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    for attempt in 0..seconds.max(1) {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+        if std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(500))
+            .is_ok()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// `McpHub setup [--dry-run] [--no-daemon]` : tout ce qu'il reste à faire après avoir posé le
 /// binaire. Démarre le démon à l'ouverture de session, puis ajoute McpHub à chaque agent installé
 /// (Claude Code, Cursor, Claude Desktop) qui ne l'a pas encore, avec une sauvegarde du fichier.
@@ -765,12 +798,25 @@ pub fn setup(args: &[String]) -> i32 {
             return 1;
         }
     };
+    let port = crate::instance::current().port;
+    let mut failed = false;
     if !args.iter().any(|a| a == "--no-daemon") {
-        if dry_run {
+        // Un démon installé et qui répond est laissé tel quel : le réinstaller le relancerait et
+        // couperait les agents en cours.
+        if crate::install::is_installed() && daemon_answers(port, 1) {
+            println!("✓ The McpHub daemon is running and starts at login");
+        } else if dry_run {
             println!("→ the McpHub daemon would be set to start at login (McpHub install)");
         } else {
             crate::install::install();
             println!();
+            if !daemon_answers(port, 30) {
+                eprintln!(
+                    "✗ The McpHub daemon does not answer on 127.0.0.1:{} yet: `McpHub doctor` says why",
+                    port
+                );
+                failed = true;
+            }
         }
     }
     // Avec Node, le client partage le démon entre tous les agents ; sans Node, chaque agent lance
@@ -781,8 +827,6 @@ pub fn setup(args: &[String]) -> i32 {
         "stdio"
     };
     let entry = serde_json::json!({ "command": hub_binary, "args": [mode] });
-    let port = crate::instance::current().port;
-    let mut failed = false;
     let mut connected: Vec<&str> = Vec::new();
     let mut found = false;
     for config in agent_configs() {
@@ -850,7 +894,10 @@ pub fn setup(args: &[String]) -> i32 {
         }
     }
     if !found {
-        println!("- No agent found (Claude Code, Cursor, Claude Desktop). Connect yours by hand: {{\"command\": \"{}\", \"args\": [\"{}\"]}}", hub_binary, mode);
+        println!(
+            "- No agent found (Claude Code, Cursor, Claude Desktop). Connect yours by hand: {}",
+            entry
+        );
     }
     if !connected.is_empty() {
         println!(
@@ -1129,12 +1176,12 @@ mod tests {
             already(r#"{"mcpServers":{"mcphub":{"command":"something"}}}"#),
             "mcpServers.mcphub"
         );
-        assert_eq!(
-            already(r#"{"projects":{"/tmp/a":{"mcpServers":{"McpHub":{"command":"x"}}}}}"#),
-            "projects./tmp/a.mcpServers.McpHub"
-        );
-        // Un autre serveur local, un autre port, une autre machine : McpHub est ajouté.
+        // Un autre serveur local, un autre port, une autre machine, une entrée désactivée, ou une
+        // entrée propre à un seul projet de Claude Code : McpHub est ajouté pour l'utilisateur.
         for text in [
+            r#"{"mcpServers":{"hub":{"url":"http://127.0.0.1:24680/sse","disabled":true}}}"#,
+            r#"{"mcpServers":{"old":{"command":"/x/McpHub","args":["client"],"disabled":true}}}"#,
+            r#"{"projects":{"/tmp/a":{"mcpServers":{"mcphub":{"url":"http://127.0.0.1:24680/mcp"}}}}}"#,
             r#"{"mcpServers":{"a":{"url":"http://127.0.0.1:8080/mcp"}}}"#,
             r#"{"mcpServers":{"a":{"url":"http://127.0.0.1:246800/mcp"}}}"#,
             r#"{"mcpServers":{"a":{"url":"https://example.com:24680/mcp"}}}"#,
@@ -1145,12 +1192,36 @@ mod tests {
     }
 
     #[test]
+    fn setup_garde_les_fins_de_ligne_et_la_marque_d_ordre_d_octets() {
+        let crlf = added("{\r\n  \"mcpServers\": {\r\n    \"other\": {}\r\n  }\r\n}\r\n");
+        assert!(!crlf.replace("\r\n", "").contains('\n'), "{:?}", crlf);
+        assert!(crlf.contains("{\r\n    \"McpHub\": {\r\n"), "{:?}", crlf);
+        let empty = added("{\r\n  \"mcpServers\": {}\r\n}\r\n");
+        assert!(!empty.replace("\r\n", "").contains('\n'), "{:?}", empty);
+        let bom = added("\u{feff}{\n  \"mcpServers\": {}\n}\n");
+        assert!(bom.starts_with("\u{feff}{\n"), "{:?}", bom);
+        let parsed: Value = serde_json::from_str(bom.trim_start_matches('\u{feff}')).unwrap();
+        assert_eq!(parsed["mcpServers"]["McpHub"], hub_entry());
+        assert_eq!(
+            connect_config(
+                "\u{feff}{\"mcpServers\":{\"McpHub\":{}}}",
+                &hub_entry(),
+                24680
+            )
+            .unwrap(),
+            Connect::Already("mcpServers.McpHub".into())
+        );
+    }
+
+    #[test]
     fn setup_refuse_une_config_qu_il_ne_comprend_pas() {
         for text in [
             "[]",
             "{\"mcpServers\": []}",
             "{\"mcpServers\": \"x\"}",
             "{ not json",
+            // Des commentaires (JSONC) : refusé, plutôt que réécrit de travers.
+            "{\n  // mes serveurs\n  \"mcpServers\": {}\n}",
         ] {
             assert!(
                 connect_config(text, &hub_entry(), 24680).is_err(),
