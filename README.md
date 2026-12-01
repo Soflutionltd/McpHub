@@ -49,7 +49,7 @@
 
 <table>
   <tr>
-    <td align="center" width="25%"><h3>-99.9%</h3>tokens spent on tool definitions<br/><sub>1,054,593 → 918 on a 928-tool setup</sub></td>
+    <td align="center" width="25%"><h3>-99.9%</h3>tokens of tool definitions<br/><sub>1,054,593 → 918 on a 928-tool setup, against a client that loads them all</sub></td>
     <td align="center" width="25%"><h3>1 process</h3>for every editor<br/><sub>servers start once, survive editor restarts</sub></td>
     <td align="center" width="25%"><h3>8 layers</h3>of security<br/><sub>Keychain, pinning, sandbox, audit...</sub></td>
     <td align="center" width="25%"><h3>0 runtime</h3>dependencies<br/><sub>a single signed Rust binary</sub></td>
@@ -58,7 +58,7 @@
 
 | | Each server wired into each editor | **Through McpHub** |
 |---|---|---|
-| Tool definitions in every prompt | all of them (hundreds of thousands of tokens) | **3 tools**, schemas loaded on demand |
+| Tool definitions in every prompt | all of them, in a client that loads every definition (Claude Code and Cursor now load them on demand) | **3 tools**, schemas loaded on demand, in every client |
 | Server processes | one copy per editor | **one shared copy** |
 | Secrets | plain text in every editor config | **macOS Keychain**, `${NAME}` references |
 | A server silently changes a tool | nobody notices | **quarantined** until you approve |
@@ -351,9 +351,13 @@ A named instance never imports the servers declared in your editors, refuses the
 
 ### Token savings
 
-<p align="center"><img src="docs/assets/tokens.svg" alt="Tool definitions: 1,054,593 tokens directly, 918 tokens through McpHub" width="100%"/></p>
+<p align="center"><img src="docs/assets/tokens.svg" alt="Tool definitions: 1,054,593 tokens when a client loads them all, 918 tokens through McpHub" width="100%"/></p>
 
-Wiring dozens of MCP servers straight into an editor loads every tool schema into every conversation. On the setup above (35 servers, 928 tools) that is over a million tokens, more than any context window. McpHub replaces it with three small tools and loads a schema only when the agent actually needs it.
+In a client that loads every tool schema into every conversation, dozens of MCP servers cost a lot: on the setup above (35 servers, 928 tools) the definitions alone are over a million tokens, more than any context window. McpHub replaces them with three small tools and loads a schema only when the agent actually needs it.
+
+**What that figure is, and is not.** It is the size of the tool definitions, measured on the author's own setup, compared with loading all of them. It is not what you save in every client: [Claude Code](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search) and [Cursor](https://cursor.com/blog/dynamic-context-discovery) now defer MCP tool definitions themselves, so there the token saving is small. `McpHub benchmark` measures your own servers.
+
+What McpHub adds in every client, deferred definitions or not: each server runs once for all your apps instead of once per app, its secrets leave your settings files for the system keychain, it runs in a sandbox, a tool whose definition changes is quarantined, and every call is recorded.
 
 ---
 
