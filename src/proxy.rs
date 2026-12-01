@@ -51,6 +51,24 @@ const MAX_DIALOGS_PER_RUN: usize = 3;
 /// Compteur (et non booléen) : la première fenêtre fermée ne lève pas la pause des autres.
 static DIALOG_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// Une fenêtre de confirmation ouverte. Le compteur est décrémenté quand la garde disparaît,
+/// y compris si l'appel est abandonné en route (délai de `mcphub_run` dépassé) : sinon les
+/// serveurs qui pilotent l'ordinateur resteraient en pause pour toujours.
+struct DialogOpen;
+
+impl DialogOpen {
+    fn enter() -> Self {
+        DIALOG_OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        DialogOpen
+    }
+}
+
+impl Drop for DialogOpen {
+    fn drop(&mut self) {
+        DIALOG_OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 fn controls_computer(server: &str) -> bool {
     let s = server.to_ascii_lowercase();
     [
@@ -77,10 +95,8 @@ fn recent_denials() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> 
 /// Fenêtre de confirmation native ouverte hors d'un appel d'outil (tableau de bord) : les
 /// serveurs capables de piloter l'ordinateur sont mis en pause pendant ce temps aussi.
 pub async fn ask_human(message: String, timeout_secs: u64) -> crate::confirm_dialog::DialogAnswer {
-    DIALOG_OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let answer = crate::confirm_dialog::ask(message, timeout_secs).await;
-    DIALOG_OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-    answer
+    let _open = DialogOpen::enter();
+    crate::confirm_dialog::ask(message, timeout_secs).await
 }
 
 /// Profil actif : celui de la requête HTTP, sinon la variable MCPHUB_PROFILE (mode stdio).
@@ -668,10 +684,10 @@ impl ProxyServer {
                     let message = crate::confirm_dialog::build_message(
                         instance, tool, &reason, &preview, &origin,
                     );
-                    DIALOG_OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let answer =
-                        crate::confirm_dialog::ask(message, permissions.dialog_timeout_secs).await;
-                    DIALOG_OPEN.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                    let answer = {
+                        let _open = DialogOpen::enter();
+                        crate::confirm_dialog::ask(message, permissions.dialog_timeout_secs).await
+                    };
                     match answer {
                         crate::confirm_dialog::DialogAnswer::Allow => {
                             return PolicyGate::Proceed {
@@ -4678,6 +4694,21 @@ mod tests {
         );
     }
     use serde_json::json;
+
+    #[tokio::test]
+    async fn fenetre_abandonnee_leve_la_pause() {
+        let before = DIALOG_OPEN.load(std::sync::atomic::Ordering::SeqCst);
+        let abandoned = tokio::time::timeout(std::time::Duration::from_millis(20), async {
+            let _open = DialogOpen::enter();
+            std::future::pending::<()>().await
+        })
+        .await;
+        assert!(abandoned.is_err());
+        assert_eq!(
+            DIALOG_OPEN.load(std::sync::atomic::Ordering::SeqCst),
+            before
+        );
+    }
 
     fn hub_with_permissions(permissions: crate::permissions::PermissionsConfig) -> ProxyServer {
         ProxyServer::new(ProxyConfig {
