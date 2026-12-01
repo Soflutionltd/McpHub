@@ -629,7 +629,7 @@ impl Daemon {
         let child = fx
             .command()
             .arg("serve")
-            .env("MCPHUB_INSTANCE", "tenanthttp")
+            .env("MCPHUB_INSTANCE", "clienthttp")
             .env("MCPHUB_PORT", port.to_string())
             .env("MCPHUB_AUTO_UPDATE", "0")
             .env("MCPHUB_NO_DIALOG", "1")
