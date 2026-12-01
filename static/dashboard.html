@@ -279,6 +279,8 @@
   .confirm span { flex: 1 1 240px; }
 
   .servers .row { grid-template-columns: 40px minmax(0, 1fr) auto auto; }
+  .skills .row { grid-template-columns: 40px minmax(0, 1fr) auto; }
+  .skills .name strong { font-weight: 600; letter-spacing: -0.008em; overflow-wrap: anywhere; }
   .servers .row.asleep .mark { background: var(--ground); border-style: dashed; border-color: var(--hairline-strong); color: var(--ink-muted); }
   .switch { position: relative; display: grid; place-items: center; width: 48px; height: 32px; cursor: pointer; }
   .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
@@ -457,6 +459,9 @@
     .servers .act { grid-column: 3; grid-row: 1; }
     .servers .row.asleep .act { grid-column: 2 / -1; grid-row: 2; justify-content: flex-start; }
     .tools .row { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
+    .skills .row { grid-template-columns: 36px minmax(0, 1fr); row-gap: 6px; }
+    .skills .mark { width: 36px; height: 36px; }
+    .skills .state { grid-column: 2; display: inline-flex; }
     .modal { padding: 20px 16px; }
     .modal-actions .btn { flex: 1 1 auto; }
     .setting .inp, .setting .inp.long { width: 132px; }
@@ -480,6 +485,7 @@
     <button type="button" data-view="servers" aria-current="page" onclick="switchView('servers')">Servers</button>
     <button type="button" data-view="library" onclick="switchView('library')">Library</button>
     <button type="button" data-view="tools" onclick="switchView('tools')">Tools</button>
+    <button type="button" data-view="skills" onclick="switchView('skills')">Skills</button>
     <button type="button" data-view="clients" onclick="switchView('clients')">Client accounts</button>
     <button type="button" data-view="metrics" onclick="switchView('metrics')">Metrics</button>
     <button type="button" data-view="logs" onclick="switchView('logs')">Logs</button>
@@ -575,6 +581,30 @@
     </div>
     <p class="note" id="tool-count" style="margin-top:14px" role="status"></p>
     <ul class="rows tools" id="tool-list" style="margin-top:10px"></ul>
+  </section>
+
+  <!-- Skills (read only: MemoryPilot manages them) -->
+  <section id="view-skills" class="hidden">
+    <h1>Skills</h1>
+    <p class="lede" id="skills-lede">Skills and rules are managed with MemoryPilot for now. This screen shows them: nothing here installs, edits or removes one.</p>
+    <div id="skills-tools" class="hidden">
+      <div class="toolbar">
+        <div class="search" role="search">
+          <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8.6" cy="8.6" r="5.6"/><path d="m13 13 4 4"/></svg>
+          <input type="search" id="skill-search" aria-label="Search by name or description" placeholder="A name, or a word of the description" oninput="renderSkills()">
+        </div>
+      </div>
+      <div class="controls">
+        <div class="segmented" role="tablist" aria-label="Kind" id="skill-kinds"></div>
+        <div class="facets" role="group" aria-label="Origin" id="skill-origins">
+          <button type="button" class="facet" data-origin="perso" aria-pressed="false" title="Written by you" onclick="skillToggleOrigin('perso')">Yours</button>
+          <button type="button" class="facet" data-origin="vendor" aria-pressed="false" title="Written by someone else, adopted and kept up to date" onclick="skillToggleOrigin('vendor')">Adopted</button>
+          <button type="button" class="facet" data-origin="external" aria-pressed="false" title="Installed by another tool" onclick="skillToggleOrigin('external')">Other tools</button>
+        </div>
+        <div class="count num" id="skill-count" role="status"></div>
+      </div>
+    </div>
+    <ul class="rows skills" id="skill-list"></ul>
   </section>
 
   <!-- Client accounts -->
@@ -818,7 +848,7 @@ function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" ari
 function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
 function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
-const VIEWS=['servers','library','tools','clients','metrics','logs','settings'];
+const VIEWS=['servers','library','tools','skills','clients','metrics','logs','settings'];
 function switchView(view){
   currentView=view;
   document.querySelectorAll('.nav button').forEach(b=>{if(b.dataset.view===view)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
@@ -828,6 +858,7 @@ function switchView(view){
   if(view==='clients')fetchClients();
   if(view==='library'&&!libLoaded)libSearch();
   if(view==='settings')fetchSettings();
+  if(view==='skills')fetchSkills();
 }
 async function fetchServers(){
   try{
@@ -1119,6 +1150,83 @@ async function regenerateCache(){
     log.innerHTML=html;notify('Cache rebuilt');await fetchServers();
   }catch(e){log.innerHTML=`<div class="err">Error: ${esc(e.message)}</div>`}
   finally{idle(btn,'Rebuild cache');btn2.disabled=false}
+}
+
+// ─── Skills (lecture seule : MemoryPilot les range, cette page les montre) ───
+let skillCatalog=null,skillKind='skill';
+const skillOrigins=new Set();
+const SKILL_KINDS=[['skill','Skills'],['rule','Rules'],['plugin','Plugins']];
+const SKILL_ORIGIN={perso:'Yours',vendor:'Adopted',external:'Other tools'};
+const SKILL_TARGETS=[['claude_code','Claude Code'],['cursor','Cursor'],['claude_app','Claude app']];
+const SKILL_STATE={disabled:'Off',partial:'Partly connected'};
+const MEMORYPILOT_URL='https://github.com/Soflutionltd/MemoryPilot';
+async function fetchSkills(){
+  const list=document.getElementById('skill-list');
+  if(!skillCatalog)list.innerHTML=skeleton(5);
+  try{
+    const r=await fetch('/api/skills');const d=await r.json();
+    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    skillCatalog=d;renderSkills();
+  }catch(e){
+    skillCatalog=null;
+    document.getElementById('skills-tools').classList.add('hidden');
+    list.innerHTML=`<li>${problemPanel('The MemoryPilot catalog could not be read',e.message)}</li>`;
+  }
+}
+function skillSetKind(kind){skillKind=kind;renderSkills()}
+function skillToggleOrigin(origin){if(skillOrigins.has(origin))skillOrigins.delete(origin);else skillOrigins.add(origin);renderSkills()}
+function skillClear(){skillOrigins.clear();document.getElementById('skill-search').value='';renderSkills()}
+// Dépôt d'origine : un lien seulement quand le catalogue donne une adresse https.
+function skillSource(x){
+  const address=[x.url,x.source].find(v=>typeof v==='string'&&/^https:\/\//.test(v));
+  if(address)return `<a href="${esc(address)}" target="_blank" rel="noopener noreferrer">${esc(address.replace(/^https:\/\/(www\.)?/,'').replace(/\.git$/,''))}</a>`;
+  return typeof x.source==='string'&&x.source?esc(x.source):'';
+}
+function skillRow(x){
+  const targets=x.targets&&typeof x.targets==='object'?SKILL_TARGETS.filter(([key])=>x.targets[key]===true).map(([,label])=>label):null;
+  const updated=x.updated?new Date(x.updated):null;
+  const meta=[
+    esc(SKILL_ORIGIN[x.origin]||''),
+    x.managed_by?'Managed by '+esc(x.managed_by):'',
+    skillSource(x),
+    targets?(targets.length?'In '+targets.join(', '):'Not connected to any tool'):'',
+    updated&&!isNaN(updated)?'Updated '+updated.toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'}):'',
+  ].filter(Boolean);
+  const state=SKILL_STATE[x.status];
+  return `<li class="row">
+    ${mark(x.name)}
+    <div class="what">
+      <div class="name"><strong>${esc(x.name)}</strong>${x.version?`<span class="by">${esc(x.version)}</span>`:''}</div>
+      ${x.description?`<p class="desc" title="${esc(x.description)}">${esc(x.description)}</p>`:''}
+      <div class="meta">${meta.map(m=>`<span>${m}</span>`).join('')}</div>
+    </div>
+    ${state?`<span class="state${x.status==='partial'?' bad':''}">${x.status==='partial'?IC.alert:'<i class="dot off" aria-hidden="true"></i>'}${state}</span>`:'<span></span>'}
+  </li>`;
+}
+function renderSkills(){
+  const c=skillCatalog,list=document.getElementById('skill-list'),tools=document.getElementById('skills-tools');
+  if(!c)return;
+  if(!c.available){
+    tools.classList.add('hidden');
+    list.innerHTML=emptyState('No skill catalog on this machine',
+      `A skill is a set of instructions an agent loads only when a task calls for it. A rule is always loaded, whatever the task. MemoryPilot keeps both in one place and connects them to your tools: once it has written its catalog, they are listed here. <a href="${MEMORYPILOT_URL}" target="_blank" rel="noopener noreferrer">MemoryPilot on GitHub</a>`);
+    return;
+  }
+  tools.classList.remove('hidden');
+  const items=(Array.isArray(c.items)?c.items:[]).filter(x=>x&&typeof x.name==='string');
+  const kinds=SKILL_KINDS.filter(([kind])=>kind!=='plugin'||items.some(x=>x.type==='plugin'));
+  if(!kinds.some(([kind])=>kind===skillKind))skillKind='skill';
+  document.getElementById('skill-kinds').innerHTML=kinds.map(([kind,label])=>`<button type="button" role="tab" aria-selected="${kind===skillKind}" aria-controls="skill-list" onclick="skillSetKind('${kind}')">${label}<span class="n num">${count(items.filter(x=>x.type===kind).length)}</span></button>`).join('');
+  document.querySelectorAll('#skill-origins .facet').forEach(b=>b.setAttribute('aria-pressed',skillOrigins.has(b.dataset.origin)));
+  const raw=document.getElementById('skill-search').value.trim(),q=raw.toLowerCase();
+  const pool=items.filter(x=>x.type===skillKind);
+  const shown=pool.filter(x=>(!skillOrigins.size||skillOrigins.has(x.origin))&&(!q||x.name.toLowerCase().includes(q)||String(x.description||'').toLowerCase().includes(q)))
+    .sort((a,b)=>a.name.localeCompare(b.name));
+  const word=SKILL_KINDS.find(([kind])=>kind===skillKind)[1].toLowerCase();
+  document.getElementById('skill-count').textContent=shown.length===pool.length?'':`${count(shown.length)} of ${count(pool.length)} ${word}`;
+  if(shown.length)list.innerHTML=shown.map(skillRow).join('');
+  else if(pool.length)list.innerHTML=emptyState(raw?`No ${word.slice(0,-1)} matches “${esc(raw)}”${skillOrigins.size?' with this origin':''}`:`No ${word.slice(0,-1)} with this origin`,'Search looks at names and descriptions.','<button type="button" class="btn" onclick="skillClear()">Clear search and filters</button>');
+  else list.innerHTML=emptyState(`No ${word.slice(0,-1)} in the catalog`,`MemoryPilot lists none yet. Add one with MemoryPilot and it shows up here. <a href="${MEMORYPILOT_URL}" target="_blank" rel="noopener noreferrer">MemoryPilot on GitHub</a>`);
 }
 
 // ─── Settings ───
