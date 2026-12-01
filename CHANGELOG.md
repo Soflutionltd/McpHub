@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## 5.20.0 (2026-12-01)
+
+- **A server you run on this machine learns who calls it.** The folder and the conversation of a call (`_meta`), with the name of the agent app, were sent only to servers McpHub starts itself. A server reached at a loopback address written in digits (`http://127.0.0.1:…`, `http://[::1]:…`) now receives them too: it runs on this machine. A name, `localhost` included, still counts as remote, and remote servers still receive neither.
+
 ## 5.19.0 (2026-12-01)
 
 - **`McpHub setup`.** One command finishes an installation: it starts McpHub at login and adds it to Claude Code, Cursor and the Claude desktop app, whichever are installed. It adds one entry to each settings file, keeps a backup next to it, and adds nothing to an app that already runs McpHub. `--dry-run` only shows the changes; `--no-daemon` connects the apps without touching the daemon.
