@@ -1875,7 +1875,9 @@ impl<'a> Builder<'a> {
             .collect();
         if command == "node" || command == "python3" || command == "python" || command == "uv" {
             command = find_cmd(&command).unwrap_or(command);
-        } else if Path::new(&command).is_file() {
+        } else if inside_bundle(Path::new(&command), dir) {
+            // Rendu exécutable seulement s'il appartient au bundle : un manifeste ne doit pas
+            // pouvoir changer les droits d'un fichier ailleurs sur la machine.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -2127,6 +2129,14 @@ async fn prepare_bundle(p: &Value, slug: &str) -> Result<(PathBuf, Value), Strin
     let manifest: Value =
         serde_json::from_str(&raw).map_err(|e| format!("invalid manifest.json: {}", e))?;
     Ok((current, manifest))
+}
+
+/// Vrai si `path` est un fichier du dossier `dir` (liens et `..` résolus).
+fn inside_bundle(path: &Path, dir: &Path) -> bool {
+    match (path.canonicalize(), dir.canonicalize()) {
+        (Ok(file), Ok(root)) => file.is_file() && file.starts_with(&root),
+        _ => false,
+    }
 }
 
 fn all_inside(dir: &Path, root: &Path) -> bool {
@@ -3095,6 +3105,20 @@ mod tests {
         let mut before = Vec::new();
         references(&cfg, &mut before);
         assert_eq!(before, vec!["WEATHER_WEATHER_API_KEY".to_string()]);
+    }
+
+    #[test]
+    fn executable_seulement_dans_le_bundle() {
+        let base = std::env::temp_dir().join(format!("mcphub-bundle-{}", std::process::id()));
+        let dir = base.join("current");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("srv"), "x").unwrap();
+        std::fs::write(base.join("outside"), "x").unwrap();
+        assert!(inside_bundle(&dir.join("srv"), &dir));
+        assert!(!inside_bundle(&dir.join("../outside"), &dir));
+        assert!(!inside_bundle(&base.join("outside"), &dir));
+        assert!(!inside_bundle(&dir, &dir));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
