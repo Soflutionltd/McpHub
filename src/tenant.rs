@@ -733,6 +733,20 @@ pub fn derive_from_vault(tenant: &TenantDef, server: &str) -> Result<ServerConfi
     Ok(config)
 }
 
+/// projects.json absent alors que des tenants existent (dossier `tenants` non vide) : on ne
+/// sait plus quels dossiers sont isolés. Renvoie l'erreur qui refuse l'appel.
+fn orphan_tenants(projects: &Path, tenants_root: &Path) -> Option<String> {
+    if !matches!(std::fs::metadata(projects), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return None;
+    }
+    std::fs::read_dir(tenants_root).ok()?.next()?.ok()?;
+    Some(format!(
+        "appel refuse : {} est absent alors que des tenants existent dans {} (isolation impossible). Restaurer projects.json (copies *.avant-* a cote) ou retirer ces tenants avec McpHub tenant rm",
+        projects.display(),
+        tenants_root.display()
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Registre du démon
 // ---------------------------------------------------------------------------
@@ -743,6 +757,8 @@ type CachedTenants = Option<(Stamp, Arc<Result<Tenants, String>>)>;
 /// `projects.json` relu à chaque modification, et date de dérivation de chaque instance.
 pub struct Registry {
     path: PathBuf,
+    /// Dossier des tenants (`<hub>/tenants`) : s'il en contient, projects.json doit exister.
+    tenants_root: PathBuf,
     cached: Mutex<CachedTenants>,
     derived_at: Mutex<HashMap<String, Instant>>,
 }
@@ -751,6 +767,7 @@ impl Registry {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
+            tenants_root: crate::instance::hub_dir().join("tenants"),
             cached: Mutex::new(None),
             derived_at: Mutex::new(HashMap::new()),
         }
@@ -779,6 +796,9 @@ impl Registry {
     pub fn context(&self, origin: &CallOrigin) -> Result<Context, String> {
         if origin.is_empty() {
             return Ok(Context::Hub);
+        }
+        if let Some(e) = orphan_tenants(&self.path, &self.tenants_root) {
+            return Err(e);
         }
         match self.tenants().as_ref() {
             Ok(tenants) => resolve_context(tenants, origin),
@@ -1519,6 +1539,24 @@ fn remove_cli(path: &Path, id: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn projects_absent_avec_des_tenants() {
+        let dir = std::env::temp_dir().join(format!("tenant-orphelin-{}", std::process::id()));
+        let projects = dir.join("projects.json");
+        let root = dir.join("tenants");
+        std::fs::create_dir_all(&root).unwrap();
+        // Ni projects.json ni tenant : rien à isoler.
+        assert_eq!(orphan_tenants(&projects, &root), None);
+        std::fs::create_dir_all(root.join("acme")).unwrap();
+        // Un tenant sans projects.json : refus explicite.
+        assert!(orphan_tenants(&projects, &root)
+            .unwrap()
+            .contains("projects.json"));
+        std::fs::write(&projects, "{\"projects\": {}}").unwrap();
+        assert_eq!(orphan_tenants(&projects, &root), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn projects() -> Value {
         json!({

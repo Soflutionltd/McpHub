@@ -779,6 +779,34 @@ try {
     await patient.close();
   }
 
+  // Tenants without projects.json: isolation cannot be decided, the call is refused.
+  const orphanHome = await mkdtemp(join(tmpdir(), 'mcphub-orphan-'));
+  await writeFile(join(orphanHome, 'auth-token'), token);
+  await mkdir(join(orphanHome, 'tenants', 'acme'), { recursive: true });
+  const orphan = new Client({ name: 'mcphub-offline-orphan', version: '1.0.0' });
+  await orphan.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+      cwd: new URL('.', import.meta.url).pathname,
+      env: { ...process.env, ...clientEnv, MCPHUB_HOME: orphanHome },
+      stderr: 'pipe'
+    })
+  );
+  try {
+    const before = received.length;
+    const refusedOrphan = await orphan.callTool({
+      name: 'mcphub_call',
+      arguments: { server: 'db', tool: 'read_row', arguments: {} }
+    });
+    assert.equal(refusedOrphan.isError, true);
+    assert.match(text(refusedOrphan), /missing while tenant accounts exist/);
+    assert.equal(received.length, before);
+  } finally {
+    await orphan.close();
+    await rm(orphanHome, { recursive: true, force: true });
+  }
+
   console.log('offline client tests: ok');
 } finally {
   await client.close();

@@ -2,7 +2,7 @@
 
 import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, normalize, parse, sep } from 'node:path';
 
@@ -39,6 +39,7 @@ const hubDirectory =
   process.env.MCPHUB_HOME ||
   join(homedir(), instanceName ? `.McpHub-${instanceName}` : '.McpHub');
 const projectsPath = process.env.MCPHUB_PROJECTS ?? join(hubDirectory, 'projects.json');
+const tenantsDirectory = join(hubDirectory, 'tenants');
 const usagePath = join(hubDirectory, 'client-usage-stats.json');
 const usageLockPath = `${usagePath}.lock`;
 const schemaCachePath = join(hubDirectory, 'schema-cache.json');
@@ -1034,6 +1035,7 @@ function insideWorkspace(candidate, workspace) {
 // paramètre `project` ne sert qu'hors de tout projet, sinon il contournerait
 // allowedServers et les identifiants épinglés du projet du dossier.
 function resolveProject(projectName, workingDirectory) {
+  assertProjectsPresentForTenants();
   const candidate = normalize(workingDirectory || process.cwd());
   const fromDirectory = Object.entries(projectsConfig.projects).find(([, config]) =>
     config.workspaces.some((workspace) => insideWorkspace(candidate, workspace))
@@ -1050,6 +1052,22 @@ function resolveProject(projectName, workingDirectory) {
     return [projectName, projectsConfig.projects[projectName]];
   }
   return [null, null];
+}
+
+// projects.json absent alors que des tenants existent : on ne sait plus quels
+// dossiers sont isolés. Le démon refuse ces appels, le client aussi, avec la raison.
+function assertProjectsPresentForTenants() {
+  if (projectsFingerprint !== 'absent') return;
+  let tenants;
+  try {
+    tenants = readdirSync(tenantsDirectory);
+  } catch {
+    return;
+  }
+  if (tenants.length === 0) return;
+  throw new Error(
+    `McpHub projects file ${projectsPath} is missing while tenant accounts exist in ${tenantsDirectory}: calls are refused until it is restored (backups *.avant-* next to it) or those tenants are removed (McpHub tenant rm).`
+  );
 }
 
 // allowedServers: ["*"] laisse passer tous les serveurs : le projet ne garde que
