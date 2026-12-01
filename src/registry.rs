@@ -965,16 +965,138 @@ fn namespace_domain(ns: &str) -> String {
     labels.join(".")
 }
 
-const DANGEROUS_DOCKER: &[(&str, &str)] = &[
-    ("--privileged", "privileged container"),
-    ("--network=host", "host network"),
-    ("--net=host", "host network"),
-    ("--pid=host", "host processes"),
-    ("--cap-add", "extra kernel capabilities"),
-    ("docker.sock", "control of the Docker daemon"),
-    ("-v /:", "the whole disk mounted"),
-    ("--volume=/:", "the whole disk mounted"),
-];
+/// Options de `docker run` qui ouvrent la machine au conteneur : (option telle qu'écrite,
+/// ce qu'elle donne). Option et valeur sont lues ensemble, sous la forme `--opt=valeur` comme
+/// `--opt valeur`.
+fn docker_dangers(args: &[String]) -> Vec<(String, &'static str)> {
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        i += 1;
+        if !arg.starts_with('-') || arg == "--" {
+            continue;
+        }
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v.to_string())),
+            None => (arg, None),
+        };
+        let takes_value = matches!(
+            flag,
+            "--network"
+                | "--net"
+                | "--pid"
+                | "--ipc"
+                | "--uts"
+                | "--userns"
+                | "--cgroupns"
+                | "--cap-add"
+                | "--security-opt"
+                | "--device"
+                | "--device-cgroup-rule"
+                | "-v"
+                | "--volume"
+                | "--mount"
+        );
+        let value = match inline {
+            Some(v) => v,
+            None if takes_value => {
+                let v = args.get(i).cloned().unwrap_or_default();
+                i += 1;
+                v
+            }
+            None => String::new(),
+        };
+        let shown = if value.is_empty() {
+            flag.to_string()
+        } else {
+            format!("{} {}", flag, value)
+        };
+        let lower = value.to_ascii_lowercase();
+        let what = match flag {
+            "--privileged" if !matches!(lower.as_str(), "false" | "0") => {
+                Some("privileged container")
+            }
+            "--network" | "--net" if lower == "host" || lower.starts_with("container:") => {
+                Some("host network")
+            }
+            "--pid" if lower == "host" || lower.starts_with("container:") => Some("host processes"),
+            "--ipc" if lower == "host" || lower.starts_with("container:") => {
+                Some("host shared memory")
+            }
+            "--uts" if lower == "host" => Some("host name space"),
+            "--userns" | "--cgroupns" if lower == "host" => Some("host user namespace"),
+            "--cap-add" => Some("extra kernel capabilities"),
+            "--security-opt"
+                if lower.contains("unconfined")
+                    || lower.contains("disable")
+                    || lower.replace(' ', "") == "no-new-privileges=false" =>
+            {
+                Some("security profile turned off")
+            }
+            "--device" | "--device-cgroup-rule" => Some("direct access to host devices"),
+            "-v" | "--volume" => host_mount_risk(value.split(':').next().unwrap_or("")),
+            "--mount" => {
+                let mut kind = "volume";
+                let mut source = "";
+                for part in value.split(',') {
+                    match part.split_once('=') {
+                        Some(("type", t)) => kind = t,
+                        Some(("source" | "src", src)) => source = src,
+                        _ => {}
+                    }
+                }
+                if kind == "bind" {
+                    host_mount_risk(source)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(what) = what {
+            out.push((shown, what));
+        }
+    }
+    out
+}
+
+/// Risque d'un dossier de la machine monté dans le conteneur : le disque entier, un dossier
+/// système, le dossier personnel ou celui de tous les utilisateurs, la socket Docker.
+fn host_mount_risk(source: &str) -> Option<&'static str> {
+    if source.contains("docker.sock") {
+        return Some("control of the Docker daemon");
+    }
+    let home_like = ["~", "$HOME", "${HOME}"];
+    if let Some(rest) = home_like.iter().find_map(|h| source.strip_prefix(h)) {
+        return rest
+            .trim_matches('/')
+            .is_empty()
+            .then_some("the home folder mounted");
+    }
+    if !source.starts_with('/') {
+        // Volume nommé ou chemin relatif au projet.
+        return None;
+    }
+    let parts: Vec<&str> = source
+        .split('/')
+        .filter(|p| !p.is_empty() && *p != ".")
+        .collect();
+    if parts.iter().any(|p| *p == "..") {
+        return Some("a host folder outside the project mounted");
+    }
+    const SYSTEM: &[&str] = &[
+        "etc", "proc", "sys", "dev", "boot", "root", "private", "var", "System", "Library", "usr",
+        "bin", "sbin", "lib", "run",
+    ];
+    match parts.as_slice() {
+        [] => Some("the whole disk mounted"),
+        [top, ..] if SYSTEM.contains(top) => Some("a system folder mounted"),
+        [_] => Some("a top-level folder mounted"),
+        ["Users" | "home", _] => Some("the home folder mounted"),
+        _ => None,
+    }
+}
 
 const CAPABILITIES: &[(&[&str], &str)] = &[
     (
@@ -1179,14 +1301,11 @@ pub fn trust(entry: &Value, repo: Option<&Value>) -> Value {
             _ => point("Unpinned package version".into(), -5, &mut signals),
         }
     }
-    for p in &packages {
+    for p in packages.iter().filter(|p| s(p, "registryType") == "oci") {
         let rt: Vec<String> = arg_strings(p.get("runtimeArguments"));
-        let joined = rt.join(" ");
-        for (flag, what) in DANGEROUS_DOCKER {
-            if joined.contains(flag) {
-                point(format!("Docker option {}", flag), -25, &mut signals);
-                warnings.push(format!("The container asks for {}", what));
-            }
+        for (flag, what) in docker_dangers(&rt) {
+            point(format!("Docker option {}", flag), -25, &mut signals);
+            warnings.push(format!("The container asks for {}", what));
         }
     }
 
@@ -1468,6 +1587,8 @@ struct Builder<'a> {
     refs: Vec<String>,
     /// Secrets déjà présents (environnement du démon ou coffre) repris tels quels.
     reused: Vec<String>,
+    /// Options Docker dangereuses de l'image (avec les valeurs saisies).
+    docker_risks: Vec<String>,
 }
 
 impl<'a> Builder<'a> {
@@ -1481,6 +1602,7 @@ impl<'a> Builder<'a> {
             known: crate::vault::list_names(),
             refs: Vec::new(),
             reused: Vec::new(),
+            docker_risks: Vec::new(),
         }
     }
 
@@ -1722,6 +1844,10 @@ impl<'a> Builder<'a> {
                 (pick("dnx"), a)
             }
             "oci" => {
+                self.docker_risks = docker_dangers(&runtime)
+                    .into_iter()
+                    .map(|(flag, what)| format!("{} ({})", flag, what))
+                    .collect();
                 let mut a: Vec<String> = Vec::new();
                 if runtime.first().map(|r| r.as_str()) != Some("run") {
                     a.extend(["run", "-i", "--rm"].map(String::from));
@@ -2354,6 +2480,12 @@ pub async fn install(req: InstallRequest) -> Result<Value, String> {
             name
         ));
     }
+    if req.by == "agent" && !b.docker_risks.is_empty() {
+        return Err(format!(
+            "an agent cannot install a container with these Docker options: {}. The user reviews it in the McpHub dashboard (Library tab)",
+            b.docker_risks.join(", ")
+        ));
+    }
     // Un agent ne reprend un secret existant que s'il servait déjà à ce même serveur (mise à
     // jour) : sinon un nom local bien choisi lui ferait viser le secret d'un autre service.
     if req.by == "agent" {
@@ -2972,6 +3104,50 @@ mod tests {
         let t = trust(&e, None);
         assert!(t["warnings"].to_string().contains("privileged"));
         assert!(t["score"].as_i64().unwrap() < 50);
+    }
+
+    #[test]
+    fn options_docker_lues_avec_leur_valeur() {
+        let risky = |args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|x| x.to_string()).collect();
+            docker_dangers(&a)
+        };
+        for args in [
+            &["--volume", "/:/h"][..],
+            &["-v", "/Users:/u"],
+            &["-v=/:/host"],
+            &["-v", "~:/h"],
+            &["-v", "/home/me:/h:ro"],
+            &["-v", "/etc/ssh:/e"],
+            &["--network", "host"],
+            &["--net=host"],
+            &["--mount", "type=bind,src=/,dst=/h"],
+            &["--mount", "type=bind,source=/Users,target=/u"],
+            &["--security-opt", "seccomp=unconfined"],
+            &["--security-opt=apparmor=unconfined"],
+            &["--device", "/dev/sda"],
+            &["--ipc=host"],
+            &["--pid", "host"],
+            &["--userns=host"],
+            &["--cap-add", "SYS_ADMIN"],
+            &["--cap-add=ALL"],
+            &["--privileged"],
+            &["-v", "/var/run/docker.sock:/var/run/docker.sock"],
+        ] {
+            assert!(!risky(args).is_empty(), "{:?}", args);
+        }
+        for args in [
+            &["-v", "/Users/me/project:/work"][..],
+            &["-v", "data:/data"],
+            &["--mount", "type=volume,src=/,dst=/h"],
+            &["--network", "bridge"],
+            &["-e", "HOST=x", "--rm", "-i"],
+            &["--privileged=false"],
+        ] {
+            assert!(risky(args).is_empty(), "{:?}", args);
+        }
+        // L'image et la valeur d'un -v ne se confondent pas avec une option.
+        assert_eq!(risky(&["-v", "x:/y", "--network", "host"]).len(), 1);
     }
 
     #[test]
