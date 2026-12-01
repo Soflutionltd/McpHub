@@ -1041,7 +1041,7 @@ function resolveProject(projectName, workingDirectory) {
   assertProjectsPresentForTenants();
   const candidate = normalize(workingDirectory || process.cwd());
   const fromDirectory = Object.entries(projectsConfig.projects).find(([, config]) =>
-    config.workspaces.some((workspace) => insideWorkspace(candidate, workspace))
+    (config.workspaces ?? []).some((workspace) => insideWorkspace(candidate, workspace))
   );
   if (fromDirectory) {
     if (projectName && projectName !== fromDirectory[0]) {
@@ -1127,7 +1127,7 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
   }
 
   const securedArgs = { ...args };
-  const aliases = projectConfig.aliases;
+  const aliases = projectConfig.aliases ?? {};
 
   if (
     server === 'supabase' &&
@@ -1716,9 +1716,9 @@ registerHubTool(
     const candidate = working_dir ? normalize(working_dir) : undefined;
     const workspace =
       (candidate &&
-        projectConfig?.workspaces.find((root) => insideWorkspace(candidate, root))) ??
+        projectConfig?.workspaces?.find((root) => insideWorkspace(candidate, root))) ??
       working_dir ??
-      projectConfig?.workspaces[0];
+      projectConfig?.workspaces?.[0];
     if (!workspace) {
       return textResult(
         { project: null, error: 'working_dir is required when no McpHub project mapping matches.' },

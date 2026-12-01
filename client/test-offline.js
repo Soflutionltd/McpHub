@@ -167,6 +167,10 @@ await writeFile(
         allowedServers: ['*'],
         credentials: { supabase: { SUPABASE_ACCESS_TOKEN: 'vault:beta/SUPABASE_ACCESS_TOKEN' } },
         sharedServers: ['context7']
+      },
+      // Neither workspaces nor aliases: chosen by name only, never a crash.
+      bare: {
+        allowedServers: ['supabase']
       }
     }
   })
@@ -433,6 +437,14 @@ try {
     allowed_servers: ['db', 'supabase', 'acme-crm'],
     pinned_args: { supabase: { project_id: 'ref-acme' } }
   });
+
+  // A project without aliases says what is missing instead of failing on undefined.
+  const bare = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'supabase', tool: 'read_row', arguments: { project_id: 'x' }, project: 'bare' }
+  });
+  assert.equal(bare.isError, true);
+  assert.match(text(bare), /No Supabase project is declared for bare/);
 
   // The folder decides the project: `project` cannot swap a project's rules for another's.
   const swapped = await client.callTool({
