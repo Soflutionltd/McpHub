@@ -5189,7 +5189,8 @@ done
         hub.shutdown().await;
     }
 
-    #[cfg(unix)]
+    // Le code mode n'existe que sous sandbox-exec (macOS) : ailleurs il est refusé d'emblée.
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn code_mode_ne_corrige_jamais_un_nom_vers_un_serveur_epingle() {
         let hub = preload_hub(
