@@ -1917,7 +1917,13 @@ impl ProxyServer {
             buf
         });
         let start = serde_json::json!({ "t": "start", "code": code }).to_string() + "\n";
-        if stdin.write_all(start.as_bytes()).await.is_err() {
+        let sent = tokio::time::timeout(
+            std::time::Duration::from_secs(timeout_secs),
+            stdin.write_all(start.as_bytes()),
+        )
+        .await;
+        if !matches!(sent, Ok(Ok(()))) {
+            let _ = child.kill().await;
             return JsonRpcResponse::error(
                 id,
                 -32000,
@@ -2102,8 +2108,18 @@ impl ProxyServer {
                 _ => continue,
             };
             let line = reply.to_string() + "\n";
-            if stdin.write_all(line.as_bytes()).await.is_err() {
-                break;
+            // Sous la même échéance que le reste : un programme qui ne lit plus son entrée ne
+            // bloque pas mcphub_run pour toujours (il est arrêté juste après la boucle).
+            match tokio::time::timeout_at(deadline, stdin.write_all(line.as_bytes())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    outcome = Err(format!(
+                        "temps depasse ({} s) : le programme ne lit plus les reponses",
+                        timeout_secs
+                    ));
+                    break;
+                }
             }
         }
         let _ = child.kill().await;
