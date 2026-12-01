@@ -11,6 +11,7 @@ FONT = "Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, 
 MONO = "'SF Mono', ui-monospace, Menlo, Consolas, monospace"
 INK, SUB, MUTED, LINE, SOFT = "#0F172A", "#475569", "#94A3B8", "#E2E8F0", "#F8FAFC"
 AMBER, AMBER_SOFT, NAVY = "#F5B301", "#FFF7DB", "#1E1B4B"
+LOGO_INK, LOGO_BLUE, LOGO_MIST = "#1D1D1F", "#0066CC", "#A9C4E6"
 GREEN, RED, BLUE, VIOLET, TEAL, ROSE = "#16A34A", "#DC2626", "#2563EB", "#7C3AED", "#0D9488", "#E11D48"
 
 
@@ -30,7 +31,7 @@ def defs(extra=""):
     <circle cx="2" cy="2" r="1.4" fill="#E2E8F0"/>
   </pattern>
   <radialGradient id="glow" cx="50%" cy="50%" r="50%">
-    <stop offset="0" stop-color="#FFE9A8" stop-opacity="0.9"/>
+    <stop offset="0" stop-color="#DCE9F8" stop-opacity="0.9"/>
     <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
   </radialGradient>
   <radialGradient id="fade" cx="50%" cy="45%" r="70%">
@@ -62,30 +63,13 @@ def svg(w, h, body, title):
 
 
 def logo(x, y, size, spoke=5):
-    s = size / 512.0
-    cx = cy = 256
-    R = 160
-    pts = [(cx + R * math.sin(math.radians(a)), cy - R * math.cos(math.radians(a))) for a in range(0, 360, 45)]
-    f = lambda p: f"{p[0]:.1f},{p[1]:.1f}"
-    spokes = "".join(f'<line x1="{cx}" y1="{cy}" x2="{p[0]:.1f}" y2="{p[1]:.1f}"/>' for p in pts)
-    nodes = "".join(
-        f'<circle cx="{p[0]:.1f}" cy="{p[1]:.1f}" r="14" fill="{AMBER}"/><circle cx="{p[0]:.1f}" cy="{p[1]:.1f}" r="5" fill="#FFF7DB"/>'
-        for p in pts
-    )
+    """The McpHub mark: the letter H, two posts and the connection between them."""
+    s = size / 64.0
     return f"""<g transform="translate({x},{y}) scale({s:.4f})">
-  <g fill="none" stroke="{NAVY}" stroke-linecap="round">
-    <circle cx="256" cy="256" r="122" stroke-opacity=".18" stroke-width="2"/>
-    <circle cx="256" cy="256" r="92" stroke-opacity=".28" stroke-width="2"/>
-    <circle cx="256" cy="256" r="64" stroke-opacity=".38" stroke-width="2"/>
-    <polygon points="{' '.join(f(p) for p in pts)}" stroke-opacity=".45" stroke-width="3"/>
-    <polygon points="{' '.join(f(pts[i]) for i in (1, 3, 5, 7))}" stroke-opacity=".22" stroke-width="2"/>
-    <polygon points="{' '.join(f(pts[i]) for i in (0, 2, 4, 6))}" stroke-opacity=".14" stroke-width="2"/>
-    <g stroke-width="{spoke}" stroke-opacity=".8">{spokes}</g>
-  </g>
-  {nodes}
-  <circle cx="256" cy="256" r="46" fill="#FFF3C4"/>
-  <circle cx="256" cy="256" r="32" fill="#FFE08A"/>
-  <circle cx="256" cy="256" r="18" fill="{AMBER}"/>
+  <rect x="11" y="10" width="11" height="44" rx="5.5" fill="{LOGO_INK}"/>
+  <rect x="42" y="10" width="11" height="44" rx="5.5" fill="{LOGO_INK}"/>
+  <rect x="22" y="28.5" width="20" height="7" fill="{LOGO_MIST}"/>
+  <circle cx="32" cy="32" r="8.5" fill="{LOGO_BLUE}"/>
 </g>"""
 
 
@@ -115,13 +99,13 @@ def hero():
     W, H = 1600, 640
     b = [f'<rect width="{W}" height="{H}" fill="url(#dots)" mask="url(#dotmask)"/>']
     b.append(f'<circle cx="370" cy="320" r="300" fill="url(#glow)"/>')
-    b.append(logo(140, 90, 460))
-    b.append(f'<text x="690" y="268" font-size="132" font-weight="800" letter-spacing="-4"><tspan fill="{INK}">Mcp</tspan><tspan fill="{AMBER}">Hub</tspan></text>')
+    b.append(logo(190, 140, 360))
+    b.append(f'<text x="690" y="268" font-size="132" font-weight="800" letter-spacing="-4"><tspan fill="{LOGO_INK}">Mcp</tspan><tspan fill="{LOGO_INK}">Hub</tspan></text>')
     b.append(text(694, 330, "One secure hub for all your MCP servers.", 40, 600, SUB))
-    b.append(text(694, 378, "Cursor, Claude, Windsurf and VS Code see 3 tools instead of 928.", 26, 400, MUTED))
+    b.append(text(694, 378, "Claude, Cursor, Windsurf and VS Code share one set of servers.", 26, 400, MUTED))
     x = 690
     y = 430
-    for t, c in [("99.9% fewer tokens", AMBER), ("Sandboxed servers", GREEN), ("OAuth in the Keychain", BLUE)]:
+    for t, c in [("One shared process", LOGO_BLUE), ("Sandboxed servers", GREEN), ("OAuth in the Keychain", BLUE)]:
         g, w = chip(x, y, t, c)
         b.append(g)
         x += w + 16
@@ -131,7 +115,7 @@ def hero():
         g, w = chip(x, y, t, c)
         b.append(g)
         x += w + 16
-    b.append(text(W - 48, H - 36, "v5.8  ·  MIT  ·  macOS", 18, 500, MUTED, "end"))
+    b.append(text(W - 48, H - 36, "MIT  ·  macOS, Linux, Windows", 18, 500, MUTED, "end"))
     return svg(W, H, "\n".join(b), "McpHub")
 
 
