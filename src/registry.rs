@@ -2201,13 +2201,12 @@ async fn prepare_bundle(p: &Value, slug: &str) -> Result<(PathBuf, Value), Strin
         if !resp.status().is_success() {
             return Err(format!("download failed: HTTP {}", resp.status().as_u16()));
         }
-        let bytes = resp
-            .bytes()
+        let bytes = read_capped(resp, MAX_BUNDLE_BYTES)
             .await
-            .map_err(|e| format!("download failed: {}", e))?;
-        if bytes.len() > MAX_BUNDLE_BYTES {
-            return Err("bundle larger than 300 MB".into());
-        }
+            .map_err(|e| match e {
+                Some(e) => format!("download failed: {}", e),
+                None => "bundle larger than 300 MB".to_string(),
+            })?;
         let got = format!("{:x}", Sha256::digest(&bytes));
         if !expected.is_empty() && got != expected {
             return Err(format!(
@@ -2263,6 +2262,23 @@ fn inside_bundle(path: &Path, dir: &Path) -> bool {
         (Ok(file), Ok(root)) => file.is_file() && file.starts_with(&root),
         _ => false,
     }
+}
+
+/// Corps de la réponse, `max` octets au plus : taille annoncée vérifiée d'abord, puis lecture
+/// plafonnée (un serveur qui ment ou n'annonce rien ne fait jamais tenir plus en mémoire).
+/// `Err(None)` : trop gros ; `Err(Some(e))` : erreur réseau.
+async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, Option<String>> {
+    if resp.content_length().is_some_and(|len| len > max as u64) {
+        return Err(None);
+    }
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| Some(e.to_string()))? {
+        if bytes.len() + chunk.len() > max {
+            return Err(None);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn all_inside(dir: &Path, root: &Path) -> bool {
@@ -3295,6 +3311,34 @@ mod tests {
         assert!(!inside_bundle(&base.join("outside"), &dir));
         assert!(!inside_bundle(&dir, &dir));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn telechargement_plafonne() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // Serveur qui n'annonce pas de taille (fin à la fermeture) : la lecture s'arrête au plafond.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for announced in [false, true, false] {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let head = if announced {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&[b'x'; 1000]).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let url = format!("http://{}/b", addr);
+        let get = || async { reqwest::Client::new().get(&url).send().await.unwrap() };
+        assert_eq!(read_capped(get().await, 100).await, Err(None));
+        assert_eq!(read_capped(get().await, 100).await, Err(None));
+        assert_eq!(read_capped(get().await, 1000).await.unwrap().len(), 1000);
     }
 
     #[test]
