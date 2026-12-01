@@ -1449,7 +1449,21 @@ impl ChildManager {
             sessions: std::sync::Mutex::new(HashSet::new()),
         });
 
-        let previous = self.pools.lock().await.insert(name.to_string(), pool);
+        // La config a pu être retirée (instance de tenant supprimée) ou changée (secret modifié)
+        // pendant le démarrage : vérifié sous le verrou des configs, jamais un pool lancé avec
+        // une config périmée dans la table.
+        let previous = {
+            let configs = self.configs.lock().await;
+            if configs.get(name) != Some(&config) {
+                drop(configs);
+                pool.kill_now().await;
+                return Err(format!(
+                    "{} : configuration retiree ou modifiee pendant le demarrage, instance arretee",
+                    name
+                ));
+            }
+            self.pools.lock().await.insert(name.to_string(), pool)
+        };
         if let Some(previous) = previous {
             previous.kill_now().await;
         }
@@ -2175,6 +2189,7 @@ while IFS= read -r line; do
   case "$line" in
     *'"method":"initialize"'*)
       if [ -n "$FAKE_HANG_INIT" ]; then sleep 60; fi
+      if [ -n "$FAKE_SLOW_INIT" ]; then sleep 1; fi
       echo "$line" > "$FAKE_DIR/init"
       caps='{}'
       if [ -n "$FAKE_SESSION_EVENTS" ]; then caps='{"experimental":{"com.soflution.mcphub/session":{}}}'; fi
@@ -2964,6 +2979,36 @@ done
             b"suite",
             "sans trou apres la rotation"
         );
+    }
+
+    #[tokio::test]
+    async fn instance_retiree_pendant_son_demarrage_jamais_gardee() {
+        let dir = fake_dir("course");
+        let mut configs = HashMap::new();
+        configs.insert(
+            "lent@acme".to_string(),
+            fake_config(&dir, &[("FAKE_SLOW_INIT", "1")], 5),
+        );
+        let manager = Arc::new(ChildManager::new(configs, 300_000, 5));
+        let starting = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.start_server("lent@acme").await })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        manager.remove_instance("lent@acme").await;
+        let outcome = starting.await.unwrap();
+        assert!(outcome.is_err(), "{:?}", outcome);
+        assert!(!manager.is_running("lent@acme").await);
+        let pid = lines(&dir.join("pids")).first().cloned().expect("lance");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(&pid) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !alive(&pid),
+            "le processus lance avec l'ancienne config est arrete"
+        );
+        manager.stop_all().await;
     }
 
     #[test]
