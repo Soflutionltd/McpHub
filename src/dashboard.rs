@@ -2283,6 +2283,15 @@ async fn route(
             DASHBOARD_HTML,
             "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nCache-Control: no-store\r\n",
         ),
+        // Logos des services connus, affichés à côté des noms de serveurs : données publiques,
+        // servies avec la page et gardées en cache par le navigateur.
+        ("GET", "/brands.js") => http_response_with(
+            200,
+            "OK",
+            "text/javascript; charset=utf-8",
+            BRANDS_JS,
+            "Cache-Control: public, max-age=86400\r\nX-Content-Type-Options: nosniff\r\n",
+        ),
         ("GET", "/oauth/callback") => {
             // Retour du navigateur après connexion OAuth d'un serveur distant.
             let headers = "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\n";
@@ -2995,6 +3004,7 @@ async fn handle_connection(
 // ─── Embedded HTML ───────────────────────────────────────────
 
 const DASHBOARD_HTML: &str = include_str!("../static/dashboard.html");
+const BRANDS_JS: &str = include_str!("../static/brands.js");
 const OAUTH_CALLBACK_HTML: &str = include_str!("../static/oauth-callback.html");
 
 #[cfg(test)]

@@ -257,6 +257,9 @@
     background: var(--panel); border: 1px solid var(--hairline);
     font-size: 0.9375rem; font-weight: 600; color: var(--ink-soft); letter-spacing: -0.01em;
   }
+  .mark svg { width: 55%; height: 55%; }
+  .mark img { width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
+  .mark:has(img) { background: var(--ground); overflow: hidden; }
   .mark.sm { display: inline-grid; width: 24px; height: 24px; border-radius: 6px; font-size: 0.6875rem; vertical-align: middle; margin-right: 8px; }
   .what { min-width: 0; }
   .name { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 8px; }
@@ -785,6 +788,7 @@
   </div>
 </div>
 <div class="toast gone" id="toast" role="status" aria-live="polite"></div>
+<script src="/brands.js"></script>
 <script>
 // Dashboard session: handed over by a one-time link (the "Open the dashboard" button below, or
 // `McpHub dashboard`), kept in localStorage (this origin only) and sent as Authorization.
@@ -853,7 +857,41 @@ function initials(label){
   const digit=words[0].slice(1).match(/\d/);
   return first+(digit?digit[0]:(words[0][1]||'').toLowerCase());
 }
-function mark(label,cls){return `<span class="mark${cls?' '+cls:''}" aria-hidden="true">${esc(initials(label))}</span>`}
+// Which known service a server name refers to. A name is cut into words ("cloudflare-api",
+// "app-store-connect"); the whole name, then pairs of words, then single words are looked up.
+const BRANDS=window.MCPHUB_BRANDS||{icons:{},own:{}};
+const BRAND_ALIASES={appstore:'appstore',appstoreconnect:'appstore',xcode:'xcode',xcodemcp:'xcode',xcodebuildmcp:'xcode',chrome:'googlechrome',devtools:'googlechrome',context7:'upstash',cf:'cloudflare',gh:'github',postgres:'postgresql',pg:'postgresql',k8s:'kubernetes',gcal:'googlecalendar',gdrive:'googledrive',drive:'googledrive',sheets:'googlesheets',gemini:'googlegemini',mistral:'mistralai',node:'nodedotjs',fly:'flydotio',zed:'zedindustries',onepassword:'1password',aws:null};
+function brandOf(label){
+  const words=String(label||'').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if(!words.length)return null;
+  const tries=[words.join('')];
+  for(let i=0;i+1<words.length;i++)tries.push(words[i]+words[i+1]);
+  // A single letter or two never names a brand on its own, except as the whole name ("x").
+  for(const w of words)if(w.length>2)tries.push(w);
+  for(const t of tries){
+    const key=Object.prototype.hasOwnProperty.call(BRAND_ALIASES,t)?BRAND_ALIASES[t]:t;
+    if(!key)continue;
+    if(BRANDS.own[key])return {img:BRANDS.own[key]};
+    if(BRANDS.icons[key])return BRANDS.icons[key];
+  }
+  return null;
+}
+// A brand colour too pale for a white tile is drawn in ink.
+function brandInk(hex){
+  const n=parseInt(hex,16),r=n>>16&255,g=n>>8&255,b=n&255;
+  return (0.2126*r+0.7152*g+0.0722*b)/255>0.72?'var(--ink)':'#'+hex;
+}
+// A server's mark: the logo of the service it stands for when it is a known one, else the image
+// its registry entry gives (an https address only), else two letters of its name.
+function mark(label,cls,image){
+  const open=`<span class="mark${cls?' '+cls:''}" aria-hidden="true"`;
+  const letters=esc(initials(label));
+  const brand=brandOf(label);
+  if(brand&&brand.img)return `${open}><img src="${brand.img}" alt=""></span>`;
+  if(brand)return `${open}><svg viewBox="0 0 24 24" fill="${brandInk(brand.c)}"><path d="${esc(brand.p)}"/></svg></span>`;
+  if(image&&/^https:\/\//.test(image))return `${open} data-letters="${letters}"><img src="${esc(image)}" alt="" loading="lazy" referrerpolicy="no-referrer" onerror="this.parentNode.textContent=this.parentNode.dataset.letters"></span>`;
+  return `${open}>${letters}</span>`;
+}
 
 const CATS={'github':'DevOps','filesystem':'System','supabase':'Database','stripe':'Payments','playwright':'Testing','firecrawl':'Web Scraping','deepcrawl':'Web Scraping','MemoryPilot':'AI','memory':'AI','openmemory':'AI','chrome-devtools':'DevTools','desktop-commander':'System','resend':'Email','lighthouse':'Performance','magic':'AI','sequential-thinking':'AI','context7':'Docs','svelte':'Frontend','browserbase':'Testing','browser-mcp':'Browser','cloudflare':'Infra','cloudflare-docs':'Infra','cloudflare-agents-docs':'Infra','app-store-connect':'Mobile','xcodemcp':'Mobile','task-master':'Project','brandcheck':'Tools','depsonar':'Tools','stitch':'Design','recraft':'Design'};
 function cat(n){return CATS[n]||'Custom'}
@@ -1640,7 +1678,7 @@ function libRow(x,i,ranked){
   const meta=[libWhere(x.kinds),x.needsKey?'Asks for a key':'',updated&&!isNaN(updated)?'Updated '+updated.toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'}):''].filter(Boolean);
   return `<li class="row">
     ${ranked?`<span class="rank num">${i+1}</span>`:''}
-    ${mark(x.title)}
+    ${mark(x.title,'',x.icon)}
     <div class="what">
       <div class="name"><button type="button" onclick="libOpen(${i})">${esc(x.title)}</button><span class="by">${esc(libPublisher(x.name))}</span></div>
       <p class="desc">${esc(x.description)}</p>
@@ -1673,7 +1711,7 @@ function libClose(){document.getElementById('lib-modal').classList.add('hidden')
 async function libOpen(i){
   const x=libItems[i];if(!x)return;
   const add=document.getElementById('lib-m-add');
-  document.getElementById('lib-m-title').innerHTML=mark(x.title,'sm')+esc(x.title);
+  document.getElementById('lib-m-title').innerHTML=mark(x.title,'sm',x.icon)+esc(x.title);
   document.getElementById('lib-m-body').innerHTML='<p class="note" role="status">Checking publisher, repository and permissions...</p><ul>'+skeleton(2)+'</ul>';
   document.getElementById('lib-m-result').innerHTML='';
   document.getElementById('lib-m-error').classList.add('hidden');
