@@ -232,6 +232,12 @@ async function refreshProjects() {
   projectsFingerprint = fingerprint;
 }
 
+// Nom de serveur comparé comme le démon le résout : ni la casse, ni les tirets,
+// ni les underscores, ni les espaces ne permettent de contourner une règle.
+function serverKey(server) {
+  return String(server ?? '').toLowerCase().replace(/[-_ ]/g, '');
+}
+
 // Un serveur rattaché à un client (ownedServers) n'appartient qu'à un projet :
 // deux propriétaires rendraient la règle ambiguë.
 function buildServerOwners(projects) {
@@ -242,13 +248,13 @@ function buildServerOwners(projects) {
       throw new Error(`Invalid McpHub projects file ${projectsPath}: "${name}".ownedServers must be an array.`);
     }
     for (const server of owned) {
-      const previous = owners.get(server);
+      const previous = owners.get(serverKey(server));
       if (previous) {
         throw new Error(
           `Invalid McpHub projects file ${projectsPath}: server "${server}" is owned by both "${previous}" and "${name}".`
         );
       }
-      owners.set(server, name);
+      owners.set(serverKey(server), name);
     }
   }
   return owners;
@@ -1106,7 +1112,9 @@ function allowsEveryServer(projectConfig) {
 }
 
 function projectAllows(projectConfig, server) {
-  return allowsEveryServer(projectConfig) || allowedServersOf(projectConfig).has(server);
+  if (allowsEveryServer(projectConfig)) return true;
+  const key = serverKey(server);
+  return [...allowedServersOf(projectConfig)].some((allowed) => serverKey(allowed) === key);
 }
 
 function allowedServersOf(projectConfig) {
@@ -1126,7 +1134,7 @@ function allowedServersOf(projectConfig) {
 // dossier de ce client : ni le paramètre `project` (que le modèle peut se
 // tromper à passer) ni le dossier courant du processus ne suffisent.
 function ownerAllows(server, workingDirectory) {
-  const owner = serverOwners.get(server);
+  const owner = serverOwners.get(serverKey(server));
   if (!owner) return true;
   return Boolean(workingDirectory) && resolveProject(undefined, workingDirectory)[0] === owner;
 }
@@ -1134,7 +1142,7 @@ function ownerAllows(server, workingDirectory) {
 function assertOwnership(server, workingDirectory) {
   if (ownerAllows(server, workingDirectory)) return;
   throw new Error(
-    `Server "${server}" belongs to project "${serverOwners.get(server)}": it only answers when working_dir is inside that project's workspace.`
+    `Server "${server}" belongs to project "${serverOwners.get(serverKey(server))}": it only answers when working_dir is inside that project's workspace.`
   );
 }
 
@@ -1154,9 +1162,10 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
 
   const securedArgs = { ...args };
   const aliases = projectConfig.aliases ?? {};
+  const key = serverKey(server);
 
   if (
-    server === 'supabase' &&
+    key === 'supabase' &&
     securedArgs.project_id &&
     securedArgs.project_id !== aliases.supabaseProjectId
   ) {
@@ -1168,7 +1177,7 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
   }
 
   if (
-    (server === 'app-store-connect' || server === 'appstore-operator') &&
+    (key === 'appstoreconnect' || key === 'appstoreoperator') &&
     securedArgs.appId &&
     securedArgs.appId !== aliases.appStoreAppId
   ) {
@@ -1178,7 +1187,7 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
   }
 
   if (
-    server === 'cf-orchestrator' &&
+    key === 'cforchestrator' &&
     tool === 'add_project' &&
     securedArgs.cf_project_name &&
     securedArgs.cf_project_name !== aliases.cloudflareProject
@@ -1195,7 +1204,10 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
 // règles du projet lui sont transmises et c'est lui qui les applique à chaque
 // mcp.call. Reprend exactement ce que enforceProjectPolicy vérifie.
 function runPolicyFor(projectConfig, workingDirectory) {
-  const denied = [...serverOwners.keys()].filter((server) => !ownerAllows(server, workingDirectory));
+  // Noms tels qu'écrits dans projects.json (le démon les normalise comme ici).
+  const denied = Object.values(projectsConfig.projects ?? {})
+    .flatMap((config) => config.ownedServers ?? [])
+    .filter((server) => !ownerAllows(server, workingDirectory));
   if (!projectConfig) return denied.length ? { denied_servers: denied } : undefined;
 
   const aliases = projectConfig.aliases ?? {};
@@ -1817,7 +1829,7 @@ registerHubTool(
     const [projectName, projectConfig] = resolveProject(project, working_dir);
     if (args.server && !ownerAllows(args.server, working_dir)) {
       return textResult(
-        `Server "${args.server}" belongs to project "${serverOwners.get(args.server)}": it only answers when working_dir is inside that project's workspace.`,
+        `Server "${args.server}" belongs to project "${serverOwners.get(serverKey(args.server))}": it only answers when working_dir is inside that project's workspace.`,
         true
       );
     }

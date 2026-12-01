@@ -492,6 +492,24 @@ try {
   });
   assert.equal(wrongProject.isError, true);
   assert.match(text(wrongProject), /Supabase project mismatch for open/);
+  // Same rules whatever the spelling the daemon would resolve (case, '-', '_').
+  for (const spelling of ['Supabase', 'SUPA_BASE', 'supa-base']) {
+    const variant = await client.callTool({
+      name: 'mcphub_call',
+      arguments: { server: spelling, tool: 'read_row', arguments: { project_id: 'other' }, working_dir: open }
+    });
+    assert.equal(variant.isError, true, spelling);
+    assert.match(text(variant), /Supabase project mismatch for open/);
+  }
+  for (const spelling of ['ACME_CRM', 'Acme-Crm']) {
+    const owned = await client.callTool({
+      name: 'mcphub_call',
+      arguments: { server: spelling, tool: 'read_row', arguments: {}, working_dir: open }
+    });
+    assert.equal(owned.isError, true, spelling);
+    assert.match(text(owned), /belongs to project "acme"/);
+  }
+  assert.equal(received.filter((item) => item.arguments?.project_id === 'other').length, 0);
   await run({ working_dir: open });
   assert.deepEqual(runs.at(-1).policy, {
     denied_servers: ['acme-crm'],
