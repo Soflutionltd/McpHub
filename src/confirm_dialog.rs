@@ -22,28 +22,61 @@ fn shorten(s: &str, max: usize) -> String {
 
 const PREVIEW_MAX: usize = 900;
 
-/// Texte de la fenêtre. Si les arguments sont trop longs pour être affichés en entier, on le
-/// dit clairement et on liste toutes les clés : un argument dangereux ne peut pas se cacher
-/// derrière un remplissage.
+/// Chemins de toutes les clés, à toute profondeur (`options.project_id`, `rows[].id`), dans
+/// l'ordre de lecture et sans doublon.
+pub fn key_paths(args: &serde_json::Value) -> Vec<String> {
+    fn walk(value: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    let path = if prefix.is_empty() {
+                        shorten(key, 40)
+                    } else {
+                        format!("{}.{}", prefix, shorten(key, 40))
+                    };
+                    if !out.contains(&path) {
+                        out.push(path.clone());
+                    }
+                    walk(child, &path, out);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                let path = format!("{}[]", prefix);
+                for item in items {
+                    walk(item, &path, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(args, "", &mut out);
+    out
+}
+
+/// Texte de la fenêtre. `preview` est ce qui est affiché (sans secrets, éventuellement
+/// tronqué) ; les clés sont toujours listées depuis `original`, les arguments réels. Si les
+/// valeurs ne tiennent pas en entier, on le dit clairement : un argument dangereux ne peut pas
+/// se cacher derrière un remplissage.
 pub fn build_message(
     server: &str,
     tool: &str,
     reason: &str,
-    args: &serde_json::Value,
+    preview: &serde_json::Value,
+    original: &serde_json::Value,
     origin: &str,
 ) -> String {
-    let pretty = serde_json::to_string_pretty(args).unwrap_or_default();
-    let total = pretty.chars().count();
-    let args_block = if total > PREVIEW_MAX {
-        let keys: Vec<String> = args
-            .as_object()
-            .map(|o| o.keys().map(|k| shorten(k, 40)).collect())
-            .unwrap_or_default();
+    let pretty = serde_json::to_string_pretty(preview).unwrap_or_default();
+    let total = serde_json::to_string(original)
+        .map(|s| s.chars().count())
+        .unwrap_or_default()
+        .max(pretty.chars().count());
+    let already_cut = preview.get("_truncated").and_then(|v| v.as_bool()) == Some(true);
+    let args_block = if already_cut || pretty.chars().count() > PREVIEW_MAX {
         format!(
-            "ATTENTION : arguments trop longs pour etre affiches en entier ({} caracteres, seuls les {} premiers sont visibles).\nCles : {}\n\n{}",
+            "ATTENTION : arguments trop longs pour etre affiches en entier ({} caracteres) : des valeurs sont tronquees ci-dessous.\nCles : {}\n\n{}",
             total,
-            PREVIEW_MAX,
-            shorten(&keys.join(", "), 300),
+            shorten(&key_paths(original).join(", "), 300),
             shorten(&pretty, PREVIEW_MAX)
         )
     } else {
@@ -131,13 +164,33 @@ mod tests {
             "delete_branch",
             "nom destructeur",
             &args,
+            &args,
             "Cursor",
         );
         assert!(m.contains("supabase") && m.contains("delete_branch"));
         assert!(m.len() < 2200);
         assert!(m.contains("ATTENTION"));
         assert!(m.contains("aaa, drop"), "toutes les cles visibles");
-        let short = build_message("s", "t", "r", &serde_json::json!({"id": 1}), "o");
+        let id = serde_json::json!({"id": 1});
+        let short = build_message("s", "t", "r", &id, &id, "o");
         assert!(!short.contains("ATTENTION"));
+    }
+
+    #[test]
+    fn cles_reelles_meme_quand_l_apercu_est_tronque() {
+        let args = serde_json::json!({
+            "query": "x".repeat(5000),
+            "options": {"project_id": "prod", "rows": [{"id": 1}, {"id": 2, "drop": true}]}
+        });
+        let preview = crate::audit::safe_arguments(&args);
+        assert_eq!(preview["_truncated"], true, "apercu tronque par l'audit");
+        let m = build_message("s", "t", "r", &preview, &args, "o");
+        assert!(
+            m.contains("options, options.project_id, options.rows, options.rows[].id, options.rows[].drop, query"),
+            "{}",
+            m
+        );
+        assert!(!m.contains("Cles : _truncated"), "{}", m);
+        assert!(m.contains("des valeurs sont tronquees"), "{}", m);
     }
 }

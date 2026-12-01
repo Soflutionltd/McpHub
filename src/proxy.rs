@@ -682,7 +682,7 @@ impl ProxyServer {
                     }
                     let preview = crate::audit::safe_arguments(arguments);
                     let message = crate::confirm_dialog::build_message(
-                        instance, tool, &reason, &preview, &origin,
+                        instance, tool, &reason, &preview, arguments, &origin,
                     );
                     let answer = {
                         let _open = DialogOpen::enter();
