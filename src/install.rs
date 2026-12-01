@@ -13,6 +13,14 @@ fn xml_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
+/// Crée le jeton s'il manque et renvoie le fichier qui le contient : le jeton n'est jamais
+/// affiché (il finirait dans l'historique du terminal ou une capture d'écran).
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+fn auth_token_file() -> PathBuf {
+    let _ = crate::dashboard::get_auth_token();
+    crate::instance::hub_dir().join("auth-token")
+}
+
 pub fn install() {
     let binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("McpHub"));
     let binary_str = binary.display().to_string();
@@ -84,7 +92,7 @@ pub fn install() {
             .expect("Failed to run launchctl");
 
         if output.status.success() {
-            let token = crate::dashboard::get_auth_token();
+            let token_file = auth_token_file();
             println!("✓ McpHub installed as LaunchAgent");
             println!("  Plist: {}", plist_path.display());
             println!("  Log:   {}", log_path.display());
@@ -96,8 +104,8 @@ pub fn install() {
             println!("      \"McpHub\": {{");
             println!("        \"url\": \"http://127.0.0.1:{}/sse\",", port);
             println!(
-                "        \"headers\": {{\"Authorization\": \"Bearer {}\"}}",
-                token
+                "        \"headers\": {{\"Authorization\": \"Bearer <contents of {}>\"}}",
+                token_file.display()
             );
             println!("      }}");
             println!("    }}");
@@ -153,7 +161,7 @@ WantedBy=default.target"#,
             .expect("Failed to run systemctl");
 
         if output.status.success() {
-            let token = crate::dashboard::get_auth_token();
+            let token_file = auth_token_file();
             println!("✓ McpHub installed as systemd user service");
             println!("  Unit: {}", service_path.display());
             println!();
@@ -163,8 +171,8 @@ WantedBy=default.target"#,
             println!("      \"McpHub\": {{");
             println!("        \"url\": \"http://127.0.0.1:{}/sse\",", port);
             println!(
-                "        \"headers\": {{\"Authorization\": \"Bearer {}\"}}",
-                token
+                "        \"headers\": {{\"Authorization\": \"Bearer <contents of {}>\"}}",
+                token_file.display()
             );
             println!("      }}");
             println!("    }}");
@@ -204,7 +212,7 @@ WantedBy=default.target"#,
             .expect("Failed to run reg");
 
         if output.status.success() {
-            let token = crate::dashboard::get_auth_token();
+            let token_file = auth_token_file();
             println!("✓ McpHub installed in Windows startup registry");
             println!();
             println!("  Cursor config (~/.cursor/mcp.json):");
@@ -213,8 +221,8 @@ WantedBy=default.target"#,
             println!("      \"McpHub\": {{");
             println!("        \"url\": \"http://127.0.0.1:{}/sse\",", port);
             println!(
-                "        \"headers\": {{\"Authorization\": \"Bearer {}\"}}",
-                token
+                "        \"headers\": {{\"Authorization\": \"Bearer <contents of {}>\"}}",
+                token_file.display()
             );
             println!("      }}");
             println!("    }}");
