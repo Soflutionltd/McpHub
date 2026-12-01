@@ -619,37 +619,70 @@ impl Drop for Daemon {
     }
 }
 
+/// Vrai dès que le démon répond en HTTP, faux s'il s'est arrêté (port déjà pris).
+fn answers_http(child: &mut std::process::Child, port: u16) -> bool {
+    use std::io::Read;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return false;
+        }
+        if let Ok(mut stream) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let probe = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port);
+            let mut head = [0u8; 5];
+            if stream.write_all(probe.as_bytes()).is_ok()
+                && stream.read_exact(&mut head).is_ok()
+                && &head == b"HTTP/"
+            {
+                return true;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "le demon n'ecoute pas"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 impl Daemon {
     fn start(fx: &Fixture) -> Self {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let child = fx
-            .command()
-            .arg("serve")
-            .env("MCPHUB_INSTANCE", "clienthttp")
-            .env("MCPHUB_PORT", port.to_string())
-            .env("MCPHUB_AUTO_UPDATE", "0")
-            .env("MCPHUB_NO_DIALOG", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(if std::env::var("MCPHUB_TEST_STDERR").is_ok() {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            })
-            .spawn()
-            .expect("McpHub serve");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "le demon n'ecoute pas"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
+        // Un port libre au moment du choix peut être repris par un autre test (plusieurs démons
+        // tournent en parallèle), et une connexion vers ce port peut se connecter à elle-même :
+        // on attend une vraie réponse HTTP de ce démon, et on relance sur un autre port s'il
+        // s'est arrêté.
+        let mut started = None;
+        for _ in 0..5 {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut child = fx
+                .command()
+                .arg("serve")
+                .env("MCPHUB_INSTANCE", "clienthttp")
+                .env("MCPHUB_PORT", port.to_string())
+                .env("MCPHUB_AUTO_UPDATE", "0")
+                .env("MCPHUB_NO_DIALOG", "1")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(if std::env::var("MCPHUB_TEST_STDERR").is_ok() {
+                    Stdio::inherit()
+                } else {
+                    Stdio::null()
+                })
+                .spawn()
+                .expect("McpHub serve");
+            if answers_http(&mut child, port) {
+                started = Some((child, port));
+                break;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         }
+        let (child, port) = started.expect("McpHub serve n'a démarré sur aucun des 5 ports");
         // Le jeton est créé par le démon à la première requête.
         let mut daemon = Self {
             child,
