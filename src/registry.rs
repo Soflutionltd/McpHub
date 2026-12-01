@@ -1082,7 +1082,7 @@ fn host_mount_risk(source: &str) -> Option<&'static str> {
         .split('/')
         .filter(|p| !p.is_empty() && *p != ".")
         .collect();
-    if parts.iter().any(|p| *p == "..") {
+    if parts.contains(&"..") {
         return Some("a host folder outside the project mounted");
     }
     const SYSTEM: &[&str] = &[
