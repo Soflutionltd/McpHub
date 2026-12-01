@@ -565,8 +565,9 @@ struct SlimRepo {
 
 #[derive(serde::Deserialize, Default)]
 struct SlimGithub {
+    /// Absent quand la fiche ne vient pas du Registre MCP de GitHub : étoiles inconnues, pas zéro.
     #[serde(default, rename = "stargazerCount")]
-    stars: u64,
+    stars: Option<u64>,
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -594,6 +595,10 @@ struct SlimServer {
     description: String,
     #[serde(default)]
     repository: SlimRepo,
+    #[serde(default)]
+    remotes: Option<Vec<serde::de::IgnoredAny>>,
+    #[serde(default)]
+    packages: Option<Vec<serde::de::IgnoredAny>>,
     #[serde(default, rename = "_meta")]
     meta: SlimServerMeta,
 }
@@ -665,14 +670,165 @@ fn relevance(x: &SlimServer, words: &[String]) -> Option<u32> {
     Some(score)
 }
 
-fn local_search(text: &str, query: &str, offset: usize, limit: usize) -> (Vec<Value>, usize) {
+/// Classement d'une recherche dans le catalogue local.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Sort {
+    /// Pertinence pour les mots cherchés, puis popularité et fraîcheur (classement historique).
+    #[default]
+    Relevance,
+    /// Étoiles GitHub décroissantes : seules les fiches dont les étoiles sont connues y figurent.
+    Popular,
+    /// Dernière mise à jour dans le registre, la plus récente d'abord.
+    Recent,
+    /// Score de confiance décroissant.
+    Trusted,
+    /// Titre affiché, de A à Z.
+    Alphabetical,
+}
+
+impl Sort {
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "" | "relevance" => Ok(Sort::Relevance),
+            "popular" => Ok(Sort::Popular),
+            "recent" => Ok(Sort::Recent),
+            "trusted" => Ok(Sort::Trusted),
+            "az" => Ok(Sort::Alphabetical),
+            other => Err(format!(
+                "classement inconnu : {} (relevance, popular, recent, trusted, az)",
+                other
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Sort::Relevance => "relevance",
+            Sort::Popular => "popular",
+            Sort::Recent => "recent",
+            Sort::Trusted => "trusted",
+            Sort::Alphabetical => "az",
+        }
+    }
+}
+
+/// Score de confiance à partir duquel le filtre « trust80 » garde une fiche.
+const TRUST_FILTER_MIN: i64 = 80;
+
+/// Filtres d'une recherche dans le catalogue local : ils se combinent (ET logique).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Filters {
+    /// La fiche propose un point d'accès distant.
+    pub remote: bool,
+    /// La fiche propose un paquet à lancer sur cette machine.
+    pub local: bool,
+    /// Score de confiance minimal.
+    pub min_trust: Option<i64>,
+    /// `Some(true)` : déjà dans McpHub. `Some(false)` : pas encore.
+    pub installed: Option<bool>,
+}
+
+impl Filters {
+    /// Liste séparée par des virgules : `remote`, `local`, `trust80`, `installed`, `not-installed`.
+    pub fn parse(list: &str) -> Result<Self, String> {
+        let mut out = Filters::default();
+        for word in list.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            match word {
+                "remote" => out.remote = true,
+                "local" => out.local = true,
+                "trust80" => out.min_trust = Some(TRUST_FILTER_MIN),
+                "installed" | "not-installed" => {
+                    let wanted = word == "installed";
+                    if out.installed.is_some_and(|already| already != wanted) {
+                        return Err("installed et not-installed s'excluent".into());
+                    }
+                    out.installed = Some(wanted);
+                }
+                other => {
+                    return Err(format!(
+                        "filtre inconnu : {} (remote, local, trust80, installed, not-installed)",
+                        other
+                    ))
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn is_empty(&self) -> bool {
+        *self == Filters::default()
+    }
+}
+
+/// Une recherche dans le catalogue local.
+#[derive(Clone, Copy, Debug, Default)]
+struct LocalQuery<'a> {
+    text: &'a str,
+    sort: Sort,
+    filters: Filters,
+    offset: usize,
+    limit: usize,
+}
+
+/// Fiche retenue par une recherche, avec ce qu'il faut pour la classer.
+struct Hit {
+    relevance: u32,
+    stars: Option<u64>,
+    updated_at: String,
+    /// Titre affiché en minuscules, pour l'ordre alphabétique.
+    title: String,
+    trust: i64,
+    /// Rang dans le catalogue : départage les égalités, pour une pagination stable.
+    line: usize,
+}
+
+/// Scores de confiance déjà calculés pour le catalogue local, par nom de fiche. Le score ne dépend
+/// que de la fiche et du jour (les dates ne comptent qu'au jour près) : le cache vaut pour un état
+/// des fichiers du catalogue et un jour donnés.
+type TrustStamp = (u64, Vec<(u64, u64)>);
+static TRUST_CACHE: std::sync::Mutex<Option<(TrustStamp, HashMap<String, i64>)>> =
+    std::sync::Mutex::new(None);
+
+/// Jour courant, taille et date des fichiers du catalogue.
+fn trust_stamp() -> TrustStamp {
+    let files = [popular_path(), catalog_path(), partial_path()]
+        .iter()
+        .map(|path| match std::fs::metadata(path) {
+            Ok(m) => (
+                m.len(),
+                m.modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_secs()),
+            ),
+            Err(_) => (0, 0),
+        })
+        .collect();
+    (now_secs() / 86400, files)
+}
+
+/// Score de confiance d'une ligne du catalogue (sans les statistiques du dépôt, comme la liste).
+fn line_trust(line: &str) -> Option<i64> {
+    let entry = serde_json::from_str::<Value>(line).ok()?;
+    trust(&entry, None).get("score")?.as_i64()
+}
+
+fn local_search(
+    text: &str,
+    query: &LocalQuery,
+    installed: &HashMap<String, String>,
+    scores: &mut HashMap<String, i64>,
+) -> (Vec<Value>, usize) {
     let words: Vec<String> = query
+        .text
         .to_lowercase()
         .split_whitespace()
         .map(String::from)
         .collect();
+    let filters = query.filters;
+    let needs_trust = query.sort == Sort::Trusted || filters.min_trust.is_some();
     let lines: Vec<&str> = text.lines().collect();
-    let mut hits: Vec<(u32, String, usize)> = Vec::new();
+    let mut hits: Vec<Hit> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (i, line) in lines.iter().enumerate() {
         let Ok(x) = serde_json::from_str::<Slim>(line) else {
@@ -701,20 +857,74 @@ fn local_search(text: &str, query: &str, offset: usize, limit: usize) -> (Vec<Va
         } else {
             relevance(&x.server, &words)
         };
-        if let Some(sc) = score {
-            // Popularité : 100 étoiles +24, 1000 +36, 100 000 +60 (un serveur reconnu passe devant les homonymes).
-            let boost = ((x.server.meta.publisher.github.stars as f64 + 1.0).log10() * 12.0) as u32;
-            hits.push((sc * 2 + boost, x.meta.official.updated_at, i));
+        let Some(sc) = score else {
+            continue;
+        };
+        let stars = x.server.meta.publisher.github.stars;
+        let has = |list: &Option<Vec<serde::de::IgnoredAny>>| {
+            list.as_ref().is_some_and(|items| !items.is_empty())
+        };
+        if (filters.remote && !has(&x.server.remotes))
+            || (filters.local && !has(&x.server.packages))
+            || filters
+                .installed
+                .is_some_and(|wanted| installed.contains_key(&x.server.name) != wanted)
+            || (query.sort == Sort::Popular && stars.is_none())
+        {
+            continue;
         }
+        // Le score de confiance demande la fiche entière : calculé une fois par fiche, et
+        // seulement pour celles qui ont passé les autres filtres.
+        let trust = if needs_trust {
+            let known = match scores.get(&x.server.name) {
+                Some(known) => Some(*known),
+                None => line_trust(line).inspect(|computed| {
+                    scores.insert(x.server.name.clone(), *computed);
+                }),
+            };
+            match known {
+                Some(value) if filters.min_trust.is_none_or(|min| value >= min) => value,
+                _ => continue,
+            }
+        } else {
+            0
+        };
+        // Popularité : 100 étoiles +24, 1000 +36, 100 000 +60 (un serveur reconnu passe devant les homonymes).
+        let boost = ((stars.unwrap_or(0) as f64 + 1.0).log10() * 12.0) as u32;
+        let title = if x.server.title.is_empty() {
+            short_name(&x.server.name).to_lowercase()
+        } else {
+            x.server.title.trim().to_lowercase()
+        };
+        hits.push(Hit {
+            relevance: sc * 2 + boost,
+            stars,
+            updated_at: x.meta.official.updated_at,
+            title,
+            trust,
+            line: i,
+        });
     }
-    // Les plus pertinents, puis les plus récents.
-    hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+    hits.sort_by(|a, b| {
+        let order = match query.sort {
+            // Les plus pertinents, puis les plus récents.
+            Sort::Relevance => b
+                .relevance
+                .cmp(&a.relevance)
+                .then_with(|| b.updated_at.cmp(&a.updated_at)),
+            Sort::Popular => b.stars.cmp(&a.stars),
+            Sort::Recent => b.updated_at.cmp(&a.updated_at),
+            Sort::Trusted => b.trust.cmp(&a.trust).then_with(|| b.stars.cmp(&a.stars)),
+            Sort::Alphabetical => a.title.cmp(&b.title),
+        };
+        order.then_with(|| a.line.cmp(&b.line))
+    });
     let total = hits.len();
     let page = hits
         .into_iter()
-        .skip(offset)
-        .take(limit)
-        .filter_map(|(_, _, i)| serde_json::from_str::<Value>(lines[i]).ok())
+        .skip(query.offset)
+        .take(query.limit)
+        .filter_map(|hit| serde_json::from_str::<Value>(lines[hit.line]).ok())
         .collect();
     (page, total)
 }
@@ -729,8 +939,15 @@ fn local_entry(name: &str) -> Option<Value> {
 }
 
 /// Recherche dans le catalogue (dernière version de chaque serveur). Catalogue local s'il existe,
-/// sinon l'API du registre en direct (lente) pendant le premier téléchargement.
-pub async fn search(query: &str, cursor: Option<&str>, limit: usize) -> Result<Value, String> {
+/// sinon l'API du registre en direct (lente) pendant le premier téléchargement. Le classement et
+/// les filtres ne s'appliquent qu'au catalogue local : la réponse le dit (`ordered`).
+pub async fn search(
+    query: &str,
+    cursor: Option<&str>,
+    limit: usize,
+    sort: Sort,
+    filters: Filters,
+) -> Result<Value, String> {
     let limit = limit.clamp(1, 100);
     ensure_sync();
     let installed = installed_index();
@@ -738,11 +955,29 @@ pub async fn search(query: &str, cursor: Option<&str>, limit: usize) -> Result<V
         .get("complete")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let plain = sort == Sort::Relevance && filters.is_empty();
+    let stamp = trust_stamp();
     if let Some(text) = catalog_text() {
         let offset: usize = cursor.and_then(|c| c.parse().ok()).unwrap_or(0);
-        let (page, total) = local_search(&text, query, offset, limit);
+        let local = LocalQuery {
+            text: query,
+            sort,
+            filters,
+            offset,
+            limit,
+        };
+        let (page, total) = {
+            let mut cache = TRUST_CACHE
+                .lock()
+                .map_err(|_| "cache des scores de confiance indisponible".to_string())?;
+            if cache.as_ref().is_none_or(|(known, _)| *known != stamp) {
+                *cache = Some((stamp, HashMap::new()));
+            }
+            let (_, scores) = cache.get_or_insert_with(Default::default);
+            local_search(&text, &local, &installed, scores)
+        };
         // Catalogue encore partiel et rien trouvé : on demande au registre en direct.
-        if page.is_empty() && !complete && !query.trim().is_empty() && offset == 0 {
+        if page.is_empty() && !complete && !query.trim().is_empty() && offset == 0 && plain {
             if let Ok(live) = live_search(query, limit, &installed).await {
                 return Ok(live);
             }
@@ -753,10 +988,14 @@ pub async fn search(query: &str, cursor: Option<&str>, limit: usize) -> Result<V
             "total": total,
             "nextCursor": next,
             "source": "local",
+            "sort": sort.as_str(),
+            "ordered": true,
             "sync": sync_status(),
         }));
     }
-    live_search_page(query, cursor, limit, &installed).await
+    let mut live = live_search_page(query, cursor, limit, &installed).await?;
+    live["ordered"] = json!(plain);
+    Ok(live)
 }
 
 async fn live_search(
@@ -906,6 +1145,7 @@ fn summary(entry: &Value, installed: &HashMap<String, String>) -> Value {
         "kinds": kinds(server),
         "stars": gh_meta(server).and_then(|g| g.get("stargazerCount")).cloned().unwrap_or(Value::Null),
         "installed": installed.get(name),
+        "needsKey": !secret_names(server).is_empty(),
         "trust": trust(entry, None),
     })
 }
@@ -2692,7 +2932,7 @@ pub async fn agent_call(tool: &str, args: &Value) -> Result<Value, String> {
         "registry_search" | "search" => {
             let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
-            let res = search(q, None, limit.clamp(1, 20)).await?;
+            let res = search(q, None, limit.clamp(1, 20), Sort::Relevance, Filters::default()).await?;
             let items: Vec<Value> = res["servers"]
                 .as_array()
                 .into_iter()
@@ -2796,7 +3036,7 @@ pub async fn run_cli(args: &[String]) -> i32 {
     match sub {
         "search" | "find" => {
             let q = args[1..].join(" ");
-            match search(&q, None, 30).await {
+            match search(&q, None, 30, Sort::Relevance, Filters::default()).await {
                 Ok(res) => {
                     if res["stale"] == true {
                         eprintln!("(hors ligne : resultats en cache)");
@@ -3420,5 +3660,343 @@ mod tests {
             github_repo("https://github.com/a/b.git"),
             Some(("a".into(), "b".into()))
         );
+    }
+
+    /// Une ligne du catalogue. Dates anciennes : le score de confiance ne bouge plus avec le temps.
+    fn fiche(name: &str, title: &str, stars: Option<u64>, updated: &str, kinds: &str) -> String {
+        let mut server = json!({
+            "name": name,
+            "title": title,
+            "description": format!("{} for tests", title),
+            "version": "1.0.0",
+        });
+        if kinds.contains('r') {
+            server["remotes"] =
+                json!([{"type": "streamable-http", "url": "https://example.com/mcp"}]);
+        }
+        if kinds.contains('l') {
+            server["packages"] =
+                json!([{"registryType": "npm", "identifier": "x", "version": "1.0.0"}]);
+        }
+        if let Some(count) = stars {
+            let owner = name.trim_start_matches("io.github.");
+            server["repository"] = json!({"url": format!("https://github.com/{}", owner)});
+            server["_meta"] = json!({PUBLISHER: {"github": {"stargazerCount": count}}});
+        }
+        json!({
+            "server": server,
+            "_meta": {OFFICIAL: {"status": "active", "updatedAt": updated}},
+        })
+        .to_string()
+    }
+
+    fn catalogue() -> String {
+        [
+            // Vérifié, 5000 étoiles, distant : 10 + 30 + 5 + 20 + 10 = 75.
+            fiche(
+                "io.github.alpha/zebra",
+                "Zebra",
+                Some(5000),
+                "2020-03-01T00:00:00Z",
+                "r",
+            ),
+            // Vérifié, 120 étoiles, local : 10 + 30 + 5 + 10 + 5 = 60.
+            fiche(
+                "io.github.beta/mango",
+                "Mango",
+                Some(120),
+                "2020-05-01T00:00:00Z",
+                "l",
+            ),
+            // Vérifié, 5000 étoiles, distant et local : 75.
+            fiche(
+                "io.github.gamma/apple",
+                "apple",
+                Some(5000),
+                "2020-01-01T00:00:00Z",
+                "rl",
+            ),
+            // Sans dépôt ni étoiles, distant : 10 + 12 - 10 + 10 = 22.
+            fiche(
+                "com.example/kiwi",
+                "Kiwi",
+                None,
+                "2020-06-01T00:00:00Z",
+                "r",
+            ),
+            // Sans dépôt ni étoiles, local : 10 + 12 - 10 + 5 = 17.
+            fiche(
+                "com.example/banana",
+                "Banana",
+                None,
+                "2020-04-01T00:00:00Z",
+                "l",
+            ),
+        ]
+        .join("\n")
+    }
+
+    fn chercher(text: &str, query: LocalQuery, installed: &[&str]) -> (Vec<String>, usize) {
+        let installed: HashMap<String, String> = installed
+            .iter()
+            .map(|name| (name.to_string(), "local".to_string()))
+            .collect();
+        let (page, total) = local_search(text, &query, &installed, &mut HashMap::new());
+        (
+            page.iter()
+                .map(|e| short_name(entry_name(e)).to_string())
+                .collect(),
+            total,
+        )
+    }
+
+    fn tout(sort: Sort, filters: Filters) -> LocalQuery<'static> {
+        LocalQuery {
+            text: "",
+            sort,
+            filters,
+            offset: 0,
+            limit: 100,
+        }
+    }
+
+    #[test]
+    fn classement_par_etoiles_sans_les_fiches_aux_etoiles_inconnues() {
+        let (names, total) = chercher(&catalogue(), tout(Sort::Popular, Filters::default()), &[]);
+        // Égalité à 5000 étoiles : l'ordre du catalogue départage.
+        assert_eq!(names, ["zebra", "apple", "mango"]);
+        assert_eq!(total, 3);
+    }
+
+    #[test]
+    fn classement_par_date_de_mise_a_jour() {
+        let (names, _) = chercher(&catalogue(), tout(Sort::Recent, Filters::default()), &[]);
+        assert_eq!(names, ["kiwi", "mango", "banana", "zebra", "apple"]);
+    }
+
+    #[test]
+    fn classement_par_score_de_confiance() {
+        let (names, _) = chercher(&catalogue(), tout(Sort::Trusted, Filters::default()), &[]);
+        assert_eq!(names, ["zebra", "apple", "mango", "kiwi", "banana"]);
+    }
+
+    #[test]
+    fn classement_alphabetique_sans_tenir_compte_de_la_casse() {
+        let (names, _) = chercher(
+            &catalogue(),
+            tout(Sort::Alphabetical, Filters::default()),
+            &[],
+        );
+        assert_eq!(names, ["apple", "banana", "kiwi", "mango", "zebra"]);
+    }
+
+    #[test]
+    fn classement_par_pertinence_d_une_recherche_par_texte() {
+        let text = [
+            fiche(
+                "io.github.a/notes",
+                "Notes",
+                None,
+                "2020-01-01T00:00:00Z",
+                "r",
+            ),
+            fiche(
+                "io.github.b/other",
+                "Other",
+                None,
+                "2020-01-01T00:00:00Z",
+                "r",
+            ),
+            fiche(
+                "io.github.c/tool",
+                "Tool with notes inside",
+                None,
+                "2020-02-01T00:00:00Z",
+                "r",
+            ),
+        ]
+        .join("\n");
+        let query = LocalQuery {
+            text: "notes",
+            limit: 100,
+            ..Default::default()
+        };
+        // Le nom exact passe devant une simple mention, et « other » ne correspond pas.
+        assert_eq!(chercher(&text, query, &[]).0, ["notes", "tool"]);
+    }
+
+    #[test]
+    fn chaque_filtre() {
+        let only = |filters: Filters| {
+            chercher(
+                &catalogue(),
+                tout(Sort::Alphabetical, filters),
+                &["com.example/kiwi"],
+            )
+            .0
+        };
+        assert_eq!(
+            only(Filters {
+                remote: true,
+                ..Default::default()
+            }),
+            ["apple", "kiwi", "zebra"]
+        );
+        assert_eq!(
+            only(Filters {
+                local: true,
+                ..Default::default()
+            }),
+            ["apple", "banana", "mango"]
+        );
+        assert_eq!(
+            only(Filters {
+                min_trust: Some(60),
+                ..Default::default()
+            }),
+            ["apple", "mango", "zebra"]
+        );
+        assert_eq!(
+            only(Filters {
+                installed: Some(true),
+                ..Default::default()
+            }),
+            ["kiwi"]
+        );
+        assert_eq!(
+            only(Filters {
+                installed: Some(false),
+                ..Default::default()
+            }),
+            ["apple", "banana", "mango", "zebra"]
+        );
+    }
+
+    #[test]
+    fn les_filtres_se_combinent_entre_eux_et_avec_le_texte() {
+        let filters = Filters {
+            remote: true,
+            min_trust: Some(70),
+            installed: Some(false),
+            ..Default::default()
+        };
+        let installed = ["io.github.alpha/zebra"];
+        let (names, total) = chercher(&catalogue(), tout(Sort::Popular, filters), &installed);
+        assert_eq!(names, ["apple"]);
+        assert_eq!(total, 1);
+        // Distant ET local : seule la fiche qui propose les deux.
+        let both = Filters {
+            remote: true,
+            local: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            chercher(&catalogue(), tout(Sort::Recent, both), &[]).0,
+            ["apple"]
+        );
+        // Avec du texte : les mots restreignent d'abord, le classement demandé s'applique ensuite.
+        let query = LocalQuery {
+            text: "tests",
+            sort: Sort::Alphabetical,
+            filters: Filters {
+                local: true,
+                ..Default::default()
+            },
+            offset: 0,
+            limit: 100,
+        };
+        assert_eq!(
+            chercher(&catalogue(), query, &[]).0,
+            ["apple", "banana", "mango"]
+        );
+    }
+
+    #[test]
+    fn pagination_stable_malgre_les_egalites() {
+        // Dix fiches à égalité parfaite sur chaque critère de classement.
+        let text = (0..10)
+            .map(|i| {
+                fiche(
+                    &format!("io.github.same/s{}", i),
+                    "Same",
+                    Some(50),
+                    "2020-01-01T00:00:00Z",
+                    "r",
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for sort in [
+            Sort::Relevance,
+            Sort::Popular,
+            Sort::Recent,
+            Sort::Trusted,
+            Sort::Alphabetical,
+        ] {
+            let mut paged: Vec<String> = Vec::new();
+            for offset in (0..10).step_by(3) {
+                let query = LocalQuery {
+                    text: "",
+                    sort,
+                    filters: Filters::default(),
+                    offset,
+                    limit: 3,
+                };
+                let (names, total) = chercher(&text, query, &[]);
+                assert_eq!(total, 10);
+                paged.extend(names);
+            }
+            let expected: Vec<String> = (0..10).map(|i| format!("s{}", i)).collect();
+            assert_eq!(paged, expected, "{:?}", sort);
+        }
+    }
+
+    #[test]
+    fn le_score_n_est_calcule_que_pour_les_fiches_qui_passent_les_autres_filtres() {
+        let mut scores = HashMap::new();
+        let query = tout(
+            Sort::Trusted,
+            Filters {
+                local: true,
+                ..Default::default()
+            },
+        );
+        local_search(&catalogue(), &query, &HashMap::new(), &mut scores);
+        let mut names: Vec<&str> = scores.keys().map(|n| short_name(n)).collect();
+        names.sort();
+        assert_eq!(names, ["apple", "banana", "mango"]);
+        assert_eq!(scores["io.github.gamma/apple"], 75);
+        assert_eq!(scores["com.example/banana"], 17);
+        // Sans classement ni filtre de confiance, aucun score n'est calculé.
+        let mut unused = HashMap::new();
+        local_search(
+            &catalogue(),
+            &tout(Sort::Popular, Filters::default()),
+            &HashMap::new(),
+            &mut unused,
+        );
+        assert!(unused.is_empty());
+    }
+
+    #[test]
+    fn lecture_du_classement_et_des_filtres() {
+        assert_eq!(Sort::parse(""), Ok(Sort::Relevance));
+        assert_eq!(Sort::parse("popular"), Ok(Sort::Popular));
+        assert_eq!(Sort::parse("recent"), Ok(Sort::Recent));
+        assert_eq!(Sort::parse("trusted"), Ok(Sort::Trusted));
+        assert_eq!(Sort::parse("az"), Ok(Sort::Alphabetical));
+        assert!(Sort::parse("stars").is_err());
+        assert_eq!(Filters::parse(""), Ok(Filters::default()));
+        assert_eq!(
+            Filters::parse("remote, local,trust80,not-installed"),
+            Ok(Filters {
+                remote: true,
+                local: true,
+                min_trust: Some(80),
+                installed: Some(false),
+            })
+        );
+        assert!(Filters::parse("installed,not-installed").is_err());
+        assert!(Filters::parse("nokey").is_err());
     }
 }

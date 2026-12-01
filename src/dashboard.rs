@@ -2348,9 +2348,16 @@ async fn route(
             let q = query_param(&req.path, "q").unwrap_or_default();
             let cursor = query_param(&req.path, "cursor");
             let limit = query_param(&req.path, "limit").and_then(|l| l.parse().ok()).unwrap_or(30);
-            match crate::registry::search(&q, cursor.as_deref(), limit).await {
-                Ok(v) => json_ok(v),
-                Err(e) => json_err(502, &format!("Registre MCP : {}", e)),
+            let sort = crate::registry::Sort::parse(&query_param(&req.path, "sort").unwrap_or_default());
+            let filters = crate::registry::Filters::parse(&query_param(&req.path, "filters").unwrap_or_default());
+            match (sort, filters) {
+                (Err(e), _) | (_, Err(e)) => json_err(400, &e),
+                (Ok(sort), Ok(filters)) => {
+                    match crate::registry::search(&q, cursor.as_deref(), limit, sort, filters).await {
+                        Ok(v) => json_ok(v),
+                        Err(e) => json_err(502, &format!("Registre MCP : {}", e)),
+                    }
+                }
             }
         }
         ("GET", "/api/registry/server") => match query_param(&req.path, "name") {
