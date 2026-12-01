@@ -15,7 +15,12 @@ const SENSITIVE_KEYWORDS: &[&str] = &[
     "license",
     "webhook",
     "clientsecret",
+    "private",
+    "credential",
 ];
+
+/// Mots entiers seulement (GITHUB_PAT, SENTRY_DSN), pour ne pas toucher PATH ou PATTERN.
+const SENSITIVE_WORDS: &[&str] = &["pat", "dsn"];
 
 const SENSITIVE_PREFIXES: &[&str] = &[
     "sk_",
@@ -44,7 +49,7 @@ pub fn redact_command_preview(command: &str, args: &[String]) -> String {
             if is_sensitive_key(key) || looks_like_secret_value(value) {
                 preview_parts.push(format!("{key}={}", redact_value(value)));
             } else {
-                preview_parts.push(argument.to_string());
+                preview_parts.push(mask_url_password(argument));
             }
             index += 1;
             continue;
@@ -64,7 +69,7 @@ pub fn redact_command_preview(command: &str, args: &[String]) -> String {
         if looks_like_secret_value(argument) {
             preview_parts.push(redact_value(argument));
         } else {
-            preview_parts.push(argument.to_string());
+            preview_parts.push(mask_url_password(argument));
         }
 
         index += 1;
@@ -99,7 +104,7 @@ pub fn redact_text(text: &str) -> String {
             if is_sensitive_key(key) || looks_like_secret_value(value) {
                 redacted.push(format!("{key}={}", redact_value(value)));
             } else {
-                redacted.push(token.to_string());
+                redacted.push(mask_url_password(token));
             }
             index += 1;
             continue;
@@ -108,7 +113,7 @@ pub fn redact_text(text: &str) -> String {
         if looks_like_secret_value(token) {
             redacted.push(redact_value(token));
         } else {
-            redacted.push(token.to_string());
+            redacted.push(mask_url_password(token));
         }
 
         index += 1;
@@ -182,7 +187,7 @@ fn redact_json_value_with_parent(parent_key: Option<&str>, value: &Value) -> Val
             {
                 Value::String(redact_value(string_value))
             } else {
-                Value::String(string_value.clone())
+                Value::String(mask_url_password(string_value))
             }
         }
         other => other.clone(),
@@ -221,9 +226,58 @@ pub(crate) fn is_sensitive_key(key: &str) -> bool {
         return false;
     }
 
-    SENSITIVE_KEYWORDS
+    if SENSITIVE_KEYWORDS
         .iter()
         .any(|keyword| normalized.contains(keyword))
+    {
+        return true;
+    }
+
+    if key
+        .split(|char: char| !char.is_ascii_alphanumeric())
+        .any(|word| SENSITIVE_WORDS.contains(&word.to_ascii_lowercase().as_str()))
+    {
+        return true;
+    }
+
+    // Nom de variable en majuscules : KEY, STRIPE_KEY, SERVICE_ROLE_KEY (ni KEYBOARD, ni MONKEY,
+    // ni une clé de tri "key" en minuscules).
+    let name = key.trim_start_matches('-');
+    name.chars()
+        .all(|char| char.is_ascii_uppercase() || char.is_ascii_digit() || char == '_')
+        && (name == "KEY" || name.ends_with("_KEY"))
+}
+
+/// Masque le mot de passe des URL `schéma://utilisateur:mot_de_passe@hôte` du texte.
+fn mask_url_password(text: &str) -> String {
+    if !text.contains("://") {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(position) = rest.find("://") {
+        let authority_start = position + 3;
+        out.push_str(&rest[..authority_start]);
+        let after = &rest[authority_start..];
+        let authority_end = after
+            .find(|char: char| matches!(char, '/' | '?' | '#') || char.is_whitespace())
+            .unwrap_or(after.len());
+        let authority = &after[..authority_end];
+        match authority
+            .rfind('@')
+            .and_then(|at| authority[..at].find(':').map(|colon| (colon, at)))
+        {
+            Some((colon, at)) => {
+                out.push_str(&authority[..=colon]);
+                out.push_str("[REDACTED]");
+                out.push_str(&authority[at..]);
+            }
+            None => out.push_str(authority),
+        }
+        rest = &after[authority_end..];
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(crate) fn looks_like_secret_value(value: &str) -> bool {
@@ -335,6 +389,71 @@ mod tests {
             redacted["servers"]["stripe"]["args"][0],
             json!("--api-key=[REDACTED:14]")
         );
+    }
+
+    #[test]
+    fn test_sensitive_names_and_false_positives() {
+        for name in [
+            "SERVICE_ROLE_KEY",
+            "STRIPE_KEY",
+            "KEY",
+            "--KEY",
+            "PRIVATE_KEY",
+            "privateKey",
+            "GOOGLE_CREDENTIALS",
+            "SENTRY_DSN",
+            "dsn",
+            "GITHUB_PAT",
+            "--pat",
+        ] {
+            assert!(is_sensitive_key(name), "{name}");
+        }
+        for name in [
+            "KEYBOARD",
+            "MONKEY",
+            "KEYBOARD_LAYOUT",
+            "PATH",
+            "PATTERN",
+            "key",
+            "sort_key",
+            "region",
+        ] {
+            assert!(!is_sensitive_key(name), "{name}");
+        }
+        let redacted = redact_json_value(&json!({"env": {"STRIPE_KEY": "abc", "KEYBOARD": "fr"}}));
+        assert_eq!(redacted["env"]["STRIPE_KEY"], json!("[REDACTED:3]"));
+        assert_eq!(redacted["env"]["KEYBOARD"], json!("fr"));
+    }
+
+    #[test]
+    fn test_url_passwords_are_masked() {
+        assert_eq!(
+            redact_text("DATABASE_URL=postgres://user:hunter2@db.local:5432/app"),
+            "DATABASE_URL=postgres://user:[REDACTED]@db.local:5432/app"
+        );
+        assert_eq!(
+            redact_text("connect postgres://u:p%40ss@h/db?x=1 then https://example.com/a"),
+            "connect postgres://u:[REDACTED]@h/db?x=1 then https://example.com/a"
+        );
+        let redacted = redact_json_value(&json!({
+            "url": "https://admin:s3cret@mcp.example.com/sse",
+            "args": ["--db", "mysql://root:pw@localhost/x"]
+        }));
+        assert_eq!(
+            redacted["url"],
+            json!("https://admin:[REDACTED]@mcp.example.com/sse")
+        );
+        assert_eq!(
+            redacted["args"][1],
+            json!("mysql://root:[REDACTED]@localhost/x")
+        );
+        // Sans mot de passe, rien ne change.
+        assert_eq!(
+            mask_url_password("ssh://git@github.com/a/b"),
+            "ssh://git@github.com/a/b"
+        );
+        let preview = redact_command_preview("psql", &["postgres://u:pw@h/db".to_string()]);
+        assert_eq!(preview, "psql postgres://u:[REDACTED]@h/db");
     }
 
     #[test]
