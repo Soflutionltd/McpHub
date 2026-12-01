@@ -292,7 +292,6 @@ const READ_VERBS: &[&str] = &[
     "diff",
     "history",
     "query_docs",
-    "resolve",
     "recall",
     "summarize",
     "summary",
@@ -300,42 +299,63 @@ const READ_VERBS: &[&str] = &[
     "verify",
     "estimate",
     "analyze",
-    "export",
-    "download",
     "is",
     "has",
 ];
 
-fn first_word(tool: &str) -> String {
-    let mut out = String::new();
+/// Mots d'un nom qui signalent une écriture, où qu'ils soient (`get_and_send`, `bulkUpdate`).
+const WRITE_WORDS: &[&str] = &[
+    "create", "update", "set", "replace", "write", "add", "send", "post", "put", "delete",
+    "remove", "drop", "insert", "upsert", "patch", "resolve", "merge", "deploy", "publish",
+    "install", "run", "execute", "exec", "apply", "move", "rename", "upload", "download", "import",
+    "export", "archive", "close", "cancel", "approve", "submit", "invite", "grant", "revoke",
+    "edit", "modify", "save", "push", "commit", "enable", "disable", "assign", "transfer", "pay",
+    "charge", "refund", "reply", "forward", "restore", "rollback", "purchase", "trigger",
+    "restart",
+];
+
+/// Mots d'un nom d'outil (snake_case, kebab-case, camelCase, points), en minuscules.
+fn name_words(tool: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
     let mut prev_lower = false;
     for c in tool.chars() {
         if c == '_' || c == '-' || c == '.' || c == '/' || c == ' ' {
-            if !out.is_empty() {
-                break;
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
             }
+            prev_lower = false;
             continue;
         }
-        if c.is_ascii_uppercase() && prev_lower {
-            break;
+        if c.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
         }
         prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
-        out.push(c.to_ascii_lowercase());
+        current.push(c.to_ascii_lowercase());
     }
-    out
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }
 
-/// Outil considéré comme lecture seule : annotation readOnlyHint, ou verbe de lecture en tête,
-/// et jamais un nom destructeur ni une annotation destructiveHint.
+/// Outil considéré comme lecture seule. Jamais un nom destructeur ni une annotation
+/// destructiveHint. Un mot d'écriture n'importe où dans le nom en fait une écriture, sauf s'il
+/// désigne l'objet lu (verbe de lecture en tête ET readOnlyHint déclaré : `get_post`).
+/// Sinon : annotation readOnlyHint, ou verbe de lecture en tête.
 pub fn looks_read_only(tool: &str, def: Option<&ToolDef>) -> bool {
     if is_destructive(tool) || def.is_some_and(|d| d.declared_destructive()) {
         return false;
     }
-    if def.and_then(|d| d.read_only_hint()) == Some(true) {
-        return true;
+    let words = name_words(tool);
+    let starts_with_read = words
+        .first()
+        .is_some_and(|w| READ_VERBS.contains(&w.as_str()));
+    let declared_read_only = def.and_then(|d| d.read_only_hint()) == Some(true);
+    if words.iter().any(|w| WRITE_WORDS.contains(&w.as_str())) {
+        return starts_with_read && declared_read_only;
     }
-    let w = first_word(tool);
-    READ_VERBS.contains(&w.as_str())
+    declared_read_only || starts_with_read
 }
 
 // ─── Détection d'empoisonnement ──────────────────────────────
@@ -2039,10 +2059,52 @@ mod tests {
         assert!(!looks_read_only("get_and_delete", None));
         let mut t = tool("apply_migration", "");
         assert!(!looks_read_only("apply_migration", Some(&t)));
+        // Un readOnlyHint déclaré par le serveur ne suffit pas face à un verbe d'écriture.
         t.annotations = Some(json!({"readOnlyHint": true}));
-        assert!(looks_read_only("apply_migration", Some(&t)));
+        assert!(!looks_read_only("apply_migration", Some(&t)));
+        assert!(looks_read_only("browser_snapshot", Some(&t)));
         t.annotations = Some(json!({"destructiveHint": true}));
         assert!(!looks_read_only("list_x", Some(&t)));
+    }
+
+    #[test]
+    fn lecture_seule_regarde_tout_le_nom() {
+        for write in [
+            "get_and_send",
+            "fetch_then_update",
+            "list_and_deploy",
+            "checkAndCreate",
+            "search-and-replace",
+            "export_data",
+            "download_file",
+            "resolve_issue",
+            "read_and_write",
+            "find_and_run",
+        ] {
+            assert!(!looks_read_only(write, None), "{}", write);
+        }
+        // Outils de lecture courants (relevés sur un catalogue réel de 1156 outils).
+        for read in [
+            "list_projects",
+            "list_deployments",
+            "list_workflow_runs",
+            "get_file_contents",
+            "search_issues",
+            "read_resource",
+            "describe_table",
+            "get_deployment",
+            "list_posts",
+            "getUser",
+        ] {
+            assert!(looks_read_only(read, None), "{}", read);
+        }
+        // Verbe de lecture en tête et lecture seule déclarée : le mot d'écriture est l'objet lu.
+        let mut t = tool("get_post", "");
+        assert!(!looks_read_only("get_post", Some(&t)));
+        t.annotations = Some(json!({"readOnlyHint": true}));
+        assert!(looks_read_only("get_post", Some(&t)));
+        assert!(looks_read_only("get_upload_batch", Some(&t)));
+        assert!(!looks_read_only("send_post", Some(&t)));
     }
 
     #[test]
