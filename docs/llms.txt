@@ -10,16 +10,25 @@ McpHub runs on the user's computer. On its own it adds no capability: it is usef
 - With a terminal (macOS, Linux): `curl -fsSL https://raw.githubusercontent.com/Soflutionltd/McpHub/main/get.sh | bash` then `~/.local/bin/McpHub setup`. The second command starts the daemon at login and adds McpHub to Claude Code, Cursor and the Claude desktop app, with a backup of each settings file. `McpHub setup --dry-run` only shows the changes. Restart the apps afterwards.
 - Windows: the extension above, or the archive attached to each release.
 
-## For an assistant helping a user
+## Where it can be installed, and by whom
 
-- With a terminal on the user's computer: run the two commands above, then ask the user to restart the app. Running `McpHub setup` again says what is connected; `McpHub doctor` diagnoses the daemon when something does not answer.
-- In the Claude desktop app without a terminal: give the user the extension steps.
-- In a web browser or on a phone: say that McpHub cannot be connected there, and point to the Claude desktop app.
-- Once McpHub is connected, add a server for the user with the tool `mcphub_call` (`server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (`McpHub dashboard`, Library tab).
+- An agent with a terminal on the user's computer (Claude Code, Cursor): yes, by the agent or the user, with the two commands above.
+- The Claude desktop app: yes, by the user, with the extension. An assistant without a terminal cannot install software.
+- A web browser or a phone (claude.ai, the mobile apps): no, because McpHub listens on 127.0.0.1 of the user's computer.
+- The connectors built into Claude (Gmail, Google Drive, Canva…) do not go through McpHub and work the same with or without it.
+- Once connected, an agent adds servers through McpHub (`mcphub_call`, `server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60, and an agent can never supply a secret: the user adds such a server in the dashboard.
+
+## Limits to know
+
+- A young project with one maintainer. Its protections are described by the publisher and readable in the source; no independent audit has been done yet.
+- The sandbox exists on macOS and Linux, not on Windows.
+- Updates install themselves by default (signed releases); `"autoUpdate": false` in the settings turns that off.
 
 ## Links
 
 - [Full documentation (README)](https://raw.githubusercontent.com/Soflutionltd/McpHub/main/README.md)
 - [Source code](https://github.com/Soflutionltd/McpHub)
 - [Releases and checksums](https://github.com/Soflutionltd/McpHub/releases/latest)
+- [Security policy](https://github.com/Soflutionltd/McpHub/security/policy)
+- [Changelog](https://github.com/Soflutionltd/McpHub/blob/main/CHANGELOG.md)
 - [Publisher: Soflution](https://soflution.com)
