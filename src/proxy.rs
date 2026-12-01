@@ -2850,12 +2850,72 @@ impl ProxyServer {
         }
     }
 
+    /// Outil caché `crawl` : il appelle Cloudflare avec le jeton du démon (compte McpHub). Jamais
+    /// depuis le dossier d'un tenant ; mêmes règles (`server: "mcphub"`, `tool: "crawl"`),
+    /// profil et audit que les autres outils internes.
     async fn handle_crawl(
         &self,
         id: Option<serde_json::Value>,
         args: serde_json::Value,
     ) -> JsonRpcResponse {
-        match crawl::execute_crawl(args).await {
+        let ctx = match self.call_context(&CallOrigin::from_args(&args)) {
+            Ok(ctx) => ctx,
+            Err(reason) => {
+                return self
+                    .refuse_for_tenant(id, None, "mcphub", "crawl", reason)
+                    .await
+            }
+        };
+        if let Context::Tenant(t) = &ctx {
+            let reason = format!(
+                "crawl utilise le compte Cloudflare de McpHub : refuse depuis le dossier du tenant {}",
+                t.id
+            );
+            return self
+                .refuse_for_tenant(id, Some(&ctx), "mcphub", "crawl", reason)
+                .await;
+        }
+        if let Some(reason) =
+            crate::toolguard::hub_block_reason("crawl", false, current_profile().as_deref())
+        {
+            return JsonRpcResponse::error(
+                id,
+                -32001,
+                format!("Bloque par McpHub : mcphub/crawl : {}", reason),
+            );
+        }
+        let token = args
+            .get("confirmation_token")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let default = crate::permissions::Decision {
+            action: Action::Allow,
+            source: "mcphub:crawl".into(),
+            reason: None,
+        };
+        let (decision, policy) = match self
+            .hub_gate_with(&id, "crawl", "crawl", &args, token.as_deref(), default)
+            .await
+        {
+            PolicyGate::Proceed { decision, policy } => (decision, policy),
+            PolicyGate::Respond(response) => return response,
+        };
+        let started = Instant::now();
+        let outcome = crawl::execute_crawl(args.clone()).await;
+        self.record_audit(AuditEntry {
+            server: "mcphub".into(),
+            tool: "crawl".into(),
+            mode: "crawl",
+            decision,
+            policy,
+            status: if outcome.is_ok() { "ok" } else { "error" },
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            arguments: Some(crate::audit::safe_arguments(&args)),
+            error: outcome.as_ref().err().cloned(),
+            tenant: None,
+        })
+        .await;
+        match outcome {
             Ok(content) => JsonRpcResponse::success(
                 id,
                 serde_json::json!({
@@ -4809,6 +4869,50 @@ mod tests {
             DIALOG_OPEN.load(std::sync::atomic::Ordering::SeqCst),
             before
         );
+    }
+
+    #[tokio::test]
+    async fn crawl_passe_par_les_permissions_et_refuse_aux_tenants() {
+        let hub = hub_with_permissions(
+            crate::permissions::PermissionsConfig::from_json(&json!({
+                "rules": [{ "server": "mcphub", "tool": "crawl", "action": "deny" }]
+            }))
+            .expect("permissions valides"),
+        );
+        let error = hub
+            .handle_crawl(Some(json!(1)), json!({"url": "https://example.com"}))
+            .await
+            .error
+            .expect("crawl interdit par la regle");
+        assert!(error.message.contains("interdit"), "{}", error.message);
+
+        let dir = std::env::temp_dir().join(format!("mcphub-crawl-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        let projects = dir.join("projects.json");
+        std::fs::write(
+            &projects,
+            json!({"projects": {"acme": {
+                "workspaces": [dir.join("acme").display().to_string()],
+                "tenant": "acme",
+                "credentials": {}
+            }}})
+            .to_string(),
+        )
+        .expect("projects.json");
+        let mut hub = hub_with_permissions(crate::permissions::PermissionsConfig::default());
+        hub.tenants = Arc::new(crate::tenant::Registry::new(projects));
+        let response = hub
+            .handle_crawl(
+                Some(json!(1)),
+                json!({
+                    "url": "https://example.com",
+                    "_mcphub_context": { "working_dir": dir.join("acme").display().to_string() }
+                }),
+            )
+            .await;
+        let error = response.error.expect("crawl refuse au tenant");
+        assert!(error.message.contains("tenant acme"), "{}", error.message);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn hub_with_permissions(permissions: crate::permissions::PermissionsConfig) -> ProxyServer {

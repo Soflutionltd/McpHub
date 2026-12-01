@@ -58,7 +58,10 @@ pub async fn execute_crawl(args: Value) -> Result<String, String> {
         "outputFormat": format
     });
 
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("HTTP client: {}", e))?;
     let resp = client
         .post(&endpoint)
         .header("Authorization", format!("Bearer {}", api_token))
