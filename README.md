@@ -355,7 +355,7 @@ A named instance never imports the servers declared in your editors, refuses the
 
 In a client that loads every tool schema into every conversation, dozens of MCP servers cost a lot: on the setup above (35 servers, 928 tools) the definitions alone are over a million tokens, more than any context window. McpHub replaces them with three small tools and loads a schema only when the agent actually needs it.
 
-**What that figure is, and is not.** It is the size of the tool definitions, measured on the author's own setup, compared with loading all of them. It is not what you save in every client: [Claude Code](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search) and [Cursor](https://cursor.com/blog/dynamic-context-discovery) now defer MCP tool definitions themselves, so there the token saving is small. `McpHub benchmark` measures your own servers.
+**What that figure is, and is not.** It is the size of the tool definitions, measured on the author's own setup, compared with loading all of them. It is not what you save in every client: [Claude Code](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search) and [Cursor](https://cursor.com/blog/dynamic-context-discovery) now defer MCP tool definitions themselves, so there the token saving is small. The `mcphub_savings` tool reports the comparison for your own servers.
 
 What McpHub adds in every client, deferred definitions or not: each server runs once for all your apps instead of once per app, its secrets leave your settings files for the system keychain, it runs in a sandbox, a tool whose definition changes is quarantined, and every call is recorded.
 
