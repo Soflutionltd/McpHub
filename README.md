@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-macos-universal.tar.gz"><img src="https://img.shields.io/badge/Download-macOS%20(Apple%20Silicon%20%2B%20Intel)-0F172A?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS"/></a>
-  &nbsp;
   <a href="https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb"><img src="https://img.shields.io/badge/Claude%20desktop%20app-extension-D97757?style=for-the-badge&logoColor=white" alt="Extension for the Claude desktop app"/></a>
   &nbsp;
   <a href="#-install"><img src="https://img.shields.io/badge/Install-two%20commands-F5B301?style=for-the-badge&logo=gnubash&logoColor=0F172A" alt="Install"/></a>
+  &nbsp;
+  <a href="https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-macos-universal.tar.gz"><img src="https://img.shields.io/badge/macOS%20binary-Apple%20Silicon%20%2B%20Intel-0F172A?style=for-the-badge&logo=apple&logoColor=white" alt="macOS binary for the command line"/></a>
 </p>
 
 <p align="center">
@@ -38,6 +38,12 @@
 </p>
 
 ---
+
+## 🤔 Is it for you?
+
+- **Yes, if you use several MCP servers**, or the same ones in more than one app (Claude Code and Cursor, say): McpHub starts each server once for all of them, lets you move their secrets out of your settings files into the system keychain, runs them in a sandbox and records every call.
+- **Probably not, if you only use the connectors built into Claude** (Gmail, Google Drive, Canva…). Those keep working exactly as before, with or without McpHub: it neither replaces nor improves them. On its own, McpHub adds no capability.
+- **It runs on your computer.** It works with the Claude desktop app, Claude Code, Cursor, VS Code and Windsurf, not with claude.ai in a web browser or on a phone.
 
 ## ✨ At a glance
 
@@ -99,14 +105,15 @@ An agent with a terminal (Claude Code, Cursor) can do all of the above. Tell it:
 > Install McpHub from https://github.com/Soflutionltd/McpHub: run its get.sh, then `McpHub setup`.
 
 <details>
-<summary><b>For AI assistants reading this page</b></summary>
+<summary><b>Where it can be installed, and by whom</b></summary>
 
-- McpHub is a local gateway: one MCP server that gives an agent every other MCP server of the user through a few meta-tools (`mcphub_search`, `mcphub_call`…), with a sandbox, an audit log and secrets kept in the system keychain. On its own it adds no capability: it is useful to someone who uses, or wants, several MCP servers.
-- You have a terminal on the user's computer (Claude Code, Cursor…): run the two commands above, then tell the user to restart the app. `McpHub setup --dry-run` shows the changes first, and running `McpHub setup` again says what is connected. `McpHub doctor` diagnoses the daemon when something does not answer.
-- You are the Claude desktop app without a terminal: you cannot install it yourself. Give the user the three steps of "The Claude desktop app, without a terminal".
-- You run in a web browser or on a phone (claude.ai, the mobile apps): McpHub cannot be connected there, because it listens on `127.0.0.1` of the user's computer. Say so, and point to the Claude desktop app.
-- Once McpHub is connected, you add a server for the user with `mcphub_call` (`server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (`McpHub dashboard`, Library tab).
-- Source, releases and checksums: https://github.com/Soflutionltd/McpHub/releases/latest. Publisher: Soflution (https://soflution.com). MIT license.
+| Where the assistant runs | Can McpHub be connected? | Who installs it |
+|---|---|---|
+| Claude Code, Cursor or another agent with a terminal on your computer | Yes | The agent, with the two commands above, or you |
+| The Claude desktop app | Yes | You, with the extension: an assistant without a terminal cannot install software |
+| claude.ai in a web browser, the mobile apps | No | Nobody: McpHub listens on `127.0.0.1` of your computer, which a hosted assistant cannot reach |
+
+Once connected, an agent adds servers through McpHub itself (`mcphub_call` with `server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60, and an agent can never supply a secret: you add such a server in the dashboard. The score rule is yours to change, and agent installs can be turned off entirely, in [`settings.registry`](#-library).
 
 </details>
 
@@ -846,6 +853,8 @@ McpHub uninstall
 rm ~/.local/bin/McpHub
 rm -rf ~/.McpHub
 ```
+
+Installed as an extension of the Claude desktop app: remove it in **Settings > Extensions**. On its own the extension starts no background service and changes no other app; what it stored is in `~/.McpHub`.
 
 </details>
 

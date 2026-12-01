@@ -59,8 +59,12 @@
   </header>
 
   <h2>What it is, and who it is for</h2>
-  <p>McpHub is a program that runs on your computer: one MCP server that gives an agent every other MCP server you use. On its own it adds no capability. It is useful when you use, or want, several MCP servers: their tool definitions stop filling every conversation, their secrets leave your settings files for the system keychain, and each of them runs in a sandbox with an audit log.</p>
-  <p>It works with apps that can start a local program: the Claude desktop app, Claude Code, Cursor, VS Code and Windsurf, on macOS, Linux and Windows. It cannot be added to claude.ai in a web browser or to the mobile apps: those only reach connectors hosted on the internet.</p>
+  <p>McpHub is a program that runs on your computer: one MCP server that gives an agent every other MCP server you use. On its own it adds no capability.</p>
+  <ul>
+    <li><strong>It is for you if you use several MCP servers</strong>, or the same ones in more than one app: each server starts once for all of them, its secrets can move from your settings files to the system keychain, and it runs in a sandbox with a record of every call.</li>
+    <li><strong>It is probably not for you if you only use the connectors built into Claude</strong> (Gmail, Google Drive, Canva…). Those keep working exactly as before, with or without McpHub: it neither replaces nor improves them.</li>
+    <li><strong>It works with apps that can start a local program:</strong> the Claude desktop app, Claude Code, Cursor, VS Code and Windsurf, on macOS, Linux and Windows. Not with claude.ai in a web browser or on a phone. The sandbox exists on macOS and Linux, not on Windows.</li>
+  </ul>
 
   <h2>Install</h2>
   <div class="card">
@@ -85,20 +89,21 @@
     <blockquote>Install McpHub from https://github.com/Soflutionltd/McpHub: run its get.sh, then McpHub setup.</blockquote>
   </div>
 
-  <h2>For AI assistants</h2>
+  <h2>Where it can be installed, and by whom</h2>
   <ul>
-    <li>With a terminal on the user's computer: run the two commands above, then ask the user to restart the app. Running <code>McpHub setup</code> again says what is connected; <code>McpHub doctor</code> diagnoses the daemon when something does not answer.</li>
-    <li>In the Claude desktop app without a terminal: you cannot install it yourself. Give the user the three steps of the extension.</li>
-    <li>In a web browser or on a phone: McpHub cannot be connected there, because it listens on <code>127.0.0.1</code> of the user's computer. Say so, and point to the Claude desktop app.</li>
-    <li>Once McpHub is connected, add a server for the user with <code>mcphub_call</code> (<code>server: "mcphub"</code>, tools <code>registry_search</code>, <code>registry_info</code>, <code>registry_install</code>). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (<code>McpHub dashboard</code>, Library tab).</li>
-    <li>A plain text version of this page: <a href="llms.txt">llms.txt</a>. The full documentation: <a href="https://raw.githubusercontent.com/Soflutionltd/McpHub/main/README.md">README</a>.</li>
+    <li><strong>Claude Code, Cursor or another agent with a terminal on your computer:</strong> yes. The agent can run the two commands above, or you can.</li>
+    <li><strong>The Claude desktop app:</strong> yes, by you, with the extension. An assistant without a terminal cannot install software.</li>
+    <li><strong>claude.ai in a web browser, the mobile apps:</strong> no. McpHub listens on <code>127.0.0.1</code> of your computer, which a hosted assistant cannot reach.</li>
   </ul>
+  <p>Once connected, an agent adds servers through McpHub itself. By default an install is refused when the server's trust score is below 60, and an agent can never supply a secret: you add such a server in the dashboard. A plain text version of this page: <a href="llms.txt">llms.txt</a>. The full documentation: <a href="https://raw.githubusercontent.com/Soflutionltd/McpHub/main/README.md">README</a>.</p>
 
   <h2>Safety</h2>
   <ul>
     <li>Open source under the MIT license: <a href="https://github.com/Soflutionltd/McpHub">github.com/Soflutionltd/McpHub</a>.</li>
     <li>Releases are signed, and the macOS binary is signed and notarized by its publisher. Checksums are attached to <a href="https://github.com/Soflutionltd/McpHub/releases/latest">every release</a>.</li>
     <li>McpHub listens on your own computer only. It sends no telemetry.</li>
+    <li>These protections are described by the publisher and can be read in the source code; no independent audit has been done yet. To report a vulnerability, see the <a href="https://github.com/Soflutionltd/McpHub/security/policy">security policy</a>.</li>
+    <li>To remove the extension: Settings, Extensions in the Claude desktop app.</li>
   </ul>
 
   <footer>
