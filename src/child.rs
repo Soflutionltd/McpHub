@@ -965,16 +965,12 @@ fn child_stderr(name: &str) -> Stdio {
         })
         .collect();
     let path = dir.join(format!("{}.stderr.log", safe));
-    let too_big = std::fs::metadata(&path)
-        .map(|m| m.len() > 1_000_000)
-        .unwrap_or(false);
+    rotate_stderr_logs(&dir, STDERR_LOG_CAP);
+    watch_stderr_logs(dir);
+    // Toujours en ajout : le fichier peut être vidé pendant que le serveur tourne (rotation)
+    // sans que ses écritures suivantes ne laissent un trou.
     let mut opts = std::fs::OpenOptions::new();
-    opts.create(true);
-    if too_big {
-        opts.write(true).truncate(true);
-    } else {
-        opts.append(true);
-    }
+    opts.create(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -984,6 +980,64 @@ fn child_stderr(name: &str) -> Stdio {
         Ok(f) => Stdio::from(f),
         Err(_) => Stdio::null(),
     }
+}
+
+/// Taille au-delà de laquelle le journal stderr d'un serveur est tourné.
+const STDERR_LOG_CAP: u64 = 10 * 1024 * 1024;
+
+/// Journaux stderr trop gros : copiés en `.1` (l'ancienne copie est remplacée), puis vidés.
+/// Les serveurs écrivent en ajout : ils continuent au début du fichier vidé.
+fn rotate_stderr_logs(dir: &std::path::Path, cap: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_log = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.ends_with(".stderr.log"));
+        if !is_log || entry.metadata().map(|m| m.len() <= cap).unwrap_or(true) {
+            continue;
+        }
+        let mut previous = path.clone().into_os_string();
+        previous.push(".1");
+        if let Err(e) = std::fs::copy(&path, &previous) {
+            eprintln!(
+                "[McpHub][WARN] rotation de {} impossible : {}",
+                path.display(),
+                e
+            );
+        }
+        if let Err(e) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_len(0))
+        {
+            eprintln!("[McpHub][WARN] journal {} non vide : {}", path.display(), e);
+        }
+    }
+}
+
+/// Une seule tâche pour tous les serveurs : les journaux sont plafonnés pendant l'exécution
+/// aussi, pas seulement au démarrage.
+fn watch_stderr_logs(dir: std::path::PathBuf) {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    STARTED.call_once(|| {
+        runtime.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(30));
+            loop {
+                tick.tick().await;
+                let dir = dir.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || rotate_stderr_logs(&dir, STDERR_LOG_CAP))
+                        .await;
+            }
+        });
+    });
 }
 
 /// Après un démarrage raté, les appels qui attendaient reçoivent la même erreur pendant ce délai
@@ -2883,6 +2937,33 @@ done
     ) -> tokio::task::JoinHandle<Result<serde_json::Value, String>> {
         let manager = manager.clone();
         tokio::spawn(async move { manager.call_tool(server, tool, arguments).await })
+    }
+
+    #[test]
+    fn journaux_stderr_plafonnes() {
+        let dir = fake_dir("stderr-logs");
+        let log = dir.join("srv.stderr.log");
+        let small = dir.join("petit.stderr.log");
+        std::fs::write(&log, vec![b'a'; 2048]).unwrap();
+        std::fs::write(&small, b"ok").unwrap();
+        // Ouvert en ajout comme le serveur : il continue d'écrire après la rotation.
+        let mut writer = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+        rotate_stderr_logs(&dir, 1024);
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+        assert_eq!(
+            std::fs::metadata(dir.join("srv.stderr.log.1"))
+                .unwrap()
+                .len(),
+            2048
+        );
+        assert_eq!(std::fs::read(&small).unwrap(), b"ok");
+        use std::io::Write;
+        writer.write_all(b"suite").unwrap();
+        assert_eq!(
+            std::fs::read(&log).unwrap(),
+            b"suite",
+            "sans trou apres la rotation"
+        );
     }
 
     #[test]
