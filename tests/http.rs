@@ -28,40 +28,74 @@ impl Serve {
             r#"{"servers":{},"settings":{"preload":"none"}}"#,
         )
         .unwrap();
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let child = Command::new(env!("CARGO_BIN_EXE_McpHub"))
-            .arg("serve")
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("HOME", root.join("user-home"))
-            .env("MCPHUB_INSTANCE", "http-test")
-            .env("MCPHUB_PORT", port.to_string())
-            .env("MCPHUB_HOME", &hub)
-            .env("MCPHUB_VAULT_BACKEND", "file")
-            .env("MCPHUB_PROJECTS", hub.join("projects.json"))
-            .env("MCPHUB_AUTO_UPDATE", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(if std::env::var("MCPHUB_TEST_STDERR").is_ok() {
-                Stdio::inherit()
-            } else {
-                Stdio::null()
-            })
-            .spawn()
-            .expect("McpHub serve");
-        let serve = Self { child, root, port };
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while TcpStream::connect(("127.0.0.1", port)).is_err() {
-            assert!(Instant::now() < deadline, "McpHub serve did not listen");
-            std::thread::sleep(Duration::from_millis(50));
+        // Un port libre au moment du choix peut être repris aussitôt comme port source d'une
+        // connexion d'un autre test : le serveur ne peut alors pas l'ouvrir, et une connexion vers
+        // ce port peut se connecter à elle-même. On attend donc une vraie réponse HTTP, et on
+        // relance sur un autre port si le serveur s'est arrêté.
+        for _ in 0..5 {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut child = spawn_serve(&root, &hub, port);
+            if answers_http(&mut child, port) {
+                return Self { child, root, port };
+            }
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        serve
+        panic!("McpHub serve did not start on any of 5 ports");
     }
+}
 
+/// Vrai dès que le serveur répond en HTTP, faux s'il s'est arrêté (port déjà pris).
+fn answers_http(child: &mut Child, port: u16) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return false;
+        }
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let probe = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port);
+            let mut head = [0u8; 5];
+            if stream.write_all(probe.as_bytes()).is_ok()
+                && stream.read_exact(&mut head).is_ok()
+                && &head == b"HTTP/"
+            {
+                return true;
+            }
+        }
+        assert!(Instant::now() < deadline, "McpHub serve did not answer");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn spawn_serve(root: &std::path::Path, hub: &std::path::Path, port: u16) -> Child {
+    Command::new(env!("CARGO_BIN_EXE_McpHub"))
+        .arg("serve")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", root.join("user-home"))
+        .env("MCPHUB_INSTANCE", "http-test")
+        .env("MCPHUB_PORT", port.to_string())
+        .env("MCPHUB_HOME", hub)
+        .env("MCPHUB_VAULT_BACKEND", "file")
+        .env("MCPHUB_PROJECTS", hub.join("projects.json"))
+        .env("MCPHUB_AUTO_UPDATE", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(if std::env::var("MCPHUB_TEST_STDERR").is_ok() {
+            Stdio::inherit()
+        } else {
+            Stdio::null()
+        })
+        .spawn()
+        .expect("McpHub serve")
+}
+
+impl Serve {
     /// Envoie la requête en plusieurs morceaux (pause entre chacun), renvoie la réponse brute.
     fn send(&self, parts: &[&[u8]]) -> String {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
