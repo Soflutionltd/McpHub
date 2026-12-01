@@ -703,6 +703,16 @@ fn load_dedicated_from_path(path: &Path) -> Dedicated {
     }
 }
 
+/// Réglages seuls (sans aucun serveur), lus comme le démon les lit : pour les montrer dans le
+/// tableau de bord avec leurs valeurs par défaut.
+pub fn settings_only(settings: &Value) -> Result<ProxyConfig, String> {
+    // Sans passer par les serveurs : rien n'est lu dans le Trousseau pour afficher des réglages.
+    config_with(
+        HashMap::new(),
+        &serde_json::json!({ "mcpServers": {}, "settings": settings }),
+    )
+}
+
 fn config_from_json(json: &Value, source_path: Option<&Path>) -> Result<ProxyConfig, String> {
     if !json.is_object() {
         return Err("la racine doit etre un objet JSON".into());
@@ -716,6 +726,14 @@ fn config_from_json(json: &Value, source_path: Option<&Path>) -> Result<ProxyCon
         );
     }
 
+    config_with(servers, json)
+}
+
+/// Config complète à partir de serveurs déjà lus et des réglages de `json`.
+fn config_with(
+    servers: HashMap<String, ServerConfig>,
+    json: &Value,
+) -> Result<ProxyConfig, String> {
     let mut config = ProxyConfig {
         servers,
         guard: crate::toolguard::parse_guard_config(json),

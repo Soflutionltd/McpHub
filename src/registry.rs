@@ -2905,6 +2905,11 @@ fn agent_policy() -> (String, i64) {
     let Ok(config) = read_hub_config() else {
         return ("off".into(), 100);
     };
+    agent_policy_of(&config)
+}
+
+/// La même politique, lue dans une config déjà chargée.
+pub fn agent_policy_of(config: &Value) -> (String, i64) {
     let r = config.pointer("/settings/registry");
     let mode = r
         .and_then(|r| r.get("agentInstall"))

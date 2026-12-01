@@ -56,7 +56,7 @@ impl GuardMode {
             self
         }
     }
-    fn as_str(&self) -> &'static str {
+    pub fn as_str(&self) -> &'static str {
         match self {
             GuardMode::Off => "off",
             GuardMode::Warn => "warn",

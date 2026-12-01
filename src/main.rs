@@ -33,6 +33,7 @@ mod response_cache;
 mod sandbox;
 mod search;
 mod server_admin;
+mod settings;
 mod sse;
 mod sync;
 mod tenant;

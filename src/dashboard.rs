@@ -741,7 +741,56 @@ async fn handle_get_metrics(
     }
 }
 
-fn handle_update_settings(body: &str) -> Vec<u8> {
+/// La requête vient de la page du tableau de bord : elle porte le secret de session remis par le
+/// lien à usage unique, pas le jeton des clients MCP.
+fn from_dashboard_page(req: &HttpRequest) -> bool {
+    crate::http_guard::bearer_token(&req.headers).is_some_and(|token| {
+        crate::http_guard::token_matches(token, crate::http_guard::session_secret())
+    })
+}
+
+/// Valeurs effectives des réglages et état des confirmations, pour la vue Settings.
+fn handle_settings_view() -> Vec<u8> {
+    let config = match read_config() {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    match crate::settings::view(&config) {
+        Ok(view) => json_ok(view),
+        Err(e) => json_err(500, &format!("settings in config.json are invalid: {}", e)),
+    }
+}
+
+/// Écrit la config après un changement de réglages, et le note au journal d'audit.
+async fn finish_settings_change(
+    proxy: &Option<Arc<ProxyServer>>,
+    config: &Value,
+    action: String,
+    outcome: Result<bool, crate::settings::Refusal>,
+) -> Vec<u8> {
+    let result = match outcome {
+        Ok(false) => return json_ok(json!({"ok": true, "settings": config["settings"]})),
+        Ok(true) => save_config(config).map_err(|resp| (resp, "config.json not saved".to_string())),
+        Err(refusal) => Err((json_err(refusal.status, &refusal.message), refusal.message)),
+    };
+    let audited = result
+        .as_ref()
+        .map(|_| ())
+        .map_err(|(_, reason)| reason.clone());
+    audit_dashboard_action(proxy, None, action, &audited).await;
+    match result {
+        Ok(()) => json_ok(json!({"ok": true, "settings": config["settings"]})),
+        Err((resp, _)) => resp,
+    }
+}
+
+/// `PUT /api/settings` : réglages à changer. Chaque valeur est validée ; les réglages de sécurité
+/// ne s'écrivent que depuis la page (`crate::settings::SECURITY_KEYS`).
+async fn handle_update_settings(
+    proxy: Option<Arc<ProxyServer>>,
+    body: &str,
+    from_page: bool,
+) -> Vec<u8> {
     let data: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(_) => return json_err(400, "Invalid JSON"),
@@ -750,19 +799,52 @@ fn handle_update_settings(body: &str) -> Vec<u8> {
         Ok(c) => c,
         Err(resp) => return resp,
     };
-    if let Some(existing) = config.get_mut("settings").and_then(|v| v.as_object_mut()) {
-        if let Some(obj) = data.as_object() {
-            for (k, v) in obj {
-                existing.insert(k.clone(), v.clone());
-            }
-        }
-    } else {
-        config["settings"] = data;
-    }
-    match save_config(&config) {
-        Ok(()) => json_ok(json!({"ok": true, "settings": config["settings"]})),
-        Err(resp) => resp,
-    }
+    let outcome = crate::settings::apply(&mut config, &data, from_page);
+    let keys = match &outcome {
+        Ok(changed) => changed.join(","),
+        Err(_) => data
+            .as_object()
+            .map(|o| o.keys().cloned().collect::<Vec<_>>().join(","))
+            .unwrap_or_default(),
+    };
+    let outcome = outcome.map(|changed| !changed.is_empty());
+    finish_settings_change(
+        &proxy,
+        &config,
+        format!("settings.update:{}", keys),
+        outcome,
+    )
+    .await
+}
+
+/// `PUT /api/settings/confirmation` : {tool, ask}. Pose ou retire la règle qui dispense un outil
+/// d'administration de confirmation.
+async fn handle_set_confirmation(
+    proxy: Option<Arc<ProxyServer>>,
+    body: &str,
+    from_page: bool,
+) -> Vec<u8> {
+    let data: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return json_err(400, "Invalid JSON"),
+    };
+    let (Some(tool), Some(ask)) = (
+        data.get("tool").and_then(|v| v.as_str()),
+        data.get("ask").and_then(|v| v.as_bool()),
+    ) else {
+        return json_err(400, "tool and ask are required");
+    };
+    let mut config = match read_config() {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let outcome = crate::settings::set_confirmation(&mut config, tool, ask, from_page);
+    let action = format!(
+        "settings.confirmation:{}={}",
+        tool,
+        if ask { "ask" } else { "allow" }
+    );
+    finish_settings_change(&proxy, &config, action, outcome).await
 }
 
 async fn handle_generate() -> Vec<u8> {
@@ -2417,7 +2499,13 @@ async fn route(
         ("POST", "/api/servers") => handle_add_server(&req.body),
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
-        ("PUT", "/api/settings") => handle_update_settings(&req.body),
+        ("GET", "/api/settings/view") => handle_settings_view(),
+        ("PUT", "/api/settings") => {
+            handle_update_settings(proxy, &req.body, from_dashboard_page(req)).await
+        }
+        ("PUT", "/api/settings/confirmation") => {
+            handle_set_confirmation(proxy, &req.body, from_dashboard_page(req)).await
+        }
         ("POST", "/api/generate") => handle_generate().await,
         _ => {
             if let Some(rest) = path.strip_prefix("/api/tenants/") {
