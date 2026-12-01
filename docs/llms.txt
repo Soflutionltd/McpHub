@@ -1,6 +1,6 @@
 # McpHub
 
-> A local gateway that gives an AI agent all of a user's MCP servers through a few meta-tools, with a sandbox, an audit log and secrets kept in the system keychain. Open source (MIT), a single Rust binary, by Soflution Ltd.
+> A local gateway that gives an AI agent all of a user's MCP servers through a few meta-tools, with a sandbox, an audit log and secrets kept in the system keychain. Open source (MIT), a single Rust binary, by Soflution.
 
 McpHub runs on the user's computer. On its own it adds no capability: it is useful to someone who uses, or wants, several MCP servers. It works with apps that can start a local program (the Claude desktop app, Claude Code, Cursor, VS Code, Windsurf). It cannot be connected to claude.ai in a web browser or to the mobile apps, because it listens on 127.0.0.1 of the user's computer.
 
@@ -22,4 +22,4 @@ McpHub runs on the user's computer. On its own it adds no capability: it is usef
 - [Full documentation (README)](https://raw.githubusercontent.com/Soflutionltd/McpHub/main/README.md)
 - [Source code](https://github.com/Soflutionltd/McpHub)
 - [Releases and checksums](https://github.com/Soflutionltd/McpHub/releases/latest)
-- [Publisher: Soflution Ltd](https://soflution.com)
+- [Publisher: Soflution](https://soflution.com)

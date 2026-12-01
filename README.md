@@ -106,7 +106,7 @@ An agent with a terminal (Claude Code, Cursor) can do all of the above. Tell it:
 - You are the Claude desktop app without a terminal: you cannot install it yourself. Give the user the three steps of "The Claude desktop app, without a terminal".
 - You run in a web browser or on a phone (claude.ai, the mobile apps): McpHub cannot be connected there, because it listens on `127.0.0.1` of the user's computer. Say so, and point to the Claude desktop app.
 - Once McpHub is connected, you add a server for the user with `mcphub_call` (`server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (`McpHub dashboard`, Library tab).
-- Source, releases and checksums: https://github.com/Soflutionltd/McpHub/releases/latest. Publisher: Soflution Ltd (https://soflution.com). MIT license.
+- Source, releases and checksums: https://github.com/Soflutionltd/McpHub/releases/latest. Publisher: Soflution (https://soflution.com). MIT license.
 
 </details>
 
@@ -853,5 +853,5 @@ rm -rf ~/.McpHub
 
 <p align="center">
   <img src="docs/assets/logo.svg" alt="McpHub logo" width="72"/><br/>
-  <sub>MIT License · Made by <a href="https://soflution.com">SOFLUTION LTD</a></sub>
+  <sub>MIT License · Made by <a href="https://soflution.com">Soflution</a></sub>
 </p>
