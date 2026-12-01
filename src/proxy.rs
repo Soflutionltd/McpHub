@@ -3448,7 +3448,7 @@ impl ProxyServer {
         arguments: serde_json::Value,
     ) -> JsonRpcResponse {
         // Parse "server__tool" format
-        let parts: Vec<&str> = prefixed_name.splitn(2, "__").collect();
+        let parts = self.split_prefixed(prefixed_name).await;
         if parts.len() != 2 {
             return JsonRpcResponse::error(
                 id,
@@ -3537,6 +3537,13 @@ impl ProxyServer {
                 tool_failure_response(id, e, serde_json::json!({ "server": server, "tool": tool }))
             }
         }
+    }
+
+    /// `serveur__reste` découpé sur le plus long nom de serveur configuré qui le préfixe : un nom
+    /// de serveur peut lui-même contenir `__`. Sinon, premier `__`.
+    async fn split_prefixed<'a>(&self, prefixed: &'a str) -> Vec<&'a str> {
+        let names = self.configured_server_names().await;
+        split_on_server(prefixed, &names)
     }
 
     /// `prompts/get` et `resources/read` : mêmes contrôles de serveur qu'un appel d'outil.
@@ -3628,7 +3635,7 @@ impl ProxyServer {
         args: serde_json::Value,
     ) -> JsonRpcResponse {
         let name = args.get("name").and_then(|v| v.as_str()).unwrap_or("");
-        let parts: Vec<&str> = name.splitn(2, "__").collect();
+        let parts = self.split_prefixed(name).await;
         if parts.len() != 2 {
             return JsonRpcResponse::error(id, -32602, "Invalid prompt name format".into());
         }
@@ -3675,7 +3682,7 @@ impl ProxyServer {
         args: serde_json::Value,
     ) -> JsonRpcResponse {
         let uri = args.get("uri").and_then(|v| v.as_str()).unwrap_or("");
-        let parts: Vec<&str> = uri.splitn(2, "__").collect();
+        let parts = self.split_prefixed(uri).await;
         if parts.len() != 2 {
             return JsonRpcResponse::error(id, -32602, "Invalid resource uri format".into());
         }
@@ -3920,6 +3927,23 @@ fn tool_failure_response(
         _ => {}
     }
     JsonRpcResponse::error_with_data(id, -32000, e, data)
+}
+
+/// Découpe `serveur__reste` sur le plus long nom de `servers` suivi de `__`, sinon sur le
+/// premier `__`. Deux morceaux, ou un seul si aucun séparateur.
+fn split_on_server<'a>(prefixed: &'a str, servers: &[String]) -> Vec<&'a str> {
+    let known = servers
+        .iter()
+        .filter(|name| {
+            prefixed.len() > name.len() + 2
+                && prefixed.starts_with(name.as_str())
+                && prefixed[name.len()..].starts_with("__")
+        })
+        .max_by_key(|name| name.len());
+    match known {
+        Some(name) => vec![&prefixed[..name.len()], &prefixed[name.len() + 2..]],
+        None => prefixed.splitn(2, "__").collect(),
+    }
 }
 
 fn server_matches_filter(server_name: &str, filter: &str) -> bool {
@@ -4903,6 +4927,28 @@ mod tests {
         assert_eq!(wait, std::time::Duration::from_secs(3));
         let old = HashMap::from([("a".to_string(), now - std::time::Duration::from_secs(9))]);
         assert!(tools_refresh_wait(&names, &old, now).is_zero());
+    }
+
+    #[test]
+    fn nom_prefixe_decoupe_sur_le_serveur_connu() {
+        let servers = vec!["my__srv".to_string(), "my".to_string(), "alpha".to_string()];
+        assert_eq!(
+            split_on_server("my__srv__list_x", &servers),
+            vec!["my__srv", "list_x"]
+        );
+        assert_eq!(
+            split_on_server("my__list_x", &servers),
+            vec!["my", "list_x"]
+        );
+        assert_eq!(
+            split_on_server("alpha__a__b", &servers),
+            vec!["alpha", "a__b"]
+        );
+        assert_eq!(
+            split_on_server("inconnu__t", &servers),
+            vec!["inconnu", "t"]
+        );
+        assert_eq!(split_on_server("sans_separateur", &servers).len(), 1);
     }
 
     #[test]
