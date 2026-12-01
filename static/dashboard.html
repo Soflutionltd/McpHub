@@ -96,7 +96,7 @@
 
   main { max-width: 1040px; margin: 0 auto; padding: 36px 24px 96px; }
   h1 { font-size: 1.75rem; line-height: 1.15; font-weight: 600; letter-spacing: -0.022em; }
-  h2 { margin: 40px 0 4px; font-size: 1.0625rem; line-height: 1.3; font-weight: 600; letter-spacing: -0.012em; }
+  h2 { scroll-margin-top: 68px; margin: 40px 0 4px; font-size: 1.0625rem; line-height: 1.3; font-weight: 600; letter-spacing: -0.012em; }
   .lede { margin-top: 8px; max-width: 68ch; color: var(--ink-muted); }
   .note { font-size: 0.8125rem; color: var(--ink-muted); }
 
@@ -181,7 +181,7 @@
     transition: background-color 180ms var(--ease), color 180ms var(--ease), box-shadow 180ms var(--ease);
   }
   .segmented button:hover { color: var(--ink); }
-  .segmented button[aria-selected="true"] { background: var(--ground); color: var(--ink); font-weight: 600; box-shadow: var(--lift); }
+  .segmented button[aria-selected="true"], .segmented button[aria-checked="true"] { background: var(--ground); color: var(--ink); font-weight: 600; box-shadow: var(--lift); }
   .segmented button:active { transform: scale(0.98); }
   .segmented .n { margin-left: 6px; font-weight: 400; color: var(--ink-muted); }
   .facets { display: flex; flex-wrap: wrap; gap: 6px; }
@@ -353,12 +353,19 @@
   .code { margin: 16px 0 12px; padding: 14px; border: 1px dashed var(--hairline-strong); border-radius: var(--radius); font: 600 1.75rem/1.2 var(--mono); letter-spacing: 0.14em; text-align: center; overflow-wrap: anywhere; }
 
   /* Settings */
-  .setting { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 16px 0; border-bottom: 1px solid var(--hairline); }
-  .setting:first-of-type { margin-top: 24px; border-top: 1px solid var(--hairline); }
-  .setting > div:first-child { flex: 1 1 280px; }
-  .setting label, .setting .title { font-weight: 600; }
-  .setting p { margin-top: 2px; font-size: 0.8125rem; color: var(--ink-muted); }
-  .setting .inp { width: 168px; }
+  .setting { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 24px; padding: 14px 0; border-bottom: 1px solid var(--hairline); }
+  .group { margin-top: 12px; border-top: 1px solid var(--hairline); }
+  .setting > div:first-child { flex: 1 1 320px; }
+  .setting .title { font-weight: 600; }
+  .setting p { margin-top: 2px; max-width: 68ch; font-size: 0.8125rem; color: var(--ink-muted); }
+  .setting .inp { width: 132px; }
+  .setting .inp.long { width: min(320px, 100%); }
+  .setting .unit { display: inline-flex; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--ink-muted); }
+  .setting.sub { padding-left: 20px; }
+  .setting .switch input:disabled, .setting .switch input:disabled + i { cursor: default; }
+  .setting .switch input:disabled + i { opacity: 0.45; }
+  .group-note { margin-top: 4px; max-width: 68ch; font-size: 0.875rem; color: var(--ink-muted); }
+  .group-note svg { vertical-align: -2px; margin-right: 4px; }
 
   /* Logs: monospace because every line is machine output. */
   .log { margin-top: 16px; height: 440px; padding: 12px 14px; overflow: auto; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--hairline); font: 0.75rem/1.6 var(--mono); color: var(--ink-soft); overflow-wrap: anywhere; scrollbar-width: thin; scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
@@ -452,7 +459,9 @@
     .tools .row { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
     .modal { padding: 20px 16px; }
     .modal-actions .btn { flex: 1 1 auto; }
-    .setting .inp { width: 100%; }
+    .setting .inp, .setting .inp.long { width: 132px; }
+    .setting .inp.long { width: 100%; }
+    .setting.sub { padding-left: 0; }
     .code { font-size: 1.375rem; }
     .toast { border-radius: 16px; text-align: center; }
   }
@@ -609,19 +618,15 @@
   <!-- Settings -->
   <section id="view-settings" class="hidden">
     <h1>Settings</h1>
-    <div class="setting">
-      <div><label for="setting-mode">Mode</label><p>discover exposes a few meta-tools and lets agents search the rest. passthrough exposes every tool of every server.</p></div>
-      <select class="inp" id="setting-mode"><option value="discover">discover</option><option value="passthrough">passthrough</option></select>
+    <p class="lede">Every setting McpHub reads from config.json. A change is saved as soon as you make it.</p>
+    <div id="settings-body"></div>
+    <h2>Cache</h2>
+    <div class="group">
+      <div class="setting">
+        <div><div class="title">Tool cache</div><p id="cache-info">No cache</p></div>
+        <button type="button" class="btn" id="settings-rebuild" onclick="regenerateCache()">Rebuild</button>
+      </div>
     </div>
-    <div class="setting">
-      <div><label for="setting-timeout">Idle timeout, in seconds</label><p>A server process is stopped after this long without a call.</p></div>
-      <input class="inp num" type="number" id="setting-timeout" value="300" min="30" max="3600">
-    </div>
-    <div class="setting">
-      <div><div class="title">Cache</div><p id="cache-info">No cache</p></div>
-      <button type="button" class="btn" id="settings-rebuild" onclick="regenerateCache()">Rebuild</button>
-    </div>
-    <div class="toolbar"><button type="button" class="btn btn-primary" onclick="saveSettings()">Save settings</button></div>
   </section>
 </main>
 
@@ -822,6 +827,7 @@ function switchView(view){
   if(view==='metrics')fetchMetrics();
   if(view==='clients')fetchClients();
   if(view==='library'&&!libLoaded)libSearch();
+  if(view==='settings')fetchSettings();
 }
 async function fetchServers(){
   try{
@@ -864,8 +870,6 @@ function renderAll(){
     savedEl.textContent='n/a';
     pctEl.textContent='n/a';
   }
-  document.getElementById('setting-mode').value=settings.mode||'discover';
-  document.getElementById('setting-timeout').value=settings.idleTimeout||300;
   document.getElementById('cache-info').textContent=cacheExists?plural(totalTools,'tool')+' cached':'No cache';
   renderGrid();
   if(currentView==='tools')renderTools();
@@ -1117,12 +1121,136 @@ async function regenerateCache(){
   finally{idle(btn,'Rebuild cache');btn2.disabled=false}
 }
 
-async function saveSettings(){
-  const mode=document.getElementById('setting-mode').value;
-  const idleTimeout=parseInt(document.getElementById('setting-timeout').value);
-  await fetch('/api/settings',{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode,idleTimeout})});
-  notify('Settings saved');
+// ─── Settings ───
+// Valeurs effectives lues par le démon (défauts compris). Chaque contrôle enregistre son réglage.
+let settingsView=null;
+async function fetchSettings(){
+  const box=document.getElementById('settings-body');
+  if(!settingsView)box.innerHTML='<ul class="rows">'+skeleton(5)+'</ul>';
+  try{
+    const r=await fetch('/api/settings/view');const d=await r.json();
+    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    settingsView=d;renderSettings();
+  }catch(e){settingsView=null;box.innerHTML=problemPanel('Settings unavailable',e.message)}
 }
+function settingValue(path){return path.split('.').reduce((v,k)=>v==null?v:v[k],settingsView)}
+function settingRow(title,text,control,cls){return `<div class="setting${cls?' '+cls:''}"><div><div class="title">${title}</div><p>${text}</p></div>${control}</div>`}
+function sSwitch(path,title,text,cls){
+  return settingRow(title,text,`<label class="switch"><input type="checkbox" role="switch" data-path="${path}" ${settingValue(path)?'checked':''} aria-label="${esc(title)}" onchange="settingSave('${path}',this.checked)"><i></i></label>`,cls);
+}
+function sChoice(path,title,text,options,current,cls){
+  const value=current===undefined?settingValue(path):current;
+  return settingRow(title,text,`<div class="segmented" role="radiogroup" aria-label="${esc(title)}">${options.map(([v,label])=>`<button type="button" role="radio" data-path="${path}" data-value="${v}" aria-checked="${v===value}" onclick="settingSave('${path}','${v}')">${label}</button>`).join('')}</div>`,cls);
+}
+function sNumber(path,title,text,min,max,unit,cls){
+  return settingRow(title,text,`<label class="unit"><input class="inp num" type="number" data-path="${path}" min="${min}" max="${max}" value="${esc(settingValue(path))}" aria-label="${esc(title)}" onchange="settingNumber('${path}',this)">${unit}</label>`,cls);
+}
+function sList(path,title,text,placeholder,cls){
+  const value=settingValue(path);
+  return settingRow(title,text,`<input class="inp long" data-path="${path}" value="${esc(Array.isArray(value)?value.join(', '):'')}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false" aria-label="${esc(title)}" onchange="settingList('${path}',this)">`,cls);
+}
+function sConfirmation(c,title,text){
+  const rule=c.rule?esc(c.rule.replace('rule#','rule ')):'';
+  const note=c.editable?'':` <b>${c.state==='deny'?'Blocked':'Decided'} by ${rule} of settings.permissions.rules in config.json: change it there.</b>`;
+  return settingRow(title,text+note,`<label class="switch"><input type="checkbox" role="switch" data-path="confirm.${c.tool}" ${c.state==='allow'?'':'checked'} ${c.editable?'':'disabled'} aria-label="${esc(title)}" onchange="confirmationSave('${c.tool}',this.checked)"><i></i></label>`);
+}
+function renderSettings(){
+  const v=settingsView,chosen=Array.isArray(v.preload);
+  const ask=Object.fromEntries(v.confirmations.map(c=>[c.tool,c]));
+  const guard=[['off','Off'],['warn','Warn'],['block','Block']];
+  document.getElementById('settings-body').innerHTML=`
+    <h2>Agents</h2>
+    <div class="group">
+      ${sChoice('mode','Mode','discover gives agents a few McpHub tools and lets them search the rest, which keeps tool definitions out of their context. passthrough exposes every tool of every server.',[['discover','discover'],['passthrough','passthrough']])}
+      ${sSwitch('codeMode.enabled','Code mode','Lets an agent run one script that chains several tool calls (mcphub_run) and get only the final result. Off: every call goes through the conversation, which costs more tokens.')}
+      ${v.codeMode.enabled?sNumber('codeMode.timeoutSecs','Script time limit','A script still running after this long is stopped.',5,300,'seconds','sub')+sNumber('codeMode.maxCalls','Calls per script','The most tool calls one script may make.',1,1000,'calls','sub'):''}
+      ${sChoice('mediaProfile','Media in results','Which image formats a tool result may carry inline. safe allows PNG, JPEG and GIF, cursor-rich adds WebP, raw passes any media through untouched.',[['safe','safe'],['cursor-rich','cursor-rich'],['raw','raw']])}
+      ${sNumber('requestTimeoutSecs','Request timeout','A tool call with no answer after this long is abandoned.',1,3600,'seconds')}
+      ${sNumber('deferAfterSecs','Answer "still running" after','A longer call gives the agent a job number and keeps running, the agent reads the result later. 0: never, the agent waits for the end.',0,3600,'seconds')}
+    </div>
+    <h2>Starting and stopping servers</h2>
+    <div class="group">
+      ${sChoice('preload','Preload at launch','Starts servers when McpHub starts, so their first call is fast. None: a server starts on its first call. Most used picks from your usage statistics.',[['none','None'],['auto','Most used'],['all','All'],['list','Chosen']],chosen?'list':v.preload)}
+      ${chosen?sList('preload','Servers to preload','Names of your servers, separated by commas. Empty: back to None.','github, context7','sub'):''}
+      ${v.preload==='auto'?sNumber('preloadAutoCount','How many','The number of servers Most used starts.',1,50,'servers','sub'):''}
+      ${sSwitch('keepPreloadedWarm','Keep preloaded servers running','Preloaded servers are never stopped for inactivity. Off: they stop after the idle timeout like the others, and their next call is slow again.')}
+      ${sNumber('preloadDelayMs','Pause between two starts','Spreads the load when several servers start at launch.',0,60000,'ms')}
+      ${sNumber('idleTimeout','Idle timeout','A server process is stopped after this long without a call.',30,86400,'seconds')}
+    </div>
+    <h2>Health</h2>
+    <div class="group">
+      ${sSwitch('health.autoRestart','Restart a failing server','A server that stops answering is started again. Off: it is only reported, and stays down.')}
+      ${sSwitch('health.notifications','System notifications','Tells you when a server goes down or comes back. Off: you find out in Servers, or when a call fails.')}
+      ${sNumber('health.checkInterval','Check every','Time between two health checks.',5,3600,'seconds')}
+    </div>
+    <h2>Response cache</h2>
+    <div class="group">
+      ${sNumber('responseCache.ttlSecs','Keep answers for','An identical read call within this time is answered from memory. 0 turns the cache off.',0,3600,'seconds')}
+      ${sList('responseCache.tools','Always cached','Tools served from the cache even when their name does not look like a read, written server__tool and separated by commas.','github__list_issues')}
+    </div>
+    <h2>Confirmations</h2>
+    <p class="group-note">${IC.lock}Only this page can change the settings from here down. No agent tool can, and the token of MCP clients is refused.</p>
+    <div class="group">
+      ${sConfirmation(ask.server_add,'Ask me before an agent adds a server','Adding a server runs a command on this machine. Off: an agent can add one and start it without you seeing it.')}
+      ${sConfirmation(ask.server_remove,'Ask me before an agent removes a server','A backup of the configuration is kept each time. Off: an agent can remove any server on its own.')}
+      ${sConfirmation(ask.server_enable,'Ask me before an agent wakes a server up','Waking a server up runs its command again. Off: an agent can restart a server you put to sleep.')}
+      ${sSwitch('permissions.autoClassify','Ask me before destructive tools','A tool that deletes, drops or overwrites, by its name or by its own declaration, waits for your agreement. Off: only your own rules ask.')}
+      ${sChoice('permissions.default','Tools no rule covers','What happens to a call that no rule and no automatic check decides.',[['allow','Allow'],['confirm','Ask me'],['deny','Refuse']])}
+      ${sChoice('permissions.confirmVia','How you agree','Window: a macOS dialog only a person can click, and a refusal when no screen is available. Window or code: falls back to a code when no screen is available. Code: the agent calls again with a code, which a careless agent can do without asking you.',[['dialog','Window'],['auto','Window or code'],['token','Code']])}
+      ${sNumber('permissions.dialogTimeoutSecs','Window waits','Without an answer after this long, the call is refused.',10,600,'seconds')}
+      ${sNumber('permissions.confirmTtlSecs','Code stays valid','A confirmation code older than this is refused.',30,3600,'seconds')}
+    </div>
+    <h2>Protection</h2>
+    <div class="group">
+      ${sChoice('sandbox.mode','Sandbox for local servers','macOS only. Shield lets a server do everything except read or write your secrets: SSH and cloud keys, browser profiles, editor and McpHub configs. Strict also blocks writing outside temporary folders. Off: a server runs with all your rights.'+(v.sandbox.detailed?' The detailed rules of config.json (network, folders) are kept.':''),[['off','Off'],['shield','Shield'],['strict','Strict']])}
+      ${sChoice('toolSecurity.pinning','Changed tool definitions','A tool whose definition changes after its first use is quarantined until you approve it. Warn only logs it. Off: a server can change what a tool does without notice.',guard)}
+      ${sChoice('toolSecurity.scan','Suspicious tool descriptions','Descriptions are scanned for hidden instructions and invisible characters. Off: a poisoned description reaches your agent.',guard)}
+      ${sChoice('toolSecurity.newTools','New tools on a known server','Block quarantines a new tool until you approve it. Auto accepts it when it fits its server and brings no new sensitive capability. Off: any new tool is usable at once.',guard.concat([['auto','Auto']]))}
+      ${v.toolSecurity.newTools==='auto'?sSwitch('toolSecurity.requireSignedCommits','Require signed commits','With Auto, a new tool of a server run from a local git repository is accepted only if its last commit is signed by a trusted key.','sub'):''}
+      ${sChoice('registry.agentInstall','Installs asked by an agent','Whether an agent may install a server of the Library. Trusted: only at or above the minimum trust score. Any: whatever the score. Off: only you, from the Library tab.',[['trusted','Trusted'],['any','Any'],['off','Off']])}
+      ${v.registry.agentInstall==='trusted'?sNumber('registry.minTrust','Minimum trust score','Below this score an agent cannot install a server.',0,100,'of 100','sub'):''}
+      ${sSwitch('autoUpdate','Automatic updates','Installs signed McpHub releases as they come out. Off: you stay on this version, including when a security fix ships.')}
+      ${sSwitch('audit.enabled','Audit log','Every call and every decision is written to the audit log. Off: no trace of what agents did.')}
+      ${v.audit.enabled?sSwitch('audit.logArguments','Log call arguments','Off: the log keeps which tool was called, not with what.','sub')+sNumber('audit.maxSizeMb','Size of one log file','A new file starts when this size is reached.',1,1024,'MB','sub')+sNumber('audit.keepFiles','Files kept','Older log files are deleted.',1,50,'files','sub'):''}
+    </div>`;
+}
+function settingPatch(path,value){return path.split('.').reverse().reduce((inner,key)=>({[key]:inner}),value)}
+function settingFocus(path,value){
+  const el=[...document.querySelectorAll('#settings-body [data-path]')].find(e=>e.dataset.path===path&&(e.dataset.value===undefined||e.dataset.value===String(value)));
+  if(el)el.focus({preventScroll:true});
+}
+async function settingSend(url,body,path,value){
+  try{
+    await api('PUT',url,body);
+    notify('Saved');
+  }catch(e){notify(e.message,'danger')}
+  // Relue dans tous les cas : après un refus, le contrôle revient à la valeur enregistrée.
+  await fetchSettings();
+  settingFocus(path,value);
+  fetchServers();
+}
+function settingSave(path,value){
+  if(path==='preload'&&value==='list'){
+    // « Chosen » ouvre le champ des noms : rien n'est enregistré tant qu'il est vide.
+    settingsView.preload=[];renderSettings();settingFocus('preload');return;
+  }
+  // Le niveau du bac à sable se fusionne avec un réglage détaillé, sinon il le remplace.
+  const body=path==='sandbox.mode'&&!settingsView.sandbox.detailed?{sandbox:value}:settingPatch(path,value);
+  settingSend('/api/settings',body,path,value);
+}
+function settingNumber(path,input){
+  const n=Number(input.value);
+  if(input.value===''||!Number.isInteger(n)||n<Number(input.min)||n>Number(input.max)){
+    notify(`A whole number between ${input.min} and ${input.max}`,'danger');
+    input.value=settingValue(path);return;
+  }
+  settingSave(path,n);
+}
+function settingList(path,input){
+  const items=input.value.split(',').map(s=>s.trim()).filter(Boolean);
+  settingSave(path,path==='preload'&&!items.length?'none':items);
+}
+function confirmationSave(tool,ask){settingSend('/api/settings/confirmation',{tool,ask},'confirm.'+tool)}
 
 function dismissWelcome(){
   document.getElementById('welcome-modal').classList.add('hidden');
