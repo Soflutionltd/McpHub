@@ -1,7 +1,7 @@
 // Offline tests: index.js against a fake McpHub daemon (SSE), no real servers,
 // no user files. Run with `npm run test:offline`.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -459,6 +459,25 @@ try {
     arguments: { server: 'db', tool: 'read_row', arguments: {}, project: 'acme', working_dir: acme }
   });
   assert.equal(text(same), 'done read_row');
+
+  // A link to a project folder, or another letter case on macOS, stays in that project.
+  await mkdir(acme, { recursive: true });
+  await symlink(acme, join(home, 'acme-link'));
+  const viaLink = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'mail', tool: 'read_row', arguments: {}, working_dir: join(home, 'acme-link', 'src') }
+  });
+  assert.equal(viaLink.isError, true);
+  assert.match(text(viaLink), /not allowed for project "acme"/);
+  if (process.platform === 'darwin') {
+    const otherCase = await client.callTool({
+      name: 'mcphub_call',
+      arguments: { server: 'mail', tool: 'read_row', arguments: {}, working_dir: join(home, 'ACME') }
+    });
+    assert.equal(otherCase.isError, true);
+    assert.match(text(otherCase), /not allowed for project "acme"/);
+  }
+  assert.equal(received.filter((item) => item.server === 'mail' && item.tool === 'read_row').length, 0);
 
   // allowedServers ["*"] opens every server and keeps the pinned identifiers.
   const open = join(home, 'open');

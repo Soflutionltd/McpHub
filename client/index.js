@@ -2,9 +2,9 @@
 
 import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, join, normalize, parse, sep } from 'node:path';
+import { basename, dirname, join, normalize, parse, sep } from 'node:path';
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
@@ -1028,10 +1028,36 @@ async function callHubToolOnce(name, args, { replaySafe = false, retry = true } 
 // Politique projet
 // ---------------------------------------------------------------------------
 
+// Forme de comparaison d'un dossier, comme le démon : liens symboliques résolus
+// (sur le plus long ancêtre existant, le dossier pouvant ne pas exister encore)
+// et, sur macOS (APFS insensible à la casse), en minuscules.
+function directoryKey(path) {
+  let existing = normalize(path).replace(/(.)[\\/]+$/, '$1');
+  const rest = [];
+  let resolved;
+  for (;;) {
+    try {
+      resolved = join(realpathSync(existing), ...rest);
+      break;
+    } catch {
+      const parent = dirname(existing);
+      if (parent === existing) {
+        resolved = normalize(path);
+        break;
+      }
+      rest.unshift(basename(existing));
+      existing = parent;
+    }
+  }
+  resolved = resolved.replace(/(.)[\\/]+$/, '$1');
+  return process.platform === 'darwin' ? resolved.toLowerCase() : resolved;
+}
+
 // `/Clients/Acme2` n'est pas dans le dossier `/Clients/Acme`.
 function insideWorkspace(candidate, workspace) {
-  const root = normalize(workspace).replace(/[\\/]+$/, '');
-  return candidate === root || candidate.startsWith(root + sep);
+  const target = directoryKey(candidate);
+  const root = directoryKey(workspace);
+  return target === root || target.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
 // Le dossier (working_dir, sinon le dossier courant du client) l'emporte : le
