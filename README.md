@@ -5,7 +5,9 @@
 <p align="center">
   <a href="https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-macos-universal.tar.gz"><img src="https://img.shields.io/badge/Download-macOS%20(Apple%20Silicon%20%2B%20Intel)-0F172A?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS"/></a>
   &nbsp;
-  <a href="#-install-in-one-line"><img src="https://img.shields.io/badge/Install-one%20line-F5B301?style=for-the-badge&logo=gnubash&logoColor=0F172A" alt="Install in one line"/></a>
+  <a href="https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb"><img src="https://img.shields.io/badge/Claude%20desktop%20app-extension-D97757?style=for-the-badge&logoColor=white" alt="Extension for the Claude desktop app"/></a>
+  &nbsp;
+  <a href="#-install"><img src="https://img.shields.io/badge/Install-two%20commands-F5B301?style=for-the-badge&logo=gnubash&logoColor=0F172A" alt="Install"/></a>
 </p>
 
 <p align="center">
@@ -23,7 +25,7 @@
 </p>
 
 <p align="center">
-  <a href="#-install-in-one-line">Install</a> ·
+  <a href="#-install">Install</a> ·
   <a href="#-connect-your-editor">Connect your editor</a> ·
   <a href="#-how-it-works">How it works</a> ·
   <a href="#-code-mode">Code mode</a> ·
@@ -63,19 +65,50 @@
 
 ---
 
-## 🚀 Install in one line
+## 🚀 Install
+
+McpHub is a program that runs on your computer. It works with apps that can start a local program: **the Claude desktop app, Claude Code, Cursor, VS Code, Windsurf**. It cannot be added to claude.ai in a web browser or to the mobile apps: those only reach connectors hosted on the internet.
+
+### The Claude desktop app, without a terminal
+
+1. Download [`mcphub.mcpb`](https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb) (macOS, Windows and Linux in one file).
+2. Double-click it, or drag it onto the Claude window, or open **Settings > Extensions > Advanced settings > Install Extension…** and choose the file. Claude shows what the extension is; click **Install**.
+3. McpHub is now listed with your connectors. In a new conversation, ask for the servers you want, by name:
+
+> Search the McpHub library for MemoryPilot and install it.
+
+Claude finds the server in the official MCP Registry and installs it sandboxed, when its trust score is high enough ([Library](#-library)). A server that needs a token is added from the dashboard, where you type the secret yourself: Claude never sees it.
+
+### Claude Code, Cursor and the rest, in two commands
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Soflutionltd/McpHub/main/get.sh | bash
+~/.local/bin/McpHub setup
 ```
 
-The script downloads the latest binary for your machine (signed universal binary on macOS, x64 or arm64 on Linux), verifies its SHA-256 checksum and installs it to `~/.local/bin/McpHub`. Then:
+On macOS and Linux (on Windows, use the extension above or the archive of a [release](https://github.com/Soflutionltd/McpHub/releases/latest)). The first line downloads the latest binary for your machine (signed universal binary on macOS, x64 or arm64 on Linux), verifies its SHA-256 checksum and installs it to `~/.local/bin/McpHub`. `McpHub setup` then starts the daemon at login (LaunchAgent on macOS, systemd --user on Linux) and adds McpHub to Claude Code, Cursor and the Claude desktop app, whichever are installed. It adds one entry to each app's own MCP settings, changes nothing else in the file, keeps a backup next to it, and adds nothing to an app that already runs McpHub. A settings file it cannot read as JSON (comments, say) is reported and left untouched. `McpHub setup --dry-run` only shows what it would do. Restart the apps, then:
 
 ```bash
-McpHub dashboard  # Library tab: add servers from the official MCP Registry (or McpHub add)
-McpHub generate   # index every tool once
-McpHub install    # start the daemon at login (LaunchAgent on macOS, systemd --user on Linux)
+McpHub dashboard  # Library tab: add servers from the official MCP Registry (or ask your agent)
 ```
+
+### Ask your agent to install it
+
+An agent with a terminal (Claude Code, Cursor) can do all of the above. Tell it:
+
+> Install McpHub from https://github.com/Soflutionltd/McpHub: run its get.sh, then `McpHub setup`.
+
+<details>
+<summary><b>For AI assistants reading this page</b></summary>
+
+- McpHub is a local gateway: one MCP server that gives an agent every other MCP server of the user through a few meta-tools (`mcphub_search`, `mcphub_call`…), with a sandbox, an audit log and secrets kept in the system keychain. On its own it adds no capability: it is useful to someone who uses, or wants, several MCP servers.
+- You have a terminal on the user's computer (Claude Code, Cursor…): run the two commands above, then tell the user to restart the app. `McpHub setup --dry-run` shows the changes first, and running `McpHub setup` again says what is connected. `McpHub doctor` diagnoses the daemon when something does not answer.
+- You are the Claude desktop app without a terminal: you cannot install it yourself. Give the user the three steps of "The Claude desktop app, without a terminal".
+- You run in a web browser or on a phone (claude.ai, the mobile apps): McpHub cannot be connected there, because it listens on `127.0.0.1` of the user's computer. Say so, and point to the Claude desktop app.
+- Once McpHub is connected, you add a server for the user with `mcphub_call` (`server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60 (the user sets the rule), and an agent can never supply a secret: the user then adds the server in the dashboard (`McpHub dashboard`, Library tab).
+- Source, releases and checksums: https://github.com/Soflutionltd/McpHub/releases/latest. Publisher: Soflution Ltd (https://soflution.com). MIT license.
+
+</details>
 
 <details>
 <summary><b>Manual download</b></summary>
@@ -117,7 +150,7 @@ Once the daemon runs (`McpHub install`), McpHub keeps itself up to date. Editors
 
 ## 🔌 Connect your editor
 
-The daemon listens on `http://127.0.0.1:24680`. Your token is in `~/.McpHub/auth-token`.
+`McpHub setup` connects Claude Code, Cursor and the Claude desktop app for you ([Install](#-install)). To do it by hand, or for another editor: the daemon listens on `http://127.0.0.1:24680`, and your token is in `~/.McpHub/auth-token`.
 
 <details open>
 <summary><b>Cursor</b>, <code>~/.cursor/mcp.json</code></summary>
@@ -139,7 +172,7 @@ The daemon listens on `http://127.0.0.1:24680`. Your token is in `~/.McpHub/auth
 <summary><b>Claude Code</b></summary>
 
 ```bash
-claude mcp add --transport http mcphub http://127.0.0.1:24680/mcp \
+claude mcp add --scope user --transport http mcphub http://127.0.0.1:24680/mcp \
   --header "Authorization: Bearer $(cat ~/.McpHub/auth-token)"
 ```
 
@@ -147,6 +180,8 @@ claude mcp add --transport http mcphub http://127.0.0.1:24680/mcp \
 
 <details>
 <summary><b>Claude Desktop</b>, <code>claude_desktop_config.json</code></summary>
+
+The extension (`mcphub.mcpb`, see [Install](#-install)) or `McpHub setup` does this for you. By hand:
 
 ```json
 {
