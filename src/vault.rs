@@ -333,7 +333,12 @@ pub fn set_in(scope: &Scope, name: &str, value: &str) -> Result<(), String> {
         return Err("valeur sur plusieurs lignes non prise en charge".into());
     }
     if !is_available() {
-        return file_backend::upsert(scope, name, Some(value)).map(|_| ());
+        file_backend::upsert(scope, name, Some(value))?;
+        // Comme pour le Trousseau : on relit ce qui a été écrit.
+        return match get_in(scope, name)? {
+            Some(read_back) if read_back == value => Ok(()),
+            _ => Err("relecture differente apres ecriture".into()),
+        };
     }
     // La commande passe par l'entrée standard de `security -i` : la valeur n'apparaît
     // jamais dans les arguments du processus (invisible pour `ps`).
@@ -557,7 +562,7 @@ mod file_backend {
             lines.push(line.to_string());
         }
         if let Some(v) = value {
-            lines.push(format!("{}={}", name, v));
+            lines.push(super::env_line(name, v));
         }
         let tmp = path.with_extension(format!("env.tmp.{}", std::process::id()));
         let res = (|| -> std::io::Result<()> {
@@ -576,6 +581,19 @@ mod file_backend {
         let _ = lock.unlock();
         res.map_err(|e| e.to_string())?;
         Ok(existed)
+    }
+}
+
+/// Ligne `NOM=valeur`, ou `NOM='valeur'` quand la lecture l'altérerait (espaces aux
+/// extrémités, valeur déjà entre guillemets) : la lecture retire exactement les guillemets
+/// ajoutés ici, la valeur revient donc intacte (jamais de retour à la ligne, refusé à
+/// l'écriture). Les fichiers existants se lisent comme avant.
+fn env_line(name: &str, value: &str) -> String {
+    let quoted = |q: char| value.len() >= 2 && value.starts_with(q) && value.ends_with(q);
+    if value.trim() != value || quoted('"') || quoted('\'') {
+        format!("{}='{}'", name, value)
+    } else {
+        format!("{}={}", name, value)
     }
 }
 
@@ -899,6 +917,29 @@ mod tests {
                 ("D".into(), "quatre".into()),
             ]
         );
+    }
+
+    #[test]
+    fn file_backend_values_round_trip() {
+        for value in [
+            "plain",
+            "  spaced  ",
+            "\"double\"",
+            "'single'",
+            "'",
+            "\"",
+            "a#b=c",
+            "x' y",
+            "tab\tend ",
+        ] {
+            let parsed = parse_env_file(&format!("{}\n", env_line("K", value)));
+            assert_eq!(
+                parsed,
+                vec![("K".to_string(), value.to_string())],
+                "{value:?}"
+            );
+        }
+        assert_eq!(env_line("K", "plain"), "K=plain");
     }
 
     #[test]
