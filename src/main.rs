@@ -34,6 +34,7 @@ mod sandbox;
 mod search;
 mod server_admin;
 mod settings;
+mod skills;
 mod sse;
 mod sync;
 mod tenant;

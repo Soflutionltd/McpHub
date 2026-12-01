@@ -2500,6 +2500,14 @@ async fn route(
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
         ("GET", "/api/settings/view") => handle_settings_view(),
+        // Lecture seule : le catalogue de skills et de règles que MemoryPilot tient à jour.
+        ("GET", "/api/skills") => match crate::skills::agents_dir() {
+            None => json_ok(json!({"available": false})),
+            Some(dir) => match crate::skills::catalog(&dir, dirs::home_dir().as_deref()) {
+                Ok(catalog) => json_ok(catalog),
+                Err(e) => json_err(500, &e),
+            },
+        },
         ("PUT", "/api/settings") => {
             handle_update_settings(proxy, &req.body, from_dashboard_page(req)).await
         }
