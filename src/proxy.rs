@@ -4384,18 +4384,51 @@ fn same_tools(known: &[ToolDef], announced: &[ToolDef]) -> bool {
             .all(|(a, b)| serde_json::to_value(a).ok() == serde_json::to_value(b).ok())
 }
 
+/// Intervalle minimal entre deux relectures des outils d'un même serveur.
+const TOOLS_REFRESH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Attente avant de relire `names` : aucun serveur n'est relu deux fois en moins de
+/// `TOOLS_REFRESH_MIN_INTERVAL`.
+fn tools_refresh_wait(
+    names: &std::collections::BTreeSet<String>,
+    last_refresh: &HashMap<String, Instant>,
+    now: Instant,
+) -> std::time::Duration {
+    names
+        .iter()
+        .filter_map(|name| last_refresh.get(name))
+        .map(|at| (*at + TOOLS_REFRESH_MIN_INTERVAL).saturating_duration_since(now))
+        .max()
+        .unwrap_or_default()
+}
+
 /// Relit les outils d'un serveur qui annonce un changement, puis met à jour le cache et l'index.
-/// Les annonces rapprochées d'un même serveur sont regroupées.
+/// Les annonces rapprochées sont regroupées, et un même serveur n'est relu qu'une fois toutes
+/// les 5 s au plus (un serveur qui répète `tools/list_changed` ne relance pas une relecture et
+/// une revue toutes les 500 ms).
 async fn watch_tools_changed(
     mut changes: tokio::sync::mpsc::UnboundedReceiver<String>,
     manager: Arc<ChildManager>,
     engine: Arc<Mutex<SearchEngine>>,
 ) {
+    let mut last_refresh: HashMap<String, Instant> = HashMap::new();
     while let Some(first) = changes.recv().await {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         let mut names = std::collections::BTreeSet::from([first]);
         while let Ok(more) = changes.try_recv() {
             names.insert(more);
+        }
+        let wait = tools_refresh_wait(&names, &last_refresh, Instant::now());
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+            while let Ok(more) = changes.try_recv() {
+                names.insert(more);
+            }
+        }
+        let now = Instant::now();
+        last_refresh.retain(|_, at| now.duration_since(*at) < TOOLS_REFRESH_MIN_INTERVAL);
+        for name in &names {
+            last_refresh.insert(name.clone(), now);
         }
         let mut cache = match crate::cache::load_cache() {
             Some(c) => c,
@@ -4845,6 +4878,18 @@ mod tests {
         );
     }
     use serde_json::json;
+
+    #[test]
+    fn relecture_des_outils_au_plus_toutes_les_5_secondes() {
+        let now = Instant::now();
+        let names = std::collections::BTreeSet::from(["a".to_string(), "b".to_string()]);
+        assert!(tools_refresh_wait(&names, &HashMap::new(), now).is_zero());
+        let last = HashMap::from([("a".to_string(), now - std::time::Duration::from_secs(2))]);
+        let wait = tools_refresh_wait(&names, &last, now);
+        assert_eq!(wait, std::time::Duration::from_secs(3));
+        let old = HashMap::from([("a".to_string(), now - std::time::Duration::from_secs(9))]);
+        assert!(tools_refresh_wait(&names, &old, now).is_zero());
+    }
 
     #[test]
     fn serveurs_qui_pilotent_l_ordinateur() {
