@@ -152,12 +152,17 @@ impl Ctx<'_> {
         self.tools.iter().any(|t| t == tool)
     }
 
-    /// Claude Desktop ne reçoit ni skill ni plugin : MemoryPilot les lui servait par MCP
-    /// (`get_agent_skill`) et ne le fait plus depuis sa version 4.20. À l'ancien emplacement,
-    /// la valeur reste celle que MemoryPilot 4.19 écrit dans le même fichier, sinon les deux
-    /// le réécriraient l'un après l'autre.
+    /// Claude Desktop ne lit aucun dossier de skills : son agent les demande à McpHub
+    /// (`skills_list`, `skill_read`) dès que sa config a le serveur McpHub. MemoryPilot les
+    /// lui servait par MCP (`get_agent_skill`) et ne le fait plus depuis sa version 4.20. À
+    /// l'ancien emplacement, la valeur reste celle que MemoryPilot 4.19 écrit dans le même
+    /// fichier, sinon les deux le réécriraient l'un après l'autre.
     fn claude_app_reads_skills(&self) -> bool {
-        self.beside_memorypilot && self.claude_app_has_server("MemoryPilot")
+        self.claude_app_has_server(if self.beside_memorypilot {
+            "MemoryPilot"
+        } else {
+            "McpHub"
+        })
     }
 
     fn claude_app_has_server(&self, name: &str) -> bool {
@@ -408,7 +413,8 @@ impl Ctx<'_> {
         items.extend(self.skills("skills", "perso", app));
         items.extend(self.skills("vendor", "vendor", app));
         items.extend(self.external_skills());
-        items.extend(self.plugins(app));
+        // Un plugin entier n'arrive pas dans Claude Desktop : McpHub n'y sert que ses skills.
+        items.extend(self.plugins(app && self.beside_memorypilot));
         items.extend(self.mcp_servers());
         let doc = json!({
             "generated_by": "MemoryPilot --sync-agents",
@@ -459,14 +465,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let (agents, claude) = (home.join("agents"), home.join(".claude"));
         std::fs::create_dir_all(agents.join("skills/deploy")).unwrap();
-        std::fs::write(agents.join("skills/deploy/SKILL.md"), "---\nname: deploy\n---\n").unwrap();
+        std::fs::write(
+            agents.join("skills/deploy/SKILL.md"),
+            "---\nname: deploy\n---\n",
+        )
+        .unwrap();
         let config = home.join("Library/Application Support/Claude");
         std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(config.join("claude_desktop_config.json"), r#"{"mcpServers":{"MemoryPilot":{"command":"MemoryPilot"}}}"#).unwrap();
+        std::fs::write(
+            config.join("claude_desktop_config.json"),
+            r#"{"mcpServers":{"MemoryPilot":{"command":"MemoryPilot"}}}"#,
+        )
+        .unwrap();
         let tools = ["claude".to_string()];
-        let ctx = |beside_memorypilot| Ctx { home: &home, agents: &agents, claude: &claude, tools: &tools, beside_memorypilot };
+        let ctx = |beside_memorypilot| Ctx {
+            home: &home,
+            agents: &agents,
+            claude: &claude,
+            tools: &tools,
+            beside_memorypilot,
+        };
 
-        // Dossier tenu par McpHub seul : rien ne sert plus les skills à Claude Desktop.
+        // Dossier tenu par McpHub seul : MemoryPilot ne sert plus les skills à Claude Desktop.
         let alone = ctx(false);
         assert!(!alone.claude_app_reads_skills());
         let skills = alone.skills("skills", "perso", alone.claude_app_reads_skills());
@@ -474,6 +494,32 @@ mod tests {
         assert_eq!(skills[0]["targets"]["claude_app"], false);
         // Ancien emplacement : la valeur de MemoryPilot 4.19, qui écrit le même fichier.
         assert!(ctx(true).claude_app_reads_skills());
+        // Avec le serveur McpHub dans sa config, Claude Desktop lit les skills par le hub ;
+        // un plugin entier ne lui arrive pas pour autant.
+        std::fs::write(
+            config.join("claude_desktop_config.json"),
+            r#"{"mcpServers":{"McpHub":{"command":"node"}}}"#,
+        )
+        .unwrap();
+        assert!(alone.claude_app_reads_skills());
+        assert!(!ctx(true).claude_app_reads_skills());
+        std::fs::create_dir_all(agents.join("plugins/kit/.claude-plugin")).unwrap();
+        std::fs::write(
+            agents.join("plugins/kit/.claude-plugin/plugin.json"),
+            r#"{"name":"kit"}"#,
+        )
+        .unwrap();
+        let rendered: Value = serde_json::from_str(&alone.render()).unwrap();
+        let target = |kind: &str| {
+            rendered["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["type"] == kind)
+                .map(|item| item["targets"]["claude_app"].clone())
+        };
+        assert_eq!(target("skill"), Some(json!(true)));
+        assert_eq!(target("plugin"), Some(json!(false)));
         std::fs::remove_dir_all(&home).unwrap();
     }
 
