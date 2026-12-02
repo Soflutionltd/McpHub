@@ -12,6 +12,19 @@ use std::path::{Path, PathBuf};
 /// Plus gros fichier rendu par `get_json`, pour qu'un appel tienne dans le contexte d'un modèle.
 pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
+/// Opérations internes de McpHub (`mcphub_call` avec `server: "mcphub"`) qui servent les skills
+/// à un agent dont l'application ne les lit pas sur son disque.
+pub const LIST_TOOL: &str = "skills_list";
+pub const READ_TOOL: &str = "skill_read";
+
+/// Description d'un skill dans `list_json`, coupée au-delà : la liste entière doit tenir dans
+/// une réponse, et le skill lu donne le reste.
+const LIST_DESCRIPTION_CHARS: usize = 300;
+
+/// Provenance d'un skill de tiers (dépôt amont, commit), rangée à la racine de son dossier par
+/// le moteur : elle n'en fait pas partie et son adresse peut porter un identifiant.
+const SOURCE_FILE: &str = "skill.source.json";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSkill {
     /// Nom à passer à `get_json` : `<nom>` ou `<plugin>:<nom>`.
@@ -247,16 +260,25 @@ pub fn list_json(root: &Path) -> Value {
         "count": skills.len(),
         "skills": skills.iter().map(|s| json!({
             "name": s.name,
-            "description": s.description,
+            "description": shortened(&s.description, LIST_DESCRIPTION_CHARS),
             "origin": s.origin,
         })).collect::<Vec<_>>(),
     })
+}
+
+/// `text` coupé à `limit` caractères, la coupe marquée par `...`.
+fn shortened(text: &str, limit: usize) -> String {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => format!("{}...", text[..end].trim_end()),
+        None => text.to_string(),
+    }
 }
 
 pub fn get_json(root: &Path, name: &str, file: Option<&str>) -> Result<Value, String> {
     let skills = list(root);
     let skill = find(&skills, name)?;
     match file {
+        Some(SOURCE_FILE) => Err(format!("No file '{}' in this skill.", SOURCE_FILE)),
         Some(file) => Ok(json!({
             "name": skill.name,
             "file": file,
@@ -266,9 +288,87 @@ pub fn get_json(root: &Path, name: &str, file: Option<&str>) -> Result<Value, St
             "name": skill.name,
             "origin": skill.origin,
             "content": read_skill_file(&skill.dir, "SKILL.md")?,
-            "files": skill_files(&skill.dir),
+            "files": skill_files(&skill.dir)
+                .into_iter()
+                .filter(|file| file != SOURCE_FILE)
+                .collect::<Vec<_>>(),
         })),
     }
+}
+
+pub fn is_skill_tool(tool: &str) -> bool {
+    matches!(tool, LIST_TOOL | READ_TOOL)
+}
+
+/// `skills_list` et `skill_read` sur le dossier des agents `root`.
+pub fn call(root: &Path, tool: &str, arguments: &Value) -> Result<Value, String> {
+    let text = |key: &str| {
+        arguments
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    match tool {
+        LIST_TOOL => {
+            let mut listed = list_json(root);
+            listed["next"] = json!(format!(
+                "mcphub_call server=mcphub tool={} arguments={{\"name\": \"<skill>\"}} before a task the skill covers.",
+                READ_TOOL
+            ));
+            Ok(listed)
+        }
+        READ_TOOL => {
+            let name = text("name").ok_or_else(|| {
+                format!(
+                    "name required (a skill of {}); file is optional, a path inside the skill folder",
+                    LIST_TOOL
+                )
+            })?;
+            get_json(root, name, text("file"))
+        }
+        other => Err(format!("unknown skill tool {}", other)),
+    }
+}
+
+/// Les deux opérations telles que `mcphub_search` les rend quand la demande parle de skills.
+pub fn search_entries(query: &str) -> Vec<Value> {
+    let query = query.to_lowercase();
+    if !["skill", "playbook"]
+        .iter()
+        .any(|word| query.contains(word))
+    {
+        return Vec::new();
+    }
+    vec![
+        json!({
+            "server": "mcphub",
+            "tool": LIST_TOOL,
+            "description": "List the user's agent skills (playbooks for recurring tasks): name, description, origin. No arguments.",
+        }),
+        json!({
+            "server": "mcphub",
+            "tool": READ_TOOL,
+            "description": "Read one agent skill: its SKILL.md and the list of its other files. Arguments: name, and file (a path inside the skill folder) to read one of those files.",
+        }),
+    ]
+}
+
+/// La ligne qui annonce les skills à un agent dont l'application ne les lit pas sur son
+/// disque : leur nombre et comment les demander, jamais leur liste (elle coûterait à chaque
+/// conversation ce que l'annonce évite). Rien quand il n'y a aucun skill. Le client McpHub
+/// écrit la même ligne pour l'application qui le lance (`skillsNotice` de `client/skills.js`).
+pub fn notice(root: &Path) -> Option<String> {
+    let count = list(root).len();
+    (count > 0).then(|| {
+        format!(
+            "The user has {} agent skill{} (playbooks) this app does not load by itself. List them: mcphub_call server \"mcphub\", tool \"{}\". Before a task one of them covers, read it: tool \"{}\", arguments {{\"name\":\"<skill>\"}}.",
+            count,
+            if count == 1 { "" } else { "s" },
+            LIST_TOOL,
+            READ_TOOL
+        )
+    })
 }
 
 #[cfg(test)]
@@ -433,5 +533,103 @@ mod tests {
             .unwrap();
             assert!(get_json(root.path(), "deploy", Some("link.md")).is_err());
         }
+    }
+
+    #[test]
+    fn les_operations_du_hub_listent_et_lisent() {
+        let root = fixture();
+        let r = root.path();
+        let long = "mot ".repeat(200);
+        write(
+            &r.join("skills/long/SKILL.md"),
+            &format!("---\nname: long\ndescription: {}\n---\n", long.trim()),
+        );
+        let listed = call(r, LIST_TOOL, &json!({})).unwrap();
+        assert_eq!(listed["count"], 6);
+        assert_eq!(
+            listed["skills"][0],
+            json!({"name": "deploy", "description": "Déploie \"vite\"", "origin": "perso"})
+        );
+        // Une longue description est coupée : la liste doit tenir dans une réponse.
+        let cut = listed["skills"][1]["description"].as_str().unwrap();
+        assert!(cut.ends_with("...") && cut.chars().count() <= LIST_DESCRIPTION_CHARS + 3);
+        assert!(listed["next"].as_str().unwrap().contains(READ_TOOL));
+
+        let skill = call(r, READ_TOOL, &json!({"name": "kit:audit"})).unwrap();
+        assert_eq!(skill["origin"], "plugin:kit");
+        assert_eq!(skill["files"], json!(["reference/a.md"]));
+        let file = call(
+            r,
+            READ_TOOL,
+            &json!({"name": "deploy", "file": "references/steps.md"}),
+        )
+        .unwrap();
+        assert_eq!(file["content"], "étapes");
+
+        assert!(call(r, READ_TOOL, &json!({}))
+            .unwrap_err()
+            .contains("name required"));
+        assert!(call(r, READ_TOOL, &json!({"name": "missing"}))
+            .unwrap_err()
+            .contains("No agent skill named"));
+        assert!(call(r, READ_TOOL, &json!({"name": "deploy", "file": "../../x"})).is_err());
+        assert!(call(r, "skill_write", &json!({})).is_err());
+        assert!(is_skill_tool(LIST_TOOL) && is_skill_tool(READ_TOOL));
+        assert!(!is_skill_tool("servers_list"));
+    }
+
+    #[test]
+    fn la_provenance_d_un_skill_de_tiers_n_est_jamais_rendue() {
+        let root = fixture();
+        let r = root.path();
+        write(
+            &r.join("vendor/stripe/skill.source.json"),
+            r#"{"repo":"https://user:secret@example.com/kit.git"}"#,
+        );
+        write(&r.join("vendor/stripe/guide.md"), "guide");
+        let skill = get_json(r, "stripe", None).unwrap();
+        assert_eq!(skill["files"], json!(["guide.md"]));
+        let refused = get_json(r, "stripe", Some("skill.source.json")).unwrap_err();
+        assert!(refused.starts_with("No file "), "{}", refused);
+    }
+
+    #[test]
+    fn un_fichier_trop_gros_est_refuse_avec_sa_taille() {
+        let root = fixture();
+        let r = root.path();
+        write(
+            &r.join("skills/deploy/big.md"),
+            &"x".repeat(MAX_FILE_BYTES as usize + 1),
+        );
+        let refused = get_json(r, "deploy", Some("big.md")).unwrap_err();
+        assert!(refused.contains("KB limit"), "{}", refused);
+    }
+
+    #[test]
+    fn la_recherche_ne_rend_les_operations_que_pour_une_demande_de_skills() {
+        let found = search_entries("read a Skill");
+        let tools: Vec<&str> = found.iter().filter_map(|e| e["tool"].as_str()).collect();
+        assert_eq!(tools, vec![LIST_TOOL, READ_TOOL]);
+        assert!(found.iter().all(|e| e["server"] == "mcphub"));
+        assert_eq!(search_entries("user playbooks").len(), 2);
+        assert!(search_entries("list invoices").is_empty());
+    }
+
+    #[test]
+    fn l_annonce_dit_combien_et_comment_sans_nommer_les_skills() {
+        let root = fixture();
+        let line = notice(root.path()).unwrap();
+        assert!(line.starts_with("The user has 5 agent skills "), "{}", line);
+        assert!(line.contains(LIST_TOOL) && line.contains(READ_TOOL));
+        assert!(!line.contains("deploy") && !line.contains("stripe"));
+        // Une ligne courte : les instructions d'un serveur sont coupées à 4 096 caractères.
+        assert!(line.chars().count() <= 260, "{}", line.chars().count());
+        assert!(notice(&root.path().join("absent")).is_none());
+        let one = fixture();
+        std::fs::remove_dir_all(one.path().join("vendor")).unwrap();
+        std::fs::remove_dir_all(one.path().join("plugins")).unwrap();
+        assert!(notice(one.path())
+            .unwrap()
+            .contains("1 agent skill (playbooks)"));
     }
 }

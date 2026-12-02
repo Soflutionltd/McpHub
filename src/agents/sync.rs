@@ -3623,6 +3623,19 @@ fn caveat_lines(tool: &str, contents: &[Content]) -> Vec<String> {
         .collect()
 }
 
+/// Vrai quand ce client MCP (`clientInfo.name`) est un outil branché à qui McpHub livre les
+/// skills sur disque : il n'a pas à les demander au hub. Faux pour l'application Claude, un
+/// client inconnu, un outil non branché, ou sans manifeste lisible.
+pub fn client_reads_skills_on_disk(client: &str) -> bool {
+    let Some(tool) = coverage::tool_of_client(client) else {
+        return false;
+    };
+    let wired = Paths::from_env()
+        .and_then(|paths| load_manifest(&paths).ok().flatten())
+        .is_some_and(|manifest| manifest.tools.iter().any(|wired| wired == tool));
+    wired && coverage::skills(tool, false).state != State::Unsupported
+}
+
 /// Tous les outils connus : branchés (lus dans le manifeste) ou non, détectés ou non, avec
 /// la détection de `agents setup`. Le booléen est faux tant qu'aucun manifeste n'existe ; un
 /// manifeste illisible est une erreur.

@@ -1240,6 +1240,17 @@ impl ProxyServer {
         id: Option<serde_json::Value>,
         params: serde_json::Value,
     ) -> JsonRpcResponse {
+        // Le client McpHub (`mcphub-client`) écrit lui-même l'annonce des skills dans ses
+        // instructions, pour l'application qui l'a lancé (`client/skills.js`) : pas ici.
+        let client = params
+            .pointer("/clientInfo/name")
+            .and_then(|name| name.as_str())
+            .unwrap_or("");
+        let instructions = if client == "mcphub-client" {
+            None
+        } else {
+            self.skills_notice(client).await
+        };
         let config = self.config.lock().await;
         let mode_str = match config.mode {
             Mode::Discover => "discover",
@@ -1261,10 +1272,37 @@ impl ProxyServer {
                 name: "McpHub".into(),
                 version: env!("CARGO_PKG_VERSION").into(),
             },
-            instructions: None,
+            instructions,
         };
 
         JsonRpcResponse::success(id, serde_json::to_value(result).unwrap())
+    }
+
+    /// L'annonce des skills pour ce client (`clientInfo.name`), ou rien : il les lit déjà sur
+    /// son disque, il n'y en a aucun, ou son profil ou une règle lui refuse de les lire.
+    async fn skills_notice(&self, client: &str) -> Option<String> {
+        use mcp_hub::agents::skills::{LIST_TOOL, READ_TOOL};
+        let profile = current_profile();
+        let permissions = self.config.lock().await.permissions.clone();
+        let refused = [LIST_TOOL, READ_TOOL].iter().any(|tool| {
+            crate::toolguard::hub_block_reason(tool, false, profile.as_deref()).is_some()
+                || permissions
+                    .rule_for("mcphub", tool)
+                    .is_some_and(|rule| rule.action == Action::Deny)
+        });
+        if refused {
+            return None;
+        }
+        let client = client.to_string();
+        tokio::task::spawn_blocking(move || {
+            if mcp_hub::agents::sync::client_reads_skills_on_disk(&client) {
+                return None;
+            }
+            mcp_hub::agents::skills::notice(&mcp_hub::agents::layout::agents_dir()?)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Négociation MCP : la version demandée si McpHub l'implémente, sinon sa plus récente
@@ -1536,6 +1574,14 @@ impl ProxyServer {
                 .collect()
         };
         all_server_names.retain(|s| crate::tenant::visible(&ctx, s));
+        // Les opérations internes qui servent les skills, quand la demande en parle : en tête
+        // de la première page, hors pagination des outils indexés.
+        let skill_tools = if offset == 0 {
+            self.skill_search_entries(query, &ctx, explicit_server_filter.as_deref())
+                .await
+        } else {
+            Vec::new()
+        };
         let engine = self.search_engine.lock().await;
         let (effective_server_filter, filter_source) = infer_discover_server_filter(
             query,
@@ -1643,17 +1689,20 @@ impl ProxyServer {
                 })
                 .collect();
 
+            let pagination = serde_json::json!({
+                "offset": offset,
+                "returned": tools_json.len(),
+                "has_more": total_matched > offset + tools_json.len(),
+            });
+            let tools_json: Vec<serde_json::Value> =
+                skill_tools.into_iter().chain(tools_json).collect();
             let mut payload = serde_json::json!({
                 "query": query,
                 "server_filter": effective_server_filter,
                 "total_indexed": engine.tool_count(),
                 "total_servers": visible_server_names.len(),
                 "results": tools_json,
-                "pagination": {
-                    "offset": offset,
-                    "returned": tools_json.len(),
-                    "has_more": total_matched > offset + tools_json.len(),
-                },
+                "pagination": pagination,
                 "compact": !expand,
             });
             // Diagnostic (liste des serveurs, routage) : seulement s'il aide, ou sur demande.
@@ -1803,7 +1852,10 @@ impl ProxyServer {
             }
         }
 
-        let matches: Vec<serde_json::Value> = matches.into_iter().take(top_k).collect();
+        let matches: Vec<serde_json::Value> = skill_tools
+            .into_iter()
+            .chain(matches.into_iter().take(top_k))
+            .collect();
 
         let mut fallback = serde_json::json!({
             "query": query,
@@ -1836,6 +1888,36 @@ impl ProxyServer {
                 "content": [{ "type": "text", "text": text }]
             }),
         )
+    }
+
+    /// `skills_list` et `skill_read` pour une recherche qui parle de skills, quand cet appelant
+    /// peut les appeler : pas depuis le dossier d'un tenant sans `mcphub` dans ses serveurs
+    /// partagés, ni sous un profil ou une règle qui les refuse, ni avec un filtre sur un
+    /// autre serveur.
+    async fn skill_search_entries(
+        &self,
+        query: &str,
+        ctx: &Context,
+        server_filter: Option<&str>,
+    ) -> Vec<serde_json::Value> {
+        if server_filter.is_some_and(|filter| !filter.eq_ignore_ascii_case("mcphub")) {
+            return Vec::new();
+        }
+        if matches!(ctx, Context::Tenant(t) if !t.shared_servers.contains("mcphub")) {
+            return Vec::new();
+        }
+        let profile = current_profile();
+        let permissions = self.config.lock().await.permissions.clone();
+        mcp_hub::agents::skills::search_entries(query)
+            .into_iter()
+            .filter(|entry| {
+                let tool = entry["tool"].as_str().unwrap_or_default();
+                crate::toolguard::hub_block_reason(tool, false, profile.as_deref()).is_none()
+                    && permissions
+                        .rule_for("mcphub", tool)
+                        .is_none_or(|rule| rule.action != Action::Deny)
+            })
+            .collect()
     }
 
     /// Code mode : exécute le JavaScript de l'agent dans un Node isolé ; chaque `mcp.call`
@@ -2662,6 +2744,11 @@ impl ProxyServer {
         if crate::catalog::is_catalog_tool(tool) {
             return self.handle_catalog_tool(id, tool, arguments).await;
         }
+        if mcp_hub::agents::skills::is_skill_tool(tool) {
+            return self
+                .handle_skill_tool(id, tool, arguments, confirmation_token)
+                .await;
+        }
         if crate::registry::is_install_tool(tool) {
             if let PolicyGate::Respond(response) = self
                 .hub_tool_gate(&id, tool, &arguments, confirmation_token)
@@ -2721,6 +2808,64 @@ impl ProxyServer {
                 "isError": is_error,
             }),
         )
+    }
+
+    /// Skills du dossier des agents pour un agent dont l'application ne les lit pas sur son
+    /// disque (`skills_list`, `skill_read`). Lecture seule : autorisée sauf règle
+    /// `server: "mcphub"`.
+    async fn handle_skill_tool(
+        &self,
+        id: Option<serde_json::Value>,
+        tool: &str,
+        arguments: serde_json::Value,
+        confirmation_token: Option<&str>,
+    ) -> JsonRpcResponse {
+        let text_result = |payload: serde_json::Value, is_error: bool| {
+            serde_json::json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }],
+                "isError": is_error,
+            })
+        };
+        let default = crate::permissions::Decision {
+            action: Action::Allow,
+            source: "mcphub:skills".into(),
+            reason: None,
+        };
+        let (decision, policy) = match self
+            .hub_gate_with(&id, "skills", tool, &arguments, confirmation_token, default)
+            .await
+        {
+            PolicyGate::Respond(response) => return response,
+            PolicyGate::Proceed { decision, policy } => (decision, policy),
+        };
+        let started = std::time::Instant::now();
+        let tool_owned = tool.to_string();
+        let args = arguments.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            let root = mcp_hub::agents::layout::agents_dir()
+                .ok_or_else(|| "Cannot find home directory".to_string())?;
+            mcp_hub::agents::skills::call(&root, &tool_owned, &args)
+        })
+        .await
+        .unwrap_or_else(|e| Err(format!("erreur interne : {}", e)));
+        self.record_audit(AuditEntry {
+            server: "mcphub".into(),
+            tool: format!("skills/{}", tool),
+            mode: "skills",
+            decision,
+            policy,
+            status: if outcome.is_ok() { "ok" } else { "error" },
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            arguments: Some(crate::audit::safe_arguments(&arguments)),
+            error: outcome.as_ref().err().cloned(),
+            tenant: None,
+        })
+        .await;
+        let (payload, is_error) = match outcome {
+            Ok(v) => (v, false),
+            Err(e) => (serde_json::json!({ "error": e }), true),
+        };
+        JsonRpcResponse::success(id, text_result(payload, is_error))
     }
 
     /// Gestion des serveurs de config.json par l'agent (lister, ajouter, retirer, activer,

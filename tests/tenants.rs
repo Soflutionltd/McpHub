@@ -124,8 +124,12 @@ impl Fixture {
     }
 
     fn start(&self) -> Hub {
-        let mut child = self
-            .command()
+        self.start_with(self.command())
+    }
+
+    /// Comme `start`, avec une commande dont l'environnement a été complété.
+    fn start_with(&self, mut command: Command) -> Hub {
+        let mut child = command
             .arg("stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1323,6 +1327,297 @@ fn un_appel_long_continue_et_se_relit() {
     );
     let unknown = job_result(&mut hub, "job-inconnu-1", None);
     assert!(unknown.get("error").is_some());
+    hub.finish();
+}
+
+/// Deux skills dans le dossier des agents du hub jetable : un personnel avec un fichier
+/// annexe, un de tiers avec sa provenance.
+fn write_skills(fx: &Fixture) {
+    let agents = fx.hub.join("agents");
+    let write = |path: &str, text: &str| {
+        let path = agents.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    write(
+        "skills/deploy/SKILL.md",
+        "---\nname: deploy\ndescription: Ships the site\n---\n# Deploy\n",
+    );
+    write("skills/deploy/references/steps.md", "step one");
+    write(
+        "vendor/audit/SKILL.md",
+        "---\nname: audit\ndescription: Audits a page\n---\n# Audit\n",
+    );
+    write(
+        "vendor/audit/skill.source.json",
+        r#"{"repo":"https://example.com/kit.git","commit":"abc1234"}"#,
+    );
+}
+
+/// Un outil interne de McpHub, depuis `working_dir` s'il est donné : la réponse entière.
+fn hub_tool(hub: &mut Hub, tool: &str, arguments: Value, working_dir: Option<&Path>) -> Value {
+    let mut args = json!({ "server": "mcphub", "tool": tool, "arguments": arguments });
+    if let Some(w) = working_dir {
+        args["_mcphub_context"] = json!({ "working_dir": w });
+    }
+    hub.request(
+        "tools/call",
+        json!({ "name": "mcphub_call", "arguments": args }),
+    )
+}
+
+/// Le JSON rendu par un outil interne, et s'il est marqué en erreur.
+fn hub_tool_json(resp: &Value) -> (Value, bool) {
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("reponse sans texte : {}", resp));
+    (
+        serde_json::from_str(text).unwrap(),
+        resp["result"]["isError"] == json!(true),
+    )
+}
+
+/// Les outils que `mcphub_search` rend pour `query`, en `serveur/outil`.
+fn search_tools(hub: &mut Hub, query: &str, working_dir: Option<&Path>) -> Vec<String> {
+    let mut args = json!({ "query": query });
+    if let Some(w) = working_dir {
+        args["_mcphub_context"] = json!({ "working_dir": w });
+    }
+    let resp = hub.request(
+        "tools/call",
+        json!({ "name": "mcphub_search", "arguments": args }),
+    );
+    let payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    payload["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            format!(
+                "{}/{}",
+                r["server"].as_str().unwrap(),
+                r["tool"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// Les instructions rendues à l'initialisation d'un client de ce nom.
+fn instructions_for(hub: &mut Hub, client: &str) -> Option<String> {
+    let resp = hub.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": { "name": client, "version": "1.0.0" }
+        }),
+    );
+    resp["result"]["instructions"].as_str().map(String::from)
+}
+
+#[test]
+fn les_skills_se_listent_et_se_lisent_par_le_hub() {
+    let fx = Fixture::new("skills");
+    write_skills(&fx);
+    std::fs::write(
+        fx.hub.join("agents/skills/deploy/big.md"),
+        "x".repeat(300 * 1024),
+    )
+    .unwrap();
+    let mut hub = fx.start();
+
+    let (listed, is_error) = hub_tool_json(&hub_tool(&mut hub, "skills_list", json!({}), None));
+    assert!(!is_error, "{}", listed);
+    assert_eq!(listed["count"], 2);
+    assert_eq!(
+        listed["skills"],
+        json!([
+            {"name": "deploy", "description": "Ships the site", "origin": "perso"},
+            {"name": "audit", "description": "Audits a page", "origin": "vendor"},
+        ])
+    );
+
+    let (skill, _) = hub_tool_json(&hub_tool(
+        &mut hub,
+        "skill_read",
+        json!({"name": "deploy"}),
+        None,
+    ));
+    assert!(skill["content"].as_str().unwrap().contains("# Deploy"));
+    assert_eq!(skill["files"], json!(["big.md", "references/steps.md"]));
+    let (file, _) = hub_tool_json(&hub_tool(
+        &mut hub,
+        "skill_read",
+        json!({"name": "deploy", "file": "references/steps.md"}),
+        None,
+    ));
+    assert_eq!(file["content"], "step one");
+
+    // Refus : chemin qui sort du dossier du skill, provenance d'un skill de tiers, fichier
+    // au-delà de la taille d'un appel, skill inconnu, nom absent.
+    let (vendor, _) = hub_tool_json(&hub_tool(
+        &mut hub,
+        "skill_read",
+        json!({"name": "audit"}),
+        None,
+    ));
+    assert_eq!(vendor["files"], json!([]));
+    for (arguments, expected) in [
+        (
+            json!({"name": "deploy", "file": "../../../config.json"}),
+            "must be a path inside the skill folder",
+        ),
+        (
+            json!({"name": "deploy", "file": fx.hub.join("secrets.env")}),
+            "must be a path inside the skill folder",
+        ),
+        (
+            json!({"name": "audit", "file": "skill.source.json"}),
+            "No file 'skill.source.json'",
+        ),
+        (json!({"name": "deploy", "file": "big.md"}), "KB limit"),
+        (json!({"name": "missing"}), "No agent skill named 'missing'"),
+        (json!({}), "name required"),
+    ] {
+        let (refused, is_error) =
+            hub_tool_json(&hub_tool(&mut hub, "skill_read", arguments.clone(), None));
+        assert!(is_error, "{} : {}", arguments, refused);
+        let message = refused["error"].as_str().unwrap();
+        assert!(message.contains(expected), "{} : {}", arguments, message);
+        assert!(!message.contains("hub-secret"), "{}", message);
+    }
+
+    // Une recherche qui parle de skills trouve les deux opérations, une autre non.
+    let found = search_tools(&mut hub, "read a skill", None);
+    assert_eq!(
+        &found[..2],
+        ["mcphub/skills_list", "mcphub/skill_read"],
+        "{:?}",
+        found
+    );
+    assert!(!search_tools(&mut hub, "identity", None)
+        .iter()
+        .any(|tool| tool.starts_with("mcphub/")));
+
+    // Depuis le dossier d'un client sans `mcphub` partagé : ni lecture, ni recherche.
+    for tool in ["skills_list", "skill_read"] {
+        let refused = hub_tool(&mut hub, tool, json!({"name": "deploy"}), Some(&fx.acme));
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("tenant acme")),
+            "{} : {}",
+            tool,
+            refused
+        );
+    }
+    assert!(!search_tools(&mut hub, "read a skill", Some(&fx.acme))
+        .iter()
+        .any(|tool| tool.starts_with("mcphub/")));
+    hub.finish();
+}
+
+#[test]
+fn les_skills_ne_sont_annonces_qu_aux_clients_qui_ne_les_ont_pas_sur_disque() {
+    let fx = Fixture::new("skills-notice");
+    // Aucun skill : rien à annoncer, à personne.
+    let mut hub = fx.start();
+    assert_eq!(instructions_for(&mut hub, "claude-ai"), None);
+    hub.finish();
+
+    write_skills(&fx);
+    let mut hub = fx.start();
+    // Rien de branché : tout client reçoit l'annonce, sauf le client McpHub, qui l'écrit
+    // lui-même pour l'application qui l'a lancé.
+    for client in ["claude-ai", "claude-code", "cursor-vscode", "some-new-app"] {
+        let notice = instructions_for(&mut hub, client).unwrap_or_else(|| panic!("{}", client));
+        assert!(
+            notice.starts_with("The user has 2 agent skills "),
+            "{}",
+            notice
+        );
+        assert!(notice.contains("skills_list") && notice.contains("skill_read"));
+        assert!(!notice.contains("deploy"), "{}", notice);
+    }
+    assert_eq!(instructions_for(&mut hub, "mcphub-client"), None);
+    hub.finish();
+
+    // Claude Code et Cursor branchés : ils lisent les skills sur leur disque.
+    let setup = fx
+        .command()
+        .args(["agents", "setup", "--tools", "claude,cursor"])
+        .output()
+        .unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let mut hub = fx.start();
+    for client in ["claude-code", "cursor-vscode"] {
+        assert_eq!(instructions_for(&mut hub, client), None, "{}", client);
+    }
+    for client in ["claude-ai", "some-new-app", "codex-mcp-client", ""] {
+        assert!(instructions_for(&mut hub, client).is_some(), "{}", client);
+    }
+    hub.finish();
+}
+
+#[test]
+fn une_regle_ou_un_profil_ferme_les_skills_et_leur_annonce() {
+    let fx = Fixture::new("skills-deny");
+    write_skills(&fx);
+    let path = fx.hub.join("config.json");
+    let mut config = read_json(&path);
+    config["settings"]["permissions"] = json!({
+        "rules": [{ "server": "mcphub", "tool": "skill_read", "action": "deny" }]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let mut hub = fx.start();
+    let refused = hub_tool(&mut hub, "skill_read", json!({"name": "deploy"}), None);
+    assert!(refused.get("error").is_some(), "{}", refused);
+    assert!(!refused.to_string().contains("# Deploy"), "{}", refused);
+    // La liste reste permise et la recherche ne propose que ce qui peut être appelé.
+    let (listed, is_error) = hub_tool_json(&hub_tool(&mut hub, "skills_list", json!({}), None));
+    assert!(!is_error && listed["count"] == 2, "{}", listed);
+    let found = search_tools(&mut hub, "read a skill", None);
+    assert!(
+        found.contains(&"mcphub/skills_list".to_string()),
+        "{:?}",
+        found
+    );
+    assert!(
+        !found.contains(&"mcphub/skill_read".to_string()),
+        "{:?}",
+        found
+    );
+    // Pas d'annonce pour des skills que l'agent ne pourrait pas lire.
+    assert_eq!(instructions_for(&mut hub, "claude-ai"), None);
+    hub.finish();
+
+    // Un profil qui exclut l'outil : refusé avant toute lecture.
+    config["settings"]["permissions"] = json!({});
+    config["settings"]["profiles"] = json!({ "desk": { "excludeTools": ["mcphub/skill*"] } });
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let mut child = fx.command();
+    child.env("MCPHUB_PROFILE", "desk");
+    let mut hub = fx.start_with(child);
+    for tool in ["skills_list", "skill_read"] {
+        let refused = hub_tool(&mut hub, tool, json!({"name": "deploy"}), None);
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("profil 'desk'")),
+            "{} : {}",
+            tool,
+            refused
+        );
+    }
+    assert!(!search_tools(&mut hub, "read a skill", None)
+        .iter()
+        .any(|tool| tool.starts_with("mcphub/")));
+    assert_eq!(instructions_for(&mut hub, "claude-ai"), None);
     hub.finish();
 }
 

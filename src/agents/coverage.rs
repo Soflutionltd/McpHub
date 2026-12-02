@@ -268,6 +268,34 @@ fn skills_linked(tool: &str, through_claude: bool) -> Reading {
     }
 }
 
+/// L'outil du manifeste derrière un client MCP, d'après le `clientInfo.name` qu'il envoie à
+/// l'initialisation, ou rien : l'application Claude (`claude-ai`) et tout client inconnu ne
+/// sont pas des outils que McpHub branche. Relevés : `claude-code` (Claude Code) et `cursor`
+/// dans les appels reçus par McpHub ; `cursor-vscode` (Cursor) et `claude-ai` dans l'index
+/// communautaire mcp-client-capabilities, relu le 2026-12-02. Les autres outils sont reconnus
+/// au mot qui les distingue, sans relevé : un client non reconnu reçoit seulement l'annonce
+/// des skills en trop.
+pub fn tool_of_client(client: &str) -> Option<&'static str> {
+    let name = client.trim().to_ascii_lowercase();
+    [
+        ("claude-code", "claude"),
+        ("cursor", "cursor"),
+        ("codex", "codex"),
+        ("gemini", "gemini"),
+        ("visual studio code", "copilot"),
+        ("vscode", "copilot"),
+        ("copilot", "copilot"),
+        ("windsurf", "windsurf"),
+        ("devin", "windsurf"),
+        ("opencode", "opencode"),
+        ("cline", "cline"),
+        ("roo", "roo"),
+    ]
+    .into_iter()
+    .find(|(word, _)| name.contains(word))
+    .map(|(_, tool)| tool)
+}
+
 /// Les plugins, tels que `desired` les livre : installés dans Claude Code, liés ou importés
 /// dans Cursor, rien ailleurs (seulement leurs skills, voir `desired`).
 pub fn plugins(tool: &str, with_claude: bool) -> Reading {
@@ -344,6 +372,31 @@ mod tests {
     const TOOLS: [&str; 9] = [
         "claude", "cursor", "codex", "gemini", "copilot", "windsurf", "opencode", "cline", "roo",
     ];
+
+    #[test]
+    fn un_client_mcp_est_rattache_a_son_outil_ou_a_aucun() {
+        for (client, tool) in [
+            ("claude-code", Some("claude")),
+            ("cursor-vscode", Some("cursor")),
+            ("Cursor", Some("cursor")),
+            ("Visual Studio Code", Some("copilot")),
+            ("codex-mcp-client", Some("codex")),
+            ("Roo Code", Some("roo")),
+            ("claude-ai", None),
+            ("mcphub-client", None),
+            ("", None),
+        ] {
+            assert_eq!(tool_of_client(client), tool, "{}", client);
+        }
+        // Chaque outil rattaché est un outil que McpHub sait brancher.
+        for client in ["gemini-cli", "windsurf", "devin", "opencode", "cline"] {
+            assert!(
+                TOOLS.contains(&tool_of_client(client).unwrap()),
+                "{}",
+                client
+            );
+        }
+    }
 
     #[test]
     fn chaque_reserve_porte_sa_raison_et_sa_source() {
