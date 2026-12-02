@@ -158,6 +158,10 @@ fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
         "sandbox" => crate::sandbox::resolve("settings.sandbox", &json!({}), Some(value), "x", &[])
             .map(|_| ())
             .map_err(invalid),
+        "agents" => object(key, value, |name, field| match name {
+            "serveSkills" => Some(boolean("agents.serveSkills", field)),
+            _ => None,
+        }),
         "registry" => object(key, value, |name, field| match name {
             "agentInstall" => Some(one_of(
                 "registry.agentInstall",
@@ -332,6 +336,11 @@ pub fn view(config: &Value) -> Result<Value, String> {
     let sandbox_value = settings.get("sandbox");
     let sandbox = crate::sandbox::resolve("settings.sandbox", &json!({}), sandbox_value, "x", &[])?;
     let (agent_install, min_trust) = crate::registry::agent_policy_of(config);
+    // Lu par le client, pas par le démon : validé ici pour qu'une faute de frappe se voie.
+    if let Some(agents) = settings.get("agents") {
+        validate("agents", agents).map_err(|refusal| refusal.message)?;
+    }
+    let serve_skills = settings.pointer("/agents/serveSkills") == Some(&json!(true));
     let confirmations: Vec<Value> = CONFIRMABLE_TOOLS
         .iter()
         .map(|tool| {
@@ -412,6 +421,7 @@ pub fn view(config: &Value) -> Result<Value, String> {
             "requireSignedCommits": guard.require_signed_commits,
         },
         "registry": {"agentInstall": agent_install, "minTrust": min_trust},
+        "agents": {"serveSkills": serve_skills},
         "autoUpdate": parsed.auto_update,
         "audit": {
             "enabled": parsed.audit.enabled,
@@ -659,6 +669,29 @@ mod tests {
         let shown = view(&cfg).unwrap();
         assert_eq!(shown["confirmations"][0]["state"], "deny");
         assert_eq!(shown["confirmations"][0]["editable"], false);
+    }
+
+    #[test]
+    fn le_service_des_skills_est_un_reglage_ordinaire_eteint_par_defaut() {
+        let mut cfg = config(json!({}));
+        assert_eq!(view(&cfg).unwrap()["agents"], json!({"serveSkills": false}));
+        // Sans la page : ce n'est pas un réglage de sécurité.
+        assert!(!SECURITY_KEYS.contains(&"agents"));
+        let changed = apply(&mut cfg, &json!({"agents": {"serveSkills": true}}), false).unwrap();
+        assert_eq!(changed, ["agents"]);
+        assert_eq!(cfg["settings"]["agents"], json!({"serveSkills": true}));
+        assert_eq!(view(&cfg).unwrap()["agents"], json!({"serveSkills": true}));
+        // Ni une autre valeur qu'un booléen, ni une clé inconnue.
+        for patch in [
+            json!({"agents": {"serveSkills": "yes"}}),
+            json!({"agents": {"serveSkill": true}}),
+            json!({"agents": true}),
+        ] {
+            assert_eq!(apply(&mut cfg, &patch, false).unwrap_err().status, 400);
+        }
+        assert_eq!(cfg["settings"]["agents"], json!({"serveSkills": true}));
+        // Écrit à la main dans config.json avec une faute : signalé, pas pris pour « éteint ».
+        assert!(view(&config(json!({"agents": {"serveSkills": 1}}))).is_err());
     }
 
     #[test]
