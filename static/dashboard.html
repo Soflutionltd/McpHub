@@ -246,6 +246,16 @@
   .alert-row .btn { margin-top: 0; }
   .connect { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 16px; font-size: 0.875rem; }
   .connect .svc { display: inline-flex; align-items: center; gap: 8px; padding: 3px 3px 3px 12px; border: 1px solid var(--hairline-strong); border-radius: 999px; }
+  .agent-tools .confirm, .agent-tools details, .agent-tools .panel { flex: 1 0 100%; }
+  .agent-tools .confirm { margin-top: 4px; }
+  .agent-tools .panel { margin-top: 4px; }
+  .agent-tools details { font-size: 0.8125rem; color: var(--ink-muted); }
+  .agent-tools summary { width: fit-content; padding: 6px 0; cursor: pointer; }
+  .agent-tools summary:hover { color: var(--ink); }
+  .agent-tools details p { max-width: 68ch; }
+  .agent-tools details .connect { margin-top: 10px; color: var(--ink); }
+  .rows .first-tools { padding: 8px 8px 28px; }
+  .rows .first-tools .connect { margin-top: 0; }
 
   /* Lists: rows separated by hairlines. */
   .rows { margin-top: 16px; border-top: 1px solid var(--hairline); }
@@ -617,7 +627,7 @@
         <button type="button" class="btn" id="agents-check" onclick="agentsCheck()">Check for updates</button>
       </div>
       <div id="agents-result"></div>
-      <div class="connect" id="agents-tools" role="group" aria-label="Tools these are connected to"></div>
+      <div class="connect agent-tools" id="agents-tools" role="group" aria-label="Connected tools"></div>
       <div id="agents-notices"></div>
       <form class="field hidden" id="enforced-form" onsubmit="enforcedAdd(event)">
         <label for="enforced-rule">Deny a tool to Claude Code</label>
@@ -1295,6 +1305,9 @@ async function regenerateCache(){
 // catalogue, /api/agents/status ce que McpHub suit (outils branchés, éléments de tiers, mises à
 // jour). Tout ce qui vient du catalogue, d'un dépôt ou d'un diff passe par esc().
 let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendingUndo=null,pendingEnforced=null,pendingCodex=null,agentsResult='';
+// Connected tools : l'outil dont le débranchement attend une confirmation, celui en cours de
+// (dé)branchement, la dernière erreur, et la liste des outils non détectés, ouverte ou non.
+let toolPending=null,toolBusy=null,toolProblem='',toolsOpen=false;
 const skillOrigins=new Set();
 const AGENT_TEXT={
   skill:{title:'Skills',one:'skill',many:'skills',lede:'A skill is a set of instructions an agent loads only when a task calls for it. Yours and the ones you adopt from others live in one folder, connected to each of your tools.'},
@@ -1316,7 +1329,7 @@ async function agentsCall(url,options){
 }
 function agentsSend(method,url,body){return agentsCall(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})}
 function agentsEnter(kind){
-  if(skillKind!==kind){skillKind=kind;skillOrigins.clear();document.getElementById('skill-search').value='';pendingUndo=null;pendingEnforced=null;pendingCodex=null;agentsResult='';enforcedProblem('');codexProblem('')}
+  if(skillKind!==kind){skillKind=kind;skillOrigins.clear();document.getElementById('skill-search').value='';pendingUndo=null;pendingEnforced=null;pendingCodex=null;agentsResult='';toolPending=null;toolProblem='';enforcedProblem('');codexProblem('')}
   renderSkills();fetchSkills();
 }
 async function fetchSkills(){
@@ -1391,15 +1404,49 @@ function agentsPanel(kind,title,text,lines){
   return `<div class="panel ${kind}" role="${kind==='bad'?'alert':'status'}"><div class="panel-title">${kind==='bad'?IC.alert:kind==='good'?IC.check:''}${esc(title)}</div>${text?`<div class="panel-text">${esc(text)}</div>`:''}${lines&&lines.length?`<pre class="scroll" tabindex="0">${esc(lines.join('\n'))}</pre>`:''}</div>`;
 }
 function agentsShowResult(html){agentsResult=html;document.getElementById('agents-result').innerHTML=html}
-// L'état par outil, puis le dossier source tel quel.
-function agentsToolsHtml(status){
-  const tools=Array.isArray(status.tools)?status.tools:[];
-  const wired=tools.filter(t=>t.wired),others=tools.filter(t=>!t.wired);
-  return `<span class="muted">${wired.length?'Connected to':'Not connected to any tool yet'}</span>`
-    +wired.map(t=>`<span class="state"><i class="dot" aria-hidden="true"></i>${esc(t.name)}</span>`).join('')
-    +others.map(t=>`<span class="state"><i class="dot off" aria-hidden="true"></i>${esc(t.name)}, detected, not connected</span>`).join('')
-    +`<span class="by">Folder <span class="mono">${esc(status.agents_dir)}</span></span>`;
+// Connected tools : les outils branchés, ceux détectés sans l'être, le dossier source, puis les
+// outils connus que la machine n'a pas. Les noms et identifiants viennent de l'API : esc().
+function agentTools(status){return (Array.isArray(status.tools)?status.tools:[]).filter(t=>t&&typeof t.id==='string'&&typeof t.name==='string')}
+function agentToolPill(t){
+  const name=esc(t.name),running=toolBusy===t.id,off=toolBusy?' disabled':'';
+  const button=toolPending===t.id?''
+    :t.wired?`<button type="button" class="btn${running?' busy':''}" aria-label="Disconnect ${name}"${off} onclick="toolDisconnectAsk(this)">${running?'Disconnecting':'Disconnect'}</button>`
+    :`<button type="button" class="btn${t.detected?' btn-tint':''}${running?' busy':''}" aria-label="Connect ${name}"${off} onclick="toolConnect(this)">${running?'Connecting':'Connect'}</button>`;
+  return `<span class="svc" data-tool="${esc(t.id)}" data-name="${name}"><i class="dot${t.wired?'':' off'}" aria-hidden="true"></i>${name}${button}</span>`;
 }
+function agentsToolsHtml(status){
+  const tools=agentTools(status),wired=tools.filter(t=>t.wired),found=tools.filter(t=>!t.wired&&t.detected),others=tools.filter(t=>!t.wired&&!t.detected);
+  if(toolPending&&!wired.some(t=>t.id===toolPending))toolPending=null;
+  const asked=wired.find(t=>t.id===toolPending);
+  return `<span class="muted">${wired.length?'Connected tools':'No tool connected yet'}</span>`
+    +wired.map(agentToolPill).join('')
+    +(found.length?'<span class="muted">Found on this machine</span>'+found.map(agentToolPill).join(''):'')
+    +`<span class="by">Folder <span class="mono">${esc(status.agents_dir)}</span></span>`
+    +(asked?`<div class="confirm" role="alert" data-tool="${esc(asked.id)}" data-name="${esc(asked.name)}"><span>Disconnect <b>${esc(asked.name)}</b>? McpHub removes what it added there: your rules, the links to your skills, the plugins it installed and the enforced settings it wrote. Your agents folder keeps everything, and what ${esc(asked.name)} had before McpHub stays as it was.</span><button type="button" class="btn" onclick="toolDisconnectCancel(this)">Keep connected</button><button type="button" class="btn btn-danger solid" onclick="toolDisconnect(this)">Disconnect</button></div>`:'')
+    +(others.length?`<details${toolsOpen?' open':''} ontoggle="toolsOpen=this.open"><summary>${plural(others.length,'other tool')} McpHub can connect</summary><p>Not found on this machine. You can connect one anyway: McpHub writes your rules and skills where that tool reads them, ready for the day you install it.</p><div class="connect">${others.map(agentToolPill).join('')}</div></details>`:'')
+    +toolProblem;
+}
+function toolOf(el){const at=el.closest('[data-tool]');return {id:at.dataset.tool,name:at.dataset.name}}
+function toolFocus(id){const button=[...document.querySelectorAll('.agent-tools .svc')].find(el=>el.dataset.tool===id)?.querySelector('.btn');if(button)button.focus()}
+function toolErrors(d){return (Array.isArray(d.errors)?d.errors:[]).concat(d.sync&&Array.isArray(d.sync.errors)?d.sync.errors:[])}
+function toolDisconnectAsk(el){
+  toolPending=toolOf(el).id;toolProblem='';renderSkills();
+  const first=document.querySelector('.agent-tools .confirm .btn');if(first)first.focus();
+}
+function toolDisconnectCancel(el){const t=toolOf(el);toolPending=null;renderSkills();toolFocus(t.id)}
+// Brancher ou débrancher un outil : une requête, puis l'état relu. Les autres boutons de la
+// liste sont éteints le temps qu'elle dure (McpHub n'en accepte qu'une à la fois).
+async function toolWrite(t,connect){
+  toolBusy=t.id;toolPending=null;toolProblem='';renderSkills();
+  try{
+    const d=await agentsSend('POST','/api/agents/tools/'+(connect?'connect':'disconnect'),{tool:t.id}),errors=toolErrors(d);
+    if(errors.length)toolProblem=agentsPanel('bad',`${connect?'Connecting':'Disconnecting'} ${t.name} finished with ${plural(errors.length,'error')}`,'Sync now tries again.',errors);
+    else notify(t.name+(connect?' connected':' disconnected'));
+  }catch(e){toolProblem=agentsPanel('bad',`${t.name} was not ${connect?'connected':'disconnected'}`,e.message)}
+  toolBusy=null;await fetchSkills();toolFocus(t.id);
+}
+function toolConnect(button){return toolWrite(toolOf(button),true)}
+function toolDisconnect(button){return toolWrite(toolOf(button),false)}
 function agentsNoticesHtml(status){
   let html='';
   if(agentsError)html+=agentsPanel('bad','This list could not be refreshed',agentsError);
@@ -1446,9 +1493,12 @@ function renderSkills(){
   const dir=esc(s.agents_dir);
   if(!c.available||!s.set_up){
     body.classList.add('hidden');autoBox.innerHTML='';
+    // La liste des outils n'existe qu'une fois dans la page : ici, pas dans le corps caché.
+    document.getElementById('agents-tools').innerHTML='';
     list.innerHTML=emptyState('Nothing is connected yet',
-      `Your skills, rules and plugins live in one folder, <code>${dir}</code>, and McpHub connects it to your tools. Run <code>McpHub agents setup</code> in a terminal once: this page then lists everything in it and keeps your tools in sync.`,
-      '<button type="button" class="btn" onclick="fetchSkills()">Check again</button>');
+      `Your skills, rules and plugins live in one folder, <code>${dir}</code>, and McpHub connects it to your tools. Connect a tool below: McpHub creates the folder if it is missing, then this page lists everything in it and keeps your tools in sync.`,
+      '<button type="button" class="btn" onclick="fetchSkills()">Check again</button>')
+      +`<li class="first-tools"><div class="connect agent-tools" role="group" aria-label="Connected tools">${agentsToolsHtml(s)}</div></li>`;
     return;
   }
   body.classList.remove('hidden');
@@ -1565,8 +1615,8 @@ function enforcedNoticesHtml(status){
   if(x.error)html+=agentsPanel('bad','The config of Codex cannot be changed','McpHub writes nothing to this file until it is fixed.',[x.error]);
   if(e.available===false)html+=agentsPanel('quiet','Not applied yet','Your agents folder is still at ~/.MemoryPilot/agents. Run McpHub agents move in a terminal: enforced settings are applied from the McpHub folder only.');
   else{
-    if(!c.wired&&enforcedRules(status).length)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: run McpHub agents setup --tools claude in a terminal.');
-    if(!x.wired&&settings.length)html+=agentsPanel('quiet','Codex is not connected','Its settings are kept in the list and written to Codex once it is connected: run McpHub agents setup --tools codex in a terminal.');
+    if(!c.wired&&enforcedRules(status).length)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: use Connect next to Claude Code, under Connected tools above.');
+    if(!x.wired&&settings.length)html+=agentsPanel('quiet','Codex is not connected','Its settings are kept in the list and written to Codex once it is connected: use Connect next to Codex, under Connected tools above.');
   }
   return html;
 }
