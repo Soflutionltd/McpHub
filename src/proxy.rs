@@ -1877,7 +1877,13 @@ impl ProxyServer {
 
         let matches: Vec<serde_json::Value> = skill_tools
             .into_iter()
-            .chain(skill_hits.into_iter().map(|(_, entry)| entry))
+            // Sans index, pas de classement ni de pagination : en tête de la première page.
+            .chain(
+                skill_hits
+                    .into_iter()
+                    .filter(|_| offset == 0)
+                    .map(|(_, entry)| entry),
+            )
             .chain(matches.into_iter().take(top_k))
             .collect();
 
@@ -1918,6 +1924,8 @@ impl ProxyServer {
     /// l'appel qui le lit : `SEARCH_LIMIT` au plus. Mêmes refus que `skill_search_entries`, et
     /// rien pour une application qui les lit déjà sur son disque (`client`, le nom que son
     /// client McpHub transmet ; un appelant sans nom est servi comme une application inconnue).
+    /// Seul un filtre de serveur demandé les écarte, pas celui que McpHub déduit de la demande :
+    /// un skill porte souvent le nom du service qu'il concerne.
     async fn skill_search_hits(
         &self,
         query: &str,

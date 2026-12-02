@@ -1726,6 +1726,19 @@ fn la_recherche_trouve_un_skill_par_son_nom_et_sa_description() {
     );
     assert!(!resp.to_string().contains("skill_read"), "{}", resp);
 
+    // Un skill au nom d'un serveur reste trouvé dans l'index : le filtre déduit de la demande ne
+    // l'écarte pas.
+    let named = fx.hub.join("agents/skills/svc");
+    std::fs::create_dir_all(&named).unwrap();
+    std::fs::write(
+        named.join("SKILL.md"),
+        "---\nname: svc\ndescription: How to use the svc service\n---\n",
+    )
+    .unwrap();
+    assert_eq!(
+        skills_found(&search_results(&mut hub, "svc", app.clone())),
+        ["svc"]
+    );
     // Depuis le dossier d'un client sans `mcphub` partagé : aucun skill.
     let tenant = json!({ "working_dir": fx.acme, "session": "conv-2", "client": "claude-ai" });
     assert!(skills_found(&search_results(&mut hub, "deploy", tenant)).is_empty());
@@ -1738,6 +1751,11 @@ fn la_recherche_trouve_un_skill_par_son_nom_et_sa_description() {
         skills_found(&search_results(&mut hub, "demo", app.clone())),
         ["demo:demo"]
     );
+    let resp = hub.request(
+        "tools/call",
+        json!({ "name": "mcphub_search", "arguments": { "query": "demo", "offset": 1 } }),
+    );
+    assert!(!resp.to_string().contains("skill_read"), "{}", resp);
     hub.finish();
 }
 
