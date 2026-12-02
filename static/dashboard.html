@@ -284,6 +284,7 @@
   .servers .row { grid-template-columns: 40px minmax(0, 1fr) auto auto; }
   .skills .row { grid-template-columns: 40px minmax(0, 1fr) auto; }
   .skills .name .tag { margin-left: 0; }
+  .skills .name .rule { font-family: var(--mono); font-size: 0.875rem; font-weight: 600; overflow-wrap: anywhere; }
   .servers .row.asleep .mark { background: var(--ground); border-style: dashed; border-color: var(--hairline-strong); color: var(--ink-muted); }
   .switch { position: relative; display: grid; place-items: center; width: 48px; height: 32px; cursor: pointer; }
   .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
@@ -498,6 +499,7 @@
     <button type="button" data-view="skills" onclick="switchView('skills')">Skills</button>
     <button type="button" data-view="rules" onclick="switchView('rules')">Rules</button>
     <button type="button" data-view="plugins" onclick="switchView('plugins')">Plugins</button>
+    <button type="button" data-view="enforced" onclick="switchView('enforced')">Enforced settings</button>
     <button type="button" data-view="clients" onclick="switchView('clients')">Client accounts</button>
     <button type="button" data-view="metrics" onclick="switchView('metrics')">Metrics</button>
     <button type="button" data-view="logs" onclick="switchView('logs')">Logs</button>
@@ -612,6 +614,15 @@
       <div id="agents-result"></div>
       <div class="connect" id="agents-tools" role="group" aria-label="Tools these are connected to"></div>
       <div id="agents-notices"></div>
+      <form class="field hidden" id="enforced-form" onsubmit="enforcedAdd(event)">
+        <label for="enforced-rule">Deny a tool to Claude Code</label>
+        <p class="hint" id="enforced-hint">A tool of Claude Code, such as <code>WebSearch</code>, a whole MCP server, <code>mcp__example</code>, or one of its tools, <code>mcp__example__one_tool</code>. Claude Code removes a denied tool from what the agent sees.</p>
+        <div class="inline">
+          <input class="inp mono" id="enforced-rule" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="300" placeholder="mcp__example" aria-describedby="enforced-hint enforced-error" oninput="enforcedProblem('')">
+          <button type="submit" class="btn btn-primary" id="enforced-submit">Add rule</button>
+        </div>
+        <p class="problem hidden" id="enforced-error" role="alert"></p>
+      </form>
       <div class="controls" id="skill-filters">
         <div class="facets" role="group" aria-label="Origin" id="skill-origins">
           <button type="button" class="facet" data-origin="perso" aria-pressed="false" title="Written by you" onclick="skillToggleOrigin('perso')">Yours</button>
@@ -950,9 +961,10 @@ function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" ari
 function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
 function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
-const VIEWS=['servers','library','tools','skills','rules','plugins','clients','metrics','logs','settings'];
-// Skills, Rules et Plugins partagent une section : la vue choisit le genre qu'elle liste.
-const AGENT_VIEWS={skills:'skill',rules:'rule',plugins:'plugin'};
+const VIEWS=['servers','library','tools','skills','rules','plugins','enforced','clients','metrics','logs','settings'];
+// Skills, Rules, Plugins et Enforced settings partagent une section : la vue choisit le genre
+// qu'elle liste.
+const AGENT_VIEWS={skills:'skill',rules:'rule',plugins:'plugin',enforced:'enforced'};
 function sectionOf(view){return AGENT_VIEWS[view]?'skills':view}
 function switchView(view){
   currentView=view;
@@ -1262,12 +1274,13 @@ async function regenerateCache(){
 // Trois entrées de navigation, une section : la vue donne le genre listé. /api/skills donne le
 // catalogue, /api/agents/status ce que McpHub suit (outils branchés, éléments de tiers, mises à
 // jour). Tout ce qui vient du catalogue, d'un dépôt ou d'un diff passe par esc().
-let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendingUndo=null,agentsResult='';
+let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendingUndo=null,pendingEnforced=null,agentsResult='';
 const skillOrigins=new Set();
 const AGENT_TEXT={
   skill:{title:'Skills',one:'skill',many:'skills',lede:'A skill is a set of instructions an agent loads only when a task calls for it. Yours and the ones you adopt from others live in one folder, connected to each of your tools.'},
   rule:{title:'Rules',one:'rules file',many:'rules files',lede:'Rules are the instructions every agent loads at the start of every task. One file, connected to each of your tools.'},
   plugin:{title:'Plugins',one:'plugin',many:'plugins',lede:'A plugin bundles skills, agents, hooks and commands that are installed and updated together.'},
+  enforced:{title:'Enforced settings',one:'rule',many:'rules',lede:'Settings McpHub writes into your tools and keeps there. They live in your agents folder, so a new machine gets them with your skills and rules. For now: the tools Claude Code is denied.'},
 };
 const SKILL_ORIGIN={perso:'Yours',vendor:'Adopted',external:'Other tools'};
 const SKILL_TARGETS=[['claude_code','Claude Code'],['cursor','Cursor'],['claude_app','Claude app']];
@@ -1283,7 +1296,7 @@ async function agentsCall(url,options){
 }
 function agentsSend(method,url,body){return agentsCall(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})}
 function agentsEnter(kind){
-  if(skillKind!==kind){skillKind=kind;skillOrigins.clear();document.getElementById('skill-search').value='';pendingUndo=null;agentsResult=''}
+  if(skillKind!==kind){skillKind=kind;skillOrigins.clear();document.getElementById('skill-search').value='';pendingUndo=null;pendingEnforced=null;agentsResult='';enforcedProblem('')}
   renderSkills();fetchSkills();
 }
 async function fetchSkills(){
@@ -1422,13 +1435,20 @@ function renderSkills(){
   const items=(Array.isArray(c.items)?c.items:[]).filter(x=>x&&typeof x.name==='string');
   const pool=items.filter(x=>x.type===skillKind);
   document.getElementById('agents-add').classList.toggle('hidden',skillKind!=='skill');
-  document.getElementById('agents-check').classList.toggle('hidden',skillKind==='rule');
+  document.getElementById('agents-check').classList.toggle('hidden',skillKind==='rule'||skillKind==='enforced');
+  document.getElementById('enforced-form').classList.toggle('hidden',skillKind!=='enforced');
   document.getElementById('skill-search-box').classList.toggle('hidden',skillKind==='rule'||pool.length<2);
   document.getElementById('skill-origins').classList.toggle('hidden',skillKind!=='skill'||!pool.length);
   document.querySelectorAll('#skill-origins .facet').forEach(b=>b.setAttribute('aria-pressed',skillOrigins.has(b.dataset.origin)));
   document.getElementById('agents-tools').innerHTML=agentsToolsHtml(s);
   document.getElementById('agents-notices').innerHTML=agentsNoticesHtml(s);
   document.getElementById('agents-result').innerHTML=agentsResult;
+  if(skillKind==='enforced'){
+    document.getElementById('skill-count').textContent='';autoBox.innerHTML='';
+    document.getElementById('agents-notices').innerHTML+=enforcedNoticesHtml(s);
+    list.innerHTML=enforcedListHtml(s);
+    return;
+  }
   const raw=document.getElementById('skill-search').value.trim(),q=raw.toLowerCase();
   const filtered=skillKind==='skill'&&skillOrigins.size>0;
   const shown=pool.filter(x=>(!filtered||skillOrigins.has(x.origin))&&(!q||x.name.toLowerCase().includes(q)||String(x.description||'').toLowerCase().includes(q)))
@@ -1506,6 +1526,84 @@ async function agentUndo(button){
     await agentsSend('POST','/api/agents/rollback',{name:t.name});
     pendingUndo=null;notify('Previous copy of '+t.label+' restored');await agentsAfterWrite(null);
   }catch(e){pendingUndo=null;agentsShowResult(agentsPanel('bad','The update of '+t.label+' was not undone',e.message));await fetchSkills()}
+}
+
+// ─── Enforced settings : les outils refusés à Claude Code ───
+const ENFORCED_STATE={applied:['Added by McpHub',''],adopted:['Already there',''],missing:['Not in Claude Code yet','bad'],error:['Not applied','bad']};
+function enforcedClient(status){
+  const e=status&&status.enforced,clients=e&&Array.isArray(e.clients)?e.clients:[];
+  return clients.find(c=>c&&c.id==='claude')||{deny:[],file:'',wired:false};
+}
+function enforcedRules(status){const deny=enforcedClient(status).deny;return (Array.isArray(deny)?deny:[]).filter(r=>r&&typeof r.rule==='string')}
+function enforcedNoticesHtml(status){
+  const e=status.enforced||{},c=enforcedClient(status);
+  let html='';
+  if(e.source_error)html+=agentsPanel('bad','The list of enforced settings cannot be read','Nothing is added or removed until this file is fixed.',[e.source_error]);
+  if(c.error)html+=agentsPanel('bad','The settings of Claude Code cannot be changed','McpHub writes nothing to this file until it is fixed.',[c.error]);
+  if(e.available===false)html+=agentsPanel('quiet','Not applied yet','Your agents folder is still at ~/.MemoryPilot/agents. Run McpHub agents move in a terminal: enforced settings are applied from the McpHub folder only.');
+  else if(!c.wired)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: run McpHub agents setup --tools claude in a terminal.');
+  return html;
+}
+function enforcedRow(r,file){
+  const [label,cls]=ENFORCED_STATE[r.state]||ENFORCED_STATE.missing;
+  const rule=esc(r.rule),where=`<span class="mono">${esc(file)}</span>`,asking=pendingEnforced===r.rule;
+  const note=r.state==='applied'?`In ${where}. Removing it here removes it there.`
+    :r.state==='adopted'?`Was in ${where} before McpHub. It stays there if you remove it here.`
+    :r.state==='missing'&&r.detail?esc(r.detail):'';
+  const question=r.state==='adopted'?`Remove <b class="mono">${rule}</b> from this list? It stays in ${where}, where it was before McpHub: Claude Code keeps denying it until you delete that line yourself.`
+    :r.state==='applied'?`Stop denying <b class="mono">${rule}</b>? McpHub removes it from ${where}, and Claude Code offers the tool to agents again.`
+    :`Remove <b class="mono">${rule}</b> from this list?`;
+  const ask=asking?`<div class="confirm" role="alert"><span>${question}</span><button type="button" class="btn" onclick="enforcedRemoveCancel()">Keep it</button><button type="button" class="btn btn-danger solid" onclick="enforcedRemove(this)">Remove rule</button></div>`:'';
+  return `<li class="row" data-rule="${rule}">
+    ${mark(r.rule.replace(/^mcp__/,''))}
+    <div class="what">
+      <div class="name"><span class="rule">${rule}</span><span class="tag${cls?' '+cls:''}">${label}</span></div>
+      ${note?`<div class="meta"><span>${note}</span></div>`:''}
+      ${r.state==='error'&&r.detail?`<p class="problem">${IC.alert}<span>${esc(r.detail)}</span></p>`:''}
+    </div>
+    <div class="act">${asking?'':`<button type="button" class="btn btn-danger" aria-label="Remove ${rule}" onclick="enforcedRemoveAsk(this)">Remove</button>`}</div>${ask}
+  </li>`;
+}
+function enforcedListHtml(status){
+  const rules=enforcedRules(status),c=enforcedClient(status);
+  if(pendingEnforced&&!rules.some(r=>r.rule===pendingEnforced))pendingEnforced=null;
+  if(rules.length)return rules.map(r=>enforcedRow(r,c.file)).join('');
+  return emptyState('No enforced setting yet',`Deny a tool to Claude Code with the field above. McpHub writes the rule to <code>permissions.deny</code> in <code>${esc(c.file)}</code>, changes nothing else in that file, and puts the rule back if it disappears. The list is kept in <code>${esc((status.enforced||{}).source||'')}</code>.`);
+}
+function enforcedProblem(text){
+  const box=document.getElementById('enforced-error');
+  box.innerHTML=text?IC.alert+`<span>${esc(text)}</span>`:'';box.classList.toggle('hidden',!text);
+  document.getElementById('enforced-form').classList.toggle('missing',!!text);
+}
+async function enforcedAdd(event){
+  event.preventDefault();
+  const input=document.getElementById('enforced-rule'),button=document.getElementById('enforced-submit'),rule=input.value.trim();
+  const refused=!rule?'Type the name of a tool or of an MCP server.'
+    :/^mcp__/.test(rule)&&/[()]/.test(rule)?'Claude Code ignores an mcp__ rule that has parentheses. Name the server (mcp__server) or one tool (mcp__server__tool) instead.'
+    :enforcedRules(agentStatus).some(r=>r.rule===rule)?'This rule is already in the list.':'';
+  if(refused){enforcedProblem(refused);input.focus();return}
+  busy(button,'Adding');
+  try{
+    const d=await agentsSend('POST','/api/agents/enforced/deny',{rule});
+    input.value='';enforcedProblem('');
+    notify(d.state==='adopted'?d.rule+' was already in Claude Code: kept as it is':d.state==='applied'?d.rule+' denied to Claude Code':d.rule+' added to the list');
+    await agentsAfterWrite(d.sync);
+  }catch(e){enforcedProblem(e.message);input.focus()}
+  idle(button,'Add rule');
+}
+function enforcedRemoveAsk(el){
+  pendingEnforced=el.closest('.row').dataset.rule;renderSkills();
+  const first=document.querySelector('#skill-list .confirm .btn');if(first)first.focus();
+}
+function enforcedRemoveCancel(){pendingEnforced=null;renderSkills()}
+async function enforcedRemove(button){
+  const rule=button.closest('.row').dataset.rule;busy(button,'Removing');
+  try{
+    const d=await agentsSend('POST','/api/agents/enforced/deny/remove',{rule});
+    pendingEnforced=null;notify(rule+' removed from the list');
+    await agentsAfterWrite(d.sync);
+    if(d.left_in_place&&!(d.sync&&Array.isArray(d.sync.errors)&&d.sync.errors.length))agentsShowResult(agentsPanel('quiet','Still denied in Claude Code',`${rule} is still in ${d.file}. McpHub did not put it there, so it does not remove it: delete that line yourself if you no longer want it.`));
+  }catch(e){pendingEnforced=null;agentsShowResult(agentsPanel('bad',rule+' was not removed',e.message));await fetchSkills()}
 }
 
 // ─── Panneau de lecture : un élément, une mise à jour à relire, un skill à ajouter ───

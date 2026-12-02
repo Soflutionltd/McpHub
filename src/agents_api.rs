@@ -1,4 +1,5 @@
-//! Routes `/api/agents/*` du tableau de bord : skills, règles et plugins des agents.
+//! Routes `/api/agents/*` du tableau de bord : skills, règles et plugins des agents, et
+//! réglages imposés aux clients.
 //!
 //! Les lectures (`status`, `item`) ne font que lire des fichiers et tournent dans le démon.
 //!
@@ -15,7 +16,7 @@
 //! commande accepte un chemin local ou une adresse SSH pour un dépôt ; la page, seulement
 //! `owner/repo`, `owner/repo@skill` ou une adresse https.
 
-use mcp_hub::agents::{auto_update, layout, manage, sync};
+use mcp_hub::agents::{auto_update, enforced, layout, manage, sync};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -28,6 +29,8 @@ const APPLY_LIMIT: Duration = Duration::from_secs(180);
 const MAX_REPO_CHARS: usize = 300;
 const MAX_REPO_PATH_CHARS: usize = 200;
 const MAX_BRANCH_CHARS: usize = 100;
+/// Longueur maximale d'une règle reçue de la page.
+const MAX_RULE_CHARS: usize = 300;
 /// Fin de la sortie d'erreur d'une commande, jointe à une réponse quand elle n'a rien rendu
 /// de lisible.
 const STDERR_SHOWN_CHARS: usize = 600;
@@ -470,6 +473,8 @@ pub enum Write {
     ApplySkill,
     Rollback,
     Settings,
+    EnforcedDenyAdd,
+    EnforcedDenyRemove,
 }
 
 impl Write {
@@ -484,6 +489,8 @@ impl Write {
             "/api/agents/skills/apply" => ("POST", Write::ApplySkill),
             "/api/agents/rollback" => ("POST", Write::Rollback),
             "/api/agents/settings" => ("PUT", Write::Settings),
+            "/api/agents/enforced/deny" => ("POST", Write::EnforcedDenyAdd),
+            "/api/agents/enforced/deny/remove" => ("POST", Write::EnforcedDenyRemove),
             "/api/agents/status" | "/api/agents/item" => {
                 return Err(Reply::error(405, "method", "Method not allowed"))
             }
@@ -506,6 +513,8 @@ impl Write {
             Write::ApplySkill => "agents.skills.apply",
             Write::Rollback => "agents.rollback",
             Write::Settings => "agents.settings",
+            Write::EnforcedDenyAdd => "agents.enforced.deny.add",
+            Write::EnforcedDenyRemove => "agents.enforced.deny.remove",
         }
     }
 }
@@ -769,6 +778,42 @@ pub async fn write(write: Write, body: &str) -> Outcome {
                 Err(busy) => (None, busy),
             };
             outcome(write, keys.as_deref(), reply)
+        }
+        Write::EnforcedDenyAdd | Write::EnforcedDenyRemove => {
+            let adding = write == Write::EnforcedDenyAdd;
+            let rule = required_field(&data, "rule").and_then(|rule| {
+                let rule = rule.trim();
+                if rule.chars().count() > MAX_RULE_CHARS || rule.chars().any(char::is_control) {
+                    return Err(Reply::invalid(format!(
+                        "rule must be one line of at most {} characters",
+                        MAX_RULE_CHARS
+                    )));
+                }
+                // Un retrait n'a pas à être une règle valide : une règle écrite à la main
+                // dans le fichier source doit pouvoir en sortir.
+                if adding || rule.is_empty() {
+                    enforced::check_rule(rule).map_err(Reply::invalid)?;
+                }
+                // Passée en argument d'une commande : jamais prise pour une option.
+                if rule.starts_with("--") {
+                    return Err(Reply::invalid("rule cannot start with --"));
+                }
+                Ok(rule)
+            });
+            let rule = match rule {
+                Ok(rule) => rule,
+                Err(reply) => return outcome(write, None, reply),
+            };
+            let (command, label) = if adding {
+                ("add-deny", "add an enforced setting")
+            } else {
+                ("remove-deny", "remove an enforced setting")
+            };
+            let reply = match Running::begin(label) {
+                Ok(_running) => run(&["enforced", command, rule], SYNC_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, Some(rule), reply)
         }
     }
 }

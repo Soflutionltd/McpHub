@@ -604,6 +604,16 @@ fn les_ecritures_sont_reservees_a_la_page() {
         ),
         ("POST", "/api/agents/rollback", json!({"name": "demo"})),
         ("PUT", "/api/agents/settings", json!({"auto": true})),
+        (
+            "POST",
+            "/api/agents/enforced/deny",
+            json!({"rule": "mcp__Example_Server"}),
+        ),
+        (
+            "POST",
+            "/api/agents/enforced/deny/remove",
+            json!({"rule": "mcp__Example_Server"}),
+        ),
     ];
     for (method, path, body) in &writes {
         // Le jeton principal (celui des clients MCP) lit, mais n'écrit pas.
@@ -623,6 +633,8 @@ fn les_ecritures_sont_reservees_a_la_page() {
     assert!(!sandbox.p("mp/config/agents-updates.json").exists());
     assert!(!sandbox.agents("vendor/.updates").exists());
     assert!(!sandbox.agents("vendor/.backups").exists());
+    assert!(!sandbox.agents("enforced.json").exists());
+    assert!(!sandbox.p("home/.claude/settings.json").exists());
     // Chaque refus est au journal d'audit.
     let audit = sandbox.read("hub/audit.jsonl");
     for action in [
@@ -633,6 +645,8 @@ fn les_ecritures_sont_reservees_a_la_page() {
         "agents.skills.apply",
         "agents.rollback",
         "agents.settings",
+        "agents.enforced.deny.add",
+        "agents.enforced.deny.remove",
     ] {
         assert!(
             audit
@@ -744,6 +758,156 @@ fn la_page_synchronise_et_change_les_reglages() {
         audit.contains("agents.settings:auto,delay_days,trusted"),
         "{}",
         audit
+    );
+}
+
+#[test]
+fn la_page_impose_et_retire_un_outil_refuse() {
+    let mut sandbox = fixture("enforced");
+    let settings = "{\n  \"model\": \"opus\",\n  \"permissions\": {\n    \"deny\": [\n      \"mcp__Example_Server\"\n    ]\n  }\n}\n";
+    sandbox.write("home/.claude/settings.json", settings);
+    sandbox.serve();
+    let deny = |sandbox: &Sandbox| -> Value {
+        let (status, state) = sandbox.get("/api/agents/status");
+        assert_eq!(status, 200, "{}", state);
+        state["enforced"]["clients"][0]["deny"].clone()
+    };
+
+    // Rien d'imposé : l'état le dit, avec le fichier source et celui du client.
+    let (_, state) = sandbox.get("/api/agents/status");
+    let enforced = &state["enforced"];
+    assert_eq!(enforced["available"], true, "{}", enforced);
+    assert_eq!(enforced["source_error"], Value::Null);
+    assert!(enforced["source"]
+        .as_str()
+        .unwrap()
+        .ends_with("/mp/agents/enforced.json"));
+    assert_eq!(enforced["clients"][0]["id"], "claude");
+    assert_eq!(enforced["clients"][0]["wired"], true);
+    assert_eq!(enforced["clients"][0]["file"], "~/.claude/settings.json");
+    assert_eq!(enforced["clients"][0]["deny"], json!([]));
+
+    // Une ligne déjà là est adoptée, une nouvelle est posée.
+    let (status, added) = sandbox.page(
+        "POST",
+        "/api/agents/enforced/deny",
+        json!({"rule": "mcp__Example_Server"}),
+    );
+    assert_eq!(status, 200, "{}", added);
+    assert_eq!(added["state"], "adopted", "{}", added);
+    assert_eq!(sandbox.read("home/.claude/settings.json"), settings);
+    let (status, added) = sandbox.page(
+        "POST",
+        "/api/agents/enforced/deny",
+        json!({"rule": "  WebSearch  "}),
+    );
+    assert_eq!(status, 200, "{}", added);
+    assert_eq!(added["rule"], "WebSearch");
+    assert_eq!(added["state"], "applied", "{}", added);
+    assert_eq!(added["sync"]["errors"], json!([]));
+    let with_rule = settings.replace(
+        "\"mcp__Example_Server\"\n",
+        "\"mcp__Example_Server\",\n      \"WebSearch\"\n",
+    );
+    assert_eq!(sandbox.read("home/.claude/settings.json"), with_rule);
+    assert_eq!(
+        deny(&sandbox),
+        json!([
+            {"rule": "mcp__Example_Server", "state": "adopted", "detail": null},
+            {"rule": "WebSearch", "state": "applied", "detail": null},
+        ])
+    );
+
+    // Refus : sans effet, vide, en double, d'un autre type, trop longue.
+    for (body, said) in [
+        (json!({"rule": "mcp__example__tool(a:b)"}), "parentheses"),
+        (json!({"rule": "   "}), "cannot be empty"),
+        (json!({"rule": "WebSearch"}), "already in the list"),
+        (json!({"rule": 3}), "rule must be a non-empty string"),
+        (json!({}), "rule is required"),
+        (json!({"rule": "--json"}), "cannot start with --"),
+        (json!({"rule": "x".repeat(301)}), "at most 300 characters"),
+    ] {
+        let (status, refused) = sandbox.page("POST", "/api/agents/enforced/deny", body.clone());
+        assert_eq!(status, 400, "{} -> {}", body, refused);
+        assert_eq!(refused["code"], "invalid", "{}", refused);
+        assert!(
+            refused["error"].as_str().unwrap().contains(said),
+            "{}",
+            refused
+        );
+    }
+    assert_eq!(sandbox.read("home/.claude/settings.json"), with_rule);
+
+    // Retraits : la règle posée part, la règle adoptée reste chez le client et la page le sait.
+    let (status, removed) = sandbox.page(
+        "POST",
+        "/api/agents/enforced/deny/remove",
+        json!({"rule": "WebSearch"}),
+    );
+    assert_eq!(status, 200, "{}", removed);
+    assert_eq!(removed["left_in_place"], false, "{}", removed);
+    assert_eq!(sandbox.read("home/.claude/settings.json"), settings);
+    let (status, removed) = sandbox.page(
+        "POST",
+        "/api/agents/enforced/deny/remove",
+        json!({"rule": "mcp__Example_Server"}),
+    );
+    assert_eq!(status, 200, "{}", removed);
+    assert_eq!(removed["left_in_place"], true, "{}", removed);
+    assert_eq!(removed["file"], "~/.claude/settings.json");
+    assert_eq!(sandbox.read("home/.claude/settings.json"), settings);
+    assert_eq!(deny(&sandbox), json!([]));
+    assert!(!sandbox.agents("enforced.json").exists());
+    let (status, missing) = sandbox.page(
+        "POST",
+        "/api/agents/enforced/deny/remove",
+        json!({"rule": "WebSearch"}),
+    );
+    assert_eq!(status, 404, "{}", missing);
+    assert_eq!(missing["code"], "not_found");
+
+    // Des réglages illisibles : la règle est gardée dans la liste, l'état dit pourquoi elle
+    // n'est pas posée, et le fichier n'est pas écrit.
+    sandbox.write("home/.claude/settings.json", "{ not json");
+    let (status, added) = sandbox.page(
+        "POST",
+        "/api/agents/enforced/deny",
+        json!({"rule": "WebSearch"}),
+    );
+    assert_eq!(status, 200, "{}", added);
+    assert_eq!(added["state"], "error", "{}", added);
+    assert!(
+        added["sync"]["errors"]
+            .to_string()
+            .contains("not valid JSON"),
+        "{}",
+        added
+    );
+    assert_eq!(sandbox.read("home/.claude/settings.json"), "{ not json");
+    let (_, state) = sandbox.get("/api/agents/status");
+    assert!(
+        state["enforced"]["clients"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not valid JSON"),
+        "{}",
+        state["enforced"]
+    );
+
+    // Au journal d'audit : l'action et la règle validée.
+    let audit = sandbox.read("hub/audit.jsonl");
+    for action in [
+        "agents.enforced.deny.add:WebSearch",
+        "agents.enforced.deny.add:mcp__Example_Server",
+        "agents.enforced.deny.remove:WebSearch",
+        "agents.enforced.deny.remove:mcp__Example_Server",
+    ] {
+        assert!(audit.contains(action), "{} absent :\n{}", action, audit);
+    }
+    assert!(
+        !audit.contains("agents.enforced.deny.add:mcp__example__tool"),
+        "une règle refusée n'est pas le sujet d'une action"
     );
 }
 
