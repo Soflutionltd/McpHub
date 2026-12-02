@@ -167,6 +167,15 @@ fn seul_l_outil_designe_est_servi_par_le_cache() {
 }
 
 #[test]
+fn un_appel_qui_saute_le_cache_y_range_la_reponse_fraiche() {
+    let mut hub = Hub::start("frais", json!({ "tools": ["docs__get_page"] }));
+    assert_eq!(hub.call("get_page", false), ("call 1".into(), false));
+    assert_eq!(hub.call("get_page", true), ("call 2".into(), false));
+    // L'appel suivant sert la réponse fraîche, pas celle d'avant.
+    assert_eq!(hub.call("get_page", false), ("call 2".into(), true));
+}
+
+#[test]
 fn sans_liste_rien_n_est_servi_par_le_cache() {
     let mut hub = Hub::start("vide", json!({}));
     assert_eq!(hub.call("get_page", false), ("call 1".into(), false));

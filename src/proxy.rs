@@ -3256,9 +3256,10 @@ impl ProxyServer {
 
         // Cache hit short-circuit: only for the tools listed in settings.responseCache.tools,
         // only when caller didn't bypass. Ni readOnlyHint: true ni le nom n'y admettent un outil.
-        let cache_ttl = cache_settings
-            .cache_ttl(&server, &tool, read_only_hint)
-            .filter(|_| !bypass_cache);
+        let cache_ttl = cache_settings.cache_ttl(&server, &tool, read_only_hint);
+        // `bypass_cache` saute la lecture du cache, pas son rangement : la réponse fraîche
+        // remplace l'ancienne, sinon l'appel suivant resservirait celle d'avant.
+        let cache_read_ttl = cache_ttl.filter(|_| !bypass_cache);
         // Règle inchangée : tout appel qui n'est pas une lecture (par le nom, par readOnlyHint
         // ou parce qu'il est listé) vide le cache de son serveur.
         let mutating = !cache_settings.is_read(&server, &tool, read_only_hint);
@@ -3268,7 +3269,7 @@ impl ProxyServer {
         let process_key = route.key().to_string();
         // Relevée avant l'appel : une écriture concurrente la fait avancer.
         let cache_generation = self.response_cache.generation(&process_key);
-        if let Some(ttl) = cache_ttl {
+        if let Some(ttl) = cache_read_ttl {
             if let Some(hit) = self.response_cache.get_within(
                 &process_key,
                 &tool,
