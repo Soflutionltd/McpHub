@@ -461,9 +461,12 @@ pub fn take_report() -> Option<(String, String)> {
     (!report.is_empty()).then(|| (report.text(false), report.text(true)))
 }
 
+/// Les noms mis à jour tout seuls, puis les éléments retenus (nom, raison).
+pub type PendingReport = (Vec<String>, Vec<(String, String)>);
+
 /// Le compte rendu que `take_report` dira, lu sans le consommer : ce qui a été mis à jour
 /// tout seul et ce qui a été retenu, avec la raison (pour les yeux de l'utilisateur).
-pub fn pending_report() -> Option<(Vec<String>, Vec<(String, String)>)> {
+pub fn pending_report() -> Option<PendingReport> {
     let report: Report = read_json(report_path());
     (!report.is_empty()).then(|| {
         (
