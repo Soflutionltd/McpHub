@@ -373,7 +373,10 @@ async fn run(args: &[&str], limit: Duration) -> Reply {
 const AUTO_SYNC_EVERY: Duration = Duration::from_secs(120);
 /// Première passe peu après le démarrage, une fois les serveurs lancés.
 const AUTO_SYNC_FIRST: Duration = Duration::from_secs(30);
-/// Remplace les deux délais, en secondes (essais).
+/// Après une passe en erreur (un fichier verrouillé, une commande `claude` en échec), la
+/// suivante attend : la synchronisation réessaie tout à chaque fois.
+const AUTO_SYNC_AFTER_ERROR: Duration = Duration::from_secs(30 * 60);
+/// Remplace les trois délais, en secondes (essais).
 const AUTO_SYNC_EVERY_VARIABLE: &str = "MCPHUB_AGENTS_SYNC_EVERY";
 
 /// Le réglage `agents.autoSync` de `config.json`, vrai tant qu'il n'y est pas écrit `false`.
@@ -394,23 +397,34 @@ fn auto_sync_wanted(enabled: bool, location: layout::Location, set_up: bool) -> 
 }
 
 /// Une passe de fond : la synchronisation (qui n'écrit rien quand rien n'a changé), puis la
-/// mise à jour automatique quand elle est due. Sautée quand une écriture est en cours.
-async fn auto_sync_pass() {
-    if !auto_sync_wanted(auto_sync_setting(), layout::location(), sync::is_set_up()) {
-        return;
+/// mise à jour automatique quand elle est due. Sautée quand une écriture, une passe de mise
+/// à jour ou un déménagement du dossier est en cours. Faux quand la synchronisation a rendu
+/// des erreurs.
+async fn auto_sync_pass() -> bool {
+    if !auto_sync_wanted(auto_sync_setting(), layout::location(), sync::is_set_up())
+        || mcp_hub::agents::updates_locked()
+    {
+        return true;
     }
     let Ok(_running) = Running::begin("background sync") else {
-        return;
+        return true;
     };
-    if let Err(reply) = run_child(&["sync"], SYNC_LIMIT).await {
-        eprintln!(
-            "[McpHub][WARN] agents: background sync: {}",
-            reply.failure().unwrap_or_default()
-        );
-        return;
+    match run_child(&["sync"], SYNC_LIMIT).await {
+        Ok((_, value)) => {
+            if value["errors"].as_array().is_some_and(|e| !e.is_empty()) {
+                return false;
+            }
+        }
+        Err(reply) => {
+            eprintln!(
+                "[McpHub][WARN] agents: background sync: {}",
+                reply.failure().unwrap_or_default()
+            );
+            return false;
+        }
     }
     if !auto_update::due() {
-        return;
+        return true;
     }
     match run_child(&["auto-update"], CHECK_LIMIT).await {
         Ok((0, _)) => {}
@@ -423,6 +437,7 @@ async fn auto_sync_pass() {
             reply.failure().unwrap_or_default()
         ),
     }
+    true
 }
 
 /// Boucle du démon : garde les outils branchés sur le dossier des agents.
@@ -434,8 +449,12 @@ pub async fn auto_sync_loop() {
         .map(Duration::from_secs);
     tokio::time::sleep(forced.unwrap_or(AUTO_SYNC_FIRST)).await;
     loop {
-        auto_sync_pass().await;
-        tokio::time::sleep(forced.unwrap_or(AUTO_SYNC_EVERY)).await;
+        let wait = if auto_sync_pass().await {
+            AUTO_SYNC_EVERY
+        } else {
+            AUTO_SYNC_AFTER_ERROR
+        };
+        tokio::time::sleep(forced.unwrap_or(wait)).await;
     }
 }
 

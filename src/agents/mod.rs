@@ -239,6 +239,14 @@ pub fn alone_on_updates(action: impl FnOnce() -> i32) -> i32 {
     })
 }
 
+/// Une passe de mise à jour ou un déménagement du dossier (`agents move`) tient-il le verrou
+/// de l'emplacement courant ? Sans rien créer.
+pub fn updates_locked() -> bool {
+    layout::root().is_some_and(|root| {
+        UpdatesLock::held(&UpdatesLock::path_under(&root, auto_update::LOCK_KEY))
+    })
+}
+
 /// Comme `alone_on_updates`, sans rien écrire : `None` quand une passe est déjà en cours.
 pub fn try_alone_on_updates(action: impl FnOnce() -> i32) -> Option<i32> {
     let _lock = UpdatesLock::path(auto_update::LOCK_KEY).and_then(UpdatesLock::try_acquire_at)?;
