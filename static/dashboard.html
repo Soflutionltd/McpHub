@@ -2096,8 +2096,34 @@ async function fetchSettings(){
   try{
     const r=await fetch('/api/settings/view');const d=await r.json();
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
-    settingsView=d;renderSettings();
+    settingsView=d;renderSettings();fetchCacheUsage();
   }catch(e){settingsView=null;box.innerHTML=problemPanel('Settings unavailable',e.message)}
+}
+// Usage du cache de réponses (/api/metrics, champ cache) : par outil, les appels envoyés au serveur et ceux
+// servis par le cache, pour choisir la liste « Cached tools ». null tant que rien n'est lu.
+let cacheUsage=null,cacheUsageError='';
+async function fetchCacheUsage(){
+  try{
+    const r=await fetch('/api/metrics');const d=await r.json();
+    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    cacheUsage=d.cache&&typeof d.cache==='object'?d.cache:{};cacheUsageError='';
+  }catch(e){cacheUsage=null;cacheUsageError=e.message}
+  const box=document.getElementById('cache-usage');
+  if(box)box.innerHTML=cacheUsageHtml();
+}
+function cacheUsageHtml(){
+  const intro='<p class="group-note">Calls since McpHub started, to help you choose the list. A tool sent to its server many times is a candidate when its answer does not change; a tool served from the cache is already saving calls.</p>';
+  if(cacheUsageError)return intro+`<p class="note" role="status">These figures are not available: ${esc(cacheUsageError)}</p>`;
+  if(!cacheUsage)return '';
+  const listed=new Set((Array.isArray(settingValue('responseCache.tools'))?settingValue('responseCache.tools'):[]).map(item=>typeof item==='string'?item:`${item.server}__${item.tool}`));
+  const rows=Object.entries(cacheUsage.servers||{}).flatMap(([server,usage])=>Object.entries(usage&&usage.tools||{}).map(([tool,n])=>({name:`${server}__${tool}`,sent:Number(n.sent_to_server)||0,served:Number(n.served_from_cache)||0})))
+    .sort((a,b)=>b.sent-a.sent||b.served-a.served||a.name.localeCompare(b.name));
+  if(!rows.length)return intro+'<ul class="rows">'+emptyState('No call recorded yet','Figures appear here after the first tool call that goes through McpHub.')+'</ul>';
+  return intro+`<div class="tbl-wrap" role="region" tabindex="0" aria-label="Calls sent to the server and served from the cache, by tool"><table style="min-width:520px">
+    <thead><tr><th scope="col">Tool</th><th scope="col" class="r">Sent to the server</th><th scope="col" class="r">Served from the cache</th><th scope="col">In the list</th></tr></thead>
+    <tbody>${rows.map(t=>`<tr><td><span class="mono">${esc(t.name)}</span></td><td class="r">${count(t.sent)}</td><td class="r">${count(t.served)}</td><td>${listed.has(t.name)?'Yes':'<span class="muted">No</span>'}</td></tr>`).join('')}</tbody>
+    <tfoot><tr><td>All tools</td><td class="r">${count(cacheUsage.sent_to_server)}</td><td class="r">${count(cacheUsage.served_from_cache)}</td><td></td></tr></tfoot>
+  </table></div>`;
 }
 function settingValue(path){return path.split('.').reduce((v,k)=>v==null?v:v[k],settingsView)}
 function settingRow(title,text,control,cls){return `<div class="setting${cls?' '+cls:''}"><div><div class="title">${title}</div><p>${text}</p></div>${control}</div>`}
@@ -2162,6 +2188,7 @@ function renderSettings(){
       ${sNumber('responseCache.ttlSecs','Keep answers for','An identical call to a tool listed below, within this time, is answered from memory. 0 turns the cache off.',0,3600,'seconds')}
       ${sList('responseCache.tools','Cached tools','Only these tools are answered from the cache, written server__tool and separated by commas. List a tool only when its answer does not change from one call to the next. Nothing is cached while this list is empty.','docs__get-page')}
     </div>
+    <div id="cache-usage">${cacheUsageHtml()}</div>
     <h2 id="settings-confirmations" tabindex="-1">Confirmations</h2>
     <p class="group-note">${IC.lock}Only this page can change the settings from here down. No agent tool can, and the token of MCP clients is refused.</p>
     <div class="group">
