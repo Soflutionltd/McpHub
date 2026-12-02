@@ -33,6 +33,10 @@ use std::path::{Path, PathBuf};
 const MANIFEST_FILE: &str = ".manifest.json";
 const SYNC_LOG: &str = "agents-sync.log";
 const MANIFEST_VERSION: u32 = 1;
+/// Révision de la façon de brancher les outils, comptée dans l'empreinte : l'augmenter fait
+/// refaire le branchement des installations existantes à leur synchronisation suivante.
+/// 2 : Gemini CLI reçoit les règles en bloc et plus par import.
+const WIRING_REVISION: u32 = 2;
 /// Que Cursor lise `~/.cursor/rules/agents.mdc` n'est pas documenté. Interrupteur unique :
 /// à false, la synchronisation suivante retire la règle générée.
 const CURSOR_RULE_FROM_AGENTS_MD: bool = true;
@@ -364,8 +368,9 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
     let mut cursor_skills = cursor_skills;
     cursor_skills.sort();
     let text = format!(
-        "v{}|{}|cursor_rule={}|{}|{}|{}|cursor_skills={}|{}|{}|{}|{}|{}",
+        "v{}|wiring={}|{}|cursor_rule={}|{}|{}|{}|cursor_skills={}|{}|{}|{}|{}|{}",
         MANIFEST_VERSION,
+        WIRING_REVISION,
         tools.join(","),
         CURSOR_RULE_FROM_AGENTS_MD,
         rules,
@@ -748,10 +753,15 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
         });
     }
     if has("gemini") {
-        out.push(Entry::Import {
+        // En bloc, pas par import : Gemini CLI refuse un `@chemin` qui sort de la racine du
+        // fichier qui importe (`~/.gemini` pour ce GEMINI.md, liens résolus), et le dossier
+        // des agents est ailleurs. Source : `validateImportPath` dans
+        // packages/core/src/utils/memoryImportProcessor.ts de google-gemini/gemini-cli
+        // (v0.72.0). L'import noté par une version précédente est retiré par `reconcile`.
+        out.push(Entry::Block {
             tool: "gemini".into(),
             path: paths.gemini.join("GEMINI.md"),
-            text: import_text(&rules_path),
+            sha256: block_sha.clone(),
             created_file: false,
         });
     }

@@ -299,7 +299,9 @@ fn relancer_ne_cree_aucun_doublon() {
     let rules = home.rules().display().to_string();
     let import = format!("@{}", rules);
     assert_eq!(home.read(".claude/CLAUDE.md").matches(&import).count(), 1);
-    assert_eq!(home.read(".gemini/GEMINI.md").matches(&import).count(), 1);
+    let gemini = home.read(".gemini/GEMINI.md");
+    assert_eq!(gemini.matches("MemoryPilot agents: begin").count(), 1);
+    assert!(!gemini.contains(&import), "{}", gemini);
     assert_eq!(
         home.read(".codex/AGENTS.md")
             .matches("MemoryPilot agents: begin")
@@ -573,6 +575,182 @@ fn un_changement_de_regles_regenere_les_copies() {
     home.run(&["agents", "sync"]);
     assert_eq!(home.read(".cursor/rules/agents.mdc"), "my edit\n");
     assert!(home.read(".codex/AGENTS.md").contains("Use spaces."));
+}
+
+/// Remet Gemini CLI comme une version précédente l'avait branché : les règles importées par
+/// une ligne `@chemin` sous son commentaire marqueur dans `gemini_md`, l'entrée `import` au
+/// manifeste, et une empreinte d'avant le changement de branchement.
+fn gemini_wired_by_import(home: &Home, gemini_md: &str, created_file: bool) -> String {
+    let import = format!(
+        "<!-- MemoryPilot agents: your rules, imported from MemoryPilot -->\n@{}\n",
+        home.rules().display()
+    );
+    home.write(".gemini/GEMINI.md", &gemini_md.replace("{import}", &import));
+    let mut manifest = home.manifest();
+    let entries = manifest["entries"].as_array_mut().unwrap();
+    let noted = entries
+        .iter_mut()
+        .find(|entry| entry["tool"] == "gemini")
+        .expect("gemini entry");
+    assert_eq!(noted["kind"], "block");
+    *noted = serde_json::json!({
+        "kind": "import",
+        "tool": "gemini",
+        "path": home.p(".gemini/GEMINI.md"),
+        "text": import,
+        "created_file": created_file,
+    });
+    manifest["inputs"] = "fingerprint of the previous wiring".into();
+    home.write(
+        ".McpHub/agents/.manifest.json",
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+    import
+}
+
+fn gemini_entries(home: &Home) -> Vec<String> {
+    home.manifest()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["tool"] == "gemini")
+        .map(|entry| entry["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn gemini_recoit_les_regles_en_bloc_a_cote_du_contenu_de_l_utilisateur() {
+    let home = Home::new("gemini-block");
+    home.mkdirs(&[".gemini"]);
+    home.write(".gemini/GEMINI.md", "Gemini own.\n");
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    let out = home.stdout(&["agents", "setup"]);
+    assert!(
+        out.contains("write rules block in ~/.gemini/GEMINI.md"),
+        "{}",
+        out
+    );
+    // Aucune ligne d'import : Gemini CLI refuse un chemin hors de ~/.gemini.
+    assert_eq!(
+        home.read(".gemini/GEMINI.md"),
+        "Gemini own.\n\n<!-- MemoryPilot agents: begin -->\n<!-- Generated from ~/.McpHub/agents/rules/AGENTS.md by MemoryPilot: edit that file, not this block. -->\nBe brief.\n<!-- MemoryPilot agents: end -->\n"
+    );
+    assert_eq!(gemini_entries(&home), ["block"]);
+    std::fs::write(home.rules(), "Be precise.\n").unwrap();
+    home.run(&["agents", "sync"]);
+    let gemini = home.read(".gemini/GEMINI.md");
+    assert!(
+        gemini.starts_with("Gemini own.\n\n") && gemini.contains("Be precise."),
+        "{}",
+        gemini
+    );
+    assert!(!gemini.contains("Be brief."), "{}", gemini);
+    home.run(&["agents", "uninstall"]);
+    assert_eq!(home.read(".gemini/GEMINI.md"), "Gemini own.\n");
+}
+
+#[test]
+fn l_import_pose_dans_gemini_md_devient_un_bloc_sans_toucher_au_reste() {
+    let home = Home::new("gemini-migrate");
+    home.mkdirs(&[".gemini"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.run(&["agents", "setup"]);
+    let import = gemini_wired_by_import(
+        &home,
+        "# Mine\n\nBefore.\n\n{import}\nAfter, with `code` and a [link](https://example.com).\n",
+        false,
+    );
+    let kept = "# Mine\n\nBefore.\n\nAfter, with `code` and a [link](https://example.com).\n";
+
+    // Un essai à blanc annonce la migration sans rien écrire.
+    let before = home.read(".gemini/GEMINI.md");
+    let out = home.stdout(&["agents", "setup", "--dry-run"]);
+    assert!(
+        out.contains("would remove rules import from ~/.gemini/GEMINI.md")
+            && out.contains("would write rules block in ~/.gemini/GEMINI.md"),
+        "{}",
+        out
+    );
+    assert_eq!(home.read(".gemini/GEMINI.md"), before);
+    assert_eq!(gemini_entries(&home), ["import"]);
+
+    // La synchronisation suivante retire l'import et pose le bloc, une fois.
+    home.run(&["agents", "sync"]);
+    let gemini = home.read(".gemini/GEMINI.md");
+    assert_eq!(
+        gemini,
+        format!(
+            "{}\n<!-- MemoryPilot agents: begin -->\n<!-- Generated from ~/.McpHub/agents/rules/AGENTS.md by MemoryPilot: edit that file, not this block. -->\nBe brief.\n<!-- MemoryPilot agents: end -->\n",
+            kept
+        )
+    );
+    assert!(!gemini.contains(&import) && !gemini.contains("imported from MemoryPilot"));
+    assert_eq!(gemini_entries(&home), ["block"]);
+    let log = home.read(".McpHub/agents-state/logs/agents-sync.log");
+    assert!(
+        log.contains("remove rules import from ~/.gemini/GEMINI.md")
+            && log.contains("write rules block in ~/.gemini/GEMINI.md"),
+        "{}",
+        log
+    );
+
+    // Relancer n'écrit plus rien et ne double rien.
+    let watched = vec![
+        home.p(".gemini/GEMINI.md"),
+        home.p(".McpHub/agents/.manifest.json"),
+    ];
+    let written = mtimes(&watched);
+    std::thread::sleep(Duration::from_millis(30));
+    home.run(&["agents", "sync"]);
+    home.run(&["agents", "setup"]);
+    assert_eq!(home.read(".gemini/GEMINI.md"), gemini);
+    assert_eq!(mtimes(&watched[..1]), written[..1]);
+
+    home.run(&["agents", "uninstall"]);
+    assert_eq!(home.read(".gemini/GEMINI.md"), kept);
+}
+
+#[test]
+fn un_gemini_md_cree_pour_l_import_ne_garde_que_le_bloc() {
+    let home = Home::new("gemini-migrate-created");
+    home.mkdirs(&[".gemini"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.run(&["agents", "setup"]);
+    gemini_wired_by_import(&home, "{import}", true);
+    home.run(&["agents", "sync"]);
+    let gemini = home.read(".gemini/GEMINI.md");
+    assert!(
+        gemini.starts_with("<!-- MemoryPilot agents: begin -->\n")
+            && gemini.ends_with("Be brief.\n<!-- MemoryPilot agents: end -->\n"),
+        "{}",
+        gemini
+    );
+    assert_eq!(gemini_entries(&home), ["block"]);
+    // Le fichier n'existait que pour McpHub : le débranchement le retire.
+    home.run(&["agents", "uninstall"]);
+    assert!(!home.p(".gemini/GEMINI.md").exists());
+}
+
+#[test]
+fn un_import_modifie_a_la_main_reste_a_cote_du_bloc() {
+    let home = Home::new("gemini-migrate-edited");
+    home.mkdirs(&[".gemini"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.run(&["agents", "setup"]);
+    gemini_wired_by_import(&home, "{import}", false);
+    // L'utilisateur a réécrit le commentaire : ce texte n'est plus celui que McpHub a posé.
+    let edited = home
+        .read(".gemini/GEMINI.md")
+        .replace("your rules, imported from MemoryPilot", "my rules");
+    home.write(".gemini/GEMINI.md", &edited);
+    home.run(&["agents", "sync"]);
+    let gemini = home.read(".gemini/GEMINI.md");
+    assert!(
+        gemini.starts_with(&edited) && gemini.matches("MemoryPilot agents: begin").count() == 1,
+        "{}",
+        gemini
+    );
+    assert_eq!(gemini_entries(&home), ["block"]);
 }
 
 #[test]
@@ -1772,10 +1950,23 @@ fn le_demenagement_emmene_le_dossier_son_etat_et_recable_les_outils() {
             .count(),
         1
     );
-    assert_eq!(
-        home.read(".gemini/GEMINI.md"),
-        format!("# Mine\n\n@{}\n", new_rules)
+    // Dans GEMINI.md, l'import écrit à la main suit le dossier et le bloc est régénéré.
+    let gemini = home.read(".gemini/GEMINI.md");
+    assert!(
+        gemini.starts_with(&format!(
+            "# Mine\n\n@{}\n\n<!-- MemoryPilot agents: begin -->",
+            new_rules
+        )),
+        "{}",
+        gemini
     );
+    assert!(
+        gemini.contains("Generated from ~/.McpHub/agents/rules/AGENTS.md by MemoryPilot")
+            && gemini.ends_with("Be brief.\n<!-- MemoryPilot agents: end -->\n"),
+        "{}",
+        gemini
+    );
+    assert_eq!(gemini.matches("MemoryPilot agents: begin").count(), 1);
     assert!(home
         .read(".codex/AGENTS.md")
         .contains("Generated from ~/.McpHub/agents/rules/AGENTS.md by MemoryPilot"));
@@ -1831,6 +2022,7 @@ fn un_demenagement_a_blanc_n_ecrit_rien() {
         "would repoint rules in ~/.config/opencode/opencode.json",
         "would point Claude Code marketplace memorypilot at ~/.McpHub/agents/plugins",
         "would regenerate ~/.codex/AGENTS.md",
+        "would regenerate ~/.gemini/GEMINI.md",
         "would regenerate ~/.cursor/rules/agents.mdc",
     ] {
         assert!(
