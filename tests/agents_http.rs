@@ -1704,6 +1704,10 @@ fn l_etat_dit_par_outil_et_par_contenu_ce_qui_est_ecrit_et_lu() {
     assert!(state["session_note"]
         .as_str()
         .is_some_and(|note| note.contains("restart")));
+    // L'application Claude n'est pas un outil branché : l'état dit comment elle lit les skills.
+    assert!(state["on_demand_note"].as_str().is_some_and(
+        |note| note.contains("skills_list") && note.contains("only when the agent asks")
+    ));
 
     // Écrit là où l'outil dit lire : emplacement et source, jamais « vérifié ».
     for (tool, location) in [

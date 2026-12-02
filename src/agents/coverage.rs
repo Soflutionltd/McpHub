@@ -122,6 +122,11 @@ fn unconfirmed(source: &'static str, detail: &str, action: &'static str) -> Read
 /// pour les règles.
 pub const SESSION_NOTE: &str = "A session that is already open keeps the rules it loaded when it started: restart it to pick up a change. Claude Code and Codex say they notice new or edited skills on their own; in the other tools, restart to be sure.";
 
+/// Une application qui ne lit aucun dossier de skills (l'application Claude) n'est pas un
+/// outil branché : rien n'est écrit chez elle. McpHub sert ses skills à son agent, qui doit
+/// les demander ; ils ne se déclenchent pas seuls comme ceux d'un outil branché.
+pub const ON_DEMAND_NOTE: &str = "An app that reads no skills folder, like the Claude desktop app, is not a connected tool: McpHub writes nothing there. Its agent reads your skills through McpHub instead (mcphub_call, server \"mcphub\", tools skills_list and skill_read), and McpHub tells it so when a conversation starts. There, a skill is used only when the agent asks for it: it does not load by itself as it does in a connected tool.";
+
 /// Le fichier d'instructions de Codex au-delà duquel la lecture s'arrête, par défaut.
 /// Source : developers.openai.com/codex/guides/agents-md, « stops adding files once the
 /// combined size reaches the limit defined by `project_doc_max_bytes` (32 KiB by default) ».

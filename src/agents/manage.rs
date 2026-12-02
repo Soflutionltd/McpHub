@@ -412,6 +412,7 @@ pub fn status() -> Result<Value, String> {
             }))
             .collect::<Vec<_>>(),
         "session_note": coverage::SESSION_NOTE,
+        "on_demand_note": coverage::ON_DEMAND_NOTE,
         "auto_update": {
             "auto": updates.auto,
             "auto_forced": auto_update::auto_forced(),
