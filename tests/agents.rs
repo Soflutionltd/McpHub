@@ -738,6 +738,117 @@ fn un_gemini_md_cree_pour_l_import_ne_garde_que_le_bloc() {
 }
 
 #[test]
+fn un_gemini_md_lie_est_ecrit_dans_le_fichier_reel_et_reste_un_lien() {
+    let home = Home::new("gemini-linked");
+    home.mkdirs(&[".gemini", ".config/devin"]);
+    home.write("dotfiles/GEMINI.md", "My gemini.\n");
+    home.write("dotfiles/DEVIN.md", "My devin.\n");
+    std::os::unix::fs::symlink(home.p("dotfiles/GEMINI.md"), home.p(".gemini/GEMINI.md")).unwrap();
+    std::os::unix::fs::symlink(
+        home.p("dotfiles/DEVIN.md"),
+        home.p(".config/devin/AGENTS.md"),
+    )
+    .unwrap();
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.run(&["agents", "setup"]);
+    for (link, real) in [
+        (".gemini/GEMINI.md", "dotfiles/GEMINI.md"),
+        (".config/devin/AGENTS.md", "dotfiles/DEVIN.md"),
+    ] {
+        assert!(is_link_to(&home.p(link), &home.p(real)), "{}", link);
+        let text = home.read(real);
+        assert!(
+            text.starts_with("My ")
+                && text.ends_with("Be brief.\n<!-- MemoryPilot agents: end -->\n"),
+            "{}",
+            text
+        );
+    }
+
+    // L'import d'une version précédente est retiré du fichier réel, pas laissé derrière le lien.
+    let import = gemini_wired_by_import(&home, "My gemini.\n\n{import}", false);
+    assert!(is_link_to(
+        &home.p(".gemini/GEMINI.md"),
+        &home.p("dotfiles/GEMINI.md")
+    ));
+    home.run(&["agents", "sync"]);
+    assert!(is_link_to(
+        &home.p(".gemini/GEMINI.md"),
+        &home.p("dotfiles/GEMINI.md")
+    ));
+    let text = home.read("dotfiles/GEMINI.md");
+    assert!(!text.contains(&import), "{}", text);
+    assert!(
+        text.starts_with("My gemini.\n\n<!-- MemoryPilot agents: begin -->"),
+        "{}",
+        text
+    );
+    assert_eq!(text.matches("MemoryPilot agents: begin").count(), 1);
+
+    home.run(&["agents", "uninstall"]);
+    assert_eq!(home.read("dotfiles/GEMINI.md"), "My gemini.\n");
+    assert_eq!(home.read("dotfiles/DEVIN.md"), "My devin.\n");
+    assert!(is_link_to(
+        &home.p(".gemini/GEMINI.md"),
+        &home.p("dotfiles/GEMINI.md")
+    ));
+
+    // Un lien qui ne mène nulle part n'est pas remplacé par un fichier.
+    std::fs::remove_file(home.p("dotfiles/GEMINI.md")).unwrap();
+    let out = home.stdout(&["agents", "setup", "--tools", "gemini"]);
+    assert!(
+        out.contains("~/.gemini/GEMINI.md is a symbolic link to a missing file: not modified"),
+        "{}",
+        out
+    );
+    assert!(std::fs::read_link(home.p(".gemini/GEMINI.md")).is_ok());
+    assert!(out.contains("! Gemini CLI, rules: not written."), "{}", out);
+}
+
+#[test]
+fn ce_qui_a_disparu_depuis_n_est_plus_dit_ecrit() {
+    let home = Home::new("gone");
+    home.mkdirs(&[".gemini", ".codex"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.add_skill("alpha");
+    let out = home.stdout(&["agents", "setup"]);
+    assert!(!out.contains("  ! "), "{}", out);
+    assert_eq!(
+        home.stdout(&["agents", "list-tools"]),
+        "codex\tCodex\ngemini\tGemini CLI\n"
+    );
+    // Le fichier effacé n'est pas refait tant que les règles ne changent pas : l'état le dit.
+    std::fs::remove_file(home.p(".gemini/GEMINI.md")).unwrap();
+    std::fs::remove_file(home.p(".agents/skills/alpha")).unwrap();
+    home.run(&["agents", "sync"]);
+    let listed = home.stdout(&["agents", "list-tools"]);
+    for expected in [
+        "# Gemini CLI, rules: not written. McpHub wrote this, and it is no longer there.",
+        "# Gemini CLI, skills: not written.",
+        "# Codex, skills: not written.",
+    ] {
+        assert!(listed.contains(expected), "{:?} in:\n{}", expected, listed);
+    }
+    assert!(!listed.contains("# Codex, rules"), "{}", listed);
+    // `agents setup` le remet.
+    home.run(&["agents", "setup"]);
+    assert!(home.p(".gemini/GEMINI.md").is_file());
+    assert_eq!(
+        home.stdout(&["agents", "list-tools"]),
+        "codex\tCodex\ngemini\tGemini CLI\n"
+    );
+
+    // Un AGENTS.override.md prend la place d'AGENTS.md chez Codex.
+    home.write(".codex/AGENTS.override.md", "Override.\n");
+    let listed = home.stdout(&["agents", "list-tools"]);
+    assert!(
+        listed.contains("# Codex, rules: written, not guaranteed to be read. ~/.codex/AGENTS.override.md exists"),
+        "{}",
+        listed
+    );
+}
+
+#[test]
 fn un_import_modifie_a_la_main_reste_a_cote_du_bloc() {
     let home = Home::new("gemini-migrate-edited");
     home.mkdirs(&[".gemini"]);

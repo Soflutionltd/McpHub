@@ -590,6 +590,17 @@ fn make_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
     ))
 }
 
+/// Le fichier où écrire pour `path` : lui-même, ou celui qu'il désigne quand c'est un lien
+/// symbolique (une écriture atomique sur le lien le remplacerait par un fichier ordinaire).
+/// `None` pour un lien qui ne mène nulle part.
+fn written_through(path: &Path) -> Option<PathBuf> {
+    if is_symlink(path) {
+        path.canonicalize().ok()
+    } else {
+        Some(path.to_path_buf())
+    }
+}
+
 /// Ajoute `text` après le contenu existant, séparé par une ligne vide.
 fn append_text(content: &str, text: &str) -> String {
     if content.is_empty() {
@@ -1034,6 +1045,13 @@ impl Ctx<'_> {
             Entry::Block {
                 tool, path, sha256, ..
             } => {
+                let Some(real) = written_through(&path) else {
+                    self.skip(format!(
+                        "{} is a symbolic link to a missing file: not modified",
+                        shown
+                    ));
+                    return None;
+                };
                 let rules = std::fs::read_to_string(self.paths.rules()).unwrap_or_default();
                 let block = render_block(&rules, &display(self.paths, &self.paths.rules()));
                 let existing = std::fs::read_to_string(&path).ok();
@@ -1068,7 +1086,7 @@ impl Ctx<'_> {
                     }
                     None => append_text(&content, &block),
                 };
-                let ok = self.write(&path, &updated, format!("write rules block in {}", shown));
+                let ok = self.write(&real, &updated, format!("write rules block in {}", shown));
                 ok.then_some(Entry::Block {
                     tool,
                     path,
@@ -1287,10 +1305,11 @@ impl Ctx<'_> {
                 created_file,
                 ..
             } => {
-                if is_symlink(path) {
+                // Un fichier devenu un lien est modifié là où il est vraiment : le lien reste.
+                let Some(real) = written_through(path) else {
                     return;
-                }
-                let Ok(content) = std::fs::read_to_string(path) else {
+                };
+                let Ok(content) = std::fs::read_to_string(&real) else {
                     return;
                 };
                 let Some(start) = content.find(text.as_str()) else {
@@ -1298,9 +1317,9 @@ impl Ctx<'_> {
                 };
                 let updated = remove_span(&content, start, start + text.len());
                 self.drop_or_write(
-                    path,
+                    &real,
                     &updated,
-                    *created_file,
+                    *created_file && real == *path,
                     format!("remove rules import from {}", shown),
                 );
             }
@@ -1310,7 +1329,10 @@ impl Ctx<'_> {
                 created_file,
                 ..
             } => {
-                let Ok(content) = std::fs::read_to_string(path) else {
+                let Some(real) = written_through(path) else {
+                    return;
+                };
+                let Ok(content) = std::fs::read_to_string(&real) else {
                     return;
                 };
                 let Some((start, end)) = find_block(&content) else {
@@ -1325,9 +1347,9 @@ impl Ctx<'_> {
                 }
                 let updated = remove_span(&content, start, end);
                 self.drop_or_write(
-                    path,
+                    &real,
                     &updated,
-                    *created_file,
+                    *created_file && real == *path,
                     format!("remove rules block from {}", shown),
                 );
             }
@@ -2899,6 +2921,30 @@ fn rules_wired_by_hand(paths: &Paths, tool: &str, file: &Path) -> bool {
     }
 }
 
+/// Ce que l'entrée de règles a écrit est-il encore dans le fichier de l'outil ? La
+/// synchronisation ne refait rien tant que les règles ne changent pas : un fichier ou un bloc
+/// effacé depuis ne doit pas rester annoncé comme écrit.
+fn rules_still_there(entry: &Entry) -> bool {
+    let text = || std::fs::read_to_string(entry.path()).unwrap_or_default();
+    match entry {
+        Entry::Import { text: import, .. } => import
+            .lines()
+            .nth(1)
+            .is_some_and(|line| text().lines().any(|found| found.trim() == line)),
+        Entry::Block { .. } => find_block(&text()).is_some(),
+        Entry::File { path, .. } => path.is_file(),
+        Entry::JsonArray { key, value, .. } => {
+            serde_json::from_str::<Value>(&text()).is_ok_and(|config| {
+                config[key.as_str()]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(value)))
+            })
+        }
+        Entry::Link { path, target, .. } => is_symlink(path) && same_target(path, target),
+        Entry::ClaudePlugin { .. } | Entry::DenyRule { .. } | Entry::CodexSetting { .. } => true,
+    }
+}
+
 /// Les règles chez un outil branché : ce que McpHub a écrit, et ce que l'outil dit en lire.
 fn rules_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
     let with_claude = manifest.tools.iter().any(|t| t == "claude");
@@ -2929,6 +2975,22 @@ fn rules_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
             None,
         );
     }
+    if let Some(entry) = rules_entry(&manifest.entries, tool) {
+        if matches!(entry, Entry::Import { .. }) && tool != "claude" {
+            return content(
+                State::NotWritten,
+                Some("Still wired the way a previous version did it, which this tool does not read. The next sync rewrites it: use Sync now.".into()),
+                None,
+            );
+        }
+        if !rules_still_there(entry) {
+            return content(
+                State::NotWritten,
+                Some("McpHub wrote this, and it is no longer there. Run McpHub agents setup, or disconnect and connect the tool again, to put it back.".into()),
+                None,
+            );
+        }
+    }
     if written.is_none() {
         if file
             .as_deref()
@@ -2951,6 +3013,19 @@ fn rules_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
         .and_then(|file| std::fs::metadata(file).ok())
         .map(|meta| meta.len())
         .unwrap_or(0);
+    // « Codex reads AGENTS.override.md if it exists. Otherwise, Codex reads AGENTS.md. Codex
+    // uses only the first non-empty file at this level. » (même page).
+    let overridden = paths.codex.join("AGENTS.override.md");
+    if tool == "codex" && std::fs::metadata(&overridden).is_ok_and(|meta| meta.len() > 0) {
+        return content(
+            State::Unconfirmed,
+            Some(format!(
+                "{} exists: Codex reads it instead of AGENTS.md, where your rules are.",
+                display(paths, &overridden)
+            )),
+            Some("Remove AGENTS.override.md, or copy your rules into it."),
+        );
+    }
     if tool == "codex" && size > coverage::CODEX_MAX_BYTES {
         return content(
             State::Unconfirmed,
@@ -2979,7 +3054,7 @@ fn skills_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
         .entries
         .iter()
         .filter(|entry| {
-            matches!(entry, Entry::Link { tool, path, .. } if tool == owner && path.starts_with(&folder))
+            matches!(entry, Entry::Link { tool, path, target, .. } if tool == owner && path.starts_with(&folder) && is_symlink(path) && same_target(path, target))
         })
         .count();
     let location = Some(display(paths, &folder));

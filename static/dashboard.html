@@ -1437,7 +1437,7 @@ function agentToolPill(t){
 const RECEIVE_KIND={rules:'Rules',skills:'Skills',plugins:'Plugins',enforced:'Enforced settings'};
 const RECEIVE_STATE={documented:['Written',''],unconfirmed:['May not be read','fair'],unsupported:['Not supported',''],not_written:['Not written','fair'],empty:['Nothing yet','']};
 function toolContents(t){return (Array.isArray(t.contents)?t.contents:[]).filter(c=>c&&RECEIVE_KIND[c.kind]&&RECEIVE_STATE[c.state])}
-function toolAttention(t){return toolContents(t).filter(c=>RECEIVE_STATE[c.state][1]==='fair').length}
+function toolAttention(t){return Number.isInteger(t.needs_attention)?t.needs_attention:toolContents(t).filter(c=>RECEIVE_STATE[c.state][1]==='fair').length}
 function receiveRow(c){
   const [label,cls]=RECEIVE_STATE[c.state];
   const where=c.location?(c.state==='documented'||c.state==='unconfirmed'?'in ':'')+`<span class="mono">${esc(c.location)}</span>`:'';
