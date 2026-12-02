@@ -468,9 +468,9 @@ async fn sync_and_update() -> bool {
 }
 
 /// Les « project skills » de la passe de fond : `apply` quand le réglage est allumé, `clear`
-/// quand il vient d'être éteint. Une passe à vide (une trentaine de projets, 111 skills,
-/// binaire de release, lancement du processus compris) coûte environ PASS_COST de processeur
-/// et n'écrit rien. Un refus (fichier suivi par git, JSON invalide) n'est pas une erreur de la
+/// quand il vient d'être éteint. Une passe à vide coûte environ 20 ms de processeur et n'écrit
+/// rien (mesuré sur 30 projets et 111 skills, binaire de release, lancement du processus
+/// compris, médiane de 30 passes) : toutes les deux minutes, c'est négligeable. Un refus (fichier suivi par git, JSON invalide) n'est pas une erreur de la
 /// passe : il est noté dans l'état du projet, que la page montre.
 async fn project_skills_pass(command: &str) {
     match run_child(&["profiles", command], SYNC_LIMIT).await {

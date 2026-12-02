@@ -924,6 +924,62 @@ McpHub agents cost
 
 Every token figure is an **estimate**, never a measurement: 4 UTF-8 bytes per token, the rule McpHub uses everywhere. Claude's [glossary](https://platform.claude.com/docs/en/about-claude/glossary) gives about 3.5 English characters per token, and about 30% more tokens from Opus 4.7 on, so the real count is likely 15% to 50% higher. Characters are exact. For the real cost after the budget is applied, run `/context` in Claude Code; `/doctor` estimates the listing and names its biggest contributors. The count covers the skills of your agents folder, those of its plugins, and the skills other tools installed in `~/.claude/skills` or `~/.cursor/skills`; those are read from the catalog the last sync wrote, and one that only Cursor has is left out of the Claude Code listing. The count does not know which descriptions a tool dropped, what a project adds (its own `CLAUDE.md`, `AGENTS.md` or skills), nor your Claude Code settings: `skillListingMaxDescChars` moves the 1,536 cut, `skillListingBudgetFraction` the budget.
 
+**Project skills: fewer descriptions where they do not help.** Past its listing budget, Claude Code drops the descriptions of the skills you invoke least, and the agent then picks from names alone. Project skills decides it for you, per project: the skills a project uses keep their full listing, the others keep only their name. It relies on a native Claude Code setting, [`skillOverrides`](https://code.claude.com/docs/en/skills), with the value `"name-only"`: the skill stays listed by name and can still be used. McpHub never writes `"off"`.
+
+Off by default. Declare your families in `profiles.json`, in the agents folder (or in the Skills tab of the dashboard, section Project skills), then turn on **Project skills** in Settings (`"agents": { "projectSkills": true }` under `settings` in `config.json`):
+
+```json
+{
+  "core": ["commit-helper"],
+  "families": {
+    "mobile": { "skills": ["flutter-layout", "store-listing"], "signs": ["flutter"] },
+    "docs": { "skills": ["release-notes"], "files": ["docs/", "mkdocs.*"] }
+  },
+  "projects": {
+    "/Users/you/Code/demo-app": { "force": ["docs"], "exclude": ["mobile"] }
+  }
+}
+```
+
+- **`core`**: skills that stay fully listed everywhere.
+- **`families`**: each family lists its skills and what activates it in a project: built-in `signs` (table below) and `files`, relative paths where `*` stands for any characters in one name and a final `/` asks for a folder. A project can activate several families; a skill in several families stays fully listed as soon as one of them is active.
+- **`projects`** (optional): per folder, families to `force` or `exclude`, or `"off": true` to leave that project alone. A folder named here is handled even when it is not one of your McpHub projects.
+- A skill that is in no family and not in the core **always stays fully listed**. Without `profiles.json`, nothing is written.
+
+| Sign | Present when the project has |
+|---|---|
+| `flutter` | `pubspec.yaml` |
+| `sveltekit` | `svelte.config.*` |
+| `node` | `package.json` |
+| `rust` | `Cargo.toml` |
+| `tauri` | `src-tauri/tauri.conf.json` |
+| `cloudflare` | `wrangler.*` |
+| `supabase` | a `supabase/` folder |
+| `xcode` | `*.xcodeproj` at the root or under `ios/` |
+| `gradle` | `build.gradle*` at the root or under `android/` |
+| `hyperframes` | `hyperframes.json` |
+
+McpHub only checks that these files exist, at the root of the project and in the folder you declared: it runs nothing from the project and reads none of its files. The projects are the `workspaces` of `projects.json`, plus the folders named under `projects` in `profiles.json`. The root of a project is the root of its git repository when it has one (never your home folder): in the trial below, Claude Code applied a `settings.local.json` found there in a subfolder too, and in a git worktree of that repository.
+
+```bash
+McpHub agents profiles                       # families, projects, what each one keeps, estimated listing before and after
+McpHub agents profiles show <folder>         # the families a folder activates, and the skills reduced there
+McpHub agents profiles apply --dry-run       # what would be written, without writing
+McpHub agents profiles apply [<folder>]      # write now (the daemon does it every two minutes)
+McpHub agents profiles clear [<folder>]      # remove what McpHub wrote
+```
+
+What McpHub writes, and what it never touches:
+
+- It writes `skillOverrides` entries in `<project root>/.claude/settings.local.json`, the file where Claude Code itself keeps your permissions for that project. It adds and removes **only the entries it wrote** (remembered in `agents-state/state/project-skills.json`). An entry that is already there, whatever its value, is yours: McpHub never changes or removes it. To keep one skill fully listed in one project, write `"that-skill": "on"` there.
+- Nothing else in the file changes, byte for byte. The write is atomic, a copy of the file is kept in `agents-state/state/project-skills-backups/` before the first change, and McpHub refuses to write at the slightest doubt (invalid JSON, a `skillOverrides` that is not an object, a symbolic link, a file that changed while it was being edited), with the reason shown in the dashboard and in `agents profiles`.
+- **A file tracked by git is never modified.** When the file is neither tracked nor ignored, McpHub adds it to `.git/info/exclude` (local to your clone, never committed) and says so; it never edits the project's `.gitignore`.
+- Turn the setting off, remove a project from the list or delete `profiles.json`, and McpHub takes its entries back, with the key or the file if it had created them and they are empty again.
+- **Plugin skills** (`plugin:skill`) are left alone: Claude Code documents that `skillOverrides` does not affect them. Entries are matched by the **folder name** of a skill.
+- **Claude Code only.** No other tool documents a per-project setting that keeps a skill listed by name without its description, so McpHub writes nothing for them: Codex can only switch a skill off for the whole user ([`[[skills.config]]`](https://developers.openai.com/codex/skills)), and Cursor scopes a skill to files from the skill's own `paths` field ([docs](https://cursor.com/docs/skills)).
+
+A measurement, on one machine, with Claude Code 2.1.295 and `claude -p "/context"`: 111 skills listed at 16.6k tokens; with 40 of them set to `"name-only"`, 11.8k (11.5k with `"off"`, so 40 names cost about 300 tokens). In a throwaway home with 30 skills, the file McpHub wrote for a project that uses 10 of them took the Skills line from 5.5k to 3.3k tokens, in a subfolder and in a git worktree of the project as well, and left it at 5.5k in a project that activates the family. The figures McpHub shows are **estimates** (4 bytes per token) and say so: run `/context` in a session of the project for the real one. A background pass with nothing to do takes about 0.02 s of CPU and writes nothing (30 projects, 111 skills, release binary, process start included); the first pass, which wrote 30 files and asked git about 20 repositories, took 1.8 s.
+
 `McpHub agents move` takes the folder from `~/.MemoryPilot/agents` to `~/.McpHub/agents`: it renames the folder (never copies it), moves the `agents-*` state files, repoints every link, rules import, generated copy and the Claude Code marketplace (which keeps its name, `memorypilot`, so your enabled plugins stay enabled), and leaves at the old path a small folder of links (`skills`, `vendor`, `plugins`, `rules`) so that agent sessions already open keep working. `--dry-run` shows what it would do; running it again only redoes the rewiring. Once the folder is in `~/.McpHub`, the daemon keeps your tools in sync with it: every two minutes it wires new skills and rule changes (nothing is written when nothing changed) and, when automatic updates are on, runs them once a day. Turn that off in the dashboard (Settings, "Keep tools in sync") or with `"agents": { "autoSync": false }` under `settings`.
 
 **Enforced settings.** The same folder can hold `enforced.json`, the settings McpHub writes into a tool and keeps there, one section per tool. It reads two: the tools Claude Code is denied, and what Codex has switched off (below). These settings decide what an agent sees in that tool. What it can do through McpHub (`mcphub_call`, `mcphub_batch`, `mcphub_run`) is a separate layer: McpHub's own permissions (`settings.permissions`), checked on every call, including each call of a batch or a script.
