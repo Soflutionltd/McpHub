@@ -1,9 +1,10 @@
 //! Les « agents » : les règles, skills et plugins de l'utilisateur, branchés dans ses outils.
 //!
-//! Repris de MemoryPilot, qui tourne encore sur le même dossier pendant la transition : le
-//! dossier source reste `~/.MemoryPilot/agents`, et `.manifest.json`, `catalog.json`, les
-//! fichiers d'état et les journaux gardent son format et ses chemins. Même entrée, même
-//! sortie : sinon les deux outils se déferaient l'un l'autre.
+//! Repris de MemoryPilot. Tant que le dossier source est à son ancien emplacement
+//! (`~/.MemoryPilot/agents`), MemoryPilot tourne encore dessus : `.manifest.json`,
+//! `catalog.json`, les fichiers d'état et les journaux gardent son format et ses chemins. Même
+//! entrée, même sortie : sinon les deux outils se déferaient l'un l'autre. Ailleurs (dossier
+//! du hub, `MCPHUB_AGENTS_DIR`), McpHub s'en occupe seul.
 //!
 //! - [`sync`] : brancher le dossier dans les outils, le resynchroniser, le débrancher ;
 //! - [`skills`] : lire les skills du dossier (liste, contenu, fichiers) ;
@@ -235,7 +236,7 @@ fn print_usage() {
     eprintln!(
         "Usage: McpHub agents <command>
 
-  setup [--tools claude,cursor,...] [--dry-run]   Create ~/.MemoryPilot/agents (your rules and skills) and wire it into your tools
+  setup [--tools claude,cursor,...] [--dry-run]   Create the agents folder (your rules and skills) and wire it into your tools
   list-tools                                      List the tools detected on this machine
   sync                                            Wire new skills, regenerate rule copies (no write when nothing changed, never fails)
   uninstall [--tools ...] [--dry-run]             Unwire what setup added; your rules and skills stay
@@ -245,6 +246,9 @@ fn print_usage() {
   update-plugins [NAME] [--apply]                 Show the upstream diff of vendor plugins; --apply installs the reviewed copy
   auto-update                                     Update the adopted third-party skills and plugins without review (delay, safety check)
   rollback-update NAME                            Put the previous copy of a vendor skill or plugin back
+
+  The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
+  only that one exists.
 
   sync, add-skill, update-skills, update-plugins and rollback-update take --json: one JSON document on
   standard output instead of text (with --apply, update-skills and update-plugins then need a NAME)"

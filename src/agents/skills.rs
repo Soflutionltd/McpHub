@@ -1,4 +1,4 @@
-//! Lecture seule des skills de `~/.MemoryPilot/agents/`, pour un client qui ne les charge pas
+//! Lecture seule des skills du dossier `agents`, pour un client qui ne les charge pas
 //! depuis le disque (tableau de bord, application Claude, agent distant).
 //!
 //! Trois sources, par ordre de priorité quand deux skills portent le même nom :

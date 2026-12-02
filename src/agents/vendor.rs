@@ -1,4 +1,4 @@
-//! Skills de tiers rangés dans `~/.MemoryPilot/agents/vendor/<nom>/`.
+//! Skills de tiers rangés dans `vendor/<nom>/` du dossier `agents`.
 //!
 //! Un skill de tiers est la copie d'un dossier de skill (`SKILL.md` et ses fichiers) du dépôt
 //! Git de quelqu'un d'autre. `skill.source.json`, à côté de `SKILL.md`, note d'où il vient

@@ -1,7 +1,7 @@
 //! Mises à jour sans surveillance des skills et plugins de tiers que l'utilisateur a adoptés
 //! (`agents/vendor/*/skill.source.json`, `agents/plugins/*/plugin.source.json`).
 //!
-//! Éteintes tant que `~/.MemoryPilot/config/agents-updates.json` ne contient pas
+//! Éteintes tant que `config/agents-updates.json` (voir `layout.rs`) ne contient pas
 //! `{"auto": true}` (ou `MCPHUB_AGENTS_AUTO_UPDATE=1`). `due()` dit alors, une fois par jour
 //! au plus, qu'une passe `McpHub agents auto-update` est à lancer en arrière-plan. Personne ne
 //! lit de diff, trois règles tiennent donc lieu de lecteur :

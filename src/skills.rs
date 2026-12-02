@@ -2,10 +2,10 @@
 //! le liste.
 //!
 //! Ce module ne fait que lire. La source est `catalog.json`, que `McpHub agents sync` (et
-//! MemoryPilot, sur le même dossier) régénère dans le dossier `agents`. Le catalogue est rendu
-//! tel quel, avec pour chaque skill la description lue dans le front matter de son `SKILL.md`.
-//! C'est le démon qui lit, jamais un serveur enfant. Les actions (synchroniser, mettre à jour,
-//! ajouter) sont dans `agents_api.rs`.
+//! MemoryPilot, tant que le dossier est à son ancien emplacement) régénère dans le dossier
+//! `agents`. Le catalogue est rendu tel quel, avec pour chaque skill la description lue dans
+//! le front matter de son `SKILL.md`. C'est le démon qui lit, jamais un serveur enfant. Les
+//! actions (synchroniser, mettre à jour, ajouter) sont dans `agents_api.rs`.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -16,7 +16,7 @@ const DESCRIPTION_MAX: usize = 320;
 /// Un front matter tient dans les premiers kilo-octets : inutile de lire un fichier entier.
 const FRONT_MATTER_MAX: u64 = 16 * 1024;
 
-/// Dossier `agents` de MemoryPilot. `MCPHUB_AGENTS_DIR` le remplace (essais, instance isolée).
+/// Dossier `agents` (voir `agents/layout.rs` pour son emplacement).
 pub use mcp_hub::agents::agents_dir;
 
 /// Dossier d'un item, s'il est permis de le lire : un chemin relatif reste dans `agents` (aucun

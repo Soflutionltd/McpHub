@@ -1,6 +1,8 @@
 //! `McpHub agents setup`, `sync`, `uninstall` et `list-tools` lancés comme processus enfants
 //! dans un HOME jetable, avec un environnement vide (ni CLAUDE_CONFIG_DIR, ni CODEX_HOME, ...,
-//! ni le vrai PATH). Jamais le dossier `~/.MemoryPilot` ni les outils de l'utilisateur.
+//! ni le vrai PATH). Jamais les dossiers `~/.McpHub` et `~/.MemoryPilot` ni les outils de
+//! l'utilisateur. Un HOME neuf range le dossier des agents dans celui du hub
+//! (`~/.McpHub/agents`) ; l'ancien emplacement a son essai en fin de fichier.
 #![cfg(unix)]
 
 use serde_json::Value;
@@ -54,6 +56,27 @@ impl Home {
 
     fn stdout(&self, args: &[&str]) -> String {
         String::from_utf8_lossy(&self.run(args).stdout).into_owned()
+    }
+
+    /// Comme `run`, avec des variables en plus et sans exiger le succès : code de sortie,
+    /// sortie standard et sortie d'erreur.
+    fn run_env(&self, args: &[&str], vars: &[(&str, &Path)]) -> (i32, String, String) {
+        let mut command = Command::new(BIN);
+        command
+            .args(args)
+            .env_clear()
+            .env("HOME", &self.0)
+            .env("PATH", self.p("bin"))
+            .env("TMPDIR", std::env::temp_dir());
+        for (key, value) in vars {
+            command.env(key, value);
+        }
+        let out = command.output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
     }
 
     /// Comme `run`, avec `git` dans le PATH et sans exiger le succès : code de sortie, sortie
@@ -123,7 +146,7 @@ impl Home {
 
     fn add_skill(&self, name: &str) {
         self.write(
-            &format!(".MemoryPilot/agents/skills/{}/SKILL.md", name),
+            &format!(".McpHub/agents/skills/{}/SKILL.md", name),
             &format!(
                 "---\nname: {}\ndescription: test skill\n---\nDo it.\n",
                 name
@@ -131,12 +154,19 @@ impl Home {
         );
     }
 
+    fn add_legacy_skill(&self, name: &str) {
+        self.write(
+            &format!(".MemoryPilot/agents/skills/{}/SKILL.md", name),
+            &skill_md(name),
+        );
+    }
+
     fn manifest(&self) -> Value {
-        serde_json::from_str(&self.read(".MemoryPilot/agents/.manifest.json")).unwrap()
+        serde_json::from_str(&self.read(".McpHub/agents/.manifest.json")).unwrap()
     }
 
     fn rules(&self) -> PathBuf {
-        self.p(".MemoryPilot/agents/rules/AGENTS.md")
+        self.p(".McpHub/agents/rules/AGENTS.md")
     }
 
     fn all_tools(&self) {
@@ -196,7 +226,7 @@ fn mtimes(paths: &[PathBuf]) -> Vec<SystemTime> {
 fn une_installation_neuve_cree_un_dossier_vide() {
     let home = Home::new("fresh");
     let out = home.stdout(&["agents", "setup"]);
-    let agents = home.p(".MemoryPilot/agents");
+    let agents = home.p(".McpHub/agents");
     assert_eq!(
         files_under(&agents),
         vec![
@@ -208,7 +238,7 @@ fn une_installation_neuve_cree_un_dossier_vide() {
             "vendor/"
         ]
     );
-    let rules = home.read(".MemoryPilot/agents/rules/AGENTS.md");
+    let rules = home.read(".McpHub/agents/rules/AGENTS.md");
     let trimmed = rules.trim();
     assert!(
         trimmed.starts_with("<!--")
@@ -227,14 +257,14 @@ fn une_installation_neuve_cree_un_dossier_vide() {
     assert_eq!(
         files_under(&home.0),
         vec![
-            ".MemoryPilot/",
-            ".MemoryPilot/agents/",
-            ".MemoryPilot/agents/.manifest.json",
-            ".MemoryPilot/agents/catalog.json",
-            ".MemoryPilot/agents/rules/",
-            ".MemoryPilot/agents/rules/AGENTS.md",
-            ".MemoryPilot/agents/skills/",
-            ".MemoryPilot/agents/vendor/",
+            ".McpHub/",
+            ".McpHub/agents/",
+            ".McpHub/agents/.manifest.json",
+            ".McpHub/agents/catalog.json",
+            ".McpHub/agents/rules/",
+            ".McpHub/agents/rules/AGENTS.md",
+            ".McpHub/agents/skills/",
+            ".McpHub/agents/vendor/",
             "bin/"
         ]
     );
@@ -251,7 +281,7 @@ fn list_tools_ne_montre_que_les_outils_detectes() {
         "claude\tClaude Code\ncodex\tCodex\ngemini\tGemini CLI\n"
     );
     assert!(
-        !home.p(".MemoryPilot").exists(),
+        !home.p(".McpHub").exists() && !home.p(".MemoryPilot").exists(),
         "list-tools must not write"
     );
 }
@@ -286,11 +316,11 @@ fn relancer_ne_cree_aucun_doublon() {
     assert_eq!(opencode["instructions"], serde_json::json!([rules]));
     assert!(is_link_to(
         &home.p(".claude/skills/alpha"),
-        &home.p(".MemoryPilot/agents/skills/alpha")
+        &home.p(".McpHub/agents/skills/alpha")
     ));
     assert!(is_link_to(
         &home.p(".agents/skills/alpha"),
-        &home.p(".MemoryPilot/agents/skills/alpha")
+        &home.p(".McpHub/agents/skills/alpha")
     ));
     assert!(is_link_to(
         &home.p("Documents/Cline/Rules/memorypilot-agents.md"),
@@ -329,10 +359,7 @@ fn les_fichiers_existants_et_les_noms_pris_sont_gardes() {
     home.write(".claude/CLAUDE.md", "# My own rules\n\nBe brief.\n");
     home.write(".codex/AGENTS.md", "# Codex rules of mine\n");
     // Le dossier d'un utilisateur déjà en place, avec ses propres règles et skills.
-    home.write(
-        ".MemoryPilot/agents/rules/AGENTS.md",
-        "Always write tests.\n",
-    );
+    home.write(".McpHub/agents/rules/AGENTS.md", "Always write tests.\n");
     home.add_skill("deploy");
     home.add_skill("review");
     home.add_skill("adopted");
@@ -345,7 +372,7 @@ fn les_fichiers_existants_et_les_noms_pris_sont_gardes() {
     std::os::unix::fs::symlink("/elsewhere/review", home.p(".agents/skills/review")).unwrap();
     // Déjà lié à agents/ (comme sur une machine réglée à la main) : adopté.
     std::os::unix::fs::symlink(
-        home.p(".MemoryPilot/agents/skills/adopted"),
+        home.p(".McpHub/agents/skills/adopted"),
         home.p(".claude/skills/adopted"),
     )
     .unwrap();
@@ -363,11 +390,11 @@ fn les_fichiers_existants_et_les_noms_pris_sont_gardes() {
         out
     );
     assert_eq!(
-        home.read(".MemoryPilot/agents/rules/AGENTS.md"),
+        home.read(".McpHub/agents/rules/AGENTS.md"),
         "Always write tests.\n"
     );
     assert!(
-        !home.p(".MemoryPilot/agents/vendor").exists(),
+        !home.p(".McpHub/agents/vendor").exists(),
         "existing folder untouched"
     );
     assert_eq!(
@@ -380,11 +407,11 @@ fn les_fichiers_existants_et_les_noms_pris_sont_gardes() {
     );
     assert!(is_link_to(
         &home.p(".claude/skills/review"),
-        &home.p(".MemoryPilot/agents/skills/review")
+        &home.p(".McpHub/agents/skills/review")
     ));
     assert!(is_link_to(
         &home.p(".agents/skills/deploy"),
-        &home.p(".MemoryPilot/agents/skills/deploy")
+        &home.p(".McpHub/agents/skills/deploy")
     ));
     let claude = home.read(".claude/CLAUDE.md");
     assert!(
@@ -432,12 +459,10 @@ fn les_fichiers_existants_et_les_noms_pris_sont_gardes() {
     assert!(std::fs::symlink_metadata(home.p(".claude/skills/review")).is_err());
     assert!(std::fs::symlink_metadata(home.p(".claude/skills/adopted")).is_err());
     assert_eq!(
-        home.read(".MemoryPilot/agents/rules/AGENTS.md"),
+        home.read(".McpHub/agents/rules/AGENTS.md"),
         "Always write tests.\n"
     );
-    assert!(home
-        .p(".MemoryPilot/agents/skills/deploy/SKILL.md")
-        .is_file());
+    assert!(home.p(".McpHub/agents/skills/deploy/SKILL.md").is_file());
 }
 
 #[test]
@@ -462,16 +487,16 @@ fn sync_branche_les_nouveaux_skills_puis_n_ecrit_rien() {
     let shared_link = home.p(".agents/skills/fresh");
     assert!(is_link_to(
         &claude_link,
-        &home.p(".MemoryPilot/agents/skills/fresh")
+        &home.p(".McpHub/agents/skills/fresh")
     ));
     assert!(is_link_to(
         &shared_link,
-        &home.p(".MemoryPilot/agents/skills/fresh")
+        &home.p(".McpHub/agents/skills/fresh")
     ));
     assert!(!home.p(".cursor/skills").exists());
 
     let watched = vec![
-        home.p(".MemoryPilot/agents/.manifest.json"),
+        home.p(".McpHub/agents/.manifest.json"),
         home.p(".claude/CLAUDE.md"),
         home.p(".codex/AGENTS.md"),
         home.p(".cursor/rules/agents.mdc"),
@@ -496,7 +521,7 @@ fn sync_branche_les_nouveaux_skills_puis_n_ecrit_rien() {
     assert!(per_run < Duration::from_millis(200), "{:?}", per_run);
 
     // Un skill supprimé est débranché à la synchronisation suivante.
-    std::fs::remove_dir_all(home.p(".MemoryPilot/agents/skills/fresh")).unwrap();
+    std::fs::remove_dir_all(home.p(".McpHub/agents/skills/fresh")).unwrap();
     home.run(&["agents", "sync"]);
     assert!(std::fs::symlink_metadata(&claude_link).is_err());
     assert!(std::fs::symlink_metadata(&shared_link).is_err());
@@ -508,11 +533,11 @@ fn sync_n_echoue_jamais() {
     // Pas de manifeste : rien n'est écrit.
     home.run(&["agents", "sync"]);
     assert_eq!(files_under(&home.0), vec!["bin/"]);
-    home.write(".MemoryPilot/agents/.manifest.json", "{ not json");
+    home.write(".McpHub/agents/.manifest.json", "{ not json");
     let out = home.run(&["agents", "sync"]);
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
     assert!(home
-        .read(".MemoryPilot/logs/agents-sync.log")
+        .read(".McpHub/agents-state/logs/agents-sync.log")
         .contains("sync:"));
 }
 
@@ -575,7 +600,7 @@ fn desinstaller_un_outil_puis_tous() {
         .contains("MemoryPilot agents"));
     assert!(is_link_to(
         &home.p(".agents/skills/one"),
-        &home.p(".MemoryPilot/agents/skills/one")
+        &home.p(".McpHub/agents/skills/one")
     ));
     assert_eq!(home.manifest()["tools"].as_array().unwrap().len(), 8);
     // Codex reste débranché à la synchronisation suivante.
@@ -608,11 +633,8 @@ fn desinstaller_un_outil_puis_tous() {
             gone
         );
     }
-    assert_eq!(
-        home.read(".MemoryPilot/agents/rules/AGENTS.md"),
-        "Changed.\n"
-    );
-    assert!(home.p(".MemoryPilot/agents/skills/one/SKILL.md").is_file());
+    assert_eq!(home.read(".McpHub/agents/rules/AGENTS.md"), "Changed.\n");
+    assert!(home.p(".McpHub/agents/skills/one/SKILL.md").is_file());
     assert_eq!(home.manifest()["tools"], serde_json::json!([]));
     // Plus rien de branché : la synchronisation ne fait rien.
     home.add_skill("two");
@@ -672,7 +694,7 @@ fn les_plugins_s_installent_dans_claude_code_une_fois_pour_cursor_et_se_mettent_
     home.mkdirs(&[".claude", ".cursor"]);
     fake_claude(&home);
     home.run(&["agents", "setup", "--tools", "claude,cursor"]);
-    let plugins = ".MemoryPilot/agents/plugins";
+    let plugins = ".McpHub/agents/plugins";
     home.write(
         &format!("{}/kit/.claude-plugin/plugin.json", plugins),
         r#"{"name":"kit","version":"1.0.0"}"#,
@@ -716,8 +738,7 @@ fn les_plugins_s_installent_dans_claude_code_une_fois_pour_cursor_et_se_mettent_
     );
     assert!(std::fs::symlink_metadata(home.p(".agents/skills/polish")).is_err());
     assert!(std::fs::symlink_metadata(home.p(".agents/skills/audit")).is_err());
-    let catalog: Value =
-        serde_json::from_str(&home.read(".MemoryPilot/agents/catalog.json")).unwrap();
+    let catalog: Value = serde_json::from_str(&home.read(".McpHub/agents/catalog.json")).unwrap();
     let kit = catalog["items"]
         .as_array()
         .unwrap()
@@ -798,12 +819,12 @@ fn un_appel_claude_en_echec_est_retente_a_la_synchronisation_suivante() {
     home.mkdirs(&[".claude"]);
     home.run(&["agents", "setup", "--tools", "claude"]);
     home.write(
-        ".MemoryPilot/agents/plugins/kit/.claude-plugin/plugin.json",
+        ".McpHub/agents/plugins/kit/.claude-plugin/plugin.json",
         r#"{"name":"kit"}"#,
     );
     home.run(&["agents", "sync"]);
     assert!(home
-        .read(".MemoryPilot/logs/agents-sync.log")
+        .read(".McpHub/agents-state/logs/agents-sync.log")
         .contains("claude command not found"));
     assert_eq!(
         home.manifest()["inputs"],
@@ -827,7 +848,7 @@ fn cursor_voit_chaque_skill_une_fois() {
     // Lien fait à la main vers le dossier des agents (ancien branchement) et skill d'un
     // tiers du même nom que l'un des nôtres.
     std::os::unix::fs::symlink(
-        home.p(".MemoryPilot/agents/skills/mine"),
+        home.p(".McpHub/agents/skills/mine"),
         home.p(".cursor/skills/mine"),
     )
     .unwrap();
@@ -839,7 +860,7 @@ fn cursor_voit_chaque_skill_une_fois() {
     );
     assert!(is_link_to(
         &home.p(".agents/skills/mine"),
-        &home.p(".MemoryPilot/agents/skills/mine")
+        &home.p(".McpHub/agents/skills/mine")
     ));
     assert!(
         std::fs::symlink_metadata(home.p(".agents/skills/theirs")).is_err(),
@@ -864,7 +885,7 @@ fn cursor_lit_les_liens_de_claude_quand_les_deux_sont_branches() {
     assert!(
         is_link_to(
             &home.p(".agents/skills/mine"),
-            &home.p(".MemoryPilot/agents/skills/mine")
+            &home.p(".McpHub/agents/skills/mine")
         ),
         "Codex needs the shared link"
     );
@@ -875,10 +896,9 @@ fn cursor_lit_les_liens_de_claude_quand_les_deux_sont_branches() {
     );
     assert!(is_link_to(
         &home.p(".claude/skills/mine"),
-        &home.p(".MemoryPilot/agents/skills/mine")
+        &home.p(".McpHub/agents/skills/mine")
     ));
-    let catalog: Value =
-        serde_json::from_str(&home.read(".MemoryPilot/agents/catalog.json")).unwrap();
+    let catalog: Value = serde_json::from_str(&home.read(".McpHub/agents/catalog.json")).unwrap();
     let mine = catalog["items"]
         .as_array()
         .unwrap()
@@ -898,27 +918,26 @@ fn les_skills_de_tiers_sont_lies_sauf_si_un_skill_personnel_porte_le_nom() {
     home.mkdirs(&[".claude", ".cursor"]);
     home.add_skill("mine");
     home.write(
-        ".MemoryPilot/agents/vendor/theirs/SKILL.md",
+        ".McpHub/agents/vendor/theirs/SKILL.md",
         "---\nname: theirs\n---\n",
     );
     home.write(
-        ".MemoryPilot/agents/vendor/mine/SKILL.md",
+        ".McpHub/agents/vendor/mine/SKILL.md",
         "---\nname: mine\n---\n",
     );
     home.run(&["agents", "setup", "--tools", "claude,cursor"]);
     assert!(is_link_to(
         &home.p(".claude/skills/theirs"),
-        &home.p(".MemoryPilot/agents/vendor/theirs")
+        &home.p(".McpHub/agents/vendor/theirs")
     ));
     assert!(
         is_link_to(
             &home.p(".claude/skills/mine"),
-            &home.p(".MemoryPilot/agents/skills/mine")
+            &home.p(".McpHub/agents/skills/mine")
         ),
         "own skill wins"
     );
-    let catalog: Value =
-        serde_json::from_str(&home.read(".MemoryPilot/agents/catalog.json")).unwrap();
+    let catalog: Value = serde_json::from_str(&home.read(".McpHub/agents/catalog.json")).unwrap();
     let theirs = catalog["items"]
         .as_array()
         .unwrap()
@@ -935,15 +954,15 @@ fn les_skills_de_tiers_sont_lies_sauf_si_un_skill_personnel_porte_le_nom() {
     );
     // Un nouveau skill de tiers est branché à la synchronisation suivante, son retrait aussi.
     home.write(
-        ".MemoryPilot/agents/vendor/later/SKILL.md",
+        ".McpHub/agents/vendor/later/SKILL.md",
         "---\nname: later\n---\n",
     );
     home.run(&["agents", "sync"]);
     assert!(is_link_to(
         &home.p(".claude/skills/later"),
-        &home.p(".MemoryPilot/agents/vendor/later")
+        &home.p(".McpHub/agents/vendor/later")
     ));
-    std::fs::remove_dir_all(home.p(".MemoryPilot/agents/vendor/later")).unwrap();
+    std::fs::remove_dir_all(home.p(".McpHub/agents/vendor/later")).unwrap();
     home.run(&["agents", "sync"]);
     assert!(std::fs::symlink_metadata(home.p(".claude/skills/later")).is_err());
 }
@@ -954,16 +973,12 @@ fn le_nettoyage_de_cursor_epargne_les_autres_outils_et_les_dossiers_lies() {
     let home = Home::new("cursor-linked");
     home.mkdirs(&[".cursor"]);
     home.add_skill("mine");
-    std::os::unix::fs::symlink(
-        home.p(".MemoryPilot/agents/skills"),
-        home.p(".cursor/skills"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(home.p(".McpHub/agents/skills"), home.p(".cursor/skills")).unwrap();
     home.run(&["agents", "setup", "--tools", "cursor"]);
-    assert!(home.p(".MemoryPilot/agents/skills/mine/SKILL.md").is_file());
+    assert!(home.p(".McpHub/agents/skills/mine/SKILL.md").is_file());
     assert!(is_link_to(
         &home.p(".agents/skills/mine"),
-        &home.p(".MemoryPilot/agents/skills/mine")
+        &home.p(".McpHub/agents/skills/mine")
     ));
 
     // Un dossier d'un tiers du même nom dans ~/.cursor/skills ne coûte pas son lien à
@@ -973,11 +988,11 @@ fn le_nettoyage_de_cursor_epargne_les_autres_outils_et_les_dossiers_lies() {
     home.add_skill("foo");
     home.write(".cursor/skills/foo/SKILL.md", "---\nname: foo\n---\n");
     home.write(
-        ".MemoryPilot/agents/vendor/bar/SKILL.md",
+        ".McpHub/agents/vendor/bar/SKILL.md",
         "---\nname: bar\n---\n",
     );
     std::os::unix::fs::symlink(
-        home.p(".MemoryPilot/agents/vendor/bar"),
+        home.p(".McpHub/agents/vendor/bar"),
         home.p(".cursor/skills/bar"),
     )
     .unwrap();
@@ -985,14 +1000,14 @@ fn le_nettoyage_de_cursor_epargne_les_autres_outils_et_les_dossiers_lies() {
     assert!(
         is_link_to(
             &home.p(".agents/skills/foo"),
-            &home.p(".MemoryPilot/agents/skills/foo")
+            &home.p(".McpHub/agents/skills/foo")
         ),
         "Codex keeps the skill"
     );
     assert!(
         is_link_to(
             &home.p(".cursor/skills/bar"),
-            &home.p(".MemoryPilot/agents/vendor/bar")
+            &home.p(".McpHub/agents/vendor/bar")
         ),
         "vendor link kept"
     );
@@ -1005,12 +1020,12 @@ fn un_plugin_renomme_remplace_l_ancien() {
     fake_claude(&home);
     home.run(&["agents", "setup", "--tools", "claude"]);
     home.write(
-        ".MemoryPilot/agents/plugins/kit/.claude-plugin/plugin.json",
+        ".McpHub/agents/plugins/kit/.claude-plugin/plugin.json",
         r#"{"name":"kit"}"#,
     );
     home.run(&["agents", "sync"]);
     home.write(
-        ".MemoryPilot/agents/plugins/kit/.claude-plugin/plugin.json",
+        ".McpHub/agents/plugins/kit/.claude-plugin/plugin.json",
         r#"{"name":"kit2"}"#,
     );
     home.run(&["agents", "sync"]);
@@ -1030,10 +1045,10 @@ fn un_plugin_renomme_remplace_l_ancien() {
 fn le_catalogue_liste_les_elements_avec_leurs_cibles() {
     let home = Home::new("catalog");
     home.mkdirs(&[".claude"]);
-    home.write(".MemoryPilot/agents/rules/AGENTS.md", "# Rules\n");
+    home.write(".McpHub/agents/rules/AGENTS.md", "# Rules\n");
     home.add_skill("mine");
     home.write(
-        ".MemoryPilot/agents/vendor/theirs/SKILL.md",
+        ".McpHub/agents/vendor/theirs/SKILL.md",
         "---\nname: theirs\n---\n",
     );
     home.write(".mcphub/config.json", r#"{"servers":{"gh":{"command":"npx","args":["-y","@modelcontextprotocol/server-github@2025.4.8"],"env":{"GITHUB_TOKEN":"ghp_secret_value"}}}}"#);
@@ -1060,7 +1075,7 @@ fn le_catalogue_liste_les_elements_avec_leurs_cibles() {
     )
     .unwrap();
     home.run(&["agents", "setup", "--tools", "claude"]);
-    let text = home.read(".MemoryPilot/agents/catalog.json");
+    let text = home.read(".McpHub/agents/catalog.json");
     assert!(
         !text.contains("ghp_secret_value"),
         "never copies MCP environment"
@@ -1159,7 +1174,7 @@ fn un_skill_de_tiers_s_ajoute_se_met_a_jour_et_s_annule_en_ligne_de_commande() {
     home.git(&repo, &["add", "-A"]);
     home.git(&repo, &["commit", "--quiet", "-m", "v1"]);
     let spec = format!("{}@alpha", repo.display());
-    let stored = ".MemoryPilot/agents/vendor/alpha/SKILL.md";
+    let stored = ".McpHub/agents/vendor/alpha/SKILL.md";
 
     // Sans dépôt : l'usage, code 2. Rien n'est écrit.
     let (code, _, err) = home.run_with_git(&["agents", "add-skill"]);
@@ -1193,7 +1208,7 @@ fn un_skill_de_tiers_s_ajoute_se_met_a_jour_et_s_annule_en_ligne_de_commande() {
     assert!(
         is_link_to(
             &home.p(".claude/skills/alpha"),
-            &home.p(".MemoryPilot/agents/vendor/alpha")
+            &home.p(".McpHub/agents/vendor/alpha")
         ),
         "appliquer synchronise les outils"
     );
@@ -1221,7 +1236,7 @@ fn un_skill_de_tiers_s_ajoute_se_met_a_jour_et_s_annule_en_ligne_de_commande() {
         err
     );
 
-    // Annuler remet v1 et note la version annulée dans l'état partagé avec MemoryPilot.
+    // Annuler remet v1 et note la version annulée dans l'état des mises à jour.
     for bad in [
         vec!["agents", "rollback-update"],
         vec!["agents", "rollback-update", "../x"],
@@ -1246,7 +1261,7 @@ fn un_skill_de_tiers_s_ajoute_se_met_a_jour_et_s_annule_en_ligne_de_commande() {
     assert!(out.contains("alpha: previous copy restored"), "{}", out);
     assert!(home.read(stored).contains("Alpha v1"));
     let state: Value =
-        serde_json::from_str(&home.read(".MemoryPilot/state/agents-updates.json")).unwrap();
+        serde_json::from_str(&home.read(".McpHub/agents-state/state/agents-updates.json")).unwrap();
     assert!(
         state["items"]["skill:alpha"]["rejected"].is_string(),
         "{}",
@@ -1259,15 +1274,15 @@ fn un_skill_de_tiers_s_ajoute_se_met_a_jour_et_s_annule_en_ligne_de_commande() {
     assert!(out.starts_with("0 updated, 0 held back, "), "{}", out);
     assert!(home.read(stored).contains("Alpha v1"));
     let state: Value =
-        serde_json::from_str(&home.read(".MemoryPilot/state/agents-updates.json")).unwrap();
+        serde_json::from_str(&home.read(".McpHub/agents-state/state/agents-updates.json")).unwrap();
     assert!(state["last_run"].as_u64().unwrap() > 0, "{}", state);
-    let locks = files_under(&home.p(".MemoryPilot/state"))
+    let locks = files_under(&home.p(".McpHub/agents-state/state"))
         .into_iter()
         .filter(|name| name.ends_with(".lock"))
         .count();
     assert_eq!(locks, 0, "le verrou des passes est rendu");
     assert!(home
-        .read(".MemoryPilot/logs/agents-updates.log")
+        .read(".McpHub/agents-state/logs/agents-updates.log")
         .contains("alpha: rolled back"));
 
     // Pas de plugin, commande inconnue : code 2.
@@ -1323,7 +1338,7 @@ fn les_commandes_json_rendent_un_seul_document() {
     home.git(&repo, &["add", "-A"]);
     home.git(&repo, &["commit", "--quiet", "-m", "v1"]);
     let location = repo.display().to_string();
-    let stored = ".MemoryPilot/agents/vendor/alpha/SKILL.md";
+    let stored = ".McpHub/agents/vendor/alpha/SKILL.md";
 
     let (code, staged) = json(&["agents", "add-skill", &location, "--json"]);
     assert_eq!(code, 0, "{}", staged);
@@ -1383,4 +1398,76 @@ fn les_commandes_json_rendent_un_seul_document() {
     let (code, plugins) = json(&["agents", "update-plugins", "--json"]);
     assert_eq!(code, 0, "{}", plugins);
     assert_eq!(plugins["items"], serde_json::json!([]));
+}
+
+// ─── Où est le dossier ───────────────────────────────────────────────────
+
+const OLD: &str = ".MemoryPilot/agents";
+const NEW: &str = ".McpHub/agents";
+
+fn skill_md(name: &str) -> String {
+    format!(
+        "---\nname: {}\ndescription: test skill\n---\nDo it.\n",
+        name
+    )
+}
+
+#[test]
+fn le_dossier_est_celui_du_hub_sauf_si_seul_l_ancien_existe() {
+    // Rien n'existe : nouvelle installation, dans le dossier du hub.
+    let fresh = Home::new("where-fresh");
+    fresh.run(&["agents", "setup"]);
+    assert!(fresh.p(NEW).join("rules/AGENTS.md").is_file());
+    assert!(!fresh.p(".MemoryPilot").exists());
+
+    // Seul l'ancien existe : il sert, avec son état sous la racine de MemoryPilot.
+    let legacy = Home::new("where-legacy");
+    legacy.mkdirs(&[".claude"]);
+    legacy.add_legacy_skill("mine");
+    legacy.run(&["agents", "setup", "--tools", "claude"]);
+    assert!(is_link_to(
+        &legacy.p(".claude/skills/mine"),
+        &legacy.p(OLD).join("skills/mine")
+    ));
+    legacy.add_legacy_skill("second");
+    legacy.run(&["agents", "sync"]);
+    assert!(legacy.p(".MemoryPilot/logs/agents-sync.log").is_file());
+    assert!(!legacy.p(".McpHub").exists(), "nothing in the hub folder");
+
+    // Les deux existent : celui du hub.
+    let both = Home::new("where-both");
+    both.mkdirs(&[".claude"]);
+    both.add_legacy_skill("old-one");
+    both.write(
+        &format!("{}/skills/new-one/SKILL.md", NEW),
+        &skill_md("new-one"),
+    );
+    both.run(&["agents", "setup", "--tools", "claude"]);
+    assert!(is_link_to(
+        &both.p(".claude/skills/new-one"),
+        &both.p(NEW).join("skills/new-one")
+    ));
+    assert!(std::fs::symlink_metadata(both.p(".claude/skills/old-one")).is_err());
+    assert!(!both.p(OLD).join(".manifest.json").exists());
+
+    // MCPHUB_AGENTS_DIR passe avant tout, MCPHUB_HOME déplace le dossier du hub.
+    let custom = both.p("elsewhere/agents");
+    std::fs::create_dir_all(custom.join("skills/third")).unwrap();
+    std::fs::write(custom.join("skills/third/SKILL.md"), skill_md("third")).unwrap();
+    let (code, out, err) = both.run_env(
+        &["agents", "setup", "--tools", "claude"],
+        &[("MCPHUB_AGENTS_DIR", &custom)],
+    );
+    assert_eq!(code, 0, "{}{}", out, err);
+    assert!(custom.join(".manifest.json").is_file());
+    assert!(is_link_to(
+        &both.p(".claude/skills/third"),
+        &custom.join("skills/third")
+    ));
+    let moved_hub = Home::new("where-hub-home");
+    let hub = moved_hub.p("hub");
+    let (code, out, err) = moved_hub.run_env(&["agents", "setup"], &[("MCPHUB_HOME", &hub)]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    assert!(hub.join("agents/rules/AGENTS.md").is_file());
+    assert!(!moved_hub.p(".McpHub").exists());
 }

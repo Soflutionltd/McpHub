@@ -10,7 +10,7 @@
 // moteur (qui admet `_` et les majuscules) : une skill rangée sous un tel nom n'est pas servie.
 // L'aide du SDK fait le reste (empreintes, front matter, lecture vérifiée, pagination,
 // notification des changements).
-import { watch } from 'node:fs';
+import { statSync, watch } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
 
@@ -43,6 +43,27 @@ const reloadDebounceMs = 300;
 // est comparé à intervalle fixe, sur un nombre borné d'entrées.
 const pollIntervalMs = 5_000;
 const fingerprintEntryLimit = 20_000;
+
+function isDirectory(path) {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Dossier d'agents, résolu comme le démon (src/agents/layout.rs) : MCPHUB_AGENTS_DIR ; sinon
+ * <dossier du hub>/agents s'il existe ; sinon ~/.MemoryPilot/agents s'il existe (l'ancien
+ * emplacement) ; sinon <dossier du hub>/agents (nouvelle installation).
+ */
+export function resolveAgentsDirectory({ env, hubDirectory, homeDirectory }) {
+  const custom = env.MCPHUB_AGENTS_DIR;
+  if (custom && custom.trim()) return custom;
+  const hubAgents = join(hubDirectory, 'agents');
+  const legacyAgents = join(homeDirectory, '.MemoryPilot', 'agents');
+  return !isDirectory(hubAgents) && isDirectory(legacyAgents) ? legacyAgents : hubAgents;
+}
 
 function isInside(root, path) {
   return path === root || path.startsWith(`${root}${sep}`);

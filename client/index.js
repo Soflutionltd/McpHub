@@ -12,7 +12,7 @@ import { CLIENT_INFO_META_KEY, McpServer } from '@modelcontextprotocol/server';
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { encode as encodeToon } from '@toon-format/toon';
 import { z } from 'zod';
-import { holdCatalogRequests, serveAgentSkills } from './skills.js';
+import { holdCatalogRequests, resolveAgentsDirectory, serveAgentSkills } from './skills.js';
 import { resultTokens } from './tokens.js';
 
 // Instance nommée (un McpHub par client) : mêmes règles que le moteur Rust.
@@ -106,8 +106,12 @@ const hookInjectionsPath = process.env.MEMORYPILOT_DB
 // Au-delà, la session a pu être compactée ou reprise ailleurs : recall complet.
 const hookInjectionMaxAgeMs = 10 * 60_000;
 
-// Dossier des skills, comme le démon le résout (src/agents/layout.rs).
-const agentsDirectory = process.env.MCPHUB_AGENTS_DIR || join(memoryPilotRoot, 'agents');
+// Dossier des skills, comme le démon le résout (src/agents/layout.rs), lu au démarrage.
+const agentsDirectory = resolveAgentsDirectory({
+  env: process.env,
+  hubDirectory,
+  homeDirectory: homedir()
+});
 // Le serveur MCP démarre sans attendre la lecture des skills (un client qui attend plus de 3 s
 // un serveur stdio peut ne pas l'interroger). Un skills/list arrivé avant la fin de cette
 // lecture l'attend, pas plus longtemps que ce délai : au-delà il reçoit ce qui est lu.

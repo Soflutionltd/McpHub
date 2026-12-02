@@ -788,6 +788,59 @@ try {
     'the skill of a folder created after startup'
   );
 
+  // -------------------------------------------------------------------------
+  // Where the agents folder is, without MCPHUB_AGENTS_DIR: the hub folder first, the former
+  // ~/.MemoryPilot/agents only while it is the only one, the hub folder for a new install.
+  // -------------------------------------------------------------------------
+  async function located(name, { hub, legacy }) {
+    const home = join(sandbox, `home-${name}`);
+    const hubDirectory = join(home, 'hub');
+    await mkdir(hubDirectory, { recursive: true });
+    await writeFile(join(hubDirectory, 'auth-token'), token);
+    await writeFile(join(hubDirectory, 'schema-cache.json'), JSON.stringify({ servers: {} }));
+    await writeFile(
+      join(hubDirectory, 'config.json'),
+      JSON.stringify({ mcpServers: {}, settings: { agents: { serveSkills: true } } })
+    );
+    if (hub) {
+      await writeSkill(join(hubDirectory, 'agents'), 'skills', 'in-hub', {
+        'SKILL.md': skillMarkdown('in-hub', 'Lives in the hub folder.')
+      });
+    }
+    if (legacy) {
+      await writeSkill(join(home, '.MemoryPilot', 'agents'), 'skills', 'in-memorypilot', {
+        'SKILL.md': skillMarkdown('in-memorypilot', 'Lives in the former folder.')
+      });
+    }
+    const env = clientEnv('', { HOME: home, MCPHUB_HOME: hubDirectory });
+    delete env.MCPHUB_AGENTS_DIR;
+    return { home, hubDirectory, env };
+  }
+  const namesServed = async (env) =>
+    skillNames(await open(ModernConnection, env).request('skills/list'));
+
+  const both = await located('both', { hub: true, legacy: true });
+  assert.deepEqual(await namesServed(both.env), ['in-hub']);
+  // MCPHUB_AGENTS_DIR wins over both.
+  const elsewhere = join(both.home, 'elsewhere');
+  await writeSkill(elsewhere, 'skills', 'in-custom', {
+    'SKILL.md': skillMarkdown('in-custom', 'Lives where the variable says.')
+  });
+  assert.deepEqual(await namesServed({ ...both.env, MCPHUB_AGENTS_DIR: elsewhere }), ['in-custom']);
+  const legacyOnly = await located('legacy', { hub: false, legacy: true });
+  assert.deepEqual(await namesServed(legacyOnly.env), ['in-memorypilot']);
+  // Neither exists: a new install, whose folder will be the hub's.
+  const neither = await located('neither', { hub: false, legacy: false });
+  const fresh = open(ModernConnection, neither.env);
+  assert.deepEqual(skillNames(await fresh.request('skills/list')), []);
+  await writeSkill(join(neither.hubDirectory, 'agents'), 'skills', 'first', {
+    'SKILL.md': skillMarkdown('first', 'A new install keeps its skills in the hub folder.')
+  });
+  await eventually(
+    async () => skillNames(await fresh.request('skills/list')).includes('first'),
+    'the skill of a new install, in the hub folder'
+  );
+
   process.stdout.write('skills over MCP tests: ok\n');
 } finally {
   for (const connection of connections) connection.close();
