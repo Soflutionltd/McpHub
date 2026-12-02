@@ -11,8 +11,9 @@
 //! l'import de leurs règles et leurs skills. Sans `.manifest.json`, la synchronisation de
 //! MemoryPilot n'y trouve plus rien à faire.
 //!
-//! Relançable : quand le dossier est déjà en place et qu'il ne reste que la souche à l'ancien
-//! chemin, seuls le reste des fichiers d'état, la souche et le recâblage sont refaits.
+//! Relançable : quand le dossier est déjà en place et qu'il ne reste à l'ancien chemin que la
+//! souche (ou plus rien, alors que des outils le désignent encore), seuls le reste des
+//! fichiers d'état, la souche et le recâblage sont refaits.
 
 use super::layout::{self, Area};
 use super::sync;
@@ -159,16 +160,22 @@ fn move_file(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 /// Les verrous des passes de mise à jour des deux emplacements, tenus le temps du
-/// déménagement. `None` quand une passe est en cours.
-fn take_locks(roots: &[&Path]) -> Option<Vec<super::UpdatesLock>> {
+/// déménagement. `None` quand une passe est en cours. Celui du hub est toujours pris, avant
+/// le renommage : dès que le dossier est en place, la synchronisation de fond du démon le
+/// verrait, et elle attend que ce verrou soit rendu.
+fn take_locks(legacy_root: &Path, hub_root: &Path) -> Option<Vec<super::UpdatesLock>> {
+    let key = super::auto_update::LOCK_KEY;
     let mut locks = Vec::new();
-    for root in roots {
-        let path = super::UpdatesLock::path_under(root, super::auto_update::LOCK_KEY);
-        // Sans dossier d'état, personne ne peut tenir ce verrou.
-        if path.parent().is_some_and(Path::is_dir) {
-            locks.push(super::UpdatesLock::try_acquire_at(path)?);
-        }
+    let legacy = super::UpdatesLock::path_under(legacy_root, key);
+    // Sans dossier d'état, personne ne peut tenir ce verrou.
+    if legacy.parent().is_some_and(Path::is_dir) {
+        locks.push(super::UpdatesLock::try_acquire_at(legacy)?);
     }
+    let hub = super::UpdatesLock::path_under(hub_root, key);
+    if let Some(dir) = hub.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    locks.push(super::UpdatesLock::try_acquire_at(hub)?);
     Some(locks)
 }
 
@@ -245,7 +252,17 @@ pub fn run(dry_run: bool) -> Result<Moved, Refusal> {
             format!("{} exists and is not a folder.", to.display()),
         ));
     }
-    if !from.is_dir() {
+    let in_place = !entries(&to).is_empty();
+    // Un déménagement resté en route (dossier renommé, souche pas encore posée ou supprimée
+    // depuis) se reprend : des outils désignent encore l'ancien chemin.
+    let interrupted = in_place && !sync::still_pointing_at(&from).is_empty();
+    if std::fs::symlink_metadata(&from).is_ok() && !from.is_dir() {
+        return Err(refuse(
+            "conflict",
+            format!("{} exists and is not a folder.", from.display()),
+        ));
+    }
+    if !from.is_dir() && !interrupted {
         return Err(refuse(
             "not_found",
             format!(
@@ -254,8 +271,7 @@ pub fn run(dry_run: bool) -> Result<Moved, Refusal> {
             ),
         ));
     }
-    let in_place = !entries(&to).is_empty();
-    let to_move = !is_stub(&from);
+    let to_move = from.is_dir() && !is_stub(&from);
     if in_place && to_move {
         return Err(refuse(
             "conflict",
@@ -294,7 +310,7 @@ pub fn run(dry_run: bool) -> Result<Moved, Refusal> {
         }
         Vec::new()
     } else {
-        take_locks(&lock_roots).ok_or_else(|| refuse("busy", BUSY))?
+        take_locks(&legacy_root, &state_dir).ok_or_else(|| refuse("busy", BUSY))?
     };
 
     let mut moved = Moved {
@@ -440,7 +456,8 @@ pub fn move_cli(args: &[String]) -> i32 {
     }
     if !moved.ok() {
         println!();
-        println!("  Fix what is listed above, then run McpHub agents move again: it only redoes the rewiring.");
+        println!("  The folder is in place. Fix what is listed above, then run McpHub agents move again:");
+        println!("  it only redoes the rewiring. A link or an import you made yourself is yours to change.");
     }
     i32::from(!moved.ok())
 }

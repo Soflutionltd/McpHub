@@ -1871,6 +1871,29 @@ fn relancer_le_demenagement_ne_refait_que_le_recablage() {
     };
     assert_eq!(without_logs(snapshot(&home)), without_logs(done.clone()));
 
+    // Interrompu juste après le renommage (ou souche supprimée trop tôt) : l'ancien chemin
+    // n'existe plus, des outils le désignent encore. La relance repose la souche et recâble.
+    for name in [
+        "skills",
+        "vendor",
+        "plugins",
+        "rules",
+        "README.md",
+        ".DS_Store",
+    ] {
+        std::fs::remove_file(old.join(name)).unwrap();
+    }
+    std::fs::remove_dir(&old).unwrap();
+    let link = home.p(".claude/skills/theirs");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(old.join("vendor/theirs"), &link).unwrap();
+    let out = home.stdout(&["agents", "move"]);
+    assert!(out.contains("already in place: rewiring only"), "{}", out);
+    assert!(is_link_to(&link, &new.join("vendor/theirs")));
+    assert!(is_link_to(&old.join("skills"), &new.join("skills")));
+    home.write(".MemoryPilot/agents/.DS_Store", "finder");
+    assert_eq!(without_logs(snapshot(&home)), without_logs(done.clone()));
+
     // Un recâblage resté en route : un lien, un import et la place de marché à l'ancien chemin.
     let link = home.p(".claude/skills/mine");
     std::fs::remove_file(&link).unwrap();

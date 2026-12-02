@@ -1794,9 +1794,13 @@ impl Ctx<'_> {
         let Ok(content) = std::fs::read_to_string(&real) else {
             return;
         };
+        // Un nouveau dossier hors du dossier personnel n'a pas de forme `~/...` : l'ancienne
+        // ligne écrite ainsi reçoit alors le chemin entier.
+        let after = import_lines(self.paths, new);
         let pairs: Vec<(String, String)> = import_lines(self.paths, old)
             .into_iter()
-            .zip(import_lines(self.paths, new))
+            .enumerate()
+            .map(|(index, before)| (before, after[index.min(after.len() - 1)].clone()))
             .collect();
         let updated: String = content
             .split_inclusive('\n')
