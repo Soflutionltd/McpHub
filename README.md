@@ -824,7 +824,7 @@ Installations never go back to an older version: to undo a release, publish a fi
 
 `McpHub agents move` takes the folder from `~/.MemoryPilot/agents` to `~/.McpHub/agents`: it renames the folder (never copies it), moves the `agents-*` state files, repoints every link, rules import, generated copy and the Claude Code marketplace (which keeps its name, `memorypilot`, so your enabled plugins stay enabled), and leaves at the old path a small folder of links (`skills`, `vendor`, `plugins`, `rules`) so that agent sessions already open keep working. `--dry-run` shows what it would do; running it again only redoes the rewiring. Once the folder is in `~/.McpHub`, the daemon keeps your tools in sync with it: every two minutes it wires new skills and rule changes (nothing is written when nothing changed) and, when automatic updates are on, runs them once a day. Turn that off in the dashboard (Settings, "Keep tools in sync") or with `"agents": { "autoSync": false }` under `settings`.
 
-**Enforced settings.** The same folder can hold `enforced.json`, the settings McpHub writes into a tool and keeps there, one section per tool. Today it reads one: the tools Claude Code is denied.
+**Enforced settings.** The same folder can hold `enforced.json`, the settings McpHub writes into a tool and keeps there, one section per tool. It reads two: the tools Claude Code is denied, and what Codex has switched off (below).
 
 ```json
 {
@@ -843,6 +843,38 @@ McpHub agents enforced remove-deny mcp__example
 ```
 
 `agents setup`, `agents sync` and the daemon apply the file, so a new machine gets the rules with the folder. McpHub adds and removes only its own lines in `settings.json`: nothing else in the file changes (key order, layout, final newline), the write is atomic and goes to the real file when `settings.json` is a symbolic link, and a copy of the file is kept in `agents-state/state/enforced-backups/` before the first change. A line you had already written by hand is adopted, not duplicated, and is never removed, even when you take the rule out of the list. A line McpHub added is put back if it disappears, and removed when you take the rule out of the list or run `agents uninstall`. When `settings.json` does not exist, it is created only if there is a rule to write. When it is not valid JSON, or `permissions` or `deny` is not what Claude Code expects, McpHub writes nothing to it and reports the error in the sync result. A rule that would have no effect is refused: an empty one, one already in the list, or an `mcp__` rule with parentheses, which Claude Code ignores. Enforced settings are applied from `~/.McpHub/agents` only, not while the folder is still at `~/.MemoryPilot/agents`.
+
+The `codex` section switches off MCP servers, single tools of a server, and plugins in the user config of Codex (`~/.codex/config.toml`, or `$CODEX_HOME/config.toml`):
+
+```json
+{
+  "codex": {
+    "disabled_servers": ["example"],
+    "disabled_tools": { "example": ["delete_item"] },
+    "disabled_plugins": ["example-plugin@example-market"]
+  }
+}
+```
+
+| In `enforced.json` | In `config.toml` |
+|---|---|
+| a name in `disabled_servers` | `enabled = false` in `[mcp_servers.<name>]` |
+| a tool under its server in `disabled_tools` | the tool name added to `disabled_tools` in `[mcp_servers.<server>]` |
+| a `name@marketplace` in `disabled_plugins` | `enabled = false` in `[plugins."<name>@<marketplace>"]` |
+
+```bash
+McpHub agents enforced add-codex server example
+McpHub agents enforced add-codex tool example delete_item
+McpHub agents enforced add-codex plugin example-plugin@example-market
+McpHub agents enforced remove-codex server example    # same three forms
+```
+
+The same rules hold as for Claude Code: only what McpHub wrote is undone, the rest of the file keeps its comments, order, layout and line endings byte for byte, the write is atomic and follows a symbolic link, and a copy of the file is kept before the first change. What differs:
+
+- **Nothing is created.** McpHub only switches off a server or a plugin that `config.toml` already describes. When the table is not there, nothing is written and the setting shows as not disabled yet, with the reason; it is applied by the first sync after the table appears. Codex refuses to load a config that holds an `mcp_servers` table without `command` or `url`, so McpHub never writes one.
+- **Removing a setting puts back what was there.** McpHub remembers what it replaced: a missing `enabled` key is removed again, an `enabled = true` comes back as `true`, and a `disabled_tools` list McpHub had to create goes away with its last tool. A server, tool or plugin that was already switched off by hand is adopted and stays off when you take it out of the list.
+- **It refuses rather than guess.** A file that is not valid TOML, an `enabled` that is not a boolean, a `disabled_tools` that is not a list of strings, or a table written with dotted keys (`mcp_servers.example.command = "..."`, no `[header]` line) is left untouched and reported in the sync result. Before writing, McpHub parses its own result again and checks that the one setting is the only difference.
+- **It is the user config, not a policy.** Codex gives precedence to command-line overrides (`-c`), to the `.codex/config.toml` of a trusted project and to a profile file over `~/.codex/config.toml`: any of them can switch a server, a tool or a plugin back on for that run. Codex also rewrites `config.toml` itself (`codex mcp add`, trusting a project, and so on); McpHub puts a setting back at the next sync if it disappears. The built-in tools of Codex (`web_search`, `features.*`) are out of scope.
 
 Files: `~/.McpHub/` (config, cache, pins, audit log, token, `agents/` and `agents-state/`; `~/.McpHub-<name>/` for a [named instance](#working-on-client-accounts)) and `~/Library/Logs/McpHub/<server>.stderr.log` (each server's error output).
 
