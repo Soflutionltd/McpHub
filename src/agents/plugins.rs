@@ -256,6 +256,26 @@ pub fn plugin_installed(claude_dir: &Path, name: &str) -> bool {
 
 // ─── Mises à jour des plugins de tiers ───────────────────────────────────
 
+/// Les identifiants d'une adresse (`https://jeton@hôte/…`) ne doivent paraître dans aucun
+/// message : ni dans la commande citée, ni dans ce que Git répète sur sa sortie d'erreur.
+fn without_credentials(text: &str, args: &[&str]) -> String {
+    let mut clean = text.to_string();
+    for arg in args {
+        let masked = super::catalog::without_userinfo(arg);
+        if masked == *arg {
+            continue;
+        }
+        clean = clean.replace(arg, &masked);
+        if let Some((_, rest)) = arg.split_once("://") {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            if let Some((userinfo, _)) = rest[..end].rsplit_once('@') {
+                clean = clean.replace(&format!("{}@", userinfo), "");
+            }
+        }
+    }
+    clean
+}
+
 pub fn run(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, String> {
     let mut command = std::process::Command::new(cmd);
     command.args(args).stdin(std::process::Stdio::null());
@@ -264,14 +284,15 @@ pub fn run(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, Strin
     }
     let out = command
         .output()
-        .map_err(|e| format!("{} {}: {}", cmd, args.join(" "), e))?;
+        .map_err(|e| without_credentials(&format!("{} {}: {}", cmd, args.join(" "), e), args))?;
     if !out.status.success() {
-        return Err(format!(
+        let message = format!(
             "{} {}: {}",
             cmd,
             args.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        );
+        return Err(without_credentials(&message, args));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
@@ -280,7 +301,7 @@ pub fn run(cmd: &str, args: &[&str], cwd: Option<&Path>) -> Result<String, Strin
 /// pour qu'un serveur qui ne répond plus ne garde jamais une passe en arrière-plan en vie.
 pub fn run_network(args: &[&str]) -> Result<String, String> {
     use std::io::Read;
-    let label = format!("git {}", args.join(" "));
+    let label = without_credentials(&format!("git {}", args.join(" ")), args);
     let mut child = std::process::Command::new("git")
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -330,7 +351,10 @@ pub fn run_network(args: &[&str]) -> Result<String, String> {
     let stdout = stdout.join().unwrap_or_default();
     let stderr = stderr.join().unwrap_or_default();
     if !status.success() {
-        return Err(format!("{}: {}", label, stderr.trim()));
+        return Err(without_credentials(
+            &format!("{}: {}", label, stderr.trim()),
+            args,
+        ));
     }
     Ok(stdout)
 }
@@ -602,6 +626,24 @@ pub fn update_plugins(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn une_erreur_de_git_ne_cite_jamais_le_jeton_du_depot() {
+        let repo = "https://x-access-token:ghp_secret@127.0.0.1:1/o/r.git";
+        let error = run_network(&["ls-remote", "--", repo]).expect_err("le port 1 refuse");
+        assert!(!error.contains("ghp_secret"), "{}", error);
+        assert!(!error.contains("x-access-token"), "{}", error);
+        assert!(error.contains("https://127.0.0.1:1/o/r.git"), "{}", error);
+        let local = run("git", &["ls-remote", "--", repo], None).expect_err("le port 1 refuse");
+        assert!(!local.contains("ghp_secret"), "{}", local);
+        assert_eq!(
+            without_credentials(
+                "fatal: 'https://jeton@hote/o/r/' introuvable",
+                &["https://jeton@hote/o/r"]
+            ),
+            "fatal: 'https://hote/o/r/' introuvable"
+        );
+    }
 
     struct TempRoot(PathBuf);
 
