@@ -572,6 +572,27 @@ fn same_target(link: &Path, target: &Path) -> bool {
     }
 }
 
+/// La cible écrite du lien `link` est-elle dans `folder` ? Le dossier qui la contient est
+/// résolu (`..`, `/var` contre `/private/var`), pas la cible elle-même : ce vers quoi elle
+/// mène à son tour ne compte pas.
+fn points_into(link: &Path, folder: &Path) -> bool {
+    let Ok(written) = std::fs::read_link(link) else {
+        return false;
+    };
+    let target = link.parent().unwrap_or(link).join(written);
+    let resolved = match (
+        target.parent().and_then(|dir| dir.canonicalize().ok()),
+        target.file_name(),
+    ) {
+        (Some(dir), Some(name)) => dir.join(name),
+        _ => target,
+    };
+    let folder = folder
+        .canonicalize()
+        .unwrap_or_else(|_| folder.to_path_buf());
+    resolved.starts_with(folder)
+}
+
 fn is_symlink(path: &Path) -> bool {
     std::fs::symlink_metadata(path)
         .map(|m| m.file_type().is_symlink())
@@ -1294,8 +1315,22 @@ impl Ctx<'_> {
     fn remove_wiring(&mut self, entry: &Entry) {
         let shown = display(self.paths, entry.path());
         match entry {
-            Entry::Link { path, target, .. } => {
-                if is_symlink(path) && same_target(path, target) {
+            Entry::Link {
+                path,
+                target,
+                adopted,
+                ..
+            } => {
+                if !(is_symlink(path) && same_target(path, target)) {
+                    return;
+                }
+                // Un lien adopté était là avant McpHub, fait par l'utilisateur : il reste.
+                if *adopted {
+                    self.skip(format!(
+                        "{}: link was there before McpHub, left in place",
+                        shown
+                    ));
+                } else {
                     self.remove_file(path, format!("unlink {}", shown));
                 }
             }
@@ -1917,6 +1952,12 @@ impl Ctx<'_> {
     /// Liens de `~/.cursor/skills` qui pointent dans le dossier des agents : le branchement
     /// fait à la main avant MemoryPilot. Cursor reçoit les mêmes skills par `~/.agents/skills`,
     /// ils feraient donc apparaître chaque skill deux fois.
+    ///
+    /// Un lien n'est retiré que si sa propriété est établie : sa cible écrite désigne un skill
+    /// personnel du dossier des agents lui-même. Un lien vers un autre dossier reste, même
+    /// quand ce dossier est aussi celui où mène un skill des agents (un skill lié depuis un
+    /// dépôt de l'utilisateur, par exemple) : rien ne dit qu'il est du branchement. Un lien
+    /// noté au manifeste est, lui, retiré par `reconcile` dès qu'il n'est plus voulu.
     fn remove_legacy_cursor_links(&mut self) {
         let Some(dir) = cursor_skills_dir(self.paths) else {
             return;
@@ -1935,6 +1976,7 @@ impl Ctx<'_> {
             .flatten()
             .map(|e| e.path())
             .filter(|p| is_symlink(p))
+            .filter(|p| points_into(p, &self.paths.agents))
             .filter(|p| {
                 p.canonicalize()
                     .is_ok_and(|target| relinked.contains(&target))

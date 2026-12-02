@@ -450,8 +450,14 @@ fn les_fichiers_existants_et_les_noms_pris_sont_gardes() {
     assert_eq!(adopted["adopted"], true);
     assert!(!manifest.to_string().contains(".claude/skills/deploy"));
 
-    // Désinstallation complète : seul ce que nous avons ajouté part, le lien adopté compris.
-    home.run(&["agents", "uninstall"]);
+    // Désinstallation complète : seul ce que nous avons ajouté part. Le lien adopté était là
+    // avant McpHub : il reste, et le compte rendu le dit.
+    let out = home.stdout(&["agents", "uninstall"]);
+    assert!(
+        out.contains("kept: ~/.claude/skills/adopted: link was there before McpHub, left in place"),
+        "{}",
+        out
+    );
     assert_eq!(
         home.read(".claude/CLAUDE.md"),
         "# My own rules\n\nBe brief.\n"
@@ -466,7 +472,14 @@ fn les_fichiers_existants_et_les_noms_pris_sont_gardes() {
         PathBuf::from("/elsewhere/review")
     );
     assert!(std::fs::symlink_metadata(home.p(".claude/skills/review")).is_err());
-    assert!(std::fs::symlink_metadata(home.p(".claude/skills/adopted")).is_err());
+    assert!(
+        is_link_to(
+            &home.p(".claude/skills/adopted"),
+            &home.p(".McpHub/agents/skills/adopted")
+        ),
+        "a link the user made is not McpHub's to remove"
+    );
+    assert_eq!(home.manifest()["entries"], serde_json::json!([]));
     assert_eq!(
         home.read(".McpHub/agents/rules/AGENTS.md"),
         "Always write tests.\n"
@@ -1452,6 +1465,103 @@ fn le_nettoyage_de_cursor_epargne_les_autres_outils_et_les_dossiers_lies() {
         ),
         "vendor link kept"
     );
+}
+
+/// Les lignes de `done` ou de `skipped` d'un compte rendu JSON.
+fn lines(answer: &Value, key: &str) -> Vec<String> {
+    answer[key]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|line| line.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn un_lien_adopte_reste_quand_son_outil_est_debranche() {
+    let home = Home::new("adopted-unwire");
+    home.mkdirs(&[".claude", ".codex", ".agents/skills"]);
+    home.add_skill("mine");
+    home.add_skill("ours");
+    // Lié à la main avant McpHub, vers le bon dossier.
+    std::os::unix::fs::symlink(
+        home.p(".McpHub/agents/skills/mine"),
+        home.p(".agents/skills/mine"),
+    )
+    .unwrap();
+    home.run(&["agents", "setup", "--tools", "claude,codex"]);
+    let out = home.stdout(&["agents", "uninstall", "--tools", "codex"]);
+    assert!(
+        out.contains("kept: ~/.agents/skills/mine: link was there before McpHub, left in place"),
+        "{}",
+        out
+    );
+    assert!(is_link_to(
+        &home.p(".agents/skills/mine"),
+        &home.p(".McpHub/agents/skills/mine")
+    ));
+    assert!(
+        std::fs::symlink_metadata(home.p(".agents/skills/ours")).is_err(),
+        "a link McpHub made goes"
+    );
+    // Claude Code reste branché, avec ses liens.
+    assert!(is_link_to(
+        &home.p(".claude/skills/mine"),
+        &home.p(".McpHub/agents/skills/mine")
+    ));
+    home.run(&["agents", "sync"]);
+    assert!(is_link_to(
+        &home.p(".agents/skills/mine"),
+        &home.p(".McpHub/agents/skills/mine")
+    ));
+
+    // Un skill retiré du dossier : le lien que McpHub a fait part, celui de l'utilisateur
+    // reste, même s'il ne mène plus nulle part.
+    home.run(&["agents", "setup", "--tools", "codex"]);
+    std::fs::remove_dir_all(home.p(".McpHub/agents/skills/mine")).unwrap();
+    let answer = sync_json(&home);
+    assert!(lines(&answer, "done").contains(&"unlink ~/.claude/skills/mine".to_string()));
+    assert!(std::fs::symlink_metadata(home.p(".agents/skills/mine")).is_ok());
+}
+
+#[test]
+fn le_nettoyage_de_cursor_ne_retire_que_les_liens_vers_le_dossier_des_agents() {
+    let home = Home::new("cursor-owned");
+    home.mkdirs(&[".cursor/skills", ".McpHub/agents/skills"]);
+    // `shared` vit dans un dépôt de l'utilisateur ; le dossier des agents y mène par un lien.
+    home.write("repo/shared/SKILL.md", &skill_md("shared"));
+    std::os::unix::fs::symlink(
+        home.p("repo/shared"),
+        home.p(".McpHub/agents/skills/shared"),
+    )
+    .unwrap();
+    home.add_skill("mine");
+    // Dans ~/.cursor/skills : un lien de l'utilisateur vers son dépôt, et un lien vers le
+    // dossier des agents (le branchement fait à la main avant McpHub).
+    std::os::unix::fs::symlink(home.p("repo/shared"), home.p(".cursor/skills/shared")).unwrap();
+    std::os::unix::fs::symlink(
+        home.p(".McpHub/agents/skills/mine"),
+        home.p(".cursor/skills/mine"),
+    )
+    .unwrap();
+    let out = home.stdout(&["agents", "setup", "--tools", "cursor"]);
+    assert!(
+        is_link_to(&home.p(".cursor/skills/shared"), &home.p("repo/shared")),
+        "not a link into the agents folder: left to the user"
+    );
+    assert!(std::fs::symlink_metadata(home.p(".cursor/skills/mine")).is_err());
+    assert!(
+        out.contains("remove legacy link ~/.cursor/skills/mine")
+            && !out.contains("remove legacy link ~/.cursor/skills/shared"),
+        "{}",
+        out
+    );
+    // Cursor a déjà `shared` chez lui : pas de second lien pour lui.
+    assert!(std::fs::symlink_metadata(home.p(".agents/skills/shared")).is_err());
+    assert!(is_link_to(
+        &home.p(".agents/skills/mine"),
+        &home.p(".McpHub/agents/skills/mine")
+    ));
 }
 
 #[test]
