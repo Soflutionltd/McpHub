@@ -382,40 +382,56 @@ pub fn read(agents: &Path) -> Result<Option<Profiles>, String> {
     parse(doc).map(Some).map_err(wrong)
 }
 
-/// Écrit le fichier source : les clés que McpHub ne connaît pas restent.
+/// Pose la liste `names` sous `key`, ou retire la clé quand elle est vide.
+fn set_list(fields: &mut Map<String, Value>, key: &str, names: &[String]) {
+    if names.is_empty() {
+        fields.remove(key);
+    } else {
+        fields.insert(key.into(), json!(names));
+    }
+}
+
+/// L'objet `name` de la section `section` du document, tel que l'utilisateur l'a écrit.
+fn written(doc: &Map<String, Value>, section: &str, name: &str) -> Map<String, Value> {
+    doc.get(section)
+        .and_then(|listed| listed.get(name))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Écrit le fichier source. Les clés que McpHub ne connaît pas restent, à la racine comme
+/// dans une famille ou dans la surcharge d'un projet.
 fn store(agents: &Path, profiles: &Profiles) -> Result<(), String> {
     let mut doc = profiles.doc.clone();
-    let list = |names: &[String]| json!(names);
-    doc.insert("core".into(), list(&profiles.core));
+    if !profiles.core.is_empty() || doc.contains_key("core") {
+        doc.insert("core".into(), json!(profiles.core));
+    }
     let families: Map<String, Value> = profiles
         .families
         .iter()
         .map(|family| {
-            let mut fields = Map::new();
-            fields.insert("skills".into(), list(&family.skills));
-            if !family.signs.is_empty() {
-                fields.insert("signs".into(), list(&family.signs));
-            }
-            if !family.files.is_empty() {
-                fields.insert("files".into(), list(&family.files));
-            }
+            let mut fields = written(&profiles.doc, "families", &family.name);
+            fields.insert("skills".into(), json!(family.skills));
+            set_list(&mut fields, "signs", &family.signs);
+            set_list(&mut fields, "files", &family.files);
             (family.name.clone(), Value::Object(fields))
         })
         .collect();
-    doc.insert("families".into(), Value::Object(families));
+    if !families.is_empty() || doc.contains_key("families") {
+        doc.insert("families".into(), Value::Object(families));
+    }
     let projects: Map<String, Value> = profiles
         .projects
         .iter()
         .map(|(folder, rule)| {
-            let mut fields = Map::new();
-            if !rule.force.is_empty() {
-                fields.insert("force".into(), list(&rule.force));
-            }
-            if !rule.exclude.is_empty() {
-                fields.insert("exclude".into(), list(&rule.exclude));
-            }
+            let mut fields = written(&profiles.doc, "projects", folder);
+            set_list(&mut fields, "force", &rule.force);
+            set_list(&mut fields, "exclude", &rule.exclude);
             if rule.off {
                 fields.insert("off".into(), json!(true));
+            } else {
+                fields.remove("off");
             }
             (folder.clone(), Value::Object(fields))
         })
@@ -865,7 +881,15 @@ fn exclude_locally(root: &Path) -> Result<PathBuf, String> {
         return Err(git_doubt(root, "rev-parse"));
     }
     let file = root.join(file);
-    let line = format!("/{}{}", prefix, SETTINGS_REL);
+    // Un dossier du chemin peut porter un caractère de motif : il est pris au pied de la lettre.
+    let mut literal = String::new();
+    for c in prefix.chars() {
+        if matches!(c, '\\' | '*' | '?' | '[') {
+            literal.push('\\');
+        }
+        literal.push(c);
+    }
+    let line = format!("/{}{}", literal, SETTINGS_REL);
     let current = match std::fs::read_to_string(&file) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1121,6 +1145,15 @@ fn alone<T>(action: impl FnOnce() -> Result<T, Refusal>) -> Result<T, Refusal> {
     action()
 }
 
+/// Note l'état dès qu'un fichier a changé : une passe interrompue ensuite n'oublie pas les
+/// entrées qu'elle vient de poser, que McpHub prendrait sinon pour celles de l'utilisateur.
+fn remember(state: &State, change: &Change, dry_run: bool) -> Result<(), Refusal> {
+    if dry_run || !change.changed() {
+        return Ok(());
+    }
+    write_state(state).map_err(|error| ("failed", error))
+}
+
 fn finish(state: &mut State, before: &State, dry_run: bool) -> Result<(), Refusal> {
     state
         .projects
@@ -1197,7 +1230,9 @@ pub fn apply(only: Option<&Path>, dry_run: bool) -> Result<Value, Refusal> {
                 .map(|profiles| desired(profiles, target, &skills))
                 .unwrap_or_default();
             let kept = state.projects.entry(key).or_default();
-            changes.push(apply_one(&target.root, &wanted, kept, dry_run));
+            let change = apply_one(&target.root, &wanted, kept, dry_run);
+            remember(&state, &change, dry_run)?;
+            changes.push(change);
         }
         // Un projet sorti de la liste : McpHub reprend ses entrées. Pas quand `projects.json`
         // est illisible : aucun projet n'est alors dit sorti.
@@ -1212,12 +1247,16 @@ pub fn apply(only: Option<&Path>, dry_run: bool) -> Result<Value, Refusal> {
             let gone: Vec<String> = state
                 .projects
                 .keys()
-                .filter(|root| !seen.contains(*root))
+                // Un dossier introuvable (disque débranché) garde son état : à son retour,
+                // McpHub sait encore quelles entrées sont les siennes.
+                .filter(|root| !seen.contains(*root) && Path::new(root).is_dir())
                 .cloned()
                 .collect();
             for root in gone {
                 let kept = state.projects.entry(root.clone()).or_default();
-                changes.push(apply_one(Path::new(&root), &BTreeSet::new(), kept, dry_run));
+                let change = apply_one(Path::new(&root), &BTreeSet::new(), kept, dry_run);
+                remember(&state, &change, dry_run)?;
+                changes.push(change);
             }
         }
         for (folder, problem) in found.iter().flat_map(|found| &found.problems) {
@@ -1229,8 +1268,8 @@ pub fn apply(only: Option<&Path>, dry_run: bool) -> Result<Value, Refusal> {
 }
 
 /// Retire les entrées de McpHub de tous les projets, ou du seul projet de `only`. Avec
-/// `only`, et tant que la fonction est allumée, le projet est noté `"off"` dans le fichier
-/// source : sinon la passe suivante les reposerait.
+/// `only`, le projet est noté `"off"` dans le fichier source quand celui-ci existe : sinon
+/// une passe suivante les reposerait.
 pub fn clear(only: Option<&Path>) -> Result<Value, Refusal> {
     alone(|| {
         let mut notes = Vec::new();
@@ -1261,12 +1300,15 @@ pub fn clear(only: Option<&Path>) -> Result<Value, Refusal> {
                 only.as_ref()
                     .is_none_or(|only| only.as_path() == Path::new(root))
             })
+            .filter(|root| Path::new(root).is_dir())
             .cloned()
             .collect();
         let mut changes = Vec::new();
         for root in roots {
             let kept = state.projects.entry(root.clone()).or_default();
-            changes.push(apply_one(Path::new(&root), &BTreeSet::new(), kept, false));
+            let change = apply_one(Path::new(&root), &BTreeSet::new(), kept, false);
+            remember(&state, &change, false)?;
+            changes.push(change);
         }
         finish(&mut state, &before, false)?;
         Ok(pass_value(&changes, false, notes))
@@ -1422,10 +1464,20 @@ pub fn edit(agents: &Path, request: &Value) -> Result<String, Refusal> {
             if folder.chars().count() > MAX_FOLDER_CHARS || folder.chars().any(char::is_control) {
                 return Err(("invalid", "folder must be one absolute path".into()));
             }
-            let root = project_root(&expand(folder)).map_err(|error| ("invalid", error))?;
+            let root = match project_root(&expand(folder)) {
+                Ok(root) => root,
+                // Un dossier disparu se retire de la liste par le nom sous lequel il y est.
+                Err(_)
+                    if action == "project_forget"
+                        && profiles.projects.iter().any(|(known, _)| known == folder) =>
+                {
+                    PathBuf::from(folder)
+                }
+                Err(error) => return Err(("invalid", error)),
+            };
             if action == "project_forget" {
                 profiles.projects.retain(|(known, _)| {
-                    !project_root(&expand(known)).is_ok_and(|known| known == root)
+                    known != folder && !project_root(&expand(known)).is_ok_and(|known| known == root)
                 });
             } else {
                 let force = names(request, "force")?;
@@ -1609,6 +1661,7 @@ pub fn view() -> Result<Value, String> {
         "projects_file": projects_path().display().to_string(),
         "projects_error": found.known_error,
         "projects": found.list.iter().map(|target| project_value(&shown, target, &skills, fixed, &state)).collect::<Vec<_>>(),
+        "explicit_folders": shown.projects.iter().map(|(folder, _)| folder).collect::<Vec<_>>(),
         "folder_problems": found.problems.iter().map(|(folder, problem)| json!({"folder": folder, "problem": problem})).collect::<Vec<_>>(),
         "support": support_value(),
         "estimated": true,

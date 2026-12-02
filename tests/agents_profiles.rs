@@ -750,3 +750,60 @@ fn un_dossier_donne_et_sa_surcharge_sont_retenus_dans_le_fichier_source() {
     assert_eq!(code, 2);
     assert!(err.contains("Unknown command"), "{}", err);
 }
+
+#[test]
+fn les_cles_de_l_utilisateur_un_dossier_lie_et_un_dossier_disparu_sont_respectes() {
+    let home = Home::new("kept");
+    let plain = home.project("plain", &[]);
+    let away = home.project("away", &[]);
+
+    // Une clé que McpHub ne connaît pas, dans une famille : gardée quand il réécrit le fichier.
+    let mut source: Value =
+        serde_json::from_str(&home.read(".McpHub/agents/profiles.json")).unwrap();
+    source["families"]["mobile"]["description"] = json!("my note");
+    source["note"] = json!("mine");
+    home.write(".McpHub/agents/profiles.json", &source.to_string());
+    home.json(&["apply"]);
+    home.json(&["clear", plain.to_str().unwrap()]);
+    let rewritten: Value =
+        serde_json::from_str(&home.read(".McpHub/agents/profiles.json")).unwrap();
+    assert_eq!(rewritten["families"]["mobile"]["description"], "my note");
+    assert_eq!(rewritten["note"], "mine");
+    assert_eq!(
+        rewritten["projects"][plain.to_str().unwrap()],
+        json!({"off": true})
+    );
+    assert_eq!(rewritten["families"], source["families"]);
+
+    // Un dossier `.claude` lié mènerait l'écriture hors du projet : refusé.
+    let linked = home.project("linked", &[]);
+    std::fs::create_dir_all(home.p("outside")).unwrap();
+    std::os::unix::fs::symlink(home.p("outside"), linked.join(".claude")).unwrap();
+    let pass = home.json(&["apply"]);
+    let refused = project(&pass, &linked)["refused"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(
+        refused.contains("folder that is a symbolic link"),
+        "{}",
+        refused
+    );
+    assert_eq!(std::fs::read_dir(home.p("outside")).unwrap().count(), 0);
+
+    // Un dossier introuvable un temps (disque débranché) : à son retour, McpHub sait encore
+    // quelles entrées sont les siennes et les reprend.
+    assert!(away.join(SETTINGS).is_file());
+    std::fs::rename(&away, home.p("code/away-unplugged")).unwrap();
+    let pass = home.json(&["apply"]);
+    assert!(pass["notes"]
+        .to_string()
+        .contains("not a folder on this machine"));
+    assert!(home
+        .read(".McpHub/agents-state/state/project-skills.json")
+        .contains("code/away\""));
+    std::fs::rename(home.p("code/away-unplugged"), &away).unwrap();
+    home.enable(false);
+    home.json(&["clear"]);
+    assert!(!away.join(".claude").exists());
+}

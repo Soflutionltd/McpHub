@@ -2291,6 +2291,28 @@ fn la_page_gere_les_familles_et_applique_les_skills_par_projet() {
     assert!(source["families"].get("mobile").is_none());
     assert_eq!(source["projects"][folder], json!({"off": true}));
 
+    // Un dossier nommé à la main qui n'existe plus se retire de la liste depuis la page.
+    let mut source: Value = serde_json::from_str(&sandbox.read("mp/agents/profiles.json")).unwrap();
+    source["projects"]["~/gone-project"] = json!({});
+    sandbox.write("mp/agents/profiles.json", &source.to_string());
+    let (_, view) = sandbox.get("/api/agents/profiles");
+    assert_eq!(view["folder_problems"][0]["folder"], "~/gone-project");
+    assert_eq!(view["explicit_folders"], json!([folder, "~/gone-project"]));
+    let (status, answer) = sandbox.page(
+        "PUT",
+        "/api/agents/profiles",
+        json!({"action": "project_forget", "folder": "~/never-listed"}),
+    );
+    assert_eq!(status, 400, "{}", answer);
+    let (status, answer) = sandbox.page(
+        "PUT",
+        "/api/agents/profiles",
+        json!({"action": "project_forget", "folder": "~/gone-project"}),
+    );
+    assert_eq!(status, 200, "{}", answer);
+    let (_, view) = sandbox.get("/api/agents/profiles");
+    assert_eq!(view["folder_problems"], json!([]));
+
     // Chaque écriture est au journal d'audit, avec ce sur quoi elle a porté.
     let audit = sandbox.read("hub/audit.jsonl");
     for action in [

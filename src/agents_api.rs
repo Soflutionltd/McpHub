@@ -1061,7 +1061,18 @@ fn profiles_edit_request(data: &Value) -> Result<Value, Reply> {
                 "file patterns: a relative path, * for any characters in a name, a final / for a folder",
             )?,
         })),
-        "project_set" | "project_forget" => {
+        // Un dossier disparu se retire par le nom sous lequel le fichier source le porte,
+        // `~/...` compris : une ligne, jamais passée à une commande.
+        "project_forget" => {
+            let folder = required_field(data, "folder")?;
+            if folder.chars().count() > profiles::MAX_FOLDER_CHARS
+                || folder.chars().any(char::is_control)
+            {
+                return Err(Reply::invalid("folder must be the path of one folder"));
+            }
+            Ok(json!({"action": action, "folder": folder}))
+        }
+        "project_set" => {
             let folder = profiles_folder(data)?
                 .ok_or_else(|| Reply::invalid("folder is required"))?;
             let off = match data.get("off") {

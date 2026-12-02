@@ -2125,6 +2125,7 @@ function profilesForget(button){
   const root=button.closest('.row').dataset.root;profilesOverride=null;
   profilesEdit({action:'project_forget',folder:root},'Folder removed from the list','#profiles-folder');
 }
+function profilesForgetMissing(button){profilesEdit({action:'project_forget',folder:button.dataset.folder},'Folder removed from the list','#profiles-folder')}
 async function profilesFolderAdd(event){
   event.preventDefault();
   const folder=profilesFolder.value.trim();
@@ -2152,7 +2153,7 @@ function profilesHtml(){
     v.error?agentsPanel('bad','Your families file cannot be used','Nothing is written or removed until it is fixed. '+v.error):'',
     v.state_error?agentsPanel('bad','The record of what McpHub wrote cannot be read',v.state_error):'',
     v.projects_error?agentsPanel('bad','The list of your projects cannot be read','The projects it lists are left as they are. '+v.projects_error):'',
-  ].concat(profilesList('folder_problems').map(f=>agentsPanel('bad','A folder cannot be used',`${f.folder}: ${f.problem}`))).join('');
+  ].concat(profilesList('folder_problems').filter(f=>f&&typeof f.folder==='string').map(f=>`<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}A folder cannot be used</div><div class="panel-text">${esc(f.folder)}: ${esc(f.problem)}</div>${profilesList('explicit_folders').includes(f.folder)?`<button type="button" class="btn" data-folder="${esc(f.folder)}" onclick="profilesForgetMissing(this)">Remove it from the list</button>`:''}</div>`)).join('');
   const state=v.enabled
     ?'<b>On.</b> McpHub applies your families to the projects below every two minutes, and at once when you change them here.'
     :`<b>Off.</b> Nothing is written in your projects. You can prepare your families and preview the result; to apply it, turn on Project skills in <button type="button" class="link" onclick="settingsOpenAt('settings-agents')">Settings, under Agents</button>.`;

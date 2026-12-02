@@ -43,6 +43,12 @@ pub type Settings = (String, Map<String, Value>);
 /// type inattendu) : rien n'y est alors écrit.
 pub fn read(path: &Path) -> Result<Option<Settings>, String> {
     let wrong = |what: String| format!("{} {}: not modified", path.display(), what);
+    // Un dossier `.claude` lié mènerait l'écriture hors du projet.
+    let linked =
+        |dir: &Path| std::fs::symlink_metadata(dir).is_ok_and(|meta| meta.file_type().is_symlink());
+    if path.parent().is_some_and(linked) {
+        return Err(wrong("is in a folder that is a symbolic link".into()));
+    }
     match std::fs::symlink_metadata(path) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("{} cannot be read ({})", path.display(), e)),
