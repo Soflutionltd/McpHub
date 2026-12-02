@@ -693,6 +693,14 @@ fn les_ecritures_sont_reservees_a_la_page() {
             "/api/agents/tools/disconnect",
             json!({"tool": "claude"}),
         ),
+        (
+            "PUT",
+            "/api/agents/profiles",
+            json!({"action": "family_save", "family": "mobile"}),
+        ),
+        ("POST", "/api/agents/profiles/preview", json!({})),
+        ("POST", "/api/agents/profiles/apply", json!({})),
+        ("POST", "/api/agents/profiles/clear", json!({})),
     ];
     for (method, path, body) in &writes {
         // Le jeton principal (celui des clients MCP) lit, mais n'écrit pas.
@@ -713,6 +721,7 @@ fn les_ecritures_sont_reservees_a_la_page() {
     assert!(!sandbox.agents("vendor/.updates").exists());
     assert!(!sandbox.agents("vendor/.backups").exists());
     assert!(!sandbox.agents("enforced.json").exists());
+    assert!(!sandbox.agents("profiles.json").exists());
     assert!(!sandbox.p("home/.claude/settings.json").exists());
     // Aucun outil n'a été branché ni débranché.
     assert!(!sandbox.p("home/.codex").exists());
@@ -741,6 +750,10 @@ fn les_ecritures_sont_reservees_a_la_page() {
         "agents.enforced.codex.remove",
         "agents.tools.connect",
         "agents.tools.disconnect",
+        "agents.profiles.edit",
+        "agents.profiles.preview",
+        "agents.profiles.apply",
+        "agents.profiles.clear",
     ] {
         assert!(
             audit
@@ -2083,4 +2096,268 @@ fn le_demon_synchronise_le_dossier_du_hub_et_jamais_l_ancien_emplacement() {
         &legacy.p("home/.claude/skills/late"),
         &legacy.p("home/.MemoryPilot/agents/skills/late")
     ));
+}
+
+/// Le projet de racine `root` dans la réponse de `/api/agents/profiles` ou d'une passe.
+fn profiles_project<'a>(doc: &'a Value, root: &Path) -> &'a Value {
+    doc["projects"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no projects in {}", doc))
+        .iter()
+        .find(|project| project["root"] == root.display().to_string())
+        .unwrap_or_else(|| panic!("{} not in {}", root.display(), doc))
+}
+
+#[test]
+fn la_page_gere_les_familles_et_applique_les_skills_par_projet() {
+    let mut sandbox = fixture("profiles");
+    let app = sandbox.p("code/app");
+    sandbox.write("code/app/pubspec.yaml", "");
+    sandbox.write(
+        "hub/projects.json",
+        &json!({"projects": {"app": {"workspaces": [app]}}}).to_string(),
+    );
+    let settings = app.join(".claude/settings.local.json");
+    sandbox.serve();
+
+    // Rien n'est déclaré : la lecture le dit, avec les projets connus et ce que chaque outil sait faire.
+    let (status, view) = sandbox.get("/api/agents/profiles");
+    assert_eq!(status, 200, "{}", view);
+    assert_eq!(view["enabled"], false);
+    assert_eq!(view["exists"], false);
+    assert_eq!(view["signs"].as_array().unwrap().len(), 10);
+    assert_eq!(view["support"][0]["tool"], "claude");
+    assert_eq!(view["support"][0]["state"], "documented");
+    assert_eq!(view["support"][1]["state"], "unsupported");
+    assert_eq!(profiles_project(&view, &app)["reduced"], 0);
+    let names: Vec<&str> = view["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|skill| skill["name"].as_str())
+        .collect();
+    // Le skill du plugin `kit` n'est pas proposé : skillOverrides ne le couvre pas.
+    assert_eq!(names, ["demo", "release", "review"]);
+
+    // Ce qui vient de la page est validé avant d'atteindre le fichier source.
+    for (body, expected) in [
+        (json!({}), 400),
+        (json!({"action": "explode"}), 400),
+        (json!({"action": "family_save", "family": "a b"}), 400),
+        (
+            json!({"action": "family_save", "family": "x", "signs": ["python"]}),
+            400,
+        ),
+        (
+            json!({"action": "family_save", "family": "x", "files": ["../etc"]}),
+            400,
+        ),
+        (
+            json!({"action": "family_add", "family": "ghost", "skill": "release"}),
+            404,
+        ),
+        (json!({"action": "core_add", "skill": "kit:audit"}), 400),
+        (json!({"action": "core_add", "skill": "ghost"}), 404),
+        (json!({"action": "core_add", "skill": "../x"}), 400),
+        (json!({"action": "project_set", "folder": "relative"}), 400),
+        (
+            json!({"action": "project_set", "folder": "/nowhere/at/all"}),
+            400,
+        ),
+    ] {
+        let (status, answer) = sandbox.page("PUT", "/api/agents/profiles", body.clone());
+        assert_eq!(status, expected, "{} -> {}", body, answer);
+    }
+    assert!(!sandbox.agents("profiles.json").exists());
+
+    // Deux familles, un skill dans chacune.
+    for body in [
+        json!({"action": "family_save", "family": "mobile", "signs": ["flutter"]}),
+        json!({"action": "family_save", "family": "web", "signs": ["sveltekit"], "files": ["docs/"]}),
+        json!({"action": "family_add", "family": "mobile", "skill": "release"}),
+        json!({"action": "family_add", "family": "web", "skill": "review"}),
+    ] {
+        let (status, answer) = sandbox.page("PUT", "/api/agents/profiles", body.clone());
+        assert_eq!(status, 200, "{} -> {}", body, answer);
+        // Éteinte : le fichier source change, aucun projet n'est touché.
+        assert!(answer.get("applied").is_none(), "{}", answer);
+    }
+    let source: Value = serde_json::from_str(&sandbox.read("mp/agents/profiles.json")).unwrap();
+    assert_eq!(
+        source["families"]["web"],
+        json!({"skills": ["review"], "signs": ["sveltekit"], "files": ["docs/"]})
+    );
+    let (_, view) = sandbox.get("/api/agents/profiles");
+    let project = profiles_project(&view, &app);
+    assert_eq!(
+        project["families"],
+        json!([{"name": "mobile", "reason": "pubspec.yaml"}])
+    );
+    assert_eq!(project["reduced_skills"], json!(["review"]));
+    assert_eq!(project["pending"], 1);
+    assert_eq!(view["estimated"], true);
+
+    // L'aperçu dit ce qui serait écrit, sans écrire ; l'application est refusée tant que la
+    // fonction est éteinte.
+    let (status, preview) = sandbox.page("POST", "/api/agents/profiles/preview", json!({}));
+    assert_eq!(status, 200, "{}", preview);
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(profiles_project(&preview, &app)["added"], json!(["review"]));
+    assert!(!settings.exists());
+    let (status, refused) = sandbox.page("POST", "/api/agents/profiles/apply", json!({}));
+    assert_eq!(status, 409, "{}", refused);
+    assert_eq!(refused["code"], "disabled");
+    assert!(!settings.exists());
+    for body in [json!({"folder": "relative"}), json!({"folder": 3})] {
+        let (status, _) = sandbox.page("POST", "/api/agents/profiles/preview", body);
+        assert_eq!(status, 400);
+    }
+
+    // Allumée dans les réglages : la page applique.
+    let (status, _) = sandbox.page(
+        "PUT",
+        "/api/settings",
+        json!({"agents": {"projectSkills": true}}),
+    );
+    assert_eq!(status, 200);
+    let (status, applied) = sandbox.page("POST", "/api/agents/profiles/apply", json!({}));
+    assert_eq!(status, 200, "{}", applied);
+    assert_eq!(profiles_project(&applied, &app)["added"], json!(["review"]));
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        "{\n  \"skillOverrides\": {\n    \"review\": \"name-only\"\n  }\n}\n"
+    );
+
+    // Une modification des familles suit aussitôt dans les projets.
+    let (status, edited) = sandbox.page(
+        "PUT",
+        "/api/agents/profiles",
+        json!({"action": "core_add", "skill": "review"}),
+    );
+    assert_eq!(status, 200, "{}", edited);
+    assert_eq!(
+        profiles_project(&edited["applied"], &app)["removed"],
+        json!(["review"])
+    );
+    assert!(
+        !app.join(".claude").exists(),
+        "created by McpHub, empty again"
+    );
+    let (status, _) = sandbox.page(
+        "PUT",
+        "/api/agents/profiles",
+        json!({"action": "core_remove", "skill": "review"}),
+    );
+    assert_eq!(status, 200);
+    assert!(settings.is_file());
+
+    // La surcharge d'un projet : `mobile` exclue, `release` est réduit lui aussi.
+    let folder = app.to_str().unwrap();
+    let (status, edited) = sandbox.page(
+        "PUT",
+        "/api/agents/profiles",
+        json!({"action": "project_set", "folder": folder, "exclude": ["mobile"]}),
+    );
+    assert_eq!(status, 200, "{}", edited);
+    let written: Value =
+        serde_json::from_str(&std::fs::read_to_string(&settings).unwrap()).unwrap();
+    assert_eq!(
+        written["skillOverrides"],
+        json!({"release": "name-only", "review": "name-only"})
+    );
+    let (_, view) = sandbox.get("/api/agents/profiles");
+    let project = profiles_project(&view, &app);
+    assert_eq!(project["detected_but_excluded"], json!(["mobile"]));
+    assert_eq!(project["written"], 2);
+    assert_eq!(project["pending"], 0);
+
+    // Un projet laissé tranquille depuis la page, puis la famille supprimée.
+    let (status, cleared) = sandbox.page(
+        "POST",
+        "/api/agents/profiles/clear",
+        json!({"folder": folder}),
+    );
+    assert_eq!(status, 200, "{}", cleared);
+    assert!(!app.join(".claude").exists());
+    let (_, view) = sandbox.get("/api/agents/profiles");
+    assert_eq!(profiles_project(&view, &app)["off"], true);
+    let (status, _) = sandbox.page(
+        "PUT",
+        "/api/agents/profiles",
+        json!({"action": "family_delete", "family": "mobile"}),
+    );
+    assert_eq!(status, 200);
+    let source: Value = serde_json::from_str(&sandbox.read("mp/agents/profiles.json")).unwrap();
+    assert!(source["families"].get("mobile").is_none());
+    assert_eq!(source["projects"][folder], json!({"off": true}));
+
+    // Chaque écriture est au journal d'audit, avec ce sur quoi elle a porté.
+    let audit = sandbox.read("hub/audit.jsonl");
+    for action in [
+        "agents.profiles.edit:family_save:mobile",
+        "agents.profiles.edit:family_add:web/review",
+        "agents.profiles.edit:core_add:review",
+        "agents.profiles.preview",
+        "agents.profiles.apply",
+        "agents.profiles.clear",
+    ] {
+        assert!(audit.contains(action), "{} absent :\n{}", action, audit);
+    }
+}
+
+#[test]
+fn le_demon_applique_les_skills_par_projet_puis_les_reprend_quand_on_eteint() {
+    let mut hub = Sandbox::new("auto-profiles");
+    hub.custom_agents = false;
+    hub.sync_every = Some(1);
+    hub.write(
+        "hub/agents/skills/release/SKILL.md",
+        &skill_md("release", "Ship a release.", "Tag, then publish."),
+    );
+    hub.write(
+        "hub/agents/profiles.json",
+        r#"{"families": {"mobile": {"skills": ["release"], "signs": ["flutter"]}}}"#,
+    );
+    let plain = hub.p("code/plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    hub.write(
+        "hub/projects.json",
+        &json!({"projects": {"plain": {"workspaces": [plain]}}}).to_string(),
+    );
+    let settings = plain.join(".claude/settings.local.json");
+    hub.serve();
+    // Éteinte par défaut : le démon n'écrit dans aucun projet, même sans outil branché.
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!plain.join(".claude").exists());
+    assert!(!hub.p("hub/agents-state").exists());
+
+    hub.write(
+        "hub/config.json",
+        r#"{"servers":{},"settings":{"preload":"none","agents":{"projectSkills":true}}}"#,
+    );
+    assert!(
+        eventually(Duration::from_secs(20), || settings.is_file()),
+        "the background pass applies the families"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&settings).unwrap(),
+        "{\n  \"skillOverrides\": {\n    \"release\": \"name-only\"\n  }\n}\n"
+    );
+    // Les passes suivantes n'ont rien à faire : le fichier n'est pas réécrit.
+    let written = std::fs::metadata(&settings).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(
+        std::fs::metadata(&settings).unwrap().modified().unwrap(),
+        written
+    );
+
+    // Éteinte : la passe suivante reprend ses entrées, sans redémarrer.
+    hub.write(
+        "hub/config.json",
+        r#"{"servers":{},"settings":{"preload":"none"}}"#,
+    );
+    assert!(
+        eventually(Duration::from_secs(20), || !plain.join(".claude").exists()),
+        "turning the setting off removes what McpHub wrote"
+    );
 }

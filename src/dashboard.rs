@@ -2608,6 +2608,7 @@ async fn route(
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
         ("GET", "/api/settings/view") => handle_settings_view(),
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
+        ("GET", "/api/agents/profiles") => agents_reply(crate::agents_api::profiles()),
         ("GET", "/api/agents/item") => agents_reply(crate::agents_api::item(
             query_param(&req.path, "type"),
             query_param(&req.path, "name"),

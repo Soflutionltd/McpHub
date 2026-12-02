@@ -161,6 +161,7 @@ fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
         "agents" => object(key, value, |name, field| match name {
             "serveSkills" => Some(boolean("agents.serveSkills", field)),
             "autoSync" => Some(boolean("agents.autoSync", field)),
+            "projectSkills" => Some(boolean("agents.projectSkills", field)),
             _ => None,
         }),
         "registry" => object(key, value, |name, field| match name {
@@ -337,13 +338,14 @@ pub fn view(config: &Value) -> Result<Value, String> {
     let sandbox_value = settings.get("sandbox");
     let sandbox = crate::sandbox::resolve("settings.sandbox", &json!({}), sandbox_value, "x", &[])?;
     let (agent_install, min_trust) = crate::registry::agent_policy_of(config);
-    // `serveSkills` est lu par le client et `autoSync` par la boucle de fond, pas par le
-    // lecteur de config : validés ici pour qu'une faute de frappe se voie.
+    // `serveSkills` est lu par le client, `autoSync` et `projectSkills` par la boucle de fond,
+    // pas par le lecteur de config : validés ici pour qu'une faute de frappe se voie.
     if let Some(agents) = settings.get("agents") {
         validate("agents", agents).map_err(|refusal| refusal.message)?;
     }
     let serve_skills = settings.pointer("/agents/serveSkills") == Some(&json!(true));
     let auto_sync = settings.pointer("/agents/autoSync") != Some(&json!(false));
+    let project_skills = settings.pointer("/agents/projectSkills") == Some(&json!(true));
     let confirmations: Vec<Value> = CONFIRMABLE_TOOLS
         .iter()
         .map(|tool| {
@@ -423,7 +425,11 @@ pub fn view(config: &Value) -> Result<Value, String> {
             "requireSignedCommits": guard.require_signed_commits,
         },
         "registry": {"agentInstall": agent_install, "minTrust": min_trust},
-        "agents": {"serveSkills": serve_skills, "autoSync": auto_sync},
+        "agents": {
+            "serveSkills": serve_skills,
+            "autoSync": auto_sync,
+            "projectSkills": project_skills,
+        },
         "autoUpdate": parsed.auto_update,
         "audit": {
             "enabled": parsed.audit.enabled,
@@ -678,7 +684,7 @@ mod tests {
         let mut cfg = config(json!({}));
         assert_eq!(
             view(&cfg).unwrap()["agents"],
-            json!({"serveSkills": false, "autoSync": true})
+            json!({"serveSkills": false, "autoSync": true, "projectSkills": false})
         );
         // Sans la page : ce n'est pas un réglage de sécurité.
         assert!(!SECURITY_KEYS.contains(&"agents"));
@@ -687,7 +693,7 @@ mod tests {
         assert_eq!(cfg["settings"]["agents"], json!({"serveSkills": true}));
         assert_eq!(
             view(&cfg).unwrap()["agents"],
-            json!({"serveSkills": true, "autoSync": true})
+            json!({"serveSkills": true, "autoSync": true, "projectSkills": false})
         );
         // Ni une autre valeur qu'un booléen, ni une clé inconnue.
         for patch in [
@@ -716,6 +722,22 @@ mod tests {
             400
         );
         assert!(view(&config(json!({"agents": {"autoSync": 0}}))).is_err());
+    }
+
+    #[test]
+    fn les_skills_par_projet_sont_un_reglage_ordinaire_eteint_par_defaut() {
+        let mut cfg = config(json!({}));
+        assert_eq!(view(&cfg).unwrap()["agents"]["projectSkills"], false);
+        let changed = apply(&mut cfg, &json!({"agents": {"projectSkills": true}}), false).unwrap();
+        assert_eq!(changed, ["agents"]);
+        assert_eq!(view(&cfg).unwrap()["agents"]["projectSkills"], true);
+        assert_eq!(
+            apply(&mut cfg, &json!({"agents": {"projectSkills": 1}}), false)
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert!(view(&config(json!({"agents": {"projectSkills": "on"}}))).is_err());
     }
 
     #[test]

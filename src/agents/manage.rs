@@ -1454,6 +1454,7 @@ pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
         "auto-update" => auto_update_json(),
         "move" => super::relocate::move_json(args),
         "enforced" => enforced_json(args),
+        "profiles" => return Some(super::profiles::profiles_cli(args, true)),
         _ => return None,
     };
     println!("{}", value);

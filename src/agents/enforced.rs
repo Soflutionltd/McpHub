@@ -326,11 +326,17 @@ pub fn write_settings(real: &Path, expected: Option<&str>, content: &str) -> Res
 /// modification par McpHub : `(prefix, extension)` nomme la copie ([`CLAUDE_BACKUP`],
 /// [`CODEX_BACKUP`]). Rend le chemin de la copie quand elle vient d'être faite, `None` quand
 /// une copie existe déjà.
-pub fn backup_settings(
+pub fn backup_settings(real: &Path, name: (&str, &str)) -> Result<Option<PathBuf>, String> {
+    backup_in(BACKUPS_DIR, real, name)
+}
+
+/// Comme [`backup_settings`], dans le dossier `folder` des fichiers d'état.
+pub(super) fn backup_in(
+    folder: &str,
     real: &Path,
     (prefix, extension): (&str, &str),
 ) -> Result<Option<PathBuf>, String> {
-    let dir = super::layout::path(super::layout::Area::State, BACKUPS_DIR)
+    let dir = super::layout::path(super::layout::Area::State, folder)
         .ok_or("Cannot find where to keep a copy of the settings file")?;
     let already = std::fs::read_dir(&dir)
         .into_iter()
@@ -350,15 +356,15 @@ pub fn backup_settings(
 
 /// Un membre d'objet ou un élément de tableau : son début (la clé, pour un objet), le début
 /// et la fin de sa valeur.
-struct Span {
-    key: String,
-    start: usize,
-    value: usize,
-    end: usize,
+pub(super) struct Span {
+    pub(super) key: String,
+    pub(super) start: usize,
+    pub(super) value: usize,
+    pub(super) end: usize,
 }
 
 /// Les membres du conteneur qui s'ouvre à `open`, et la position de sa fermeture.
-fn members(text: &str, open: usize) -> Option<(Vec<Span>, usize)> {
+pub(super) fn members(text: &str, open: usize) -> Option<(Vec<Span>, usize)> {
     let bytes = text.as_bytes();
     let is_object = bytes.get(open) == Some(&b'{');
     let mut out = Vec::new();
@@ -397,11 +403,11 @@ fn members(text: &str, open: usize) -> Option<(Vec<Span>, usize)> {
 }
 
 /// La mise en page du fichier, reprise par ce qui y est ajouté.
-struct Style {
+pub(super) struct Style {
     /// Fin de ligne du fichier.
-    newline: &'static str,
+    pub(super) newline: &'static str,
     /// Un cran de retrait.
-    unit: String,
+    pub(super) unit: String,
     /// Le fichier tient-il sur plusieurs lignes ? Un objet racine vide est rempli ainsi.
     multiline: bool,
 }
@@ -416,7 +422,7 @@ fn line_indent(text: &str, at: usize) -> &str {
     &rest[..end]
 }
 
-fn style_of(text: &str, root: usize, root_members: &[Span]) -> Style {
+pub(super) fn style_of(text: &str, root: usize, root_members: &[Span]) -> Style {
     let unit = root_members
         .first()
         .map(|first| &text[root + 1..first.start])
@@ -448,7 +454,7 @@ fn render_array(items: &[String], indent: &str, style: &Style, multiline: bool) 
 
 /// Ajoute le membre `key` à l'objet ouvert à `open`. `render` reçoit le retrait de la ligne
 /// du membre et dit si sa valeur s'écrit sur plusieurs lignes.
-fn insert_member(
+pub(super) fn insert_member(
     text: &str,
     (open, close): (usize, usize),
     spans: &[Span],
@@ -497,7 +503,7 @@ fn insert_member(
     }
 }
 
-const UNSAFE_EDIT: &str = "could not be edited safely: not modified";
+pub(super) const UNSAFE_EDIT: &str = "could not be edited safely: not modified";
 
 /// Ajoute `rules` à `permissions.deny` du texte JSON `text` (un objet, déjà validé par
 /// [`read_settings`]), sans rien changer d'autre. Rend le nouveau texte et ce qu'il a fallu
@@ -617,7 +623,7 @@ pub enum Removal {
 }
 
 /// La plage à couper pour retirer le membre `index` du conteneur `(open, close)`.
-fn cut((open, close): (usize, usize), spans: &[Span], index: usize) -> (usize, usize) {
+pub(super) fn cut((open, close): (usize, usize), spans: &[Span], index: usize) -> (usize, usize) {
     if index > 0 {
         (spans[index - 1].end, spans[index].end)
     } else if let Some(next) = spans.get(1) {

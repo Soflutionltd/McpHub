@@ -311,6 +311,32 @@ fn plugins_delivered(tool: &str, with_claude: bool) -> Reading {
     }
 }
 
+/// « Project skills » (`profiles.rs`) : ne lister que le nom des skills qui ne servent pas
+/// dans un projet. Natif et documenté chez Claude Code (`skillOverrides`, valeur
+/// `"name-only"`, « Override skill visibility from settings »). Relu le 2026-12-02 : Codex
+/// sait seulement couper un skill entier, pour tout l'utilisateur (`[[skills.config]]` avec
+/// `enabled = false` dans `~/.codex/config.toml`, developers.openai.com/codex/skills), et
+/// Cursor borne un skill à des fichiers par le champ `paths` de son propre `SKILL.md`
+/// (cursor.com/docs/skills), sans réglage par projet. Aucun des deux ne garde le nom sans la
+/// description : McpHub n'y écrit rien.
+pub fn project_skills(tool: &str) -> Reading {
+    match tool {
+        "claude" => noted(
+            "https://code.claude.com/docs/en/skills",
+            "Native and documented: McpHub writes skillOverrides entries with the value \"name-only\" in the project's .claude/settings.local.json. The skill stays listed by name and can still be used. Plugin skills are not affected by skillOverrides.",
+        ),
+        _ => Reading {
+            state: State::Unsupported,
+            detail: Some(
+                "No documented setting keeps a skill listed by name without its description, per project. McpHub writes nothing here: every skill stays fully listed."
+                    .to_string(),
+            ),
+            action: None,
+            source: "",
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -426,6 +452,19 @@ mod tests {
         let alone = rules("windsurf", false).detail.unwrap();
         let both = rules("windsurf", true).detail.unwrap();
         assert!(!alone.contains("twice") && both.contains("twice"));
+    }
+
+    #[test]
+    fn les_skills_par_projet_ne_sont_pris_en_charge_que_par_claude_code() {
+        let claude = project_skills("claude");
+        assert_eq!(claude.state, State::Documented);
+        assert!(claude.source.starts_with("https://code.claude.com/"));
+        assert!(claude.detail.unwrap().contains("name-only"));
+        for tool in TOOLS.iter().filter(|tool| **tool != "claude") {
+            let reading = project_skills(tool);
+            assert_eq!(reading.state, State::Unsupported, "{}", tool);
+            assert!(reading.detail.unwrap().contains("writes nothing"));
+        }
     }
 
     #[test]

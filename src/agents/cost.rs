@@ -398,7 +398,7 @@ pub fn findings(costs: &[SkillCost]) -> Vec<Value> {
 }
 
 /// Un entier avec ses séparateurs de milliers, à l'anglaise.
-fn grouped(number: usize) -> String {
+pub(super) fn grouped(number: usize) -> String {
     let digits = number.to_string();
     let mut out = String::new();
     for (index, digit) in digits.chars().enumerate() {

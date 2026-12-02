@@ -18,6 +18,9 @@
 //!   Claude Code ;
 //! - [`enforced_codex`] : ceux de Codex, serveurs MCP, outils et plugins coupés dans son
 //!   `config.toml` ;
+//! - [`profiles`] : « project skills », les skills réduits à leur nom dans les projets où ils
+//!   ne servent pas (`profiles.json`), et [`skill_overrides`], la clé `skillOverrides` du
+//!   fichier de réglages local d'un projet ;
 //! - [`layout`] : chemins du dossier, des fichiers d'état et des journaux ;
 //! - `link` : poser et retirer un lien, symbolique ou jonction de dossier sous Windows ;
 //! - [`relocate`] : déménager le dossier de l'ancien emplacement vers celui du hub ;
@@ -35,7 +38,9 @@ pub mod layout;
 mod link;
 pub mod manage;
 pub mod plugins;
+pub mod profiles;
 pub mod relocate;
+pub mod skill_overrides;
 pub mod skills;
 pub mod sync;
 pub mod vendor;
@@ -289,11 +294,15 @@ fn print_usage() {
   enforced add-codex tool <server> <tool>         Disable one tool of an MCP server in Codex (mcp_servers.<server>.disabled_tools)
   enforced add-codex plugin <name@marketplace>    Disable a plugin in Codex (plugins.\"<name@marketplace>\".enabled = false)
   enforced remove-codex server|tool|plugin ...    Stop enforcing it; McpHub puts back what was there if it changed it
+  profiles [list]                                 List your skill families (profiles.json), the known projects and what each one keeps fully listed
+  profiles show <folder>                          Show the families a folder activates, and the skills reduced to their name there
+  profiles apply [<folder>] [--dry-run]           Write skillOverrides \"name-only\" entries in .claude/settings.local.json of every known project, or of one folder
+  profiles clear [<folder>]                       Remove the entries McpHub wrote, everywhere or in one folder
 
   The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
   only that one exists.
 
-  setup, sync, cost, uninstall, add-skill, update-skills, update-plugins, auto-update, rollback-update, move and enforced take --json: one
+  setup, sync, cost, uninstall, add-skill, update-skills, update-plugins, auto-update, rollback-update, move, enforced and profiles take --json: one
   JSON document on standard output instead of text (with --apply, update-skills and update-plugins then
   need a NAME)"
     );
@@ -331,6 +340,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         Some("rollback-update") => alone_on_updates(|| auto_update::rollback_cli(rest)),
         Some("move") => relocate::move_cli(rest),
         Some("enforced") => manage::enforced_cli(rest),
+        Some("profiles") => profiles::profiles_cli(rest, false),
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             0
