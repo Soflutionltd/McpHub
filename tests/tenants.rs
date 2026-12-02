@@ -1621,6 +1621,189 @@ fn une_regle_ou_un_profil_ferme_les_skills_et_leur_annonce() {
     hub.finish();
 }
 
+/// Les résultats de `mcphub_search` pour `query`, avec le contexte que transmet le client McpHub
+/// (`working_dir`, conversation, nom de l'application).
+fn search_results(hub: &mut Hub, query: &str, context: Value) -> Vec<Value> {
+    let resp = hub.request(
+        "tools/call",
+        json!({ "name": "mcphub_search", "arguments": { "query": query, "_mcphub_context": context } }),
+    );
+    let payload: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    payload["results"].as_array().unwrap().clone()
+}
+
+/// Les skills que la recherche propose de lire : le nom passé à `skill_read`.
+fn skills_found(results: &[Value]) -> Vec<String> {
+    results
+        .iter()
+        .filter(|entry| entry["server"] == "mcphub" && entry["tool"] == "skill_read")
+        .filter_map(|entry| entry["arguments"]["name"].as_str().map(String::from))
+        .collect()
+}
+
+/// Les skills de `write_skills`, un skill de plugin (`demo:demo`) et un catalogue en cache :
+/// la recherche passe par l'index.
+fn write_searchable_skills(fx: &Fixture) {
+    write_skills(fx);
+    let plugin = fx.hub.join("agents/plugins/demo/skills/demo");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("SKILL.md"),
+        "---\nname: demo\ndescription: Polishes a landing page before a release\n---\n# Demo\n",
+    )
+    .unwrap();
+    let tool = json!({ "name": "get_identity", "description": "Identity", "inputSchema": { "type": "object" } });
+    std::fs::write(
+        fx.hub.join("schema-cache.json"),
+        json!({ "version": "test", "servers": { "svc": [tool], "other": [] } }).to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn la_recherche_trouve_un_skill_par_son_nom_et_sa_description() {
+    let fx = Fixture::new("skills-search");
+    write_searchable_skills(&fx);
+    let app = json!({ "session": "conv-1", "client": "claude-ai" });
+    let mut hub = fx.start();
+
+    // Par le nom nu d'un skill de plugin : l'appel exact qui le lit.
+    let results = search_results(&mut hub, "demo", app.clone());
+    assert_eq!(
+        results[0],
+        json!({
+            "server": "mcphub",
+            "tool": "skill_read",
+            "arguments": { "name": "demo:demo" },
+            "description": "Agent skill (playbook) to read before a task it covers. Polishes a landing page before a release",
+        }),
+        "{:?}",
+        results
+    );
+    let call = &results[0];
+    let (read, is_error) = hub_tool_json(&hub_tool(
+        &mut hub,
+        call["tool"].as_str().unwrap(),
+        call["arguments"].clone(),
+        None,
+    ));
+    assert!(!is_error && read["content"].as_str().unwrap().contains("# Demo"));
+    // Par le nom complet, par un nom perso, par un mot de la description ; le skill qui porte
+    // les deux mots de la demande passe devant celui qui n'en porte qu'un.
+    for (query, expected) in [
+        ("demo:demo", vec!["demo:demo"]),
+        ("deploy", vec!["deploy"]),
+        ("use the audit skill on my shop", vec!["audit"]),
+        ("ships", vec!["deploy"]),
+        ("landing page", vec!["demo:demo", "audit"]),
+    ] {
+        assert_eq!(
+            skills_found(&search_results(&mut hub, query, app.clone())),
+            expected,
+            "{}",
+            query
+        );
+    }
+    // Un outil qui répond reste rendu, sans skill qui n'a rien à voir ; un appelant sans nom
+    // d'application (connexion directe) est servi comme une application inconnue.
+    let tools = search_results(&mut hub, "identity", app.clone());
+    assert_eq!(tools[0]["tool"], "get_identity", "{:?}", tools);
+    assert!(skills_found(&tools).is_empty(), "{:?}", tools);
+    assert_eq!(
+        skills_found(&search_results(&mut hub, "deploy", json!({}))),
+        ["deploy"]
+    );
+    // Le filtre sur un autre serveur écarte les skills, la pagination les compte une fois.
+    let resp = hub.request(
+        "tools/call",
+        json!({ "name": "mcphub_search", "arguments": { "query": "deploy", "server": "svc" } }),
+    );
+    assert!(!resp.to_string().contains("skill_read"), "{}", resp);
+    let resp = hub.request(
+        "tools/call",
+        json!({ "name": "mcphub_search", "arguments": { "query": "deploy", "offset": 1 } }),
+    );
+    assert!(!resp.to_string().contains("skill_read"), "{}", resp);
+
+    // Depuis le dossier d'un client sans `mcphub` partagé : aucun skill.
+    let tenant = json!({ "working_dir": fx.acme, "session": "conv-2", "client": "claude-ai" });
+    assert!(skills_found(&search_results(&mut hub, "deploy", tenant)).is_empty());
+    hub.finish();
+
+    // Index pas encore chargé (aucun catalogue en cache) : le skill est rendu quand même.
+    std::fs::remove_file(fx.hub.join("schema-cache.json")).unwrap();
+    let mut hub = fx.start();
+    assert_eq!(
+        skills_found(&search_results(&mut hub, "demo", app.clone())),
+        ["demo:demo"]
+    );
+    hub.finish();
+}
+
+#[test]
+fn la_recherche_ne_rend_aucun_skill_a_qui_ne_peut_pas_ou_n_a_pas_a_les_lire() {
+    let fx = Fixture::new("skills-search-closed");
+    write_searchable_skills(&fx);
+    let app = json!({ "session": "conv-1", "client": "claude-ai" });
+
+    // Claude Code et Cursor branchés : ils ont les skills sur leur disque, pas l'application
+    // Claude ni une application inconnue.
+    let setup = fx
+        .command()
+        .args(["agents", "setup", "--tools", "claude,cursor"])
+        .output()
+        .unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let mut hub = fx.start();
+    for client in ["claude-code", "cursor-vscode"] {
+        let wired = json!({ "session": "conv-3", "client": client });
+        for query in ["demo", "deploy", "landing page"] {
+            assert!(
+                skills_found(&search_results(&mut hub, query, wired.clone())).is_empty(),
+                "{} : {}",
+                client,
+                query
+            );
+        }
+    }
+    for client in ["claude-ai", "some-new-app"] {
+        let unwired = json!({ "session": "conv-4", "client": client });
+        assert_eq!(
+            skills_found(&search_results(&mut hub, "demo", unwired)),
+            ["demo:demo"],
+            "{}",
+            client
+        );
+    }
+    hub.finish();
+
+    // Une règle qui refuse `skill_read` : rien à proposer de lire.
+    let path = fx.hub.join("config.json");
+    let mut config = read_json(&path);
+    config["settings"]["permissions"] = json!({
+        "rules": [{ "server": "mcphub", "tool": "skill_read", "action": "deny" }]
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let mut hub = fx.start();
+    assert!(skills_found(&search_results(&mut hub, "demo", app.clone())).is_empty());
+    hub.finish();
+
+    // Un profil qui exclut l'outil : pareil.
+    config["settings"]["permissions"] = json!({});
+    config["settings"]["profiles"] = json!({ "desk": { "excludeTools": ["mcphub/skill*"] } });
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let mut child = fx.command();
+    child.env("MCPHUB_PROFILE", "desk");
+    let mut hub = fx.start_with(child);
+    assert!(skills_found(&search_results(&mut hub, "demo", app)).is_empty());
+    hub.finish();
+}
+
 #[test]
 fn recherche_sans_diagnostic_par_defaut() {
     let fx = Fixture::new("search-lean");

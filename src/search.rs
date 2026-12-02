@@ -54,9 +54,18 @@ impl SearchEngine {
     /// Typically <0.5ms for 200 tools in release mode.
     /// Compresses descriptions and tags untrusted tools at index time so callers always see
     /// the canonicalized form.
-    pub fn build_index(&mut self, mut tools: Vec<IndexedTool>) {
+    pub fn build_index(&mut self, tools: Vec<IndexedTool>) {
         let start = Instant::now();
+        self.index(tools);
+        let elapsed = start.elapsed();
+        eprintln!(
+            "[McpHub][INFO] Search index built: {} tools in {:.2}ms",
+            self.tools.len(),
+            elapsed.as_secs_f64() * 1000.0
+        );
+    }
 
+    fn index(&mut self, mut tools: Vec<IndexedTool>) {
         // Canonicalize: compress descriptions + tag untrusted tools.
         for t in tools.iter_mut() {
             t.description = description_compressor::compress(&t.description);
@@ -107,13 +116,6 @@ impl SearchEngine {
             let idf = ((n - f + 0.5) / (f + 0.5) + 1.0).ln();
             self.idf.insert(term.clone(), idf);
         }
-
-        let elapsed = start.elapsed();
-        eprintln!(
-            "[McpHub][INFO] Search index built: {} tools in {:.2}ms",
-            self.tools.len(),
-            elapsed.as_secs_f64() * 1000.0
-        );
     }
 
     /// Search tools by natural language query.
@@ -143,6 +145,36 @@ impl SearchEngine {
         allowed_servers: Option<&HashSet<String>>,
         usage_boost: &HashMap<String, u64>,
     ) -> Vec<&IndexedTool> {
+        self.search_scored(query, allowed_servers, usage_boost)
+            .into_iter()
+            .take(top_k)
+            .map(|(_, tool)| tool)
+            .collect()
+    }
+
+    /// Tous les outils qui répondent à `query`, du meilleur score au moins bon, chacun avec son
+    /// score : de quoi y classer des documents qui ne sont pas dans l'index (`rank_documents`).
+    /// Une demande sans mot utile rend tous les outils dans l'ordre de l'index, au score 0.
+    pub fn search_scored(
+        &self,
+        query: &str,
+        allowed_servers: Option<&HashSet<String>>,
+        usage_boost: &HashMap<String, u64>,
+    ) -> Vec<(f64, &IndexedTool)> {
+        self.ranked(query, allowed_servers, usage_boost)
+            .into_iter()
+            .map(|(score, idx)| (score, &self.tools[idx]))
+            .collect()
+    }
+
+    /// Score et position dans l'index de chaque outil qui répond à `query`, du meilleur au
+    /// moins bon.
+    fn ranked(
+        &self,
+        query: &str,
+        allowed_servers: Option<&HashSet<String>>,
+        usage_boost: &HashMap<String, u64>,
+    ) -> Vec<(f64, usize)> {
         if self.docs.is_empty() {
             return Vec::new();
         }
@@ -152,12 +184,13 @@ impl SearchEngine {
             return self
                 .tools
                 .iter()
-                .filter(|tool| {
+                .enumerate()
+                .filter(|(_, tool)| {
                     allowed_servers
                         .map(|servers| servers.contains(&tool.server_name))
                         .unwrap_or(true)
                 })
-                .take(top_k)
+                .map(|(idx, _)| (0.0, idx))
                 .collect();
         }
 
@@ -216,10 +249,6 @@ impl SearchEngine {
         scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
         scores
-            .iter()
-            .take(top_k)
-            .map(|(_, idx)| &self.tools[*idx])
-            .collect()
     }
 
     /// Return all indexed tools belonging to a specific server.
@@ -323,6 +352,52 @@ impl SearchEngine {
             None
         }
     }
+}
+
+/// Classe des documents qui ne sont pas des outils (les skills de l'utilisateur : nom et
+/// description) avec la formule des outils, pour les ranger parmi eux par score. Rend la
+/// position et le score des `limit` meilleurs. Une description de skill est longue et répond
+/// à beaucoup de mots courants : un document n'est gardé que si la demande le nomme (tous les
+/// mots de son nom) ou s'il porte au moins la moitié des mots de la demande.
+pub fn rank_documents(
+    documents: &[(String, String)],
+    query: &str,
+    limit: usize,
+) -> Vec<(f64, usize)> {
+    let query_terms: HashSet<String> = tokenize(query).into_iter().collect();
+    if query_terms.is_empty() || documents.is_empty() {
+        return Vec::new();
+    }
+    let mut engine = SearchEngine::new();
+    engine.index(
+        documents
+            .iter()
+            .map(|(name, description)| IndexedTool {
+                name: name.clone(),
+                original_name: name.clone(),
+                server_name: String::new(),
+                description: description.clone(),
+                tool_def: ToolDef::default(),
+                untrusted_output: false,
+            })
+            .collect(),
+    );
+    let mut ranked: Vec<(f64, usize)> = engine
+        .ranked(query, None, &HashMap::new())
+        .into_iter()
+        .filter(|(_, idx)| {
+            let name_terms = tokenize(&documents[*idx].0);
+            let named =
+                !name_terms.is_empty() && name_terms.iter().all(|term| query_terms.contains(term));
+            let carried = query_terms
+                .iter()
+                .filter(|term| engine.docs[*idx].tf.contains_key(*term))
+                .count();
+            named || carried * 2 >= query_terms.len()
+        })
+        .collect();
+    ranked.truncate(limit);
+    ranked
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -448,6 +523,61 @@ mod tests {
             results.first().map(|t| t.original_name.as_str()),
             Some("listOrders")
         );
+    }
+
+    #[test]
+    fn un_document_hors_index_se_classe_par_son_nom_et_sa_description() {
+        let documents: Vec<(String, String)> = [
+            ("demo:demo", "Polishes a landing page before a release"),
+            ("deploy", "Ships the site to production"),
+            (
+                "notes",
+                "Writes release notes from the commits of a release",
+            ),
+        ]
+        .into_iter()
+        .map(|(name, description)| (name.to_string(), description.to_string()))
+        .collect();
+        let found = |query: &str| -> Vec<&str> {
+            rank_documents(&documents, query, 2)
+                .into_iter()
+                .map(|(_, idx)| documents[idx].0.as_str())
+                .collect()
+        };
+        // Par le nom, nu ou complet, et dans une phrase qui le nomme parmi d'autres mots.
+        assert_eq!(found("demo"), ["demo:demo"]);
+        assert_eq!(found("demo:demo"), ["demo:demo"]);
+        assert_eq!(found("use the deploy skill for my new shop"), ["deploy"]);
+        // Par un mot de la description, le plus pertinent d'abord, `limit` au plus.
+        assert_eq!(found("landing"), ["demo:demo"]);
+        assert_eq!(found("release"), ["notes", "demo:demo"]);
+        assert_eq!(rank_documents(&documents, "release", 1).len(), 1);
+        // Un mot commun sur plusieurs ne suffit pas, une demande vide non plus.
+        assert!(found("create a github issue before the release").is_empty());
+        assert!(found("").is_empty());
+        assert!(found("unrelated").is_empty());
+    }
+
+    #[test]
+    fn les_scores_suivent_l_ordre_de_la_recherche() {
+        let mut engine = SearchEngine::new();
+        engine.build_index(vec![
+            mock_tool("read_file", "Reads a file from the disk"),
+            mock_tool("write_file", "Writes data to a file on disk"),
+        ]);
+        let scored = engine.search_scored("read file", None, &HashMap::new());
+        assert_eq!(
+            scored
+                .iter()
+                .map(|(_, tool)| tool.original_name.as_str())
+                .collect::<Vec<_>>(),
+            engine
+                .search("read file", 5)
+                .iter()
+                .map(|tool| tool.original_name.as_str())
+                .collect::<Vec<_>>()
+        );
+        assert!(scored[0].0 > scored[1].0 && scored[1].0 > 0.0);
     }
 
     #[test]

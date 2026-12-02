@@ -371,6 +371,26 @@ pub fn search_entries(query: &str) -> Vec<Value> {
     ]
 }
 
+/// Skills rendus au plus par une recherche (`mcphub_search`) : elle cherche d'abord des outils.
+pub const SEARCH_LIMIT: usize = 3;
+
+/// Description d'un skill dans un résultat de recherche, coupée comme celle d'un outil.
+const SEARCH_DESCRIPTION_CHARS: usize = 120;
+
+/// Un skill tel que `mcphub_search` le rend quand la demande le nomme ou le décrit : l'appel
+/// `mcphub_call` qui le lit, arguments compris.
+pub fn search_entry(skill: &AgentSkill) -> Value {
+    json!({
+        "server": "mcphub",
+        "tool": READ_TOOL,
+        "arguments": { "name": skill.name },
+        "description": format!(
+            "Agent skill (playbook) to read before a task it covers. {}",
+            shortened(&skill.description, SEARCH_DESCRIPTION_CHARS)
+        ),
+    })
+}
+
 /// La ligne qui annonce les skills à un agent dont l'application ne les lit pas sur son
 /// disque : leur nombre et comment les demander, jamais leur liste (elle coûterait à chaque
 /// conversation ce que l'annonce évite). Rien quand il n'y a aucun skill. Le client McpHub

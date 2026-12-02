@@ -1281,10 +1281,23 @@ impl ProxyServer {
     /// L'annonce des skills pour ce client (`clientInfo.name`), ou rien : il les lit déjà sur
     /// son disque, il n'y en a aucun, ou son profil ou une règle lui refuse de les lire.
     async fn skills_notice(&self, client: &str) -> Option<String> {
-        use mcp_hub::agents::skills::{LIST_TOOL, READ_TOOL};
+        use mcp_hub::agents::skills::{notice, LIST_TOOL, READ_TOOL};
+        self.skills_served_to(client, &[LIST_TOOL, READ_TOOL], notice)
+            .await
+    }
+
+    /// Ce que `read` tire du dossier des agents pour un client (`clientInfo.name`) à qui le hub
+    /// sert les skills, ou rien : il les lit déjà sur son disque (il les verrait deux fois), ou
+    /// son profil ou une règle lui refuse une des opérations `tools`.
+    async fn skills_served_to<T: Send + 'static>(
+        &self,
+        client: &str,
+        tools: &[&str],
+        read: impl FnOnce(&std::path::Path) -> Option<T> + Send + 'static,
+    ) -> Option<T> {
         let profile = current_profile();
         let permissions = self.config.lock().await.permissions.clone();
-        let refused = [LIST_TOOL, READ_TOOL].iter().any(|tool| {
+        let refused = tools.iter().any(|tool| {
             crate::toolguard::hub_block_reason(tool, false, profile.as_deref()).is_some()
                 || permissions
                     .rule_for("mcphub", tool)
@@ -1298,7 +1311,7 @@ impl ProxyServer {
             if mcp_hub::agents::sync::client_reads_skills_on_disk(&client) {
                 return None;
             }
-            mcp_hub::agents::skills::notice(&mcp_hub::agents::layout::agents_dir()?)
+            read(&mcp_hub::agents::layout::agents_dir()?)
         })
         .await
         .ok()
@@ -1521,7 +1534,8 @@ impl ProxyServer {
         args: serde_json::Value,
     ) -> JsonRpcResponse {
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-        let ctx = match self.call_context(&CallOrigin::from_args(&args)) {
+        let origin = CallOrigin::from_args(&args);
+        let ctx = match self.call_context(&origin) {
             Ok(ctx) => ctx,
             Err(reason) => {
                 return self
@@ -1582,6 +1596,16 @@ impl ProxyServer {
         } else {
             Vec::new()
         };
+        // Les skills que la demande nomme ou décrit, pour l'application qui ne les a pas sur
+        // son disque : rangés plus bas parmi les outils, par score.
+        let caller = origin
+            .session
+            .as_ref()
+            .and_then(|session| session.client.as_deref())
+            .unwrap_or("");
+        let skill_hits = self
+            .skill_search_hits(query, caller, &ctx, explicit_server_filter.as_deref())
+            .await;
         let engine = self.search_engine.lock().await;
         let (effective_server_filter, filter_source) = infer_discover_server_filter(
             query,
@@ -1619,16 +1643,11 @@ impl ProxyServer {
                 };
             // Tous les résultats classés (des références, quelques milliers au plus) : le filtre de
             // profil passe avant la pagination, et offset/has_more restent justes au-delà de 50.
-            let results = engine.search_filtered_with_usage(
-                query,
-                engine.tool_count(),
-                allowed_servers.as_ref(),
-                &usage_boost,
-            );
-            let results: Vec<&IndexedTool> = if profile.is_some() {
+            let results = engine.search_scored(query, allowed_servers.as_ref(), &usage_boost);
+            let results: Vec<(f64, &IndexedTool)> = if profile.is_some() {
                 results
                     .into_iter()
-                    .filter(|t| {
+                    .filter(|(_, t)| {
                         crate::toolguard::block_reason(
                             &t.server_name,
                             &t.original_name,
@@ -1641,16 +1660,20 @@ impl ProxyServer {
             } else {
                 results
             };
+            let results = merge_skill_hits(results, skill_hits);
             let total_matched = results.len();
 
             // Apply pagination offset.
-            let paginated: Vec<&IndexedTool> =
-                results.into_iter().skip(offset).take(top_k).collect();
+            let paginated: Vec<SearchHit> = results.into_iter().skip(offset).take(top_k).collect();
 
             let mut seen_servers: Vec<String> = Vec::new();
             let tools_json: Vec<serde_json::Value> = paginated
-                .iter()
-                .map(|tool| {
+                .into_iter()
+                .map(|hit| {
+                    let tool = match hit {
+                        SearchHit::Skill(entry) => return entry,
+                        SearchHit::Tool(tool) => tool,
+                    };
                     if !seen_servers.contains(&tool.server_name) {
                         seen_servers.push(tool.server_name.clone());
                     }
@@ -1854,6 +1877,7 @@ impl ProxyServer {
 
         let matches: Vec<serde_json::Value> = skill_tools
             .into_iter()
+            .chain(skill_hits.into_iter().map(|(_, entry)| entry))
             .chain(matches.into_iter().take(top_k))
             .collect();
 
@@ -1888,6 +1912,42 @@ impl ProxyServer {
                 "content": [{ "type": "text", "text": text }]
             }),
         )
+    }
+
+    /// Les skills dont le nom ou la description répond à la demande, chacun avec son score et
+    /// l'appel qui le lit : `SEARCH_LIMIT` au plus. Mêmes refus que `skill_search_entries`, et
+    /// rien pour une application qui les lit déjà sur son disque (`client`, le nom que son
+    /// client McpHub transmet ; un appelant sans nom est servi comme une application inconnue).
+    async fn skill_search_hits(
+        &self,
+        query: &str,
+        client: &str,
+        ctx: &Context,
+        server_filter: Option<&str>,
+    ) -> Vec<(f64, serde_json::Value)> {
+        use mcp_hub::agents::skills;
+        if server_filter.is_some_and(|filter| !filter.eq_ignore_ascii_case("mcphub")) {
+            return Vec::new();
+        }
+        if matches!(ctx, Context::Tenant(t) if !t.shared_servers.contains("mcphub")) {
+            return Vec::new();
+        }
+        let query = query.to_string();
+        self.skills_served_to(client, &[skills::READ_TOOL], move |root| {
+            let found = skills::list(root);
+            let documents: Vec<(String, String)> = found
+                .iter()
+                .map(|skill| (skill.name.clone(), skill.description.clone()))
+                .collect();
+            Some(
+                crate::search::rank_documents(&documents, &query, skills::SEARCH_LIMIT)
+                    .into_iter()
+                    .map(|(score, idx)| (score, skills::search_entry(&found[idx])))
+                    .collect(),
+            )
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// `skills_list` et `skill_read` pour une recherche qui parle de skills, quand cet appelant
@@ -4144,6 +4204,31 @@ fn infer_server_filter(query: &str, server_names: &[String]) -> Option<String> {
 
 /// Coupe un texte à `limit` caractères au plus, sur la dernière limite de mot : un mot n'est
 /// jamais coupé en deux, sauf un mot unique plus long que la limite.
+/// Un résultat de `mcphub_search` : un outil indexé, ou l'entrée d'un skill qui répond à la
+/// demande.
+enum SearchHit<'a> {
+    Tool(&'a IndexedTool),
+    Skill(serde_json::Value),
+}
+
+/// Range les skills trouvés parmi les outils classés, chacun devant le premier outil au score
+/// plus faible : la pagination les compte comme les autres résultats.
+fn merge_skill_hits(
+    tools: Vec<(f64, &IndexedTool)>,
+    skills: Vec<(f64, serde_json::Value)>,
+) -> Vec<SearchHit<'_>> {
+    let mut merged = Vec::with_capacity(tools.len() + skills.len());
+    let mut skills = skills.into_iter().peekable();
+    for (score, tool) in tools {
+        while let Some((_, entry)) = skills.next_if(|(skill_score, _)| *skill_score > score) {
+            merged.push(SearchHit::Skill(entry));
+        }
+        merged.push(SearchHit::Tool(tool));
+    }
+    merged.extend(skills.map(|(_, entry)| SearchHit::Skill(entry)));
+    merged
+}
+
 fn cut_on_word(text: &str, limit: usize) -> &str {
     let Some((end, _)) = text.char_indices().nth(limit) else {
         return text;
@@ -5649,6 +5734,37 @@ done
             assert_eq!(error.code, -32602);
             assert!(error.message.contains("policy"), "{}", error.message);
         }
+    }
+
+    #[test]
+    fn les_skills_trouves_se_rangent_parmi_les_outils_par_score() {
+        let tool = |name: &str| IndexedTool {
+            name: format!("svc__{}", name),
+            original_name: name.to_string(),
+            server_name: "svc".into(),
+            description: String::new(),
+            tool_def: ToolDef::default(),
+            untrusted_output: false,
+        };
+        let (first, second) = (tool("first"), tool("second"));
+        let skill = |name: &str| serde_json::json!({ "skill": name });
+        let merged = merge_skill_hits(
+            vec![(6.0, &first), (2.0, &second)],
+            vec![
+                (9.0, skill("top")),
+                (2.0, skill("tie")),
+                (0.5, skill("last")),
+            ],
+        );
+        let order: Vec<String> = merged
+            .iter()
+            .map(|hit| match hit {
+                SearchHit::Tool(tool) => tool.original_name.clone(),
+                SearchHit::Skill(entry) => entry["skill"].as_str().unwrap().to_string(),
+            })
+            .collect();
+        // À score égal, l'outil d'abord.
+        assert_eq!(order, ["top", "first", "second", "tie", "last"]);
     }
 
     #[test]
