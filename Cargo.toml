@@ -40,6 +40,8 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 # Jonctions de dossiers (agents/sync.rs) : livrer les skills sans droits d'administrateur.
 junction = "2.1"
+# DPAPI (vault.rs) : le fichier de secrets est chiffré par Windows avec la session de l'utilisateur.
+windows-sys = { version = "0.101", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [profile.release]
 opt-level = 3

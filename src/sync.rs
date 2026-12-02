@@ -8,7 +8,8 @@
 //! Avec `--secrets`, les valeurs voyagent aussi, chiffrées par une phrase de passe :
 //! scrypt (N = 2^15, r = 8, p = 1) puis ChaCha20-Poly1305. Sans la phrase, le fichier ne révèle
 //! que les noms des secrets. `McpHub sync import FICHIER [--secrets]` fusionne les serveurs et
-//! range les secrets déchiffrés au Trousseau (ou dans secrets.env, mode 600, sous Linux).
+//! range les secrets déchiffrés au Trousseau (dans secrets.dpapi, chiffré par le système, sous
+//! Windows ; dans secrets.env, mode 600, sous Linux).
 //! Un serveur dont le programme manque sur la machine d'arrivée est importé désactivé.
 
 use std::collections::BTreeMap;

@@ -6,7 +6,9 @@
 //!   pour savoir quoi charger au démarrage sans parcourir tout le Trousseau.
 //! - Tout passe par `/usr/bin/security` : l'élément est donc toujours lu par le même
 //!   programme qui l'a créé, sans fenêtre d'autorisation au démarrage du daemon.
-//! - Hors macOS, le coffre est indisponible et McpHub retombe sur `secrets.env`.
+//! - Hors macOS, le coffre est un fichier du dossier McpHub : `secrets.dpapi` sous Windows,
+//!   chiffré par le système avec la session de l'utilisateur (DPAPI), et `secrets.env` en clair
+//!   (mode 600) sous Linux.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -70,6 +72,31 @@ fn keychain_args() -> Vec<String> {
 
 pub fn secrets_env_path() -> Option<PathBuf> {
     Some(Scope::Hub.secrets_env_path())
+}
+
+/// Contenu `NOM=valeur` du fichier de secrets de McpHub, déchiffré là où le système le chiffre
+/// (Windows). `None` : aucun fichier. Chargé dans l'environnement au démarrage.
+pub fn hub_file_content() -> Option<String> {
+    let dir = Scope::Hub.dir();
+    match sealed_file::load(&dir, sealed_file::system()) {
+        Ok(content) if content.is_empty() => None,
+        Ok(content) => Some(content),
+        Err(e) => {
+            eprintln!("[McpHub][ERROR] coffre : {}", e);
+            None
+        }
+    }
+}
+
+/// Fichier où vivent les secrets hors Trousseau, et s'il est chiffré par le système.
+pub fn file_store() -> (PathBuf, bool) {
+    let sealed = sealed_file::system().is_some();
+    let name = if sealed {
+        sealed_file::SEALED_FILE
+    } else {
+        sealed_file::PLAIN_FILE
+    };
+    (Scope::Hub.dir().join(name), sealed)
 }
 
 /// `MCPHUB_VAULT_BACKEND=file` force le coffre fichier (tests, machines sans Trousseau).
@@ -445,7 +472,11 @@ pub fn purge(scope: &Scope) -> Result<usize, String> {
             removed += 1;
         }
     }
-    for path in [scope.index_path(), scope.secrets_env_path()] {
+    for path in [
+        scope.index_path(),
+        scope.secrets_env_path(),
+        scope.dir().join(sealed_file::SEALED_FILE),
+    ] {
         match fs::remove_file(&path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -519,53 +550,100 @@ pub fn load_into_env() -> (usize, Vec<String>) {
 /// jamais lisible par les serveurs isolés (dossier caché par le bac à sable).
 mod file_backend {
     use std::fs;
-    use std::io::Write;
 
-    use super::Scope;
+    use super::{sealed_file, Scope};
 
     pub fn read(scope: &Scope) -> Vec<(String, String)> {
-        fs::read_to_string(scope.secrets_env_path())
-            .ok()
-            .map(|c| super::parse_env_file(&c))
-            .unwrap_or_default()
+        match sealed_file::load(&scope.dir(), sealed_file::system()) {
+            Ok(content) => super::parse_env_file(&content),
+            Err(e) => {
+                eprintln!("[McpHub][ERROR] coffre {} : {}", scope.label(), e);
+                Vec::new()
+            }
+        }
     }
 
     /// Ajoute, remplace (Some) ou retire (None) une variable. Renvoie vrai si elle existait.
     pub fn upsert(scope: &Scope, name: &str, value: Option<&str>) -> Result<bool, String> {
-        let path = scope.secrets_env_path();
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
+        let dir = scope.dir();
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(path.with_extension("env.lock"))
+            .open(dir.join("secrets.env.lock"))
             .map_err(|e| e.to_string())?;
         lock.lock().map_err(|e| e.to_string())?;
-        let content = fs::read_to_string(&path).unwrap_or_default();
-        let mut existed = false;
-        let mut lines: Vec<String> = Vec::new();
-        for line in content.lines() {
-            let t = line.trim();
-            let key = t
-                .strip_prefix("export ")
-                .unwrap_or(t)
-                .split('=')
-                .next()
-                .unwrap_or("")
-                .trim();
-            if !t.starts_with('#') && key == name {
-                existed = true;
-                continue;
+        let seal = sealed_file::system();
+        // Un coffre illisible n'est jamais remplacé par un coffre presque vide.
+        let res = sealed_file::load(&dir, seal).and_then(|content| {
+            let mut existed = false;
+            let mut lines: Vec<String> = Vec::new();
+            for line in content.lines() {
+                let t = line.trim();
+                let key = t
+                    .strip_prefix("export ")
+                    .unwrap_or(t)
+                    .split('=')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !t.starts_with('#') && key == name {
+                    existed = true;
+                    continue;
+                }
+                lines.push(line.to_string());
             }
-            lines.push(line.to_string());
+            if let Some(v) = value {
+                lines.push(super::env_line(name, v));
+            }
+            sealed_file::store(&dir, &(lines.join("\n") + "\n"), seal)?;
+            Ok(existed)
+        });
+        let _ = lock.unlock();
+        res
+    }
+}
+
+/// Fichier de secrets d'un dossier McpHub : en clair (`secrets.env`, mode 600) ou chiffré par
+/// le système (`secrets.dpapi`). Le contenu est le même texte `NOM=valeur`.
+mod sealed_file {
+    use std::fs;
+    use std::io::{self, Write};
+    use std::path::Path;
+
+    pub const PLAIN_FILE: &str = "secrets.env";
+    pub const SEALED_FILE: &str = "secrets.dpapi";
+
+    /// Chiffrement lié à la session de l'utilisateur, sans phrase de passe.
+    pub trait Seal {
+        fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String>;
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String>;
+    }
+
+    /// Chiffrement du système : DPAPI sous Windows, aucun ailleurs (macOS a le Trousseau).
+    pub fn system() -> Option<&'static dyn Seal> {
+        #[cfg(windows)]
+        {
+            Some(&dpapi::Dpapi)
         }
-        if let Some(v) = value {
-            lines.push(super::env_line(name, v));
+        #[cfg(not(windows))]
+        {
+            None
         }
-        let tmp = path.with_extension(format!("env.tmp.{}", std::process::id()));
-        let res = (|| -> std::io::Result<()> {
+    }
+
+    fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, String> {
+        match fs::read(path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("{} illisible : {}", path.display(), e)),
+        }
+    }
+
+    fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        let written = (|| -> io::Result<()> {
             let mut opts = fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
             #[cfg(unix)]
@@ -574,13 +652,294 @@ mod file_backend {
                 opts.mode(0o600);
             }
             let mut f = opts.open(&tmp)?;
-            f.write_all((lines.join("\n") + "\n").as_bytes())?;
+            f.write_all(bytes)?;
             f.sync_all()?;
-            fs::rename(&tmp, &path)
+            fs::rename(&tmp, path)
         })();
-        let _ = lock.unlock();
-        res.map_err(|e| e.to_string())?;
-        Ok(existed)
+        written.map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("{} : {}", path.display(), e)
+        })
+    }
+
+    fn open_sealed(path: &Path, seal: &dyn Seal) -> Result<String, String> {
+        let Some(bytes) = read_optional(path)? else {
+            return Ok(String::new());
+        };
+        let plain = seal.open(&bytes).map_err(|e| {
+            format!(
+                "{} ne se dechiffre pas avec cette session ({}). Rien n'a ete modifie : reimporter les secrets (McpHub sync import FICHIER --secrets) ou les redonner (McpHub vault set NOM)",
+                path.display(),
+                e
+            )
+        })?;
+        String::from_utf8(plain).map_err(|_| format!("{} : contenu invalide", path.display()))
+    }
+
+    /// Texte `NOM=valeur` du dossier. Avec chiffrement, un `secrets.env` en clair encore
+    /// présent est d'abord versé dans le fichier chiffré puis effacé.
+    pub fn load(dir: &Path, seal: Option<&dyn Seal>) -> Result<String, String> {
+        let plain_path = dir.join(PLAIN_FILE);
+        let Some(seal) = seal else {
+            return Ok(read_optional(&plain_path)?
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default());
+        };
+        let sealed_path = dir.join(SEALED_FILE);
+        let sealed = open_sealed(&sealed_path, seal)?;
+        let Some(legacy) = read_optional(&plain_path)? else {
+            return Ok(sealed);
+        };
+        // Les secrets déjà chiffrés l'emportent : le fichier en clair est l'ancien état.
+        let known: Vec<String> = super::parse_env_file(&sealed)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        let mut merged = sealed;
+        if !merged.is_empty() && !merged.ends_with('\n') {
+            merged.push('\n');
+        }
+        for (name, value) in super::parse_env_file(&String::from_utf8_lossy(&legacy)) {
+            if !known.contains(&name) {
+                merged.push_str(&super::env_line(&name, &value));
+                merged.push('\n');
+            }
+        }
+        store(dir, &merged, Some(seal))?;
+        // Le fichier en clair n'est effacé qu'une fois le chiffré relu à l'identique.
+        if open_sealed(&sealed_path, seal)? != merged {
+            return Err(format!(
+                "{} relu different apres ecriture : {} est garde",
+                sealed_path.display(),
+                plain_path.display()
+            ));
+        }
+        match fs::remove_file(&plain_path) {
+            Ok(()) => eprintln!(
+                "[McpHub][INFO] {} chiffre dans {} puis efface",
+                plain_path.display(),
+                sealed_path.display()
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "{} chiffre, mais le fichier en clair n'a pas pu etre efface : {}",
+                    plain_path.display(),
+                    e
+                ))
+            }
+        }
+        Ok(merged)
+    }
+
+    pub fn store(dir: &Path, content: &str, seal: Option<&dyn Seal>) -> Result<(), String> {
+        match seal {
+            None => write_atomic(&dir.join(PLAIN_FILE), content.as_bytes()),
+            Some(seal) => write_atomic(&dir.join(SEALED_FILE), &seal.seal(content.as_bytes())?),
+        }
+    }
+
+    #[cfg(windows)]
+    mod dpapi {
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Cryptography::{
+            CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        };
+
+        /// DPAPI de Windows : seul l'utilisateur dont la session a chiffré peut déchiffrer
+        /// (jamais `CRYPTPROTECT_LOCAL_MACHINE`, qui ouvrirait à tous les comptes du poste).
+        pub struct Dpapi;
+
+        fn transform(input: &[u8], protect: bool) -> Result<Vec<u8>, String> {
+            let len = u32::try_from(input.len()).map_err(|_| "coffre trop volumineux")?;
+            let source = CRYPT_INTEGER_BLOB {
+                cbData: len,
+                pbData: input.as_ptr() as *mut u8,
+            };
+            let mut out = CRYPT_INTEGER_BLOB {
+                cbData: 0,
+                pbData: std::ptr::null_mut(),
+            };
+            // SAFETY : `source` désigne `input`, vivant pendant l'appel et seulement lu ; les
+            // autres pointeurs sont nuls (facultatifs) ; `out` est rempli par Windows, qui
+            // alloue `pbData`. Aucune fenêtre n'est demandée (CRYPTPROTECT_UI_FORBIDDEN).
+            let ok = unsafe {
+                if protect {
+                    CryptProtectData(
+                        &source,
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CRYPTPROTECT_UI_FORBIDDEN,
+                        &mut out,
+                    )
+                } else {
+                    CryptUnprotectData(
+                        &source,
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        CRYPTPROTECT_UI_FORBIDDEN,
+                        &mut out,
+                    )
+                }
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+            // SAFETY : en cas de succès, `out.pbData` pointe sur `out.cbData` octets alloués
+            // par Windows ; ils sont copiés, puis libérés une seule fois par LocalFree.
+            let bytes = unsafe {
+                let copy = std::slice::from_raw_parts(out.pbData, out.cbData as usize).to_vec();
+                LocalFree(out.pbData.cast());
+                copy
+            };
+            Ok(bytes)
+        }
+
+        impl super::Seal for Dpapi {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+                transform(plain, true)
+            }
+
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+                transform(sealed, false)
+            }
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::super::{load, store, Seal, PLAIN_FILE, SEALED_FILE};
+            use super::Dpapi;
+
+            #[test]
+            fn dpapi_chiffre_et_dechiffre_pour_la_session() {
+                let secret = b"NOM=valeur-tres-secrete\n";
+                let sealed = Dpapi.seal(secret).unwrap();
+                assert!(!sealed.windows(secret.len()).any(|w| w == secret));
+                assert_eq!(Dpapi.open(&sealed).unwrap(), secret);
+                // Un octet modifié : Windows refuse (code d'authentification).
+                let mut altered = sealed.clone();
+                let last = altered.len() - 1;
+                altered[last] ^= 0xff;
+                assert!(Dpapi.open(&altered).is_err());
+                assert!(Dpapi.open(b"pas un coffre").is_err());
+            }
+
+            #[test]
+            fn coffre_windows_sur_disque_et_migration() {
+                let dir = std::env::temp_dir().join(format!("mcphub-dpapi-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(PLAIN_FILE), "ANCIEN=valeur-en-clair\n").unwrap();
+                let content = load(&dir, Some(&Dpapi)).unwrap();
+                assert_eq!(content, "ANCIEN=valeur-en-clair\n");
+                assert!(!dir.join(PLAIN_FILE).exists(), "fichier en clair garde");
+                let on_disk = std::fs::read(dir.join(SEALED_FILE)).unwrap();
+                assert!(!String::from_utf8_lossy(&on_disk).contains("valeur-en-clair"));
+                store(&dir, "ANCIEN=valeur-en-clair\nNOUVEAU=x\n", Some(&Dpapi)).unwrap();
+                assert!(load(&dir, Some(&Dpapi)).unwrap().contains("NOUVEAU=x"));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Chiffrement de test, réversible et reconnaissable, pour éprouver la logique du
+        /// fichier chiffré sur toute machine (le vrai DPAPI est testé sous Windows).
+        struct Mask;
+
+        impl Seal for Mask {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, String> {
+                Ok(b"MASK"
+                    .iter()
+                    .copied()
+                    .chain(plain.iter().map(|b| b ^ 0x5a))
+                    .collect())
+            }
+
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, String> {
+                sealed
+                    .strip_prefix(b"MASK")
+                    .map(|body| body.iter().map(|b| b ^ 0x5a).collect())
+                    .ok_or_else(|| "pas chiffre par cette session".to_string())
+            }
+        }
+
+        fn temp_dir(tag: &str) -> std::path::PathBuf {
+            let dir =
+                std::env::temp_dir().join(format!("mcphub-seal-{}-{}", tag, std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        #[test]
+        fn sans_chiffrement_le_fichier_reste_secrets_env() {
+            let dir = temp_dir("clair");
+            assert_eq!(load(&dir, None).unwrap(), "");
+            store(&dir, "A=1\n", None).unwrap();
+            assert_eq!(fs::read_to_string(dir.join(PLAIN_FILE)).unwrap(), "A=1\n");
+            assert!(!dir.join(SEALED_FILE).exists());
+            assert_eq!(load(&dir, None).unwrap(), "A=1\n");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn avec_chiffrement_rien_en_clair_sur_disque() {
+            let dir = temp_dir("chiffre");
+            assert_eq!(load(&dir, Some(&Mask)).unwrap(), "");
+            store(&dir, "JETON=valeur-secrete\n", Some(&Mask)).unwrap();
+            assert!(!dir.join(PLAIN_FILE).exists());
+            let on_disk = fs::read(dir.join(SEALED_FILE)).unwrap();
+            assert!(!String::from_utf8_lossy(&on_disk).contains("valeur-secrete"));
+            assert_eq!(load(&dir, Some(&Mask)).unwrap(), "JETON=valeur-secrete\n");
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn le_fichier_en_clair_est_verse_dans_le_chiffre_puis_efface() {
+            let dir = temp_dir("migration");
+            store(&dir, "GARDE=chiffre\n", Some(&Mask)).unwrap();
+            fs::write(
+                dir.join(PLAIN_FILE),
+                "# ancien fichier\nGARDE=ancien\nexport AJOUT=' deux mots '\n",
+            )
+            .unwrap();
+            let content = load(&dir, Some(&Mask)).unwrap();
+            // Le secret déjà chiffré l'emporte ; l'autre est ajouté, valeur intacte.
+            assert_eq!(
+                super::super::parse_env_file(&content),
+                vec![
+                    ("GARDE".to_string(), "chiffre".to_string()),
+                    ("AJOUT".to_string(), " deux mots ".to_string())
+                ]
+            );
+            assert!(!dir.join(PLAIN_FILE).exists(), "fichier en clair garde");
+            assert_eq!(load(&dir, Some(&Mask)).unwrap(), content);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        #[test]
+        fn un_coffre_illisible_n_est_ni_lu_comme_vide_ni_remplace() {
+            let dir = temp_dir("illisible");
+            fs::write(dir.join(SEALED_FILE), b"chiffre par une autre session").unwrap();
+            fs::write(dir.join(PLAIN_FILE), "A=1\n").unwrap();
+            let err = load(&dir, Some(&Mask)).unwrap_err();
+            assert!(err.contains("ne se dechiffre pas"), "{}", err);
+            // Ni le chiffré ni le fichier en clair ne sont touchés.
+            assert_eq!(
+                fs::read(dir.join(SEALED_FILE)).unwrap(),
+                b"chiffre par une autre session"
+            );
+            assert_eq!(fs::read_to_string(dir.join(PLAIN_FILE)).unwrap(), "A=1\n");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
 
@@ -691,11 +1050,17 @@ pub fn run_cli(args: &[String]) {
         std::process::exit(2);
     }
     if !is_available() && matches!(sub, "status" | "migrate") {
-        // Hors macOS : le coffre est secrets.env (mode 600, caché aux serveurs isolés).
-        let p = crate::instance::hub_dir().join("secrets.env");
+        // Hors macOS : un fichier, chiffré par le système sous Windows, en clair (mode 600,
+        // caché aux serveurs isolés) ailleurs.
+        let (p, sealed) = file_store();
         println!(
-            "Trousseau macOS indisponible : coffre = {} (mode 600)",
-            p.display()
+            "Trousseau macOS indisponible : coffre = {} ({})",
+            p.display(),
+            if sealed {
+                "chiffre par Windows avec votre session"
+            } else {
+                "en clair, mode 600"
+            }
         );
         println!("Secrets dans le coffre : {}", list_names().len());
         return;
