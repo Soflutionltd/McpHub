@@ -18,7 +18,6 @@ mod export;
 mod health;
 mod http_guard;
 mod install;
-mod instance;
 mod jobs;
 mod launcher;
 mod logs;
@@ -47,6 +46,7 @@ mod util;
 mod vault;
 
 use config::auto_detect;
+use mcp_hub::instance;
 use proxy::ProxyServer;
 use redaction::redact_command_preview;
 use search::{IndexedTool, SearchEngine};
