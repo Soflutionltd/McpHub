@@ -124,8 +124,11 @@ impl Fixture {
     }
 
     fn start(&self) -> Hub {
-        let mut child = self
-            .command()
+        Self::start_with(self.command())
+    }
+
+    fn start_with(mut command: Command) -> Hub {
+        let mut child = command
             .arg("stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -421,6 +424,114 @@ fn serveurs_globaux_et_serveurs_a_compte_depuis_un_tenant() {
         "{}",
         out
     );
+    hub.finish();
+}
+
+#[test]
+fn export_d_un_tenant_vers_son_propre_mcphub() {
+    let fx = Fixture::new("export");
+    let path = fx.hub.join("config.json");
+    let mut config = read_json(&path);
+    let script = fx.root.join("fake-server.sh");
+    config["servers"]["outil"] = json!({
+        "command": "/bin/sh",
+        "args": [script.to_string_lossy()],
+        "env": { "PATH": "/usr/bin:/bin" },
+        "sandbox": false,
+        "scope": "global"
+    });
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let file = fx.root.join("acme.sync.json");
+    let pass = "une phrase de passe assez longue";
+
+    let out = fx
+        .command()
+        .args(["tenant", "export", "acme"])
+        .arg(&file)
+        .env("MCPHUB_SYNC_PASSPHRASE", pass)
+        .output()
+        .unwrap();
+    let summary = String::from_utf8_lossy(&out.stdout).to_string();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        summary,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(summary.contains("outil, svc"), "{}", summary);
+    assert!(summary.contains("tenant rm acme"), "{}", summary);
+
+    // Jamais par-dessus un fichier existant, et lisible par son seul propriétaire.
+    let again = fx
+        .command()
+        .args(["tenant", "export", "acme"])
+        .arg(&file)
+        .env("MCPHUB_SYNC_PASSPHRASE", pass)
+        .output()
+        .unwrap();
+    assert!(!again.status.success(), "fichier existant ecrase");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{:o}", mode);
+    }
+
+    // Le fichier : ni secret en clair, ni rien du coffre ou des réglages de McpHub.
+    let text = std::fs::read_to_string(&file).unwrap();
+    for absent in [
+        "acme-secret",
+        "hub-secret",
+        "HUB_TOKEN",
+        "private_keys",
+        "LEAK",
+    ] {
+        assert!(!text.contains(absent), "{} dans le fichier", absent);
+    }
+    let bundle: Value = serde_json::from_str(&text).unwrap();
+    let servers = bundle["config"]["mcpServers"].as_object().unwrap();
+    assert!(
+        !servers.contains_key("other"),
+        "serveur sans secret du tenant"
+    );
+    assert_eq!(servers["svc"]["env"]["TOKEN"], "${TOKEN}");
+    assert!(servers["outil"].get("scope").is_none());
+
+    // Mauvaise phrase de passe : rien n'est importé.
+    let hub2 = fx.root.join("hub-client");
+    let import = |pass: &str| {
+        let mut cmd = fx.command();
+        cmd.env("MCPHUB_HOME", &hub2)
+            .env("MCPHUB_PROJECTS", hub2.join("projects.json"))
+            .env("MCPHUB_SYNC_PASSPHRASE", pass)
+            .args(["sync", "import"])
+            .arg(&file)
+            .arg("--secrets");
+        cmd.output().unwrap()
+    };
+    assert!(!import("une autre phrase de passe").status.success());
+    assert!(!hub2.join("config.json").exists());
+    assert!(!hub2.join("secrets.env").exists());
+
+    // Chez le client : import, puis ses serveurs répondent avec ses clés, sans tenant.
+    let done = import(pass);
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stderr)
+    );
+    let mut cmd = fx.command();
+    cmd.env("MCPHUB_HOME", &hub2)
+        .env("MCPHUB_PROJECTS", hub2.join("projects.json"));
+    let mut hub = Fixture::start_with(cmd);
+    let out = hub.call("svc", None, None).unwrap();
+    assert!(out.contains("token=acme-secret"), "{}", out);
+    assert!(
+        out.contains("p8= ") && out.contains("leak= "),
+        "reglages de McpHub : {}",
+        out
+    );
+    assert!(hub.call("outil", None, None).is_ok());
+    assert!(hub.call("other", None, None).is_err());
     hub.finish();
 }
 
@@ -882,6 +993,26 @@ fn ecran_client_accounts_par_http() {
     assert!(std::fs::read_to_string(&tenant_secrets)
         .unwrap()
         .contains("ACME_TOKEN=acme-secret"));
+
+    // Export du client : phrase de passe exigée, client connu, et jamais sans l'accord donné
+    // dans la fenêtre de confirmation (indisponible ici) : aucun secret ne sort.
+    let export = |id: &str, pass: &str| {
+        daemon.call(
+            "POST",
+            &format!("/api/tenants/{}/export", id),
+            Some(&json!({ "passphrase": pass })),
+        )
+    };
+    assert_eq!(export("acme", "courte").0, 400);
+    assert_eq!(export("fantome", "une phrase de passe assez longue").0, 404);
+    let (status, text) = export("acme", "une phrase de passe assez longue");
+    assert_eq!(status, 403, "{}", text);
+    assert!(text.contains("tenant export"), "{}", text);
+    assert!(
+        !text.contains("bundle") && !text.contains("acme-secret"),
+        "{}",
+        text
+    );
 
     // Lecture : noms et états seulement, jamais une valeur.
     let (status, text) = daemon.call("GET", "/api/tenants", None);

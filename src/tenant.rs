@@ -712,7 +712,7 @@ fn is_literal(value: &str) -> bool {
 /// Identifiant écrit en dur hors de `env` (arguments, URL, en-têtes) : raison, noms seulement.
 /// `env` passe par la liste blanche des instances de tenant ; ces trois-là sont repris tels
 /// quels, donc un jeton de McpHub en dur y suivrait le serveur chez un tenant.
-fn literal_marks(raw: &Value) -> Option<String> {
+pub(crate) fn literal_marks(raw: &Value) -> Option<String> {
     use crate::redaction::{is_sensitive_flag, is_sensitive_key, looks_like_secret_value};
     let args: Vec<&str> = raw
         .get("args")
@@ -1789,6 +1789,29 @@ pub fn run_cli(args: &[String]) -> i32 {
                 1
             }
         }
+        "export" => {
+            let pos = positional(&args[1..]);
+            let (Some(id), Some(file)) = (pos.first(), pos.get(1)) else {
+                eprintln!("Usage : McpHub tenant export ID FICHIER");
+                return 2;
+            };
+            let result = load_from(&path).and_then(|tenants| {
+                let tenant = tenants
+                    .get(id)
+                    .ok_or_else(|| format!("tenant {} inconnu", id))?;
+                crate::sync::tenant_export_cli(tenant, file)
+            });
+            match result {
+                Ok(summary) => {
+                    println!("{}", summary);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("Erreur : {}", e);
+                    1
+                }
+            }
+        }
         "rm" | "remove" | "delete" => {
             let Some(id) = positional(&args[1..]).first().map(|s| s.to_string()) else {
                 eprintln!("Usage : McpHub tenant rm ID [--yes]");
@@ -1807,6 +1830,7 @@ pub fn run_cli(args: &[String]) -> i32 {
   McpHub tenant add ID --dir DOSSIER [--project NOM]   Declare un tenant (ecrit projects.json, avec sauvegarde)
   McpHub tenant list                                   Tenants, dossiers, serveurs, secrets presents (jamais les valeurs)
   McpHub tenant check ID                               Verifie que chaque instance peut demarrer
+  McpHub tenant export ID FICHIER                      Ses serveurs et les secrets de son coffre, chiffres, pour son propre McpHub
   McpHub tenant rm ID [--yes]                          Efface ses secrets, jetons OAuth et HOME isole, puis le retire
 
 Secrets : McpHub vault set --tenant ID NOM     OAuth : McpHub oauth login --tenant ID SERVEUR"#
