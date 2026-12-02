@@ -1830,6 +1830,7 @@ fn key_response(result: Result<Value, KeyError>) -> Vec<u8> {
                 400 => "Bad Request",
                 404 => "Not Found",
                 413 => "Payload Too Large",
+                422 => "Unprocessable Entity",
                 502 => "Bad Gateway",
                 _ => "Internal Server Error",
             };
