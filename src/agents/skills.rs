@@ -278,7 +278,9 @@ pub fn get_json(root: &Path, name: &str, file: Option<&str>) -> Result<Value, St
     let skills = list(root);
     let skill = find(&skills, name)?;
     match file {
-        Some(SOURCE_FILE) => Err(format!("No file '{}' in this skill.", SOURCE_FILE)),
+        Some(file) if !served(&skill.dir, file) => {
+            Err(format!("No file '{}' in this skill.", file))
+        }
         Some(file) => Ok(json!({
             "name": skill.name,
             "file": file,
@@ -290,10 +292,25 @@ pub fn get_json(root: &Path, name: &str, file: Option<&str>) -> Result<Value, St
             "content": read_skill_file(&skill.dir, "SKILL.md")?,
             "files": skill_files(&skill.dir)
                 .into_iter()
-                .filter(|file| file != SOURCE_FILE)
+                .filter(|file| served(&skill.dir, file))
                 .collect::<Vec<_>>(),
         })),
     }
+}
+
+/// Faux pour ce que `get_json` ne rend jamais : un fichier ou un dossier caché (`.git`, que
+/// `skill_files` ne liste pas non plus) et la provenance du skill, quelle que soit la casse
+/// du nom ou le lien qui y mène (un disque de macOS ne distingue pas la casse).
+fn served(dir: &Path, file: &str) -> bool {
+    let hidden = Path::new(file).components().any(|part| {
+        matches!(part, std::path::Component::Normal(name) if name.to_string_lossy().starts_with('.'))
+    });
+    let source = file.eq_ignore_ascii_case(SOURCE_FILE)
+        || matches!(
+            (dir.join(file).canonicalize(), dir.join(SOURCE_FILE).canonicalize()),
+            (Ok(asked), Ok(source)) if asked == source
+        );
+    !hidden && !source
 }
 
 pub fn is_skill_tool(tool: &str) -> bool {
@@ -589,8 +606,29 @@ mod tests {
         write(&r.join("vendor/stripe/guide.md"), "guide");
         let skill = get_json(r, "stripe", None).unwrap();
         assert_eq!(skill["files"], json!(["guide.md"]));
-        let refused = get_json(r, "stripe", Some("skill.source.json")).unwrap_err();
-        assert!(refused.starts_with("No file "), "{}", refused);
+        write(&r.join("vendor/stripe/.git/config"), "url = secret");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            r.join("vendor/stripe/skill.source.json"),
+            r.join("vendor/stripe/origin.md"),
+        )
+        .unwrap();
+        // Ni par son nom, ni dans une autre casse, ni par un lien, ni un fichier caché.
+        for file in [
+            "skill.source.json",
+            "SKILL.SOURCE.JSON",
+            "Skill.Source.Json",
+            ".git/config",
+            #[cfg(unix)]
+            "origin.md",
+        ] {
+            let refused = get_json(r, "stripe", Some(file)).unwrap_err();
+            assert!(refused.starts_with("No file "), "{} : {}", file, refused);
+        }
+        assert_eq!(
+            get_json(r, "stripe", Some("guide.md")).unwrap()["content"],
+            "guide"
+        );
     }
 
     #[test]
