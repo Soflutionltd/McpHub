@@ -42,6 +42,11 @@ const reloadDebounceMs = 300;
 // Sans surveillance de fichiers (dossier absent au démarrage, système qui la refuse), le dossier
 // est comparé à intervalle fixe, sur un nombre borné d'entrées.
 const pollIntervalMs = 5_000;
+// Hors macOS et Windows, Node imite la surveillance récursive en posant un inotify par fichier.
+// Un seul refus (fichier illisible : EACCES, quota d'inotify : ENOSPC) arrête la pose sans lever
+// d'erreur ni émettre « error », et le reste du dossier n'est plus surveillé : la comparaison
+// périodique tourne alors toujours, en plus de la surveillance.
+const hasNativeRecursiveWatch = process.platform === 'darwin' || process.platform === 'win32';
 const fingerprintEntryLimit = 20_000;
 
 function isDirectory(path) {
@@ -413,24 +418,30 @@ export async function serveAgentSkills(agentsDirectory, log) {
     return refreshing;
   }
 
-  function pollForChanges(onChange) {
-    const readFingerprint = () => folderFingerprint(agentsDirectory).catch(() => '');
-    let lastFingerprint = readFingerprint();
-    const timer = setInterval(async () => {
-      const previous = await lastFingerprint;
-      const current = await readFingerprint();
-      lastFingerprint = current;
-      if (current !== previous) onChange();
-    }, pollIntervalMs);
-    timer.unref();
-  }
-
   function watchForChanges() {
+    const readFingerprint = () => folderFingerprint(agentsDirectory).catch(() => '');
+    // Défini une fois la comparaison périodique lancée.
+    let lastFingerprint;
     let debounce;
     const onChange = () => {
       clearTimeout(debounce);
-      debounce = setTimeout(queueRefresh, reloadDebounceMs);
+      debounce = setTimeout(() => {
+        // La relecture part de cet état du dossier : la comparaison ne la redemande pas.
+        if (lastFingerprint) lastFingerprint = readFingerprint();
+        void queueRefresh();
+      }, reloadDebounceMs);
       debounce.unref();
+    };
+    const pollForChanges = () => {
+      if (lastFingerprint) return;
+      lastFingerprint = readFingerprint();
+      const timer = setInterval(async () => {
+        const previous = await lastFingerprint;
+        const current = await readFingerprint();
+        lastFingerprint = current;
+        if (current !== previous) onChange();
+      }, pollIntervalMs);
+      timer.unref();
     };
     try {
       const watcher = watch(
@@ -446,11 +457,12 @@ export async function serveAgentSkills(agentsDirectory, log) {
       );
       watcher.on('error', () => {
         watcher.close();
-        pollForChanges(onChange);
+        pollForChanges();
       });
     } catch {
-      pollForChanges(onChange);
+      pollForChanges();
     }
+    if (!hasNativeRecursiveWatch) pollForChanges();
   }
 
   return { catalog, firstRead: queueRefresh().then(watchForChanges) };
