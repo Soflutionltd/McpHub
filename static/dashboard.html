@@ -283,7 +283,7 @@
 
   .servers .row { grid-template-columns: 40px minmax(0, 1fr) auto auto; }
   .skills .row { grid-template-columns: 40px minmax(0, 1fr) auto; }
-  .skills .name strong { font-weight: 600; letter-spacing: -0.008em; overflow-wrap: anywhere; }
+  .skills .name .tag { margin-left: 0; }
   .servers .row.asleep .mark { background: var(--ground); border-style: dashed; border-color: var(--hairline-strong); color: var(--ink-muted); }
   .switch { position: relative; display: grid; place-items: center; width: 48px; height: 32px; cursor: pointer; }
   .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
@@ -379,11 +379,15 @@
   .log .warn { color: var(--fair); }
   .log .ok { color: var(--good); }
   .log .sys { color: var(--ink-muted); font-family: inherit; }
+  /* A file or a diff to read: the same surface as the log, line breaks kept. */
+  .log.text { white-space: pre-wrap; color: var(--ink); }
+  .modal .log { height: auto; max-height: min(52vh, 480px); }
 
   /* Dialogs: kept for the actions that need protected focus (config edits, secrets, sign-in). */
   .overlay { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; padding: 16px; background: rgba(0, 0, 0, 0.32); animation: fade 180ms var(--ease); }
   .modal { width: min(560px, 100%); max-height: min(86vh, 760px); overflow-y: auto; padding: 24px; border-radius: 16px; background: var(--ground); box-shadow: var(--float); animation: rise 220ms var(--ease); scrollbar-width: thin; scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
   .modal.wide { width: min(640px, 100%); }
+  .modal.reader { width: min(820px, 100%); }
   @keyframes fade { from { opacity: 0; } }
   @keyframes rise { from { opacity: 0; transform: translateY(10px); } }
   .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
@@ -467,7 +471,7 @@
     .tools .row { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
     .skills .row { grid-template-columns: 36px minmax(0, 1fr); row-gap: 6px; }
     .skills .mark { width: 36px; height: 36px; }
-    .skills .state { grid-column: 2; display: inline-flex; }
+    .skills .act { grid-column: 2; justify-content: flex-start; }
     .modal { padding: 20px 16px; }
     .modal-actions .btn { flex: 1 1 auto; }
     .setting .inp, .setting .inp.long { width: 132px; }
@@ -492,6 +496,8 @@
     <button type="button" data-view="library" onclick="switchView('library')">Library</button>
     <button type="button" data-view="tools" onclick="switchView('tools')">Tools</button>
     <button type="button" data-view="skills" onclick="switchView('skills')">Skills</button>
+    <button type="button" data-view="rules" onclick="switchView('rules')">Rules</button>
+    <button type="button" data-view="plugins" onclick="switchView('plugins')">Plugins</button>
     <button type="button" data-view="clients" onclick="switchView('clients')">Client accounts</button>
     <button type="button" data-view="metrics" onclick="switchView('metrics')">Metrics</button>
     <button type="button" data-view="logs" onclick="switchView('logs')">Logs</button>
@@ -589,19 +595,24 @@
     <ul class="rows tools" id="tool-list" style="margin-top:10px"></ul>
   </section>
 
-  <!-- Skills (read only: MemoryPilot manages them) -->
+  <!-- Skills, rules and plugins: one section, the navigation picks the kind -->
   <section id="view-skills" class="hidden">
-    <h1>Skills</h1>
-    <p class="lede" id="skills-lede">Skills and rules are managed with MemoryPilot for now. This screen shows them: nothing here installs, edits or removes one.</p>
-    <div id="skills-tools" class="hidden">
+    <h1 id="agents-title">Skills</h1>
+    <p class="lede" id="agents-lede"></p>
+    <div id="agents-body" class="hidden">
       <div class="toolbar">
-        <div class="search" role="search">
+        <div class="search" role="search" id="skill-search-box">
           <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="8.6" cy="8.6" r="5.6"/><path d="m13 13 4 4"/></svg>
           <input type="search" id="skill-search" aria-label="Search by name or description" placeholder="A name, or a word of the description" oninput="renderSkills()">
         </div>
+        <button type="button" class="btn btn-primary" id="agents-add" aria-haspopup="dialog" onclick="skillAddOpen()">Add a skill</button>
+        <button type="button" class="btn" id="agents-sync" onclick="agentsSync()">Sync now</button>
+        <button type="button" class="btn" id="agents-check" onclick="agentsCheck()">Check for updates</button>
       </div>
-      <div class="controls">
-        <div class="segmented" role="tablist" aria-label="Kind" id="skill-kinds"></div>
+      <div id="agents-result"></div>
+      <div class="connect" id="agents-tools" role="group" aria-label="Tools these are connected to"></div>
+      <div id="agents-notices"></div>
+      <div class="controls" id="skill-filters">
         <div class="facets" role="group" aria-label="Origin" id="skill-origins">
           <button type="button" class="facet" data-origin="perso" aria-pressed="false" title="Written by you" onclick="skillToggleOrigin('perso')">Yours</button>
           <button type="button" class="facet" data-origin="vendor" aria-pressed="false" title="Written by someone else, adopted and kept up to date" onclick="skillToggleOrigin('vendor')">Adopted</button>
@@ -611,6 +622,7 @@
       </div>
     </div>
     <ul class="rows skills" id="skill-list"></ul>
+    <div id="agents-auto"></div>
   </section>
 
   <!-- Client accounts -->
@@ -777,6 +789,16 @@
   </div>
 </div>
 
+<!-- Skills, rules and plugins: read one, review an update, add a skill -->
+<div class="overlay hidden" id="agent-modal" onclick="agentClose()">
+  <div class="modal reader" role="dialog" aria-modal="true" aria-labelledby="agent-m-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="agent-m-title">Skill</h2><button type="button" class="x" aria-label="Close" onclick="agentClose()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <div id="agent-m-body"></div>
+    <div class="error hidden" id="agent-m-error" role="alert"></div>
+    <div id="agent-m-actions"></div>
+  </div>
+</div>
+
 <!-- Welcome (first visit) -->
 <div class="overlay hidden" id="welcome-modal">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title" onclick="event.stopPropagation()">
@@ -928,17 +950,21 @@ function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" ari
 function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
 function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
-const VIEWS=['servers','library','tools','skills','clients','metrics','logs','settings'];
+const VIEWS=['servers','library','tools','skills','rules','plugins','clients','metrics','logs','settings'];
+// Skills, Rules et Plugins partagent une section : la vue choisit le genre qu'elle liste.
+const AGENT_VIEWS={skills:'skill',rules:'rule',plugins:'plugin'};
+function sectionOf(view){return AGENT_VIEWS[view]?'skills':view}
 function switchView(view){
   currentView=view;
   document.querySelectorAll('.nav button').forEach(b=>{if(b.dataset.view===view)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
-  VIEWS.forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==view));
+  const shown=sectionOf(view);
+  [...new Set(VIEWS.map(sectionOf))].forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==shown));
   if(view==='tools')renderTools();
   if(view==='metrics')fetchMetrics();
   if(view==='clients')fetchClients();
   if(view==='library'&&!libLoaded)libSearch();
   if(view==='settings')fetchSettings();
-  if(view==='skills')fetchSkills();
+  if(AGENT_VIEWS[view])agentsEnter(AGENT_VIEWS[view]);
 }
 async function fetchServers(){
   try{
@@ -1232,81 +1258,444 @@ async function regenerateCache(){
   finally{idle(btn,'Rebuild cache');btn2.disabled=false}
 }
 
-// ─── Skills (lecture seule : MemoryPilot les range, cette page les montre) ───
-let skillCatalog=null,skillKind='skill';
+// ─── Skills, rules and plugins ───
+// Trois entrées de navigation, une section : la vue donne le genre listé. /api/skills donne le
+// catalogue, /api/agents/status ce que McpHub suit (outils branchés, éléments de tiers, mises à
+// jour). Tout ce qui vient du catalogue, d'un dépôt ou d'un diff passe par esc().
+let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendingUndo=null,agentsResult='';
 const skillOrigins=new Set();
-const SKILL_KINDS=[['skill','Skills'],['rule','Rules'],['plugin','Plugins']];
+const AGENT_TEXT={
+  skill:{title:'Skills',one:'skill',many:'skills',lede:'A skill is a set of instructions an agent loads only when a task calls for it. Yours and the ones you adopt from others live in one folder, connected to each of your tools.'},
+  rule:{title:'Rules',one:'rules file',many:'rules files',lede:'Rules are the instructions every agent loads at the start of every task. One file, connected to each of your tools.'},
+  plugin:{title:'Plugins',one:'plugin',many:'plugins',lede:'A plugin bundles skills, agents, hooks and commands that are installed and updated together.'},
+};
 const SKILL_ORIGIN={perso:'Yours',vendor:'Adopted',external:'Other tools'};
 const SKILL_TARGETS=[['claude_code','Claude Code'],['cursor','Cursor'],['claude_app','Claude app']];
 const SKILL_STATE={disabled:'Off',partial:'Partly connected'};
-const MEMORYPILOT_URL='https://github.com/Soflutionltd/MemoryPilot';
-async function fetchSkills(){
-  const list=document.getElementById('skill-list');
-  if(!skillCatalog)list.innerHTML=skeleton(5);
-  try{
-    const r=await fetch('/api/skills');const d=await r.json();
-    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
-    skillCatalog=d;renderSkills();
-  }catch(e){
-    skillCatalog=null;
-    document.getElementById('skills-tools').classList.add('hidden');
-    list.innerHTML=`<li>${problemPanel('The MemoryPilot catalog could not be read',e.message)}</li>`;
-  }
+
+// Un appel à l'API des agents : le corps JSON, ou une erreur qui porte le code HTTP et le corps.
+async function agentsCall(url,options){
+  let r;
+  try{r=await fetch(url,options)}catch(e){throw new Error('McpHub does not answer. Is it running?')}
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok){const e=new Error(d.error||('McpHub answered '+r.status+'.'));e.status=r.status;e.data=d;throw e}
+  return d;
 }
-function skillSetKind(kind){skillKind=kind;renderSkills()}
+function agentsSend(method,url,body){return agentsCall(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})}
+function agentsEnter(kind){
+  if(skillKind!==kind){skillKind=kind;skillOrigins.clear();document.getElementById('skill-search').value='';pendingUndo=null;agentsResult=''}
+  renderSkills();fetchSkills();
+}
+async function fetchSkills(){
+  if(!skillCatalog)document.getElementById('skill-list').innerHTML=skeleton(5);
+  try{
+    const [catalog,status]=await Promise.all([agentsCall('/api/skills'),agentsCall('/api/agents/status')]);
+    skillCatalog=catalog;agentStatus=status;agentsError=null;
+  }catch(e){agentsError=e.message}
+  renderSkills();
+}
 function skillToggleOrigin(origin){if(skillOrigins.has(origin))skillOrigins.delete(origin);else skillOrigins.add(origin);renderSkills()}
 function skillClear(){skillOrigins.clear();document.getElementById('skill-search').value='';renderSkills()}
-// Dépôt d'origine : un lien seulement quand le catalogue donne une adresse https.
-function skillSource(x){
-  const address=[x.url,x.source].find(v=>typeof v==='string'&&/^https:\/\//.test(v));
-  if(address)return `<a href="${esc(address)}" target="_blank" rel="noopener noreferrer">${esc(address.replace(/^https:\/\/(www\.)?/,'').replace(/\.git$/,''))}</a>`;
-  return typeof x.source==='string'&&x.source?esc(x.source):'';
+function agentDay(seconds){const d=new Date(Number(seconds)*1000);return isNaN(d)?'':d.toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'})}
+function agentSize(bytes){const n=Number(bytes)||0;return n<1024?count(n)+' B':count(Math.round(n/1024))+' KB'}
+function agentShort(commit){return String(commit||'').slice(0,7)}
+// Dépôt d'origine : un lien seulement pour une adresse https.
+function agentRepo(address){
+  if(typeof address!=='string'||!address)return '';
+  if(/^https:\/\//.test(address))return `<a href="${esc(address)}" target="_blank" rel="noopener noreferrer">${esc(address.replace(/^https:\/\/(www\.)?/,'').replace(/\.git$/,''))}</a>`;
+  return esc(address);
 }
+function skillSource(x){return agentRepo([x.url,x.source].find(v=>typeof v==='string'&&/^https:\/\//.test(v))||x.source)}
+// Nom à passer à l'API : le dossier d'un plugin, sinon le nom de l'élément.
+function agentName(x){return x.type==='plugin'&&typeof x.path==='string'&&x.path?x.path.split('/').pop():x.name}
+// Ce que McpHub suit pour un élément de tiers (source, mise à jour préparée, copie précédente).
+function agentThird(x){
+  if(!agentStatus||x.type==='rule'||x.origin==='external')return null;
+  const name=agentName(x);
+  return (agentStatus.third_party||[]).find(t=>t.kind===x.type&&t.name===name)||null;
+}
+function agentAuto(kind,name){
+  const updates=(agentStatus&&agentStatus.updates)||{};
+  const pick=list=>(Array.isArray(list)?list:[]).find(i=>i.kind===kind&&i.name===name);
+  return {waiting:pick(updates.waiting),held:pick(updates.held),rejected:pick(updates.rejected)};
+}
+function agentRow(el){const row=el.closest('.row');return {kind:row.dataset.kind,name:row.dataset.name,label:row.dataset.label}}
 function skillRow(x){
-  const targets=x.targets&&typeof x.targets==='object'?SKILL_TARGETS.filter(([key])=>x.targets[key]===true).map(([,label])=>label):null;
+  const name=agentName(x),third=agentThird(x),key=x.type+':'+name;
+  const auto=third?agentAuto(x.type,name):{};
+  const targets=x.targets&&typeof x.targets==='object'?SKILL_TARGETS.filter(([target])=>x.targets[target]===true).map(([,label])=>label):null;
   const updated=x.updated?new Date(x.updated):null;
+  const automatic=agentStatus&&agentStatus.auto_update&&agentStatus.auto_update.auto;
   const meta=[
     esc(SKILL_ORIGIN[x.origin]||''),
     x.managed_by?'Managed by '+esc(x.managed_by):'',
     skillSource(x),
     targets?(targets.length?'In '+targets.join(', '):'Not connected to any tool'):'',
     updated&&!isNaN(updated)?'Updated '+updated.toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'}):'',
+    auto.waiting&&automatic?'New version installs by itself after '+esc(agentDay(auto.waiting.installs_after)):'',
+    auto.rejected?'The version you undid is not installed again':'',
   ].filter(Boolean);
   const state=SKILL_STATE[x.status];
-  return `<li class="row">
+  const asking=pendingUndo===key;
+  const acts=[
+    state?`<span class="state${x.status==='partial'?' bad':''}">${x.status==='partial'?IC.alert:'<i class="dot off" aria-hidden="true"></i>'}${state}</span>`:'',
+    third&&third.update_ready?'<button type="button" class="btn btn-tint" aria-haspopup="dialog" onclick="agentReviewOpen(this)">Review changes</button>':'',
+    third&&third.has_backup&&!asking?'<button type="button" class="btn" onclick="agentUndoAsk(this)">Undo last update</button>':'',
+  ].join('');
+  const ask=asking?`<div class="confirm" role="alert"><span>Put the previous copy of <b>${esc(x.name)}</b> back in your tools? The version you undo is kept aside and is not installed again by itself.</span><button type="button" class="btn" onclick="agentUndoCancel()">Keep this version</button><button type="button" class="btn btn-primary" onclick="agentUndo(this)">Undo last update</button></div>`:'';
+  return `<li class="row" data-kind="${esc(x.type)}" data-name="${esc(name)}" data-label="${esc(x.name)}">
     ${mark(x.name)}
     <div class="what">
-      <div class="name"><strong>${esc(x.name)}</strong>${x.version?`<span class="by">${esc(x.version)}</span>`:''}</div>
+      <div class="name"><button type="button" aria-haspopup="dialog" onclick="agentOpen(this)">${esc(x.name)}</button>${x.version?`<span class="by">${esc(x.version)}</span>`:''}${third&&third.update_ready?'<span class="tag">Update available</span>':''}</div>
       ${x.description?`<p class="desc" title="${esc(x.description)}">${esc(x.description)}</p>`:''}
       <div class="meta">${meta.map(m=>`<span>${m}</span>`).join('')}</div>
+      ${auto.held?`<p class="problem">${IC.alert}<span>A new version is held back by the safety check: ${esc(auto.held.reason)}. Check for updates, then review it.</span></p>`:''}
     </div>
-    ${state?`<span class="state${x.status==='partial'?' bad':''}">${x.status==='partial'?IC.alert:'<i class="dot off" aria-hidden="true"></i>'}${state}</span>`:'<span></span>'}
+    <div class="act">${acts}</div>${ask}
   </li>`;
 }
+function agentsPanel(kind,title,text,lines){
+  return `<div class="panel ${kind}" role="${kind==='bad'?'alert':'status'}"><div class="panel-title">${kind==='bad'?IC.alert:kind==='good'?IC.check:''}${esc(title)}</div>${text?`<div class="panel-text">${esc(text)}</div>`:''}${lines&&lines.length?`<pre class="scroll" tabindex="0">${esc(lines.join('\n'))}</pre>`:''}</div>`;
+}
+function agentsShowResult(html){agentsResult=html;document.getElementById('agents-result').innerHTML=html}
+// L'état par outil, puis le dossier source tel quel.
+function agentsToolsHtml(status){
+  const tools=Array.isArray(status.tools)?status.tools:[];
+  const wired=tools.filter(t=>t.wired),others=tools.filter(t=>!t.wired);
+  return `<span class="muted">${wired.length?'Connected to':'Not connected to any tool yet'}</span>`
+    +wired.map(t=>`<span class="state"><i class="dot" aria-hidden="true"></i>${esc(t.name)}</span>`).join('')
+    +others.map(t=>`<span class="state"><i class="dot off" aria-hidden="true"></i>${esc(t.name)}, detected, not connected</span>`).join('')
+    +`<span class="by">Folder <span class="mono">${esc(status.agents_dir)}</span></span>`;
+}
+function agentsNoticesHtml(status){
+  let html='';
+  if(agentsError)html+=agentsPanel('bad','This list could not be refreshed',agentsError);
+  if(status.manifest_error)html+=agentsPanel('bad','The record of what is connected cannot be read',status.manifest_error);
+  if(Array.isArray(status.sync_errors)&&status.sync_errors.length)html+=agentsPanel('bad','Recent sync errors, from the sync log','The most recent is last. Sync now tries again.',status.sync_errors);
+  return html;
+}
+// Mises à jour automatiques : interrupteur, délai, liste de confiance, et ce que la dernière passe a fait.
+function agentsAutoHtml(status){
+  const a=status.auto_update||{},third=Array.isArray(status.third_party)?status.third_party:[],updates=status.updates||{};
+  const toggle=(key,label,checked,disabled,handler,name)=>`<label class="switch"><input type="checkbox" role="switch" data-setting="${esc(key)}"${name?` data-name="${esc(name)}"`:''} ${checked?'checked':''} ${disabled?'disabled':''} aria-label="${esc(label)}" onchange="${handler}"><i></i></label>`;
+  const max=Number(a.max_delay_days)||30;
+  const rows=[
+    settingRow('Update by themselves',(a.auto?'On: a new version is installed once the delay has passed and the safety check has found nothing.':'Off: nothing changes until you apply an update on this page.')+(a.auto_forced?' <b>Set by the MCPHUB_AGENTS_AUTO_UPDATE environment variable: remove it to change this here.</b>':''),toggle('auto','Update by themselves',a.auto,a.auto_forced,'agentsSetting({auto:this.checked},\'auto\')')),
+    settingRow('Delay',`How many days a new version must stay unchanged in its repository before it is installed, from 0 to ${max}. A repository that was tampered with is usually put right within days.`,`<label class="unit"><input class="inp num" type="number" inputmode="numeric" data-setting="delay" min="0" max="${max}" step="1" value="${esc(a.delay_days)}" aria-label="Delay in days" onchange="agentsDelay(this)">days</label>`),
+    settingRow('Trusted without the safety check',third.length?'The check holds back a version that adds a script, a hook, a server or a permission. Turn this on only for an author whose every version ships one: their updates then skip the check. The delay still applies.':'No third-party skill or plugin is followed yet. Add a skill from a repository and it is listed here.',''),
+  ].concat(third.map(t=>settingRow(esc(t.title||t.name),`${t.kind==='plugin'?'Plugin':'Skill'} from ${agentRepo(t.repo)}`,toggle('trust:'+t.kind+':'+t.name,'Trust '+(t.title||t.name),t.trusted,false,'agentsTrust(this)',t.name),'sub')));
+  const said=[];
+  const report=status.last_report;
+  if(report&&Array.isArray(report.updated)&&report.updated.length)said.push('Updated by themselves: '+report.updated.join(', ')+'.');
+  const held=Array.isArray(updates.held)?updates.held:[];
+  if(held.length)said.push('Held back by the safety check: '+held.map(h=>`${h.name} (${h.reason})`).join('; ')+'.');
+  const waiting=Array.isArray(updates.waiting)?updates.waiting:[];
+  if(waiting.length&&a.auto)said.push('Waiting for the delay: '+waiting.map(w=>w.name).join(', ')+'.');
+  const rejected=Array.isArray(updates.rejected)?updates.rejected:[];
+  if(rejected.length)said.push('Undone, not installed again: '+rejected.map(r=>r.name).join(', ')+'.');
+  const last=a.last_run?'Last automatic run on '+agentDay(a.last_run):'No automatic run yet';
+  return `<h2>Automatic updates</h2>
+    <p class="group-note">For the skills and plugins you adopted from someone else. Yours are never changed.</p>
+    <div class="group">${rows.join('')}</div>
+    ${a.last_run||said.length?agentsPanel('quiet',last,said.join(' ')):''}`;
+}
 function renderSkills(){
-  const c=skillCatalog,list=document.getElementById('skill-list'),tools=document.getElementById('skills-tools');
-  if(!c)return;
-  if(!c.available){
-    tools.classList.add('hidden');
-    list.innerHTML=emptyState('No skill catalog on this machine',
-      `A skill is a set of instructions an agent loads only when a task calls for it. A rule is always loaded, whatever the task. MemoryPilot keeps both in one place and connects them to your tools: once it has written its catalog, they are listed here. <a href="${MEMORYPILOT_URL}" target="_blank" rel="noopener noreferrer">MemoryPilot on GitHub</a>`);
+  const text=AGENT_TEXT[skillKind];
+  document.getElementById('agents-title').textContent=text.title;
+  document.getElementById('agents-lede').textContent=text.lede;
+  const list=document.getElementById('skill-list'),body=document.getElementById('agents-body'),autoBox=document.getElementById('agents-auto');
+  const c=skillCatalog,s=agentStatus;
+  if(!c||!s){
+    body.classList.add('hidden');autoBox.innerHTML='';
+    if(agentsError)list.innerHTML=`<li>${problemPanel('Your skills, rules and plugins could not be read',agentsError)}<p class="note" style="margin-top:12px"><button type="button" class="btn" onclick="fetchSkills()">Try again</button></p></li>`;
     return;
   }
-  tools.classList.remove('hidden');
+  const dir=esc(s.agents_dir);
+  if(!c.available||!s.set_up){
+    body.classList.add('hidden');autoBox.innerHTML='';
+    list.innerHTML=emptyState('Nothing is connected yet',
+      `Your skills, rules and plugins live in one folder, <code>${dir}</code>, and McpHub connects it to your tools. Run <code>McpHub agents setup</code> in a terminal once: this page then lists everything in it and keeps your tools in sync.`,
+      '<button type="button" class="btn" onclick="fetchSkills()">Check again</button>');
+    return;
+  }
+  body.classList.remove('hidden');
   const items=(Array.isArray(c.items)?c.items:[]).filter(x=>x&&typeof x.name==='string');
-  const kinds=SKILL_KINDS.filter(([kind])=>kind!=='plugin'||items.some(x=>x.type==='plugin'));
-  if(!kinds.some(([kind])=>kind===skillKind))skillKind='skill';
-  document.getElementById('skill-kinds').innerHTML=kinds.map(([kind,label])=>`<button type="button" role="tab" aria-selected="${kind===skillKind}" aria-controls="skill-list" onclick="skillSetKind('${kind}')">${label}<span class="n num">${count(items.filter(x=>x.type===kind).length)}</span></button>`).join('');
-  document.querySelectorAll('#skill-origins .facet').forEach(b=>b.setAttribute('aria-pressed',skillOrigins.has(b.dataset.origin)));
-  const raw=document.getElementById('skill-search').value.trim(),q=raw.toLowerCase();
   const pool=items.filter(x=>x.type===skillKind);
-  const shown=pool.filter(x=>(!skillOrigins.size||skillOrigins.has(x.origin))&&(!q||x.name.toLowerCase().includes(q)||String(x.description||'').toLowerCase().includes(q)))
+  document.getElementById('agents-add').classList.toggle('hidden',skillKind!=='skill');
+  document.getElementById('agents-check').classList.toggle('hidden',skillKind==='rule');
+  document.getElementById('skill-search-box').classList.toggle('hidden',skillKind==='rule'||pool.length<2);
+  document.getElementById('skill-origins').classList.toggle('hidden',skillKind!=='skill'||!pool.length);
+  document.querySelectorAll('#skill-origins .facet').forEach(b=>b.setAttribute('aria-pressed',skillOrigins.has(b.dataset.origin)));
+  document.getElementById('agents-tools').innerHTML=agentsToolsHtml(s);
+  document.getElementById('agents-notices').innerHTML=agentsNoticesHtml(s);
+  document.getElementById('agents-result').innerHTML=agentsResult;
+  const raw=document.getElementById('skill-search').value.trim(),q=raw.toLowerCase();
+  const filtered=skillKind==='skill'&&skillOrigins.size>0;
+  const shown=pool.filter(x=>(!filtered||skillOrigins.has(x.origin))&&(!q||x.name.toLowerCase().includes(q)||String(x.description||'').toLowerCase().includes(q)))
     .sort((a,b)=>a.name.localeCompare(b.name));
-  const word=SKILL_KINDS.find(([kind])=>kind===skillKind)[1].toLowerCase();
-  document.getElementById('skill-count').textContent=shown.length===pool.length?'':`${count(shown.length)} of ${count(pool.length)} ${word}`;
+  if(pendingUndo&&!shown.some(x=>x.type+':'+agentName(x)===pendingUndo))pendingUndo=null;
+  document.getElementById('skill-count').textContent=!pool.length||skillKind==='rule'?'':shown.length===pool.length?plural(pool.length,text.one):`${count(shown.length)} of ${count(pool.length)} ${text.many}`;
   if(shown.length)list.innerHTML=shown.map(skillRow).join('');
-  else if(pool.length)list.innerHTML=emptyState(raw?`No ${word.slice(0,-1)} matches “${esc(raw)}”${skillOrigins.size?' with this origin':''}`:`No ${word.slice(0,-1)} with this origin`,'Search looks at names and descriptions.','<button type="button" class="btn" onclick="skillClear()">Clear search and filters</button>');
-  else list.innerHTML=emptyState(`No ${word.slice(0,-1)} in the catalog`,`MemoryPilot lists none yet. Add one with MemoryPilot and it shows up here. <a href="${MEMORYPILOT_URL}" target="_blank" rel="noopener noreferrer">MemoryPilot on GitHub</a>`);
+  else if(pool.length)list.innerHTML=emptyState(raw?`No ${text.one} matches “${esc(raw)}”${filtered?' with this origin':''}`:`No ${text.one} with this origin`,'Search looks at names and descriptions.','<button type="button" class="btn" onclick="skillClear()">Clear search and filters</button>');
+  else if(skillKind==='skill')list.innerHTML=emptyState('No skill yet',`Write one in <code>${dir}/skills/&lt;name&gt;/SKILL.md</code>, or add one that someone else wrote from its Git repository. Sync now then connects it to your tools.`,'<button type="button" class="btn btn-primary" aria-haspopup="dialog" onclick="skillAddOpen()">Add a skill</button>');
+  else if(skillKind==='rule')list.innerHTML=emptyState('No rules file yet',`Write what every agent should always follow in <code>${dir}/rules/AGENTS.md</code>. Sync now then connects it to your tools.`);
+  else list.innerHTML=emptyState('No plugin yet',`A plugin is one folder that bundles skills, agents, hooks and commands, so they are installed and updated together in Claude Code and Cursor. Put a Claude Code plugin, a folder that holds <code>.claude-plugin/plugin.json</code>, in <code>${dir}/plugins/</code>. Sync now then installs it in your tools.`);
+  autoBox.innerHTML=skillKind==='rule'?'':agentsAutoHtml(s);
+}
+
+// Après une écriture : ce que la synchronisation qui la suit a signalé, puis la liste à jour.
+function agentsAfterWrite(sync){
+  agentsShowResult(sync&&Array.isArray(sync.errors)&&sync.errors.length?agentsSyncPanel(sync):'');
+  return fetchSkills();
+}
+function agentsSyncPanel(d){
+  const done=Array.isArray(d.done)?d.done:[],errors=Array.isArray(d.errors)?d.errors:[],skipped=Array.isArray(d.skipped)?d.skipped:[];
+  if(errors.length)return agentsPanel('bad',`Sync finished with ${plural(errors.length,'error')}`,done.length?plural(done.length,'change')+' made in your tools.':'Nothing else changed.',errors);
+  if(done.length)return agentsPanel('good','Synced',plural(done.length,'change')+' made in your tools.',done.concat(skipped.map(line=>'skipped: '+line)));
+  return agentsPanel('quiet','Already in sync','Nothing had changed since the last sync.');
+}
+async function agentsSync(){
+  const button=document.getElementById('agents-sync');busy(button,'Syncing');
+  try{agentsShowResult(agentsSyncPanel(await agentsSend('POST','/api/agents/sync')))}
+  catch(e){agentsShowResult(agentsPanel('bad','Sync did not run',e.message))}
+  idle(button,'Sync now');await fetchSkills();
+}
+async function agentsCheck(){
+  const button=document.getElementById('agents-check');busy(button,'Checking');
+  try{
+    const d=await agentsSend('POST','/api/agents/updates/check');
+    const items=(Array.isArray(d.items)?d.items:[]).filter(i=>i.status!=='manual');
+    const failed=items.filter(i=>i.status==='error').map(i=>`${i.title||i.name}: ${i.error}`);
+    if(!items.length)agentsShowResult(agentsPanel('quiet','Nothing to check','No third-party skill or plugin is followed for updates yet. Add a skill from its repository to follow it.'));
+    else if(failed.length)agentsShowResult(agentsPanel('bad',`${plural(failed.length,'check')} failed`,d.updates?plural(d.updates,'update')+' available for the others: review each one before you apply it.':'',failed));
+    else if(d.updates)agentsShowResult(agentsPanel('good',`${plural(d.updates,'update')} available`,'Nothing is installed yet. Review what changes on each row marked Update available, then apply it.'));
+    else agentsShowResult(agentsPanel('quiet','Everything is up to date',plural(items.length,'item')+' checked against its repository.'));
+  }catch(e){agentsShowResult(agentsPanel('bad','The check did not run',e.message))}
+  idle(button,'Check for updates');await fetchSkills();
+}
+async function agentsSetting(change,key){
+  try{await agentsSend('PUT','/api/agents/settings',change);notify('Saved')}
+  catch(e){notify(e.message,'danger')}
+  // La liste relue fait foi : un réglage refusé revient à sa valeur.
+  await fetchSkills();
+  const control=[...document.querySelectorAll('#agents-auto [data-setting]')].find(el=>el.dataset.setting===key);
+  if(control)control.focus();
+}
+function agentsDelay(input){
+  const days=Number(input.value),max=Number(input.max);
+  if(input.value.trim()===''||!Number.isInteger(days)||days<0||days>max){
+    notify(`The delay is a whole number of days, from 0 to ${max}.`,'danger');
+    input.value=agentStatus.auto_update.delay_days;return;
+  }
+  agentsSetting({delay_days:days},'delay');
+}
+function agentsTrust(input){
+  const followed=new Set((agentStatus.third_party||[]).map(t=>t.name));
+  const trusted=new Set((agentStatus.auto_update.trusted||[]).filter(name=>followed.has(name)));
+  if(input.checked)trusted.add(input.dataset.name);else trusted.delete(input.dataset.name);
+  agentsSetting({trusted:[...trusted]},input.dataset.setting);
+}
+function agentUndoAsk(el){
+  const t=agentRow(el);pendingUndo=t.kind+':'+t.name;renderSkills();
+  const first=document.querySelector('#skill-list .confirm .btn');if(first)first.focus();
+}
+function agentUndoCancel(){pendingUndo=null;renderSkills()}
+async function agentUndo(button){
+  const t=agentRow(button);busy(button,'Undoing');
+  try{
+    await agentsSend('POST','/api/agents/rollback',{name:t.name});
+    pendingUndo=null;notify('Previous copy of '+t.label+' restored');await agentsAfterWrite(null);
+  }catch(e){pendingUndo=null;agentsShowResult(agentsPanel('bad','The update of '+t.label+' was not undone',e.message));await fetchSkills()}
+}
+
+// ─── Panneau de lecture : un élément, une mise à jour à relire, un skill à ajouter ───
+let agentView=null,agentOpener=null;
+function agentShow(view){
+  if(!agentOpener)agentOpener=document.activeElement;
+  agentView=view;document.getElementById('agent-modal').classList.remove('hidden');agentRender();
+}
+function agentClose(){
+  document.getElementById('agent-modal').classList.add('hidden');agentView=null;
+  const opener=agentOpener;agentOpener=null;
+  if(opener&&document.contains(opener))opener.focus();
+}
+function agentTextBox(label,content,tight){return `<div class="log text scroll"${tight?'':' style="margin-top:12px"'} tabindex="0" role="region" aria-label="${esc(label)}">${esc(content)}</div>`}
+// Un diff unifié, ligne à ligne : ajouts, retraits, en-têtes.
+function agentDiffBox(diff){
+  return '<div class="log text scroll" style="margin-top:12px" tabindex="0" role="region" aria-label="Changes, as a diff">'+String(diff).replace(/\n$/,'').split('\n').map(line=>{
+    const cls=/^(diff |index |--- |\+\+\+ |@@|new file|deleted file|old mode|new mode|similarity|rename |Binary )/.test(line)?'sys':line[0]==='+'?'ok':line[0]==='-'?'err':'';
+    return `<div${cls?` class="${cls}"`:''}>${line?esc(line):' '}</div>`;
+  }).join('')+'</div>';
+}
+function agentReviewHtml(v,extra){
+  const files=Array.isArray(v.files)?v.files:[];
+  const risky=f=>f.change!=='removed'&&!f.text;
+  const toRead=files.filter(risky);
+  const CHANGE={added:'added',removed:'removed',modified:'changed'};
+  return `<p class="note">${v.new?'New, from':'From'} ${agentRepo(v.repo)}, ${v.from_commit?`commit <span class="mono">${esc(agentShort(v.from_commit))}</span> to `:'commit '}<span class="mono">${esc(agentShort(v.to_commit))}</span>.</p>
+    ${extra||''}
+    ${toRead.length?`<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${plural(toRead.length,'file')} to read before you go on</div><div class="panel-text">A script or a binary, which an agent could run: ${toRead.map(f=>`<span class="mono">${esc(f.path)}</span>`).join(', ')}.</div></div>`:''}
+    <div class="label">${files.length?plural(files.length,'file')+(v.new?'':' changed'):'No file changed'}</div>
+    <ul class="facts">${files.map(f=>`<li${risky(f)?' class="warn"':''}>${risky(f)?IC.alert:IC.dot}<span><span class="mono">${esc(f.path)}</span> <span class="muted">${esc(CHANGE[f.change]||f.change)}${f.size!=null?', '+agentSize(f.size):''}</span></span></li>`).join('')}</ul>
+    ${v.diff==null?'<p class="note">No diff was recorded for this copy. Check for updates again to get one.</p>':v.diff===''?'<p class="note">The files are the same as the copy you have: applying only records where it comes from.</p>':agentDiffBox(v.diff)}
+    ${v.diff_truncated?`<p class="note" style="margin-top:8px">The diff is cut at ${agentSize(v.diff_limit_bytes)} of ${agentSize(v.diff_bytes)}. Read the files listed above for the rest.</p>`:''}`;
+}
+function agentConfirmHtml(question,cancel,action,handler){
+  return `<div class="confirm" role="alert"><span>${question}</span><button type="button" class="btn" onclick="agentConfirm(false)">${cancel}</button><button type="button" class="btn btn-primary" onclick="${handler}(this)">${action}</button></div>`;
+}
+const AGENT_CLOSE='<button type="button" class="btn" onclick="agentClose()">Close</button>';
+function agentActions(html){return `<div class="modal-actions">${html}</div>`}
+function agentRender(focus){
+  const v=agentView;if(!v)return;
+  const title=document.getElementById('agent-m-title'),body=document.getElementById('agent-m-body'),actions=document.getElementById('agent-m-actions'),error=document.getElementById('agent-m-error');
+  error.textContent=v.error||'';error.classList.toggle('hidden',!v.error);
+  if(v.mode==='loading'){
+    title.textContent=v.label;body.innerHTML='<ul class="rows" aria-label="Loading">'+skeleton(3)+'</ul>';actions.innerHTML=agentActions(AGENT_CLOSE);
+  }else if(v.mode==='failed'){
+    title.textContent=v.label;body.innerHTML=problemPanel('This could not be opened',v.reason);
+    actions.innerHTML=agentActions(AGENT_CLOSE+'<button type="button" class="btn btn-primary" onclick="agentRetry()">Try again</button>');
+  }else if(v.mode==='read'){
+    const item=v.item,source=item.source;
+    title.textContent=v.label;
+    const facts=[
+      item.type==='plugin'&&item.version?'Version '+esc(item.version):'',
+      item.origin?esc(SKILL_ORIGIN[item.origin]||(String(item.origin).startsWith('plugin:')?'Part of the plugin '+String(item.origin).slice(7):item.origin)):'',
+      source?`From ${agentRepo(source.repo)}, commit <span class="mono">${esc(agentShort(source.commit))}</span>${source.branch?', branch '+esc(source.branch):''}`:'',
+      item.cursor_variant?'Has its own Cursor version':'',
+    ].filter(Boolean);
+    let html=`${item.description?`<p>${esc(item.description)}</p>`:''}
+      ${facts.length?`<div class="meta">${facts.map(f=>`<span>${f}</span>`).join('')}</div>`:''}
+      <p class="note mono" style="margin-top:6px;overflow-wrap:anywhere">${esc(item.dir||item.path||'')}</p>`;
+    if(item.update)html+=`<div class="panel quiet" role="status"><div class="panel-title">Update available</div><div class="panel-text">Commit ${esc(agentShort(item.update.to_commit))} is ready to review. Nothing is installed until you apply it.</div></div>`;
+    if(item.type==='skill'){
+      const files=['SKILL.md'].concat(Array.isArray(item.files)?item.files:[]);
+      if(files.length>1)html+=`<div class="facets" role="group" aria-label="Files of this skill" style="margin-top:14px">${files.map(f=>`<button type="button" class="facet mono" data-file="${esc(f)}" aria-pressed="${f===v.file}" onclick="agentFile(this)">${esc(f)}</button>`).join('')}</div>`;
+      html+=v.fileError?problemPanel(v.file+' could not be read',v.fileError):v.content==null?'<div class="log text" style="margin-top:12px" role="status"><div class="sys">Loading '+esc(v.file)+'</div></div>':agentTextBox(v.file,v.content);
+    }else if(item.type==='rule'){
+      html+=agentTextBox('AGENTS.md',item.content);
+    }else{
+      const inside=Array.isArray(item.skills)?item.skills:[];
+      html+=`<div class="label">${inside.length?plural(inside.length,'skill')+' in this plugin':'No skill in this plugin'}</div>`;
+      if(inside.length)html+=`<div class="tries" style="margin-left:0">${inside.map(sk=>`<button type="button" class="try mono" data-skill="${esc(sk.name)}" title="${esc(sk.description||'')}" onclick="agentOpenSkill(this)">${esc(sk.name)}</button>`).join('')}</div>`;
+      html+='<div class="label">plugin.json</div>'+agentTextBox('plugin.json',item.manifest,true);
+    }
+    body.innerHTML=html;
+    actions.innerHTML=agentActions(AGENT_CLOSE+(item.update?'<button type="button" class="btn btn-tint" onclick="agentToReview()">Review changes</button>':''));
+  }else if(v.mode==='review'){
+    const update=v.item.update;
+    title.textContent='Update of '+v.label;
+    if(!update){
+      body.innerHTML='<p class="note">No update is waiting for review any more. Check for updates to fetch the latest version.</p>';
+      actions.innerHTML=agentActions(AGENT_CLOSE);
+    }else{
+      body.innerHTML=agentReviewHtml(update);
+      actions.innerHTML=v.confirm
+        ?agentConfirmHtml(`Install commit <span class="mono">${esc(agentShort(update.to_commit))}</span> of <b>${esc(v.label)}</b> in your tools? The copy you have now is kept, so you can undo.`,'Not now','Apply update','agentApply')
+        :agentActions(AGENT_CLOSE+'<button type="button" class="btn btn-primary" onclick="agentConfirm(true)">Apply</button>');
+    }
+  }else if(v.mode==='add'){
+    title.textContent='Add a skill';
+    const off=v.busy?'disabled':'';
+    body.innerHTML=`<p class="note">Fetch a skill someone else wrote from its Git repository. You read its files first: nothing is installed until you say so.</p>
+      <form id="skill-add-form" onsubmit="event.preventDefault();skillAddFetch()">
+        <div class="field"><label for="skill-add-repo">Repository</label><div class="hint"><span class="mono">owner/repo</span> on GitHub, <span class="mono">owner/repo@skill</span>, or an <span class="mono">https://</span> Git address.</div><input class="inp mono" id="skill-add-repo" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(v.repo)}" ${off}></div>
+        ${v.choose?`<div class="field"><div class="label" id="skill-add-choose">This repository holds ${plural(v.choose.length,'skill')}. Which one?</div><div class="tries" style="margin-left:0" role="group" aria-labelledby="skill-add-choose">${v.choose.map(name=>`<button type="button" class="try mono" data-skill="${esc(name)}" onclick="skillAddPick(this)" ${off}>${esc(name)}</button>`).join('')}</div></div>`:''}
+        <div class="field"><label for="skill-add-skill">Skill name (optional)</label><div class="hint">When the repository holds several skills.</div><input class="inp mono" id="skill-add-skill" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(v.skill)}" ${off}></div>
+        <div class="field"><label for="skill-add-branch">Branch (optional)</label><div class="hint">Left empty, the default branch of the repository is followed.</div><input class="inp mono" id="skill-add-branch" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(v.branch)}" ${off}></div>
+        <div class="field"><label for="skill-add-path">Folder in the repository (optional)</label><div class="hint">The folder that holds SKILL.md, when McpHub cannot find it by name.</div><input class="inp mono" id="skill-add-path" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(v.path)}" ${off}></div>
+      </form>
+      ${v.said?`<div class="panel quiet" role="status"><div class="panel-text">${esc(v.said)}</div></div>`:''}`;
+    actions.innerHTML=agentActions(`<button type="button" class="btn" onclick="agentClose()">Cancel</button><button type="submit" form="skill-add-form" class="btn btn-primary${v.busy?' busy':''}" ${off}>${v.busy?'Fetching':'Fetch for review'}</button>`);
+  }else if(v.mode==='staged'){
+    const staged=v.staged,links=Array.isArray(staged.links_left_out)?staged.links_left_out:[];
+    title.textContent=(staged.installed?'Update of ':'Review ')+staged.name;
+    const extra=(staged.hidden_by_own?agentsPanel('bad','A skill of yours has this name','Your own '+staged.name+' would hide this one in your tools. Rename yours before you install it.'):'')
+      +(links.length?agentsPanel('quiet','Left out: '+plural(links.length,'symbolic link'),links.join(', ')):'');
+    body.innerHTML=agentReviewHtml(staged.review||{repo:staged.repo,to_commit:staged.commit,new:!staged.installed,files:[],diff:null},extra);
+    actions.innerHTML=v.confirm
+      ?agentConfirmHtml(`Install <b>${esc(staged.name)}</b> and connect it to your tools? Agents can then load it.`,'Not now',staged.installed?'Apply update':'Install','skillAddInstall')
+      :agentActions(`<button type="button" class="btn left" onclick="skillAddBack()">Back</button><button type="button" class="btn" onclick="agentClose()">Cancel</button><button type="button" class="btn btn-primary" onclick="agentConfirm(true)" ${staged.hidden_by_own?'disabled':''}>${staged.installed?'Apply':'Install'}</button>`);
+  }
+  const modal=document.querySelector('#agent-modal .modal');
+  const target=focus?modal.querySelector(focus):null;
+  if(target&&!target.disabled)target.focus();else if(!modal.contains(document.activeElement))modal.querySelector('.x').focus();
+}
+async function agentLoad(kind,name,label,mode){
+  const loading={mode:'loading',kind,name,label};
+  agentShow(loading);
+  try{
+    const item=await agentsCall('/api/agents/item?type='+encodeURIComponent(kind)+'&name='+encodeURIComponent(name));
+    if(agentView!==loading)return;
+    agentView={mode,kind,name,label,item,file:'SKILL.md',content:item.content,confirm:false};
+  }catch(e){
+    if(agentView!==loading)return;
+    agentView={mode:'failed',kind,name,label,reason:e.message,wanted:mode};
+  }
+  agentRender();
+}
+function agentOpen(el){const t=agentRow(el);agentLoad(t.kind,t.name,t.label,'read')}
+function agentReviewOpen(el){const t=agentRow(el);agentLoad(t.kind,t.name,t.label,'review')}
+function agentOpenSkill(button){agentLoad('skill',button.dataset.skill,button.dataset.skill,'read')}
+function agentRetry(){const v=agentView;agentLoad(v.kind,v.name,v.label,v.wanted)}
+function agentToReview(){agentView.mode='review';agentView.confirm=false;agentRender('.modal-actions .btn-primary')}
+function agentConfirm(on){agentView.confirm=on;agentView.error=null;agentRender(on?'.confirm .btn':'.modal-actions .btn-primary')}
+async function agentFile(button){
+  const v=agentView,file=button.dataset.file;
+  if(!v||v.mode!=='read'||v.file===file)return;
+  const pressed=()=>agentRender('.facet[aria-pressed="true"]');
+  v.file=file;v.content=null;v.fileError=null;pressed();
+  try{
+    const d=file==='SKILL.md'?v.item:await agentsCall('/api/agents/item?type=skill&name='+encodeURIComponent(v.name)+'&file='+encodeURIComponent(file));
+    if(agentView!==v||v.file!==file)return;
+    v.content=d.content;
+  }catch(e){
+    if(agentView!==v||v.file!==file)return;
+    v.fileError=e.message;
+  }
+  pressed();
+}
+async function agentApply(button){
+  const v=agentView;busy(button,'Applying');
+  try{
+    const d=await agentsSend('POST','/api/agents/updates/apply',{kind:v.kind,name:v.name});
+    agentClose();notify(v.label+' updated');await agentsAfterWrite(d.sync);
+  }catch(e){
+    if(agentView===v){v.confirm=false;v.error=e.message;agentRender('.modal-actions .btn-primary')}
+    await fetchSkills();
+  }
+}
+function skillAddOpen(){agentShow({mode:'add',repo:'',skill:'',branch:'',path:'',choose:null,said:'',error:null,busy:false});document.getElementById('skill-add-repo').focus()}
+async function skillAddFetch(){
+  const v=agentView;if(!v||v.mode!=='add'||v.busy)return;
+  for(const key of ['repo','skill','branch','path'])v[key]=document.getElementById('skill-add-'+key).value.trim();
+  v.said='';
+  if(!v.repo){v.error='Enter the repository to fetch the skill from.';agentRender('#skill-add-repo');return}
+  v.busy=true;v.error=null;agentRender();
+  try{
+    const body={repo:v.repo};
+    for(const key of ['skill','branch','path'])if(v[key])body[key]=v[key];
+    const d=await agentsSend('POST','/api/agents/skills/stage',body);
+    if(agentView!==v)return;
+    v.busy=false;v.choose=null;
+    if(d.status==='choose'){v.choose=Array.isArray(d.choose)?d.choose:[];agentRender('.tries .try');return}
+    if(d.status==='up_to_date'){v.said=`${d.name} is already installed at this version (commit ${agentShort(d.commit)}).`;agentRender('#skill-add-repo');return}
+    agentView={mode:'staged',staged:d,form:v,confirm:false,error:null};
+    agentRender('.modal-actions .btn-primary');
+  }catch(e){
+    if(agentView!==v)return;
+    v.busy=false;v.error=e.message;agentRender('#skill-add-repo');
+  }
+}
+function skillAddPick(button){document.getElementById('skill-add-skill').value=button.dataset.skill;skillAddFetch()}
+function skillAddBack(){const form=agentView.form;form.error=null;agentView=form;agentRender('#skill-add-repo')}
+async function skillAddInstall(button){
+  const v=agentView,staged=v.staged;busy(button,'Installing');
+  try{
+    const d=await agentsSend('POST','/api/agents/skills/apply',{name:staged.name,repo:staged.repo});
+    agentClose();notify(staged.name+' installed');await agentsAfterWrite(d.sync);
+  }catch(e){
+    if(agentView===v){v.confirm=false;v.error=e.message;agentRender('.modal-actions .btn-primary')}
+  }
 }
 
 // ─── Settings ───
@@ -1452,7 +1841,7 @@ function checkWelcome(){
 }
 
 // Escape closes the dialog on top, the way its Close button does.
-const DIALOGS={'add-modal':hideAddModal,'edit-modal':hideEditModal,'lib-modal':()=>libClose(),'client-add-modal':()=>clientHide('client-add-modal'),'client-servers-modal':()=>clientHide('client-servers-modal'),'key-modal':()=>keyClose(),'device-modal':()=>deviceClose(),'client-oauth-modal':()=>clientOauthClose(),'welcome-modal':dismissWelcome};
+const DIALOGS={'add-modal':hideAddModal,'edit-modal':hideEditModal,'lib-modal':()=>libClose(),'client-add-modal':()=>clientHide('client-add-modal'),'client-servers-modal':()=>clientHide('client-servers-modal'),'key-modal':()=>keyClose(),'device-modal':()=>deviceClose(),'client-oauth-modal':()=>clientOauthClose(),'agent-modal':()=>agentClose(),'welcome-modal':dismissWelcome};
 document.addEventListener('keydown',e=>{
   if(e.key!=='Escape')return;
   const open=[...document.querySelectorAll('.overlay:not(.hidden)')].pop();
