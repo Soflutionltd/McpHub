@@ -373,7 +373,8 @@ pub fn stage(
     source: &Source,
 ) -> Result<(PathBuf, Source), String> {
     let work = root.join(work);
-    let clone = work.join(format!("{}.clone", folder));
+    // Propre à ce processus : MemoryPilot peut préparer le même plugin au même moment.
+    let clone = work.join(format!("{}.clone-{}", folder, std::process::id()));
     let staged = work.join(folder);
     let _ = std::fs::remove_dir_all(&clone);
     let _ = std::fs::remove_dir_all(&staged);

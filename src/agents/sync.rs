@@ -363,6 +363,18 @@ fn load_manifest(paths: &Paths) -> Result<Option<Manifest>, String> {
     }
 }
 
+/// Fichier temporaire d'une écriture atomique de `path`, propre à ce processus. MemoryPilot
+/// écrit les mêmes fichiers en passant par `<fichier>.mp-tmp` : avec ce nom-là, deux
+/// synchronisations simultanées se disputeraient le même fichier temporaire.
+fn temp_sibling(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
+    path.with_file_name(format!("{}.mcphub-tmp-{}", name, std::process::id()))
+}
+
 /// Écriture atomique, sautée quand le contenu est déjà là.
 fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
     if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
@@ -371,9 +383,12 @@ fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
     }
-    let tmp = path.with_extension("mp-tmp");
+    let tmp = temp_sibling(path);
     std::fs::write(&tmp, content).map_err(|e| format!("{}: {}", tmp.display(), e))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{}: {}", path.display(), e));
+    }
     Ok(true)
 }
 
@@ -1799,6 +1814,52 @@ pub fn uninstall_agents(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l_ecriture_atomique_ne_partage_pas_son_fichier_temporaire() {
+        let dir = std::env::temp_dir().join(format!("mcphub-sync-tmp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".manifest.json");
+        // Le fichier temporaire d'une synchronisation de MemoryPilot en cours, sur le même fichier.
+        let theirs = path.with_extension("mp-tmp");
+        std::fs::write(&theirs, "half written by another process").unwrap();
+
+        let tmp = temp_sibling(&path);
+        assert_ne!(tmp, theirs);
+        assert_eq!(
+            tmp.parent(),
+            path.parent(),
+            "même dossier : le renommage reste atomique"
+        );
+        assert!(
+            tmp.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .ends_with(&format!("-{}", std::process::id())),
+            "{}",
+            tmp.display()
+        );
+        assert_ne!(tmp, temp_sibling(&dir.join("catalog.json")));
+
+        assert_eq!(write_if_changed(&path, "{}\n"), Ok(true));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{}\n");
+        assert_eq!(
+            write_if_changed(&path, "{}\n"),
+            Ok(false),
+            "contenu déjà là"
+        );
+        assert!(
+            !tmp.exists(),
+            "le fichier temporaire est renommé, pas laissé"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&theirs).unwrap(),
+            "half written by another process",
+            "celui de l'autre processus n'est ni écrasé ni renommé"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn ajouter_puis_retirer_rend_le_fichier() {
