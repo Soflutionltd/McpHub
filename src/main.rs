@@ -87,6 +87,8 @@ USAGE:
   McpHub pins         Tool pinning (anti rug-pull): list, status, approve SERVER [TOOL], reset SERVER, scan
   McpHub registry     Library of the official MCP Registry: search, info, install, uninstall
   McpHub sync         Move the config to another machine with no plaintext secret (export, import)
+  McpHub agents       Your rules, skills and plugins, wired into your tools: setup, list-tools, sync, uninstall,
+                      add-skill, update-skills, update-plugins, auto-update, rollback-update
   McpHub update       Install the latest signed release now (--check: only report it)
   McpHub client       Run the Node client of the agents from its installed location
                       path: print it; migrate [--dry-run]: point Claude Code, Cursor and
@@ -436,6 +438,7 @@ async fn main() {
         Some("pins") => std::process::exit(toolguard::cmd_pins(&args[2..])),
         Some("oauth") => std::process::exit(oauth::run_cli(&args[2..]).await),
         Some("sync") => std::process::exit(sync::run_cli(&args[2..])),
+        Some("agents") => std::process::exit(mcp_hub::agents::run_cli(&args[2..])),
         Some("registry") | Some("library") => {
             std::process::exit(registry::run_cli(&args[2..]).await)
         }

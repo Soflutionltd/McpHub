@@ -1,9 +1,10 @@
 //! Skills et règles rangés par MemoryPilot, montrés en lecture seule par le tableau de bord.
 //!
 //! McpHub n'est ici que l'écran : rien n'est écrit, déplacé, installé ni supprimé. La source est
-//! `catalog.json`, que MemoryPilot régénère (`MemoryPilot --sync-agents`) dans son dossier
-//! `agents`. Le catalogue est rendu tel quel, avec pour chaque skill la description lue dans le
-//! front matter de son `SKILL.md`. C'est le démon qui lit, jamais un serveur enfant.
+//! `catalog.json`, que MemoryPilot (`MemoryPilot --sync-agents`) et `McpHub agents sync`
+//! régénèrent à l'identique dans le dossier `agents`. Le catalogue est rendu tel quel, avec
+//! pour chaque skill la description lue dans le front matter de son `SKILL.md`. C'est le démon
+//! qui lit, jamais un serveur enfant.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -15,12 +16,7 @@ const DESCRIPTION_MAX: usize = 320;
 const FRONT_MATTER_MAX: u64 = 16 * 1024;
 
 /// Dossier `agents` de MemoryPilot. `MCPHUB_AGENTS_DIR` le remplace (essais, instance isolée).
-pub fn agents_dir() -> Option<PathBuf> {
-    match std::env::var("MCPHUB_AGENTS_DIR") {
-        Ok(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        _ => dirs::home_dir().map(|home| home.join(".MemoryPilot").join("agents")),
-    }
-}
+pub use mcp_hub::agents::agents_dir;
 
 /// Dossier d'un item, s'il est permis de le lire : un chemin relatif reste dans `agents` (aucun
 /// `..`), un chemin absolu n'est accepté que pour un item `external` sous le dossier personnel.
