@@ -8,10 +8,11 @@ import { basename, dirname, join, normalize, parse, sep } from 'node:path';
 
 import { Client, ProtocolError, SdkError, SdkErrorCode, SSEClientTransport } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { McpServer } from '@modelcontextprotocol/server';
-import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
+import { CLIENT_INFO_META_KEY, McpServer } from '@modelcontextprotocol/server';
+import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { encode as encodeToon } from '@toon-format/toon';
 import { z } from 'zod';
+import { serveAgentSkills } from './skills.js';
 import { resultTokens } from './tokens.js';
 
 // Instance nommée (un McpHub par client) : mêmes règles que le moteur Rust.
@@ -54,6 +55,7 @@ const sessionId = randomUUID();
 const daemonSseUrl = new URL('/sse', daemonBaseUrl);
 daemonSseUrl.searchParams.set('session', sessionId);
 const daemonApiUrl = new URL('/api/servers', daemonBaseUrl);
+const daemonSettingsUrl = new URL('/api/settings', daemonBaseUrl);
 
 // Cursor limite un appel d'outil à quelques minutes ; on laisse une marge large
 // mais bornée pour ne jamais laisser une requête pendre indéfiniment.
@@ -103,6 +105,12 @@ const hookInjectionsPath = process.env.MEMORYPILOT_DB
     : join(memoryPilotRoot, 'session-hook-injections.json');
 // Au-delà, la session a pu être compactée ou reprise ailleurs : recall complet.
 const hookInjectionMaxAgeMs = 10 * 60_000;
+
+// Dossier des skills, comme le démon le résout (src/agents/layout.rs).
+const agentsDirectory = process.env.MCPHUB_AGENTS_DIR || join(memoryPilotRoot, 'agents');
+// Le serveur MCP démarre sans les skills si leur lecture dure plus longtemps : un client qui
+// attend plus de 3 s un serveur stdio peut ne pas l'interroger.
+const skillsStartupBudgetMs = 1_000;
 
 // projects.json est relu dès qu'il change (date et taille) : une règle ajoutée ou
 // corrigée s'applique à l'appel suivant, sans relancer le client.
@@ -1258,7 +1266,7 @@ async function daemonEnforcesRunPolicy() {
 // Dossiers et conversation de l'appelant, transmis au démon avec chaque appel : c'est lui qui déduit
 // le tenant (comptes d'un client) des dossiers et refuse tout ce qui sort de son périmètre.
 function hubContext(workingDirectory) {
-  const agent = String(server.server.getClientVersion()?.name ?? '').trim().slice(0, 40);
+  const agent = callerName().trim().slice(0, 40);
   return {
     _mcphub_context: {
       ...(workingDirectory ? { working_dir: normalize(workingDirectory) } : {}),
@@ -1328,7 +1336,7 @@ function recallContext(projectName, workspace, hints) {
 }
 
 function isClaudeCodeClient() {
-  return /^claude-code/i.test(server.server.getClientVersion()?.name ?? '');
+  return /^claude-code/i.test(callerName());
 }
 
 // Une trace couvre son dossier exact, ou un dossier parent qui délimite un
@@ -1634,32 +1642,84 @@ async function readDaemonStatus() {
   };
 }
 
+// Réglage `agents.serveSkills` du hub (faux par défaut : une skill déjà liée sur le disque de
+// l'agent apparaîtrait deux fois). MCPHUB_SERVE_SKILLS=1 ou 0 le remplace, démon joignable ou non.
+async function readServeSkillsSetting() {
+  const forced = process.env.MCPHUB_SERVE_SKILLS;
+  if (forced === '1' || forced === '0') return forced === '1';
+  if (forced) {
+    throw new Error(`MCPHUB_SERVE_SKILLS="${forced}" is invalid: use 1 or 0.`);
+  }
+  try {
+    const token = await readAuthToken();
+    const response = await fetch(daemonSettingsUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(daemonProbeTimeoutMs)
+    });
+    if (!response.ok) return false;
+    const settings = await response.json();
+    return settings?.agents?.serveSkills === true;
+  } catch {
+    return false;
+  }
+}
+
+// Journal du client : stderr, que l'application de l'agent range avec les traces du serveur.
+function logLine(message) {
+  process.stderr.write(`[McpHub client] ${message}\n`);
+}
+
 // ---------------------------------------------------------------------------
 // Serveur MCP exposé à Cursor
 // ---------------------------------------------------------------------------
 
-const server = new McpServer(
-  {
-    name: 'McpHub',
-    version: '1.4.0'
-  },
-  {
-    instructions:
-      'On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back.'
-  }
-);
+const hubInstructions =
+  'On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back.';
+
+// Le serveur MCP qui sert la connexion en cours, et l'application qui l'appelle. En révision
+// 2026-07-28 il n'y a pas d'initialize : l'identité du client arrive avec chaque requête.
+let hubServer;
+let callerInfo;
+
+function callerName() {
+  return String((callerInfo ?? hubServer?.server.getClientVersion())?.name ?? '');
+}
 
 // Les 7 outils réellement enregistrés, pour mesurer ce que McpHub coûte
 // dans le catalogue du client (mcphub_savings).
 const hubTools = new Map();
+const hubToolHandlers = new Map();
 function registerHubTool(name, config, handler) {
   hubTools.set(name, config);
-  // Le SDK 2.x attend un schéma complet, plus la forme brute des champs.
-  const registered = { ...config, inputSchema: z.object(config.inputSchema) };
-  return server.registerTool(name, registered, async (...handlerArgs) => {
-    await refreshProjects();
-    return answerInTime(name, handler(...handlerArgs));
-  });
+  hubToolHandlers.set(name, handler);
+}
+
+// Une instance par connexion : le SDK en demande une seconde quand un client sonde la révision
+// 2026-07-28 puis revient à initialize.
+async function buildHubServer() {
+  const server = new McpServer(
+    { name: 'McpHub', version: '1.4.0' },
+    { instructions: hubInstructions }
+  );
+  for (const [name, config] of hubTools) {
+    // Le SDK 2.x attend un schéma complet, plus la forme brute des champs.
+    const registered = { ...config, inputSchema: z.object(config.inputSchema) };
+    server.registerTool(name, registered, async (toolArguments, context) => {
+      callerInfo = context.mcpReq.envelope?.[CLIENT_INFO_META_KEY] ?? callerInfo;
+      await refreshProjects();
+      return answerInTime(name, hubToolHandlers.get(name)(toolArguments, context));
+    });
+  }
+  const skills = await agentSkills?.catalogWithin(skillsStartupBudgetMs);
+  if (skills) {
+    skills.attach(server);
+  } else if (agentSkills) {
+    logLine(
+      `skills: not read after ${skillsStartupBudgetMs} ms, this connection starts without them.`
+    );
+  }
+  hubServer = server;
+  return server;
 }
 
 // ---------------------------------------------------------------------------
@@ -2183,7 +2243,7 @@ registerHubTool(
         catalog.fullSchemaBytes - hubCatalog.fullBytes
       );
       return textResult({
-        client: server.server.getClientVersion()?.name ?? 'unknown',
+        client: callerName() || 'unknown',
         ...(isClaudeCodeClient() ? { versusClaudeCodeDeferredLoading } : {}),
         catalog: {
           servers: catalog.serverCount,
@@ -2247,5 +2307,13 @@ registerHubTool(
 // Mesuré une fois, sur les outils tels que tools/list les décrit.
 const hubCatalog = measureHubCatalog();
 
-const transport = new StdioServerTransport();
-await server.connect(transport);
+// Les skills ne se servent qu'en révision 2026-07-28 chez Claude Code : serveStdio négocie la
+// révision et sert aussi les clients plus anciens. Sans le réglage, rien ne change sur le fil.
+const agentSkills = (await readServeSkillsSetting())
+  ? serveAgentSkills(agentsDirectory, logLine)
+  : undefined;
+if (agentSkills) {
+  serveStdio(buildHubServer, { onerror: (error) => logLine(errorMessage(error)) });
+} else {
+  await (await buildHubServer()).connect(new StdioServerTransport());
+}
