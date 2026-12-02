@@ -492,7 +492,15 @@ fn insert_key(text: &str, holder: &Holder, assignment: &str) -> Result<String, S
                 .and_then(indent_of)
                 .or_else(|| indent_of(header.start))
                 .unwrap_or("");
-            let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+            // La fin de ligne de la ligne qui précède ; celle du fichier pour une dernière
+            // ligne qui n'en a pas.
+            let newline = if text[..at].ends_with("\r\n")
+                || (!text[..at].ends_with('\n') && text.contains("\r\n"))
+            {
+                "\r\n"
+            } else {
+                "\n"
+            };
             let line = if text[..at].ends_with('\n') {
                 format!("{}{}{}", indent, assignment, newline)
             } else {
@@ -569,6 +577,10 @@ fn cut_out(text: &str, cut: Range<usize>, core: Range<usize>) -> Result<String, 
 /// Retire le membre `index` d'une suite séparée par des virgules (éléments d'un tableau,
 /// membres d'une table en ligne), dont `spans` donne les positions.
 fn cut_member(text: &str, spans: &[Range<usize>], index: usize) -> Result<String, String> {
+    // Des positions qui se chevauchent (clés à points entrelacées) ne se découpent pas.
+    if spans.windows(2).any(|pair| pair[0].end > pair[1].start) {
+        return Err(unsafe_edit());
+    }
     let core = spans[index].clone();
     let only_comma = |gap: &str| gap.trim() == ",";
     if index > 0 && only_comma(&text[spans[index - 1].end..core.start]) {
@@ -749,7 +761,19 @@ pub fn restore(text: &str, setting: &Setting, before: Before) -> Result<Option<S
                 .iter()
                 .rposition(|name| *name == Some(tool.as_str()))
                 .ok_or_else(unsafe_edit)?;
-            if array.len() == 1 && before == Before::NoList {
+            let spans: Vec<Range<usize>> = array
+                .iter()
+                .map(|value| value.span())
+                .collect::<Option<_>>()
+                .ok_or_else(unsafe_edit)?;
+            // La liste créée par McpHub part avec son dernier outil, sauf si un commentaire
+            // y a été écrit depuis : elle reste alors, vide, avec lui.
+            let bare = array.span().is_some_and(|list| {
+                let filler = |part: &str| part.chars().all(|c| c.is_whitespace() || c == ',');
+                filler(&text[list.start + 1..spans[index].start])
+                    && filler(&text[spans[index].end..list.end - 1])
+            });
+            if array.len() == 1 && before == Before::NoList && bare {
                 table.remove(DISABLED_TOOLS);
                 remove_key(text, &holder, DISABLED_TOOLS)?
             } else {
@@ -758,11 +782,6 @@ pub fn restore(text: &str, setting: &Setting, before: Before) -> Result<Option<S
                     .and_then(Value::as_array_mut)
                     .ok_or_else(unsafe_edit)?
                     .remove(index);
-                let spans: Vec<Range<usize>> = array
-                    .iter()
-                    .map(|value| value.span())
-                    .collect::<Option<_>>()
-                    .ok_or_else(unsafe_edit)?;
                 cut_member(text, &spans, index)?
             }
         }
@@ -1128,6 +1147,47 @@ name = "first"
             .unwrap()
             .as_deref(),
             Some("[mcp_servers.x]\ndisabled_tools = [\n   # premier\n  \"two\" # second\n]\n")
+        );
+    }
+
+    #[test]
+    fn un_commentaire_ecrit_dans_la_liste_la_garde() {
+        // La liste créée par McpHub, où un commentaire a été ajouté : seul l'outil part.
+        for (text, left) in [
+            (
+                "[mcp_servers.x]\ncommand = \"a\"\ndisabled_tools = [\n # important\n \"one\"\n]\n",
+                "[mcp_servers.x]\ncommand = \"a\"\ndisabled_tools = [\n # important\n]\n",
+            ),
+            (
+                "[mcp_servers.x]\ndisabled_tools = [ # head\n \"one\"\n]\n",
+                "[mcp_servers.x]\ndisabled_tools = [ # head\n]\n",
+            ),
+        ] {
+            assert_eq!(
+                restore(text, &tool("x", "one"), Before::NoList)
+                    .unwrap()
+                    .as_deref(),
+                Some(left)
+            );
+        }
+    }
+
+    #[test]
+    fn des_positions_entrelacees_sont_refusees_sans_panique() {
+        let text = "[mcp_servers]\nx = { env.A = \"1\", enabled = false, env.B = \"2\" }\n";
+        assert_eq!(find(text, &server("x")), Ok(Found::On));
+        assert!(restore(text, &server("x"), Before::Unset).is_err());
+    }
+
+    #[test]
+    fn la_ligne_ajoutee_prend_la_fin_de_ligne_de_sa_voisine() {
+        // Un CRLF dans une chaîne multiligne ne fait pas du fichier un fichier CRLF.
+        let text = "a = \"\"\"\r\nx\"\"\"\n[mcp_servers.x]\ncommand = \"a\"\n";
+        round_trip(
+            text,
+            &server("x"),
+            &format!("{}enabled = false\n", text),
+            Before::Unset,
         );
     }
 
