@@ -814,7 +814,7 @@ McpHub can answer a repeated call from memory instead of asking the server again
 - Any call on the same server that is not a read drops that server's cached answers, so a write followed by a read sees the write. Errors are never cached.
 - A listed tool is still not cached when its server declares `readOnlyHint: false` or when its name looks like a write (`create`, `update`, `delete`, `execute`…).
 
-To choose what to list, look at the figures: `GET /api/metrics` returns, under `cache`, how many calls were answered from the cache (`served_from_cache`) and how many went to the server (`sent_to_server`), per server and per tool, since the daemon started. A tool that is called often with the same arguments, and whose answer does not change within the minute, is a good candidate.
+To choose what to list, look at the figures: `GET /api/metrics` returns, under `cache`, how many calls were answered from the cache (`served_from_cache`) and how many went to the server (`sent_to_server`), per server and per tool, since the daemon started. A tool that is called often with the same arguments, and whose answer does not change within the minute, is a good candidate. The dashboard shows the same figures per tool in Settings, under **Cached tools**, with whether each tool is in the list.
 
 ### Per-server options
 
@@ -860,7 +860,7 @@ McpHub pins ...           # tool pinning: status, approve, reset, scan
 McpHub sandbox [show S]   # server isolation
 McpHub policy test S T    # which permission applies
 McpHub audit --tail 50    # recent calls (--tenant ID)
-McpHub agents ...         # your rules, skills and plugins: setup, sync, move, uninstall, update-skills ...
+McpHub agents ...         # your rules, skills and plugins: setup, sync, cost, move, uninstall, update-skills ...
 McpHub update [--check]   # install the latest signed release now (automatic otherwise)
 McpHub version | help
 ```
@@ -910,6 +910,19 @@ Notes on this table:
 - Skills are links to folders. Claude Code, Codex and Roo Code document that they follow such links; the other tools document the folder, not the links.
 - **Windows:** McpHub creates symbolic links on macOS and Linux only. On Windows, nothing that travels by link is delivered: no skill for any tool, no rules for Cline and Roo Code, no plugin for Cursor. Rules written as an import, a block or a config value still arrive.
 - A session that is already open keeps the rules it loaded when it started: restart it after a change. Claude Code and Codex say they notice new or edited skills on their own; restart the other tools to be sure.
+
+**What it costs at the start of every conversation.** Every tool loads your rules file in full when a conversation starts, and the name and description of every skill; the body of a skill is loaded only when the skill is used. `McpHub agents cost` (`--json` for one JSON document), `GET /api/agents/status` (`cost`) and the Skills and Rules tabs of the dashboard show what that adds up to:
+
+```bash
+McpHub agents cost
+```
+
+- **Per skill**, most expensive first: characters and estimated tokens of what is loaded at startup (name, `description` and `when_to_use`), the characters past 1,536 that Claude Code cuts from the listing, and the size of the body, shown apart.
+- **Rules:** characters and estimated tokens of `rules/AGENTS.md`, and its share of the 32 KiB that Codex reads of `AGENTS.md` instructions ([`project_doc_max_bytes`](https://developers.openai.com/codex/guides/agents-md)).
+- **Against the listing budget**, for a 200,000, a 400,000 and a 1,000,000 token context window (the two windows of Claude models in Claude Code, and the window of the GPT-5 models of Codex): [Claude Code](https://code.claude.com/docs/en/skills) gives the skill listing 1% of the context window, then drops the descriptions of the skills you invoke least and keeps every name; [Codex](https://learn.chatgpt.com/docs/build-skills) gives it 2%, or 8,000 characters when it does not know the window, then shortens descriptions. For every other tool: no documented budget, so no figure.
+- **Findings:** descriptions that Claude Code cuts, descriptions above the 1,024 characters of the [Agent Skills specification](https://agentskills.io/specification), skills without a description, skills that share a name, and descriptions that are nearly identical (80% of their words in common).
+
+Every token figure is an **estimate**, never a measurement: 4 UTF-8 bytes per token, the rule McpHub uses everywhere. Claude's [glossary](https://platform.claude.com/docs/en/about-claude/glossary) gives about 3.5 English characters per token, and about 30% more tokens from Opus 4.7 on, so the real count is likely 15% to 50% higher. Characters are exact. For the real cost after the budget is applied, run `/context` in Claude Code; `/doctor` estimates the listing and names its biggest contributors. The count covers the skills of your agents folder, those of its plugins, and the skills other tools installed in `~/.claude/skills` or `~/.cursor/skills`; it does not know which descriptions a tool dropped, nor what a project adds (its own `CLAUDE.md`, `AGENTS.md` or skills).
 
 `McpHub agents move` takes the folder from `~/.MemoryPilot/agents` to `~/.McpHub/agents`: it renames the folder (never copies it), moves the `agents-*` state files, repoints every link, rules import, generated copy and the Claude Code marketplace (which keeps its name, `memorypilot`, so your enabled plugins stay enabled), and leaves at the old path a small folder of links (`skills`, `vendor`, `plugins`, `rules`) so that agent sessions already open keep working. `--dry-run` shows what it would do; running it again only redoes the rewiring. Once the folder is in `~/.McpHub`, the daemon keeps your tools in sync with it: every two minutes it wires new skills and rule changes (nothing is written when nothing changed) and, when automatic updates are on, runs them once a day. Turn that off in the dashboard (Settings, "Keep tools in sync") or with `"agents": { "autoSync": false }` under `settings`.
 
