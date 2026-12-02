@@ -243,6 +243,68 @@ pub struct RunPolicy {
     denied: HashSet<String>,
     /// Par serveur : arguments dont la valeur, si elle est fournie, doit être celle-ci.
     pinned: HashMap<String, serde_json::Map<String, Value>>,
+    /// Par serveur : arguments pour lesquels le projet ne déclare aucune valeur.
+    refused: HashMap<String, Vec<RefusedArg>>,
+}
+
+/// Argument qu'un appel ne doit pas porter : le projet n'en déclare aucune valeur.
+#[derive(Debug, Clone, PartialEq)]
+struct RefusedArg {
+    /// Nom normalisé de l'argument.
+    key: String,
+    /// Absent : tous les outils du serveur.
+    tools: Option<HashSet<String>>,
+    /// Refus rendu au script : ce qui manque et où l'ajouter.
+    message: String,
+}
+
+impl RefusedArg {
+    fn from_json(server: &str, value: &Value) -> Result<Self, String> {
+        let invalid = || {
+            format!(
+                "refused_args for server \"{}\" must be an array of {{ argument, message, tools? }}",
+                server
+            )
+        };
+        let object = value.as_object().ok_or_else(invalid)?;
+        if object
+            .keys()
+            .any(|k| !["argument", "message", "tools"].contains(&k.as_str()))
+        {
+            return Err(invalid());
+        }
+        let text = |name: &str| {
+            object
+                .get(name)
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+        };
+        let key = text("argument").map(normalize_arg_key).unwrap_or_default();
+        let message = text("message").unwrap_or_default().to_string();
+        if key.is_empty() || message.is_empty() {
+            return Err(invalid());
+        }
+        let tools = match object.get("tools") {
+            None => None,
+            Some(tools) => Some(
+                tools
+                    .as_array()
+                    .filter(|names| !names.is_empty())
+                    .and_then(|names| {
+                        names
+                            .iter()
+                            .map(|name| name.as_str().filter(|n| !n.is_empty()).map(String::from))
+                            .collect::<Option<HashSet<String>>>()
+                    })
+                    .ok_or_else(invalid)?,
+            ),
+        };
+        Ok(Self {
+            key,
+            tools,
+            message,
+        })
+    }
 }
 
 fn policy_server_list(
@@ -274,16 +336,14 @@ impl RunPolicy {
         let Some(object) = value.as_object() else {
             return Err("policy must be an object".into());
         };
-        if let Some(unknown) = object
-            .keys()
-            .find(|k| !["allowed_servers", "denied_servers", "pinned_args"].contains(&k.as_str()))
-        {
+        if let Some(unknown) = object.keys().find(|k| !POLICY_KEYS.contains(&k.as_str())) {
             return Err(format!("unknown policy key \"{}\"", unknown));
         }
         let mut policy = Self {
             allowed: policy_server_list(object, "allowed_servers")?,
             denied: policy_server_list(object, "denied_servers")?.unwrap_or_default(),
             pinned: HashMap::new(),
+            refused: HashMap::new(),
         };
         if let Some(pinned) = object.get("pinned_args") {
             let Some(servers) = pinned.as_object() else {
@@ -299,6 +359,27 @@ impl RunPolicy {
                 };
                 if policy.pinned.insert(key, args.clone()).is_some() {
                     return Err(format!("pinned_args names server \"{}\" twice", server));
+                }
+            }
+        }
+        if let Some(refused) = object.get("refused_args") {
+            let Some(servers) = refused.as_object() else {
+                return Err("refused_args must be an object of { server: [ ... ] }".into());
+            };
+            for (server, items) in servers {
+                let key = crate::proxy::normalize_server_key(server);
+                let Some(items) = items.as_array().filter(|_| !key.is_empty()) else {
+                    return Err(format!(
+                        "refused_args for server \"{}\" must be an array",
+                        server
+                    ));
+                };
+                let items = items
+                    .iter()
+                    .map(|item| RefusedArg::from_json(server, item))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if policy.refused.insert(key, items).is_some() {
+                    return Err(format!("refused_args names server \"{}\" twice", server));
                 }
             }
         }
@@ -333,6 +414,23 @@ impl RunPolicy {
         Ok(())
     }
 
+    /// Contrôle complet d'un `mcp.call` : `check_call`, puis les arguments sans valeur déclarée
+    /// par le projet. Un tel argument, fourni à n'importe quelle profondeur et quelle que soit
+    /// son écriture, refuse l'appel avec le message de la règle ; absent ou `null`, il passe.
+    pub fn check_tool_call(&self, server: &str, tool: &str, args: &Value) -> Result<(), String> {
+        self.check_call(server, args)?;
+        let refused = self
+            .refused
+            .get(&crate::proxy::normalize_server_key(server));
+        for rule in refused.into_iter().flatten() {
+            let applies = rule.tools.as_ref().is_none_or(|tools| tools.contains(tool));
+            if applies && carries_argument(args, &rule.key) {
+                return Err(rule.message.clone());
+            }
+        }
+        Ok(())
+    }
+
     /// Résultats de `mcp.search` : seuls les outils de serveurs joignables restent. Un
     /// résultat sans serveur lisible est retiré.
     pub fn filter_search_results(&self, results: &Value, limit: usize) -> Value {
@@ -352,6 +450,29 @@ impl RunPolicy {
             })
             .unwrap_or_default();
         Value::Array(kept)
+    }
+}
+
+/// Clés reconnues d'une règle de projet. `tool_definition` les annonce : le client n'envoie
+/// une clé qu'à un moteur qui la déclare.
+const POLICY_KEYS: [&str; 4] = [
+    "allowed_servers",
+    "denied_servers",
+    "pinned_args",
+    "refused_args",
+];
+
+/// Vrai si un argument de ce nom porte une valeur autre que `null`, à n'importe quelle profondeur.
+fn carries_argument(value: &Value, normalized_key: &str) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, child)| {
+            (normalize_arg_key(key) == normalized_key && !child.is_null())
+                || carries_argument(child, normalized_key)
+        }),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| carries_argument(item, normalized_key)),
+        _ => false,
     }
 }
 
@@ -408,7 +529,8 @@ pub fn tool_definition() -> Value {
                 },
                 "policy": {
                     "type": "object",
-                    "description": "Set by the McpHub client, not by the model."
+                    "description": "Set by the McpHub client, not by the model.",
+                    "properties": POLICY_KEYS.iter().map(|key| (key.to_string(), serde_json::json!({}))).collect::<serde_json::Map<String, Value>>()
                 },
                 "_mcphub_context": {
                     "type": "object",
@@ -590,6 +712,83 @@ mod tests {
     }
 
     #[test]
+    fn policy_refused_args() {
+        let p = policy(json!({"refused_args": {
+            "supabase": [{"argument": "project_id", "message": "No Supabase project is declared for demo."}],
+            "app-store-connect": [{"argument": "appId", "message": "No App Store app is declared for demo."}],
+            "cf-orchestrator": [{"argument": "cf_project_name", "tools": ["add_project"], "message": "No Cloudflare project is declared for demo."}]
+        }}));
+        // L'argument fourni est refuse avec le message de la regle, quels que soient son
+        // ecriture, sa profondeur et l'ecriture du serveur.
+        for args in [
+            json!({"project_id": "xyz"}),
+            json!({"projectId": "xyz"}),
+            json!({"options": [{"Project-ID": 0}]}),
+        ] {
+            for server in ["supabase", "Supa_Base"] {
+                assert_eq!(
+                    p.check_tool_call(server, "execute_sql", &args).unwrap_err(),
+                    "No Supabase project is declared for demo."
+                );
+            }
+        }
+        // Absent ou null : l'appel passe tel quel.
+        assert!(p
+            .check_tool_call("supabase", "execute_sql", &json!({"query": "select 1"}))
+            .is_ok());
+        assert!(p
+            .check_tool_call("supabase", "execute_sql", &json!({"project_id": null}))
+            .is_ok());
+        assert!(p
+            .check_tool_call("supabase", "execute_sql", &json!(null))
+            .is_ok());
+        assert_eq!(
+            p.check_tool_call("App_Store_Connect", "list_builds", &json!({"app_id": "1"}))
+                .unwrap_err(),
+            "No App Store app is declared for demo."
+        );
+        // Limitee a certains outils, la regle laisse passer les autres.
+        assert_eq!(
+            p.check_tool_call(
+                "cf-orchestrator",
+                "add_project",
+                &json!({"cf_project_name": "x"})
+            )
+            .unwrap_err(),
+            "No Cloudflare project is declared for demo."
+        );
+        assert!(p
+            .check_tool_call(
+                "cf-orchestrator",
+                "deploy_status",
+                &json!({"cf_project_name": "x"})
+            )
+            .is_ok());
+        // Les autres serveurs ne sont pas concernes.
+        assert!(p
+            .check_tool_call("github", "list", &json!({"project_id": "xyz"}))
+            .is_ok());
+        // Les autres regles restent appliquees par le meme controle.
+        let both = policy(json!({
+            "pinned_args": {"supabase": {"project_id": "xyz"}},
+            "denied_servers": ["stripe"]
+        }));
+        assert!(both
+            .check_tool_call("supabase", "execute_sql", &json!({"project_id": "autre"}))
+            .is_err());
+        assert!(both
+            .check_tool_call("supabase", "execute_sql", &json!({"project_id": "xyz"}))
+            .is_ok());
+        assert!(both.check_tool_call("stripe", "list", &json!({})).is_err());
+        // Le moteur annonce la cle : le client ne l'envoie qu'a un moteur qui la connait.
+        assert!(
+            tool_definition()["inputSchema"]["properties"]["policy"]["properties"]
+                .get("refused_args")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn policy_mal_formee_refusee() {
         for invalid in [
             json!(null),
@@ -604,6 +803,16 @@ mod tests {
             json!({"pinned_args": {"supabase": "xyz"}}),
             json!({"pinned_args": {"supabase": {"a": 1}, "Supa-base": {"a": 2}}}),
             json!({"allowed_server": ["supabase"]}),
+            json!({"refused_args": ["supabase"]}),
+            json!({"refused_args": {"supabase": {"argument": "a", "message": "m"}}}),
+            json!({"refused_args": {"supabase": ["a"]}}),
+            json!({"refused_args": {"supabase": [{"argument": "a"}]}}),
+            json!({"refused_args": {"supabase": [{"argument": "-", "message": "m"}]}}),
+            json!({"refused_args": {"supabase": [{"argument": "a", "message": " "}]}}),
+            json!({"refused_args": {"supabase": [{"argument": "a", "message": "m", "tools": []}]}}),
+            json!({"refused_args": {"supabase": [{"argument": "a", "message": "m", "tools": [1]}]}}),
+            json!({"refused_args": {"supabase": [{"argument": "a", "message": "m", "tool": "x"}]}}),
+            json!({"refused_args": {"supabase": [], "Supa-base": []}}),
         ] {
             assert!(
                 RunPolicy::from_json(&invalid).is_err(),

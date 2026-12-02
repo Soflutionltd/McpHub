@@ -1328,21 +1328,40 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
 // Dans un script mcphub_run les appels partent du moteur, pas d'ici : les
 // règles du projet lui sont transmises et c'est lui qui les applique à chaque
 // mcp.call. Les arguments épinglés sont ceux que enforceProjectPolicy vérifie.
-function runPolicyFor(projectConfig, workingDirectory) {
+// `refusesArguments` : le moteur connaît `refused_args` (argument d'un alias non déclaré,
+// refusé avec le message de mcphub_call). Un moteur plus ancien reçoit à la place un
+// argument épinglé à null, qu'il refuse aussi, sauf pour une règle limitée à certains outils.
+function runPolicyFor(projectName, projectConfig, workingDirectory, refusesArguments) {
   // Noms tels qu'écrits dans projects.json (le démon les normalise comme ici).
   const denied = Object.values(projectsConfig.projects ?? {})
     .flatMap((config) => config.ownedServers ?? [])
     .filter((server) => !ownerAllows(server, workingDirectory));
   if (!projectConfig) return denied.length ? { denied_servers: denied } : undefined;
 
-  const pinned = Object.fromEntries(
-    [...(projectPins.get(projectConfig)?.values() ?? [])]
-      .map(({ server, pins }) => [
-        server,
-        Object.fromEntries(pins.filter((pin) => pin.declared).map((pin) => [pin.argument, pin.value]))
-      ])
-      .filter(([, args]) => Object.keys(args).length)
+  const perServer = (entry) =>
+    Object.fromEntries(
+      [...(projectPins.get(projectConfig)?.values() ?? [])]
+        .map(({ server, pins }) => [server, entry(pins)])
+        .filter(([, value]) => Object.keys(value).length)
+    );
+  const pinned = perServer((pins) =>
+    Object.fromEntries(
+      pins
+        .filter((pin) => pin.declared || (!refusesArguments && !pin.tools))
+        .map((pin) => [pin.argument, pin.declared ? pin.value : null])
+    )
   );
+  const refused = refusesArguments
+    ? perServer((pins) =>
+        pins
+          .filter((pin) => !pin.declared)
+          .map((pin) => ({
+            argument: pin.argument,
+            ...(pin.tools ? { tools: pin.tools } : {}),
+            message: pinRefusal(pin, undefined, undefined, projectName)
+          }))
+      )
+    : {};
   return {
     ...(allowsEveryServer(projectConfig)
       ? {}
@@ -1352,7 +1371,8 @@ function runPolicyFor(projectConfig, workingDirectory) {
           )
         }),
     ...(denied.length ? { denied_servers: denied } : {}),
-    ...(Object.keys(pinned).length ? { pinned_args: pinned } : {})
+    ...(Object.keys(pinned).length ? { pinned_args: pinned } : {}),
+    ...(Object.keys(refused).length ? { refused_args: refused } : {})
   };
 }
 
@@ -1363,7 +1383,9 @@ async function daemonEnforcesRunPolicy() {
   if (connection.enforcesRunPolicy === undefined) {
     const { tools } = await connection.client.listTools();
     const run = tools.find((tool) => tool.name === 'mcphub_run');
-    connection.enforcesRunPolicy = Boolean(run?.inputSchema?.properties?.policy);
+    const policy = run?.inputSchema?.properties?.policy;
+    connection.enforcesRunPolicy = Boolean(policy);
+    connection.refusesRunArguments = Boolean(policy?.properties?.refused_args);
   }
   return connection.enforcesRunPolicy;
 }
@@ -2272,9 +2294,15 @@ registerHubTool(
   },
   async ({ code, timeout_secs, max_chars, project, working_dir }) => {
     try {
-      const [, projectConfig] = resolveProject(project, working_dir);
-      const policy = runPolicyFor(projectConfig, working_dir);
-      if (policy && !(await daemonEnforcesRunPolicy())) {
+      const [projectName, projectConfig] = resolveProject(project, working_dir);
+      const enforcesPolicy = await daemonEnforcesRunPolicy();
+      const policy = runPolicyFor(
+        projectName,
+        projectConfig,
+        working_dir,
+        (await connectHub()).refusesRunArguments
+      );
+      if (policy && !enforcesPolicy) {
         return textResult(
           'mcphub_run is unavailable here: this folder has project rules and the running McpHub daemon is too old to enforce them inside a script. Update McpHub, or use mcphub_call and mcphub_batch.',
           true

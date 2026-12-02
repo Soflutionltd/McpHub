@@ -19,6 +19,8 @@ const runs = [];
 let declareRunPolicy = true;
 // A daemon that predates tenants does not declare `_mcphub_context` on mcphub_call.
 let declareTenantContext = true;
+// A daemon that predates refused arguments does not list `refused_args` in that policy.
+let declareRefusedArgs = true;
 // Servers the hub does not have: 'result' answers like a tool error, 'throw' like a protocol error.
 const unknownServers = new Map();
 
@@ -97,7 +99,13 @@ function fakeHub() {
       inputSchema: z.object({
         code: z.string(),
         timeout_secs: z.number().optional(),
-        ...(declareRunPolicy ? { policy: z.record(z.string(), z.unknown()).optional() } : {})
+        ...(declareRunPolicy
+          ? {
+              policy: declareRefusedArgs
+                ? z.looseObject({ refused_args: z.unknown().optional() }).optional()
+                : z.record(z.string(), z.unknown()).optional()
+            }
+          : {})
       })
     },
     async (args) => {
@@ -415,6 +423,27 @@ try {
   const toon = await client.callTool(call('list_rows', { format: 'toon', fields: ['id', 'name'] }));
   assert.equal(text(toon), 'rows[3]{id,name}:\n  1,alpha\n  2,beta\n  3,gamma\ntags: []');
 
+  // An alias a project leaves out refuses its argument in a script too, with the message of
+  // mcphub_call: the daemon applies these refused_args to every mcp.call.
+  const refusedArgs = (project, ...servers) => {
+    const message = (label, alias) =>
+      `No ${label} is declared for ${project}: add aliases.${alias} to this project in ${join(home, 'projects.json')} (read again on the next call).`;
+    const every = {
+      supabase: [{ argument: 'project_id', message: message('Supabase project', 'supabaseProjectId') }],
+      'app-store-connect': [{ argument: 'appId', message: message('App Store app', 'appStoreAppId') }],
+      'appstore-operator': [{ argument: 'appId', message: message('App Store app', 'appStoreAppId') }],
+      'cf-orchestrator': [
+        {
+          argument: 'cf_project_name',
+          tools: ['add_project'],
+          message: message('Cloudflare project', 'cloudflareProject')
+        }
+      ]
+    };
+    return Object.fromEntries(servers.map((server) => [server, every[server]]));
+  };
+  const appAndSite = ['app-store-connect', 'appstore-operator', 'cf-orchestrator'];
+
   // A script outside any project runs without a policy, except for servers owned by a project.
   const run = (extra = {}) => client.callTool({ name: 'mcphub_run', arguments: { code: 'return 42;', ...extra } });
   assert.equal(JSON.parse(text(await run())).result, 42);
@@ -451,7 +480,8 @@ try {
   assert.equal(JSON.parse(text(await run({ working_dir: acme }))).policy, 'enforced');
   assert.deepEqual(runs.at(-1).policy, {
     allowed_servers: ['db', 'supabase', 'acme-crm'],
-    pinned_args: { supabase: { project_id: 'ref-acme' } }
+    pinned_args: { supabase: { project_id: 'ref-acme' } },
+    refused_args: refusedArgs('acme', ...appAndSite)
   });
 
   // A project without aliases says what is missing instead of failing on undefined.
@@ -529,7 +559,8 @@ try {
   await run({ working_dir: open });
   assert.deepEqual(runs.at(-1).policy, {
     denied_servers: ['acme-crm'],
-    pinned_args: { supabase: { project_id: 'ref-open' } }
+    pinned_args: { supabase: { project_id: 'ref-open' } },
+    refused_args: refusedArgs('open', ...appAndSite)
   });
 
   // pinnedArgs: any server pins any argument, with one check for call, batch and run.
@@ -607,8 +638,59 @@ try {
       'app-store-connect': { appId: '1234567890' },
       'appstore-operator': { appId: '1234567890' },
       'cf-orchestrator': { cf_project_name: 'pinned-web' }
-    }
+    },
+    // Every alias it declares is pinned; only the one it leaves out is refused.
+    refused_args: refusedArgs('pinned', 'supabase')
   });
+  // A project that declares none of the three aliases refuses all three arguments.
+  await run({ project: 'bare' });
+  assert.deepEqual(runs.at(-1).policy, {
+    allowed_servers: ['supabase'],
+    denied_servers: ['acme-crm'],
+    refused_args: refusedArgs('bare', 'supabase', ...appAndSite)
+  });
+  // Outside any project, still no rule on these arguments.
+  await run({ working_dir: join(home, 'elsewhere') });
+  assert.deepEqual(runs.at(-1).policy, { denied_servers: ['acme-crm'] });
+  // A daemon that predates refused_args gets the argument pinned to null, which it refuses
+  // too; the Cloudflare rule, limited to add_project, cannot be written that way.
+  declareRefusedArgs = false;
+  const olderDaemon = new Client({ name: 'mcphub-offline-older-daemon', version: '1.0.0' });
+  await olderDaemon.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+      cwd: new URL('.', import.meta.url).pathname,
+      env: { ...process.env, ...clientEnv },
+      stderr: 'pipe'
+    })
+  );
+  try {
+    await olderDaemon.callTool({ name: 'mcphub_run', arguments: { code: 'return 42;', working_dir: pinnedDir } });
+    assert.deepEqual(runs.at(-1).policy, {
+      denied_servers: ['acme-crm'],
+      pinned_args: {
+        weather: { region: 'eu', units: 2 },
+        'Task-Board': { board_id: 'b-1' },
+        supabase: { project_id: null },
+        'app-store-connect': { appId: '1234567890' },
+        'appstore-operator': { appId: '1234567890' },
+        'cf-orchestrator': { cf_project_name: 'pinned-web' }
+      }
+    });
+    await olderDaemon.callTool({ name: 'mcphub_run', arguments: { code: 'return 42;', working_dir: open } });
+    assert.deepEqual(runs.at(-1).policy, {
+      denied_servers: ['acme-crm'],
+      pinned_args: {
+        supabase: { project_id: 'ref-open' },
+        'app-store-connect': { appId: null },
+        'appstore-operator': { appId: null }
+      }
+    });
+  } finally {
+    declareRefusedArgs = true;
+    await olderDaemon.close();
+  }
   // The three alias shortcuts refuse what they always refused.
   for (const server of ['app-store-connect', 'appstore_operator']) {
     const otherApp = await pinnedCall(server, 'list_builds', { appId: '999' });
