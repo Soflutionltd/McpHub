@@ -463,7 +463,7 @@ fn l_etat_et_le_contenu_se_lisent_avec_le_jeton_ou_la_session() {
     assert_eq!(claude["wired"], true);
     assert_eq!(
         state["auto_update"],
-        json!({"auto": false, "auto_forced": false, "delay_days": 3, "max_delay_days": 30,
+        json!({"auto": true, "auto_forced": false, "delay_days": 3, "max_delay_days": 30,
             "trusted": [], "last_run": 1_795_000_000u64})
     );
     assert_eq!(state["updates"]["waiting"][0]["name"], "demo");
