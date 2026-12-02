@@ -237,7 +237,7 @@ Use `http://127.0.0.1:24680/sse` with the same `Authorization` header.
 - `mcphub_run`: the daemon's code mode. A script chains several tool calls in the sandbox and only its final value comes back. The project rules (`allowedServers`, owned servers, the pinned Supabase, App Store and Cloudflare identifiers) are handed to the daemon, which applies them to every `mcp.call`; a daemon too old to do so is never given a script from a folder that has rules.
 - `mcphub_status`, `mcphub_savings`: server health and an honest context-size comparison. `mcphub_savings` also counts code mode: scripts run, tool calls made inside them, round trips saved. It lists each server with its calls and the result bytes it sent to the agent, heaviest first.
 
-It can also serve your agent skills over MCP ([skills extension](https://modelcontextprotocol.io/extensions/skills/overview), protocol revision 2026-07-28): Claude Code 2.1.331 or later then lists them as `McpHub:<skill>`, named after the server entry in its config, without any link on disk. It is off by default, because a skill already linked in `~/.claude/skills` would appear twice. Turn it on in the dashboard (Settings, "Serve skills over MCP") or with `"agents": { "serveSkills": true }` under `settings` in `~/.McpHub/config.json` (or `MCPHUB_SERVE_SKILLS=1` in the entry's `env`), then restart the agent's MCP server. The skills come from `skills/` (yours) then `vendor/` (third-party) of the agents folder (`~/.MemoryPilot/agents`, or `MCPHUB_AGENTS_DIR`), 100 at most, yours first. A skill whose name is outside the Agent Skills rules (lowercase letters, digits and single hyphens), or that holds more than 512 files or 16 MiB, is skipped; `skill.source.json`, where McpHub records the origin of a third-party skill, is never served. A skill left out or skipped is named on the client's stderr. Plugin skills are not served: a plugin installs in the agent itself.
+It can also serve your agent skills over MCP ([skills extension](https://modelcontextprotocol.io/extensions/skills/overview), protocol revision 2026-07-28): Claude Code 2.1.331 or later then lists them as `McpHub:<skill>`, named after the server entry in its config, without any link on disk. It is off by default, because a skill already linked in `~/.claude/skills` would appear twice. Turn it on in the dashboard (Settings, "Serve skills over MCP") or with `"agents": { "serveSkills": true }` under `settings` in `~/.McpHub/config.json` (or `MCPHUB_SERVE_SKILLS=1` in the entry's `env`), then restart the agent's MCP server. The skills come from `skills/` (yours) then `vendor/` (third-party) of the [agents folder](#your-rules-skills-and-plugins) (`~/.McpHub/agents`, or `MCPHUB_AGENTS_DIR`), 100 at most, yours first. A skill whose name is outside the Agent Skills rules (lowercase letters, digits and single hyphens), or that holds more than 512 files or 16 MiB, is skipped; `skill.source.json`, where McpHub records the origin of a third-party skill, is never served. A skill left out or skipped is named on the client's stderr. Plugin skills are not served: a plugin installs in the agent itself.
 
 Per-project policy lives in `~/.McpHub/projects.json` (or the path in `MCPHUB_PROJECTS`), see [`client/projects.example.json`](client/projects.example.json). For a workspace listed there, only its `allowedServers` are reachable (`["*"]` opens every server and keeps the identifier checks), and a call aimed at another Supabase project, App Store app or Cloudflare project is refused. Without the file there is no policy; an unreadable file is an error, never silently ignored.
 
@@ -796,6 +796,7 @@ McpHub pins ...           # tool pinning: status, approve, reset, scan
 McpHub sandbox [show S]   # server isolation
 McpHub policy test S T    # which permission applies
 McpHub audit --tail 50    # recent calls (--tenant ID)
+McpHub agents ...         # your rules, skills and plugins: setup, sync, move, uninstall, update-skills ...
 McpHub update [--check]   # install the latest signed release now (automatic otherwise)
 McpHub version | help
 ```
@@ -817,7 +818,13 @@ Installations never go back to an older version: to undo a release, publish a fi
 
 </details>
 
-Files: `~/.McpHub/` (config, cache, pins, audit log, token; `~/.McpHub-<name>/` for a [named instance](#working-on-client-accounts)) and `~/Library/Logs/McpHub/<server>.stderr.log` (each server's error output).
+### Your rules, skills and plugins
+
+`McpHub agents setup` creates one folder for your own rules (`rules/AGENTS.md`), skills (`skills/<name>/SKILL.md`), third-party skills (`vendor/`) and plugins (`plugins/`), and wires it into the tools you use (Claude Code, Cursor, Codex, Gemini CLI and others): links, a rules import, generated copies of the rules, and a Claude Code plugin marketplace. The folder is, in this order: `MCPHUB_AGENTS_DIR`; `~/.McpHub/agents` when it exists; `~/.MemoryPilot/agents` when only that one exists (where MemoryPilot used to keep it, and still syncs it at each session start); `~/.McpHub/agents` on a new install. Its state (update settings, state and logs) lives in `~/.McpHub/agents-state/`, or under `~/.MemoryPilot/` while the folder is there.
+
+`McpHub agents move` takes the folder from `~/.MemoryPilot/agents` to `~/.McpHub/agents`: it renames the folder (never copies it), moves the `agents-*` state files, repoints every link, rules import, generated copy and the Claude Code marketplace (which keeps its name, `memorypilot`, so your enabled plugins stay enabled), and leaves at the old path a small folder of links (`skills`, `vendor`, `plugins`, `rules`) so that agent sessions already open keep working. `--dry-run` shows what it would do; running it again only redoes the rewiring. Once the folder is in `~/.McpHub`, the daemon keeps your tools in sync with it: every two minutes it wires new skills and rule changes (nothing is written when nothing changed) and, when automatic updates are on, runs them once a day. Turn that off in the dashboard (Settings, "Keep tools in sync") or with `"agents": { "autoSync": false }` under `settings`.
+
+Files: `~/.McpHub/` (config, cache, pins, audit log, token, `agents/` and `agents-state/`; `~/.McpHub-<name>/` for a [named instance](#working-on-client-accounts)) and `~/Library/Logs/McpHub/<server>.stderr.log` (each server's error output).
 
 ---
 

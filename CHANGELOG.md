@@ -2,6 +2,13 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## Unreleased
+
+- **Your rules, skills and plugins live in the McpHub folder.** The agents folder is now `~/.McpHub/agents` (still `MCPHUB_AGENTS_DIR` when set), with its update settings, state and logs in `~/.McpHub/agents-state/`. An existing `~/.MemoryPilot/agents` keeps working where it is, until you move it.
+- **`McpHub agents move`.** Moves `~/.MemoryPilot/agents` to `~/.McpHub/agents` and rewires your tools to it: skill links, the rules import (the one McpHub added or one you wrote), generated rule copies and the Claude Code plugin marketplace, which keeps its name so your enabled plugins stay enabled and are not reinstalled. A small folder of links stays at the old path for agent sessions already open. `--dry-run` shows the plan, `--json` prints one document, and running it again only redoes the rewiring. It refuses when there is nothing to move, when the destination is not empty, when an update is running, or when the two folders are on different volumes.
+- **The daemon keeps your tools in sync.** Once the folder is in the McpHub folder, the daemon wires new skills, rule changes and plugins every two minutes (a pass with nothing to do costs about 0.1 s of CPU and writes nothing), and runs the automatic updates once a day when they are on. Setting `agents.autoSync` (on by default, "Keep tools in sync" in Settings) turns it off. At `~/.MemoryPilot/agents` nothing changes: MemoryPilot still syncs it.
+- `McpHub agents auto-update` takes `--json`.
+
 ## 5.20.0 (2026-12-01)
 
 - **A server you run on this machine learns who calls it.** The folder and the conversation of a call (`_meta`), with the name of the agent app, were sent only to servers McpHub starts itself. A server reached at a loopback address written in digits (`http://127.0.0.1:…`, `http://[::1]:…`) now receives them too: it runs on this machine. A name, `localhost` included, still counts as remote, and remote servers still receive neither.
