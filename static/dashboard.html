@@ -2066,7 +2066,7 @@ function profilesFamilyFormHtml(){
   const signs=profilesList('signs').filter(k=>k&&typeof k.id==='string');
   return `<form class="field${profilesForm.problem?' missing':''}" id="profiles-family-form" onsubmit="profilesFamilySave(event)">
     <label for="profiles-family-name">Create a family, or change what activates one</label>
-    <p class="hint" id="profiles-family-hint">A family is active in a project when the project holds one of its signs, or one of the files you name: a relative path, <code>*</code> for any characters in a name, a final <code>/</code> for a folder. McpHub only checks that the file is there. With neither, the family is active only in the projects where you force it. Type the name of an existing family to change its signs and files.</p>
+    <p class="hint" id="profiles-family-hint">A family is active in a project when the project holds one of its signs, or one of the files you name: a relative path, <code>*</code> for any characters in a name, a final <code>/</code> for a folder. McpHub only checks that the file is there. A sign is also looked for in the subfolders of the project, three levels deep; a file you name only at its root. The <code>node</code> sign is in almost every repository: do not let it activate a family on its own. With neither, the family is active only in the projects where you force it. Type the name of an existing family to change its signs and files.</p>
     <div class="inline wrap">
       <input class="inp mono" id="profiles-family-name" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="mobile" value="${esc(profilesForm.name)}" aria-describedby="profiles-family-hint profiles-family-error" oninput="profilesForm.name=this.value;profilesFormProblem(profilesForm,'profiles-family','')">
       <input class="inp mono" id="profiles-family-files" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="400" placeholder="docs/, mkdocs.*" value="${esc(profilesForm.files)}" aria-label="Files that activate it, separated by commas" aria-describedby="profiles-family-hint" oninput="profilesForm.files=this.value">
@@ -2085,6 +2085,7 @@ function profilesProjectRow(p){
     names.length?'Project '+esc(names.join(', ')):'Added by hand',
     'Families: '+(why||'none'),
     excluded.length?'Excluded here: '+esc(excluded.join(', ')):'',
+    p.sign_search&&typeof p.sign_search.note==='string'?esc(p.sign_search.note):'',
     p.off?'Every skill stays fully listed':`${count(p.visible)} fully listed, ${count(p.reduced)} by name only`,
     p.off?'':`Listing estimated at about ${count(p.listing_tokens_estimated_before)} tokens, ${count(p.listing_tokens_estimated_after)} with these families`,
     keptByUser.length?'Left as you set them: '+esc(keptByUser.join(', ')):'',

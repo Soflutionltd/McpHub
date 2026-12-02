@@ -348,6 +348,163 @@ fn une_passe_a_vide_n_ecrit_rien() {
     assert_eq!(left, ["settings.local.json"]);
 }
 
+/// Tous les chemins sous `dir`, triés : ce qu'une passe ne doit pas changer.
+fn tree(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(dir) = todo.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+            if entry.file_type().unwrap().is_dir() {
+                todo.push(entry.path());
+            }
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    out
+}
+
+#[test]
+fn l_application_d_un_depot_est_reconnue_dans_ses_sous_dossiers() {
+    let home = Home::new("deep");
+    let repo = home.project(
+        "monorepo",
+        &[
+            "package.json",
+            "apps/web/svelte.config.js",
+            "apps/web/src/routes/page.svelte",
+            "node_modules/some-kit/pubspec.yaml",
+            ".cache/copy/pubspec.yaml",
+        ],
+    );
+    let nested = home.project("nested", &["mobile/pubspec.yaml", "site/docs/index.md"]);
+    // Trop profond pour être vu, et derrière un lien symbolique : la surcharge reste le recours.
+    let far = home.project("far", &["a/b/c/d/svelte.config.js"]);
+    std::os::unix::fs::symlink(repo.join("apps"), far.join("linked")).unwrap();
+
+    let list = home.json(&["list"]);
+    // La raison nomme le chemin trouvé ; ni `node_modules` ni un dossier caché ne comptent.
+    assert_eq!(
+        project(&list, &repo)["families"],
+        json!([{"name": "web", "reason": "apps/web/svelte.config.js"}])
+    );
+    assert_eq!(
+        project(&list, &repo)["reduced_skills"],
+        json!(["flutter-layout", "release-notes", "store-listing"])
+    );
+    // Un fichier nommé par une famille (`docs/`) reste relatif à la racine.
+    assert_eq!(
+        project(&list, &nested)["families"],
+        json!([{"name": "mobile", "reason": "mobile/pubspec.yaml"}])
+    );
+    assert_eq!(project(&list, &far)["families"], json!([]));
+    let search = &project(&list, &repo)["sign_search"];
+    assert_eq!(search["stopped"], false);
+    assert_eq!(search["note"], Value::Null);
+    assert_eq!(search["max_depth"], 3);
+    let (_, text, _) = home.profiles(&["list"]);
+    assert!(
+        text.contains("web (because of apps/web/svelte.config.js)")
+            && text.contains("mobile (because of mobile/pubspec.yaml)"),
+        "{}",
+        text
+    );
+    let (_, shown, _) = home.profiles(&["show", repo.to_str().unwrap()]);
+    assert!(
+        shown.contains("because of apps/web/svelte.config.js"),
+        "{}",
+        shown
+    );
+
+    home.json(&["apply"]);
+    assert_eq!(
+        overrides(&repo),
+        json!({"flutter-layout": "name-only", "release-notes": "name-only", "store-listing": "name-only"})
+    );
+    // La surcharge du projet prime sur ce que la recherche trouve.
+    home.json(&["apply", far.to_str().unwrap()]);
+    let mut doc: Value = serde_json::from_str(&home.read(".McpHub/agents/profiles.json")).unwrap();
+    doc["projects"][far.to_str().unwrap()] = json!({"force": ["web"]});
+    doc["projects"][nested.to_str().unwrap()] = json!({"exclude": ["mobile"]});
+    home.write(".McpHub/agents/profiles.json", &doc.to_string());
+    let list = home.json(&["list"]);
+    assert_eq!(
+        project(&list, &far)["families"],
+        json!([{"name": "web", "reason": "forced"}])
+    );
+    assert_eq!(project(&list, &nested)["families"], json!([]));
+    assert_eq!(
+        project(&list, &nested)["detected_but_excluded"],
+        json!(["mobile"])
+    );
+    home.json(&["apply"]);
+
+    // Une passe à vide parcourt les projets sans rien y écrire, ni dans l'état.
+    let roots = [repo, nested, far];
+    let before: Vec<Vec<PathBuf>> = roots.iter().map(|root| tree(root)).collect();
+    let watched: Vec<PathBuf> = roots
+        .iter()
+        .map(|root| root.join(SETTINGS))
+        .chain([home.state(), home.p(".McpHub/agents/profiles.json")])
+        .collect();
+    let times: Vec<SystemTime> = watched.iter().map(|path| mtime(path)).collect();
+    let state_files = tree(&home.p(".McpHub"));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let again = home.json(&["apply"]);
+    assert_eq!(again["changed"], 0);
+    assert_eq!(again["ok"], true);
+    for (path, time) in watched.iter().zip(&times) {
+        assert_eq!(mtime(path), *time, "{} rewritten", path.display());
+    }
+    for (root, paths) in roots.iter().zip(&before) {
+        assert_eq!(&tree(root), paths, "{}", root.display());
+    }
+    assert_eq!(tree(&home.p(".McpHub")), state_files);
+}
+
+#[test]
+fn au_plafond_de_dossiers_le_projet_dit_que_sa_recherche_s_est_arretee() {
+    let home = Home::new("limit");
+    let wide = home.project("wide", &["d0000/pubspec.yaml"]);
+    let max = project(&home.json(&["list"]), &wide)["sign_search"]["max_folders"]
+        .as_u64()
+        .unwrap();
+    // La racine compte pour un dossier : le dernier sous-dossier n'est pas lu.
+    for n in 1..max {
+        std::fs::create_dir(wide.join(format!("d{:04}", n))).unwrap();
+    }
+    home.write(&format!("code/wide/d{:04}/svelte.config.js", max - 1), "");
+
+    let list = home.json(&["list"]);
+    let found = project(&list, &wide);
+    // Ce qui a été trouvé avant le plafond est gardé.
+    assert_eq!(
+        found["families"],
+        json!([{"name": "mobile", "reason": "d0000/pubspec.yaml"}])
+    );
+    assert_eq!(found["sign_search"]["stopped"], true);
+    assert_eq!(found["sign_search"]["folders"], max);
+    let note = found["sign_search"]["note"].as_str().unwrap();
+    assert!(note.contains("stopped at 1,000 folders"), "{}", note);
+    let (_, text, _) = home.profiles(&["list"]);
+    assert!(text.contains(note), "{}", text);
+    let (_, shown, _) = home.profiles(&["show", wide.to_str().unwrap()]);
+    assert!(shown.contains(note), "{}", shown);
+
+    // Un dossier de moins : tout est lu, et le signe du dernier dossier est trouvé.
+    std::fs::remove_dir(wide.join("d0001")).unwrap();
+    let whole = home.json(&["list"]);
+    let found = project(&whole, &wide);
+    assert_eq!(found["sign_search"]["stopped"], false);
+    assert_eq!(
+        found["families"],
+        json!([
+            {"name": "mobile", "reason": "d0000/pubspec.yaml"},
+            {"name": "web", "reason": format!("d{:04}/svelte.config.js", max - 1)},
+        ])
+    );
+}
+
 #[test]
 fn les_entrees_de_l_utilisateur_et_le_reste_du_fichier_ne_bougent_pas() {
     let home = Home::new("user");

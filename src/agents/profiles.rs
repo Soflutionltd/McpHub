@@ -34,9 +34,13 @@
 //! projet, les skills des familles actives restent visibles (rien n'est écrit pour eux), ceux
 //! des autres familles passent en `"name-only"`. Fichier absent : rien n'est posé.
 //!
-//! La détection ne regarde que la présence de fichiers, à la racine du projet (la racine git
-//! du dossier quand il y en a une) et dans le dossier déclaré : rien du projet n'est exécuté,
-//! aucun contenu n'est lu.
+//! La détection ne regarde que la présence de fichiers : rien du projet n'est exécuté, aucun
+//! contenu n'est lu. Les fichiers d'une famille (`files`) sont cherchés à la racine du projet
+//! (la racine git du dossier quand il y en a une) et dans le dossier déclaré. Les signes
+//! intégrés le sont aussi dans les sous-dossiers, jusqu'à [`MAX_SIGN_DEPTH`] niveaux sous la
+//! racine (l'application d'un dépôt vit souvent dans `apps/web` ou `mobile`), sans entrer dans
+//! un dossier caché, un dossier de [`SKIPPED_FOLDERS`] ni un lien symbolique, et sans lire
+//! plus de [`MAX_SIGN_FOLDERS`] dossiers par projet.
 //!
 //! McpHub n'ajoute et ne retire que ses propres entrées, retenues dans
 //! `state/project-skills.json` : une entrée déjà présente, quelle que soit sa valeur,
@@ -59,11 +63,29 @@ const SETTINGS_REL: &str = ".claude/settings.local.json";
 const MAX_FAMILY_CHARS: usize = 40;
 const MAX_PATTERN_CHARS: usize = 200;
 const MAX_PATTERN_PARTS: usize = 4;
+/// Niveaux de sous-dossiers où un signe intégré est cherché sous la racine. Les dépôts
+/// observés rangent leur application à un ou deux niveaux (`mobile/`, `apps/web/`) ; le
+/// troisième couvre un dossier qui regroupe plusieurs de ces dépôts.
+pub const MAX_SIGN_DEPTH: usize = 3;
+/// Dossiers lus au plus par projet pendant cette recherche. Atteint : ce qui est trouvé est
+/// gardé, et le projet dit que sa recherche s'est arrêtée là.
+pub const MAX_SIGN_FOLDERS: usize = 1000;
+/// Dossiers où la recherche n'entre jamais, en plus des dossiers cachés (nom en `.`) : ce
+/// qu'un outil y télécharge ou y construit ne dit rien du projet.
+pub const SKIPPED_FOLDERS: &[&str] = &["node_modules", "target", "build", "dist", "vendor", "Pods"];
 /// Longueur maximale d'un dossier reçu de la page ou de la ligne de commande.
 pub const MAX_FOLDER_CHARS: usize = 1024;
 
 pub const PLUGIN_NOTE: &str = "Plugin skills (plugin:skill) always stay fully listed: Claude Code documents that skillOverrides does not affect them.";
 const REAL_COST: &str = "Run /context in a Claude Code session of the project for the real figure.";
+
+/// Ce qu'un projet dit quand la recherche de ses signes s'est arrêtée au plafond.
+fn search_stopped_note() -> String {
+    format!(
+        "The search for signs stopped at {} folders in this project: a sign in a folder it did not reach is missed. Force the family here if one is missing.",
+        cost::grouped(MAX_SIGN_FOLDERS)
+    )
+}
 
 /// Un refus : son code (`invalid`, `not_found`, `not_set_up`, `disabled`, `busy`, `failed`)
 /// et son message.
@@ -186,7 +208,13 @@ pub fn check_pattern(pattern: &str) -> Result<(), String> {
 /// Le premier chemin de `dir` (relatif, dans l'ordre des noms) que `pattern` désigne. Seule
 /// l'existence est regardée, jamais le contenu d'un fichier.
 fn first_match(dir: &Path, pattern: &str) -> Option<String> {
-    fn walk(dir: &Path, parts: &[&str], wants_dir: bool) -> Option<Vec<String>> {
+    matching(dir, pattern, true)
+}
+
+/// Comme [`first_match`] ; sans `follow`, un lien symbolique n'est jamais suivi : il ne vaut
+/// pas un dossier, et rien n'est cherché derrière lui.
+fn matching(dir: &Path, pattern: &str, follow: bool) -> Option<String> {
+    fn walk(dir: &Path, parts: &[&str], wants_dir: bool, follow: bool) -> Option<Vec<String>> {
         let (part, rest) = parts.split_first()?;
         let names: Vec<String> = if part.contains('*') {
             let mut found: Vec<String> = std::fs::read_dir(dir)
@@ -201,7 +229,13 @@ fn first_match(dir: &Path, pattern: &str) -> Option<String> {
             vec![part.to_string()]
         };
         for name in names {
-            let Ok(meta) = std::fs::metadata(dir.join(&name)) else {
+            let path = dir.join(&name);
+            let meta = if follow {
+                std::fs::metadata(&path)
+            } else {
+                std::fs::symlink_metadata(&path)
+            };
+            let Ok(meta) = meta else {
                 continue;
             };
             if rest.is_empty() {
@@ -209,7 +243,7 @@ fn first_match(dir: &Path, pattern: &str) -> Option<String> {
                     return Some(vec![name]);
                 }
             } else if meta.is_dir() {
-                if let Some(mut tail) = walk(&dir.join(&name), rest, wants_dir) {
+                if let Some(mut tail) = walk(&path, rest, wants_dir, follow) {
                     tail.insert(0, name);
                     return Some(tail);
                 }
@@ -219,7 +253,88 @@ fn first_match(dir: &Path, pattern: &str) -> Option<String> {
     }
     let wants_dir = pattern.ends_with('/');
     let parts: Vec<&str> = pattern.trim_end_matches('/').split('/').collect();
-    walk(dir, &parts, wants_dir).map(|found| found.join("/") + if wants_dir { "/" } else { "" })
+    walk(dir, &parts, wants_dir, follow)
+        .map(|found| found.join("/") + if wants_dir { "/" } else { "" })
+}
+
+/// Ce que la recherche des signes dans les sous-dossiers d'un projet a rendu.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct Search {
+    /// Par signe trouvé, son chemin relatif à la racine.
+    found: BTreeMap<&'static str, String>,
+    /// Dossiers lus.
+    folders: usize,
+    /// Arrêtée à `max_folders` avant d'avoir tout lu.
+    stopped: bool,
+}
+
+/// Cherche les signes `wanted` dans les sous-dossiers de `root`, niveau par niveau et dans
+/// l'ordre des noms : le chemin le plus proche de la racine l'emporte, et la raison donnée ne
+/// change pas d'une passe à l'autre. La racine elle-même n'est pas regardée ici
+/// ([`first_match`] s'en charge). Seuls des noms sont lus : un `read_dir` par dossier, jamais
+/// le contenu d'un fichier, jamais derrière un lien symbolique.
+fn search_below(
+    root: &Path,
+    wanted: &[&'static Sign],
+    max_depth: usize,
+    max_folders: usize,
+) -> Search {
+    let mut search = Search::default();
+    let mut queue = std::collections::VecDeque::from([(root.to_path_buf(), String::new(), 0)]);
+    while search.found.len() < wanted.len() {
+        let Some((dir, rel, depth)) = queue.pop_front() else {
+            break;
+        };
+        if search.folders == max_folders {
+            search.stopped = true;
+            break;
+        }
+        search.folders += 1;
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        // `file_type` ne suit pas les liens : un lien vers un dossier n'est pas un dossier.
+        let mut names: Vec<(String, bool)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let is_dir = entry.file_type().ok()?.is_dir();
+                Some((entry.file_name().to_string_lossy().into_owned(), is_dir))
+            })
+            .collect();
+        names.sort();
+        if depth > 0 {
+            for sign in wanted {
+                if search.found.contains_key(sign.id) {
+                    continue;
+                }
+                // Les noms déjà lus écartent presque tous les motifs sans rien demander au disque.
+                let found = sign.files.iter().find_map(|pattern| {
+                    let first = pattern.split('/').next().unwrap_or_default();
+                    names
+                        .iter()
+                        .any(|(name, _)| wildcard(first, name))
+                        .then(|| matching(&dir, pattern, false))
+                        .flatten()
+                });
+                if let Some(found) = found {
+                    search.found.insert(sign.id, format!("{}/{}", rel, found));
+                }
+            }
+        }
+        if depth < max_depth {
+            for (name, is_dir) in names {
+                if is_dir && !name.starts_with('.') && !SKIPPED_FOLDERS.contains(&name.as_str()) {
+                    let below = if rel.is_empty() {
+                        name.clone()
+                    } else {
+                        format!("{}/{}", rel, name)
+                    };
+                    queue.push_back((dir.join(&name), below, depth + 1));
+                }
+            }
+        }
+    }
+    search
 }
 
 // ─── Fichier source ──────────────────────────────────────────────────────
@@ -646,6 +761,9 @@ struct Decision {
     excluded: Vec<String>,
     visible: Vec<String>,
     reduced: Vec<String>,
+    /// La recherche des signes dans les sous-dossiers : dossiers lus, et arrêt au plafond.
+    folders_searched: usize,
+    search_stopped: bool,
 }
 
 /// Le fichier qui active `family` dans `dirs`, s'il y en a un : relatif à la racine.
@@ -682,9 +800,33 @@ fn decide(profiles: &Profiles, target: &Target, skills: &[Listed]) -> Decision {
             .filter(|dir| **dir != target.root)
             .cloned(),
     );
-    let mut decision = Decision::default();
-    for family in &profiles.families {
-        let found = detected(family, &target.root, &dirs);
+    let mut found: Vec<Option<String>> = profiles
+        .families
+        .iter()
+        .map(|family| detected(family, &target.root, &dirs))
+        .collect();
+    // Les signes des familles que rien n'active à la racine sont cherchés plus bas.
+    let mut wanted: Vec<&'static Sign> = Vec::new();
+    for (family, found) in profiles.families.iter().zip(&found) {
+        if found.is_none() {
+            for sign in family.signs.iter().filter_map(|id| sign(id)) {
+                if !wanted.iter().any(|known| known.id == sign.id) {
+                    wanted.push(sign);
+                }
+            }
+        }
+    }
+    let search = search_below(&target.root, &wanted, MAX_SIGN_DEPTH, MAX_SIGN_FOLDERS);
+    let mut decision = Decision {
+        folders_searched: search.folders,
+        search_stopped: search.stopped,
+        ..Decision::default()
+    };
+    for (family, found) in profiles.families.iter().zip(&mut found) {
+        let found = found.take().or_else(|| {
+            let below = |id: &String| search.found.get(id.as_str()).cloned();
+            family.signs.iter().find_map(below)
+        });
         if target.rule.exclude.contains(&family.name) {
             if found.is_some() {
                 decision.excluded.push(family.name.clone());
@@ -1583,6 +1725,13 @@ fn project_value(
         "exclude": target.rule.exclude,
         "families": decision.active.iter().map(|(name, reason)| json!({"name": name, "reason": reason})).collect::<Vec<_>>(),
         "detected_but_excluded": decision.excluded,
+        "sign_search": {
+            "folders": decision.folders_searched,
+            "stopped": decision.search_stopped,
+            "note": decision.search_stopped.then(search_stopped_note),
+            "max_folders": MAX_SIGN_FOLDERS,
+            "max_depth": MAX_SIGN_DEPTH,
+        },
         "visible": skills.len() - reduced.len(),
         "reduced": reduced.len(),
         "reduced_skills": reduced,
@@ -1771,6 +1920,9 @@ fn project_lines(project: &Value, out: &mut Vec<String>) {
             families.join(", ")
         }
     ));
+    if let Some(note) = project["sign_search"]["note"].as_str() {
+        out.push(format!("    ! {}", note));
+    }
     out.push(format!(
         "    {} skills fully listed, {} reduced to their name; listing about {} -> {} tokens (estimated)",
         project["visible"], project["reduced"],
@@ -2168,6 +2320,180 @@ mod tests {
         assert!(both.visible.contains(&"store-listing".to_string()));
     }
 
+    /// Les familles actives d'un projet jetable qui porte `files`, avec leur raison.
+    fn active_with(files: &[&str]) -> Vec<(String, String)> {
+        let root = temp_root();
+        for file in files {
+            touch(&root.0, file);
+        }
+        decide(&demo(), &target(&root.0), &listed(&SKILLS)).active
+    }
+
+    fn because(family: &str, path: &str) -> Vec<(String, String)> {
+        vec![(family.to_string(), path.to_string())]
+    }
+
+    #[test]
+    fn un_signe_est_cherche_dans_les_sous_dossiers_jusqu_a_trois_niveaux() {
+        assert_eq!(
+            active_with(&["pubspec.yaml"]),
+            because("mobile", "pubspec.yaml")
+        );
+        assert_eq!(
+            active_with(&["mobile/pubspec.yaml"]),
+            because("mobile", "mobile/pubspec.yaml")
+        );
+        assert_eq!(
+            active_with(&["apps/web/svelte.config.js"]),
+            because("web", "apps/web/svelte.config.js")
+        );
+        assert_eq!(
+            active_with(&["group/demo/app/pubspec.yaml"]),
+            because("mobile", "group/demo/app/pubspec.yaml")
+        );
+        // Au-delà de la profondeur : pas trouvé.
+        assert_eq!(active_with(&["a/b/c/d/pubspec.yaml"]), vec![]);
+        // La racine l'emporte, puis le dossier le plus proche, puis l'ordre des noms.
+        assert_eq!(
+            active_with(&["pubspec.yaml", "mobile/pubspec.yaml"]),
+            because("mobile", "pubspec.yaml")
+        );
+        assert_eq!(
+            active_with(&["a/b/pubspec.yaml", "z/pubspec.yaml", "m/pubspec.yaml"]),
+            because("mobile", "m/pubspec.yaml")
+        );
+        // Plusieurs signes dans plusieurs sous-dossiers : chacun avec son chemin.
+        assert_eq!(
+            active_with(&["apps/web/svelte.config.ts", "mobile/pubspec.yaml"]),
+            vec![
+                ("mobile".to_string(), "mobile/pubspec.yaml".to_string()),
+                ("web".to_string(), "apps/web/svelte.config.ts".to_string()),
+            ]
+        );
+        // Les fichiers nommés par une famille gardent leur sens : relatifs à la racine.
+        assert_eq!(active_with(&["site/docs/", "site/mkdocs.yml"]), vec![]);
+    }
+
+    #[test]
+    fn la_recherche_n_entre_ni_dans_les_dossiers_caches_ni_dans_ceux_des_outils() {
+        for skipped in [
+            "node_modules",
+            "target",
+            "build",
+            "dist",
+            "vendor",
+            "Pods",
+            ".dart_tool",
+            ".cache",
+        ] {
+            assert_eq!(
+                active_with(&[&format!("{}/pubspec.yaml", skipped)]),
+                vec![],
+                "{}",
+                skipped
+            );
+            assert_eq!(
+                active_with(&[&format!("apps/{}/demo/svelte.config.js", skipped)]),
+                vec![],
+                "{}",
+                skipped
+            );
+        }
+        // Un nom qui ressemble seulement à un dossier écarté est parcouru.
+        assert_eq!(
+            active_with(&["builder/pubspec.yaml"]),
+            because("mobile", "builder/pubspec.yaml")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn la_recherche_ne_suit_aucun_lien_symbolique() {
+        let outside = temp_root();
+        touch(&outside.0, "app/pubspec.yaml");
+        touch(&outside.0, "app/ios/Runner.xcodeproj/");
+        let root = temp_root();
+        let r = &root.0;
+        touch(r, "apps/");
+        std::os::unix::fs::symlink(outside.0.join("app"), r.join("linked")).unwrap();
+        std::os::unix::fs::symlink(outside.0.join("app"), r.join("apps/linked")).unwrap();
+        // Un dossier réel dont un sous-dossier nommé par le motif est un lien : pas suivi non plus.
+        touch(r, "mobile/");
+        std::os::unix::fs::symlink(outside.0.join("app/ios"), r.join("mobile/ios")).unwrap();
+        let wanted: Vec<&Sign> = SIGNS.iter().collect();
+        let search = search_below(r, &wanted, MAX_SIGN_DEPTH, MAX_SIGN_FOLDERS);
+        assert_eq!(search.found, BTreeMap::new());
+        assert_eq!(search.folders, 3, "root, apps and mobile only");
+        assert!(decide(&demo(), &target(r), &listed(&SKILLS))
+            .active
+            .is_empty());
+    }
+
+    #[test]
+    fn un_signe_de_plusieurs_noms_est_reconnu_dans_un_sous_dossier() {
+        let root = temp_root();
+        let r = &root.0;
+        touch(r, "apps/desktop/src-tauri/tauri.conf.json");
+        touch(r, "mobile/ios/Runner.xcodeproj/");
+        touch(r, "mobile/android/build.gradle.kts");
+        touch(r, "apps/api/supabase/");
+        touch(r, "site/wrangler.toml");
+        // Un fichier nommé `supabase` n'est pas le dossier demandé.
+        touch(r, "apps/aaa/supabase");
+        let wanted: Vec<&Sign> = SIGNS.iter().collect();
+        let search = search_below(r, &wanted, MAX_SIGN_DEPTH, MAX_SIGN_FOLDERS);
+        let found: Vec<(&str, &str)> = search
+            .found
+            .iter()
+            .map(|(id, path)| (*id, path.as_str()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("cloudflare", "site/wrangler.toml"),
+                ("gradle", "mobile/android/build.gradle.kts"),
+                ("supabase", "apps/api/supabase/"),
+                ("tauri", "apps/desktop/src-tauri/tauri.conf.json"),
+                ("xcode", "mobile/ios/Runner.xcodeproj/"),
+            ]
+        );
+        assert!(!search.stopped);
+    }
+
+    #[test]
+    fn au_plafond_la_recherche_s_arrete_et_garde_ce_qu_elle_a_trouve() {
+        let root = temp_root();
+        let r = &root.0;
+        for n in 0..10 {
+            touch(r, &format!("d{}/", n));
+        }
+        touch(r, "d1/pubspec.yaml");
+        touch(r, "d9/svelte.config.js");
+        let wanted = [sign("flutter").unwrap(), sign("sveltekit").unwrap()];
+        // La racine et quatre sous-dossiers lus : `d9` ne l'est pas.
+        let short = search_below(r, &wanted, MAX_SIGN_DEPTH, 5);
+        assert_eq!(short.folders, 5);
+        assert!(short.stopped);
+        assert_eq!(
+            short.found,
+            BTreeMap::from([("flutter", "d1/pubspec.yaml".to_string())])
+        );
+        // Tout lu sans dépasser le plafond : rien à signaler, même au dossier près.
+        let whole = search_below(r, &wanted, MAX_SIGN_DEPTH, 11);
+        assert!(!whole.stopped);
+        assert_eq!(whole.found.len(), 2);
+        let exact = search_below(r, &[sign("rust").unwrap()], MAX_SIGN_DEPTH, 11);
+        assert_eq!((exact.folders, exact.stopped), (11, false));
+        let one_short = search_below(r, &[sign("rust").unwrap()], MAX_SIGN_DEPTH, 10);
+        assert_eq!((one_short.folders, one_short.stopped), (10, true));
+        // Rien à chercher : aucun dossier n'est lu.
+        assert_eq!(search_below(r, &[], MAX_SIGN_DEPTH, 5), Search::default());
+        // La décision le porte, pour que le projet le dise.
+        let decision = decide(&demo(), &target(r), &listed(&SKILLS));
+        assert!(!decision.search_stopped);
+        assert_eq!(decision.folders_searched, 11);
+    }
+
     #[test]
     fn un_skill_hors_famille_ou_de_plugin_reste_toujours_visible() {
         let root = temp_root();
@@ -2246,6 +2572,24 @@ mod tests {
             decide(&demo(), &below, &skills).active,
             vec![("mobile".to_string(), "apps/mobile/pubspec.yaml".to_string())]
         );
+    }
+
+    #[test]
+    fn la_surcharge_prime_sur_un_signe_trouve_dans_un_sous_dossier() {
+        let root = temp_root();
+        let r = &root.0;
+        touch(r, "apps/web/svelte.config.js");
+        let skills = listed(&SKILLS);
+        let mut over = target(r);
+        over.rule.exclude = list(&["web"]);
+        over.rule.force = list(&["mobile"]);
+        let decision = decide(&demo(), &over, &skills);
+        assert_eq!(decision.active, because("mobile", "forced"));
+        assert_eq!(decision.excluded, list(&["web"]));
+        assert!(decision.reduced.contains(&"svelte-forms".to_string()));
+        // Laissé tranquille : rien n'est voulu, quoi que la recherche trouve.
+        over.rule.off = true;
+        assert!(desired(&demo(), &over, &skills).is_empty());
     }
 
     #[test]
