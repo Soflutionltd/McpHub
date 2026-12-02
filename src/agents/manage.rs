@@ -11,7 +11,7 @@
 //!   refus, `{"error": ..., "code": ...}` et un code de sortie non nul.
 
 use super::plugins::{self, files, UNDONE_PREFIX};
-use super::{auto_update, catalog, skills, sync, vendor};
+use super::{auto_update, catalog, enforced, skills, sync, vendor};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -401,6 +401,34 @@ pub fn status() -> Result<Value, String> {
         "last_report": report,
         "third_party": third_party(&agents, &updates.trusted),
         "sync_errors": sync::recent_errors(SYNC_ERRORS_SHOWN),
+        "enforced": enforced_value()?,
+    }))
+}
+
+/// Les réglages imposés aux clients : une section par client, et pour chaque règle où elle
+/// en est dans le fichier de réglages du client.
+fn enforced_value() -> Result<Value, String> {
+    let state = sync::enforced_state()?;
+    Ok(json!({
+        "source": state.source,
+        "source_error": state.source_error,
+        "available": state.available,
+        "clients": [{
+            "id": "claude",
+            "name": "Claude Code",
+            "wired": state.wired,
+            "file": state.file,
+            "error": state.file_error,
+            "deny": state
+                .deny
+                .iter()
+                .map(|rule| json!({
+                    "rule": rule.rule,
+                    "state": rule.state,
+                    "detail": rule.detail,
+                }))
+                .collect::<Vec<_>>(),
+        }],
     }))
 }
 
@@ -1060,6 +1088,125 @@ fn auto_update_json() -> Answer {
     answer
 }
 
+/// `agents enforced [list | add-deny <rule> | remove-deny <rule>]` : les réglages imposés aux
+/// clients. Un ajout ou un retrait écrit le fichier source puis synchronise, pour que le
+/// fichier de réglages du client suive aussitôt.
+fn enforced_json(args: &[String]) -> Answer {
+    let command = args.first().map(String::as_str).unwrap_or("list");
+    if command == "list" {
+        return match enforced_value() {
+            Ok(value) => (0, value),
+            Err(error) => fail("failed", error),
+        };
+    }
+    if !matches!(command, "add-deny" | "remove-deny") {
+        return fail(
+            "invalid",
+            format!(
+                "Unknown command '{}': use list, add-deny <rule> or remove-deny <rule>.",
+                command
+            ),
+        );
+    }
+    let Some(rule) = args.get(1) else {
+        return fail("invalid", "A rule is required.");
+    };
+    let agents = match agents_root() {
+        Ok(agents) => agents,
+        Err(answer) => return answer,
+    };
+    let changed = if command == "add-deny" {
+        enforced::add_claude_deny(&agents, rule)
+    } else {
+        enforced::remove_claude_deny(&agents, rule)
+    };
+    let rule = match changed {
+        Ok(rule) => rule,
+        Err((code, message)) => return fail(code, message),
+    };
+    let outcome = sync::sync_now();
+    let state = match sync::enforced_state() {
+        Ok(state) => state,
+        Err(error) => return fail("failed", error),
+    };
+    let mut answer = json!({"ok": true, "rule": rule, "sync": sync_value(&outcome)});
+    if command == "add-deny" {
+        let found = state.deny.iter().find(|known| known.rule == rule);
+        answer["state"] = json!(found.map(|known| known.state).unwrap_or("missing"));
+        answer["detail"] = json!(found.and_then(|known| known.detail.clone()));
+    } else {
+        // Une règle adoptée, ou que McpHub n'a pas pu retirer, est encore chez le client.
+        let left = enforced::read_settings(&state.path)
+            .ok()
+            .flatten()
+            .is_some_and(|(_, rules)| rules.contains(&rule));
+        answer["left_in_place"] = json!(left);
+        answer["file"] = json!(state.file);
+    }
+    (0, answer)
+}
+
+/// `McpHub agents enforced ...` sans `--json` : les mêmes réponses, en texte.
+pub fn enforced_cli(args: &[String]) -> i32 {
+    let (code, value) = enforced_json(args);
+    if let Some(error) = value["error"].as_str() {
+        eprintln!("{}", error);
+        return if value["code"] == "invalid" { 2 } else { code };
+    }
+    if let Some(rule) = value["rule"].as_str() {
+        for line in value["sync"]["errors"].as_array().into_iter().flatten() {
+            println!("  ✗ {}", line.as_str().unwrap_or_default());
+        }
+        match value["state"].as_str() {
+            Some("applied") => println!("Added \"{}\": Claude Code no longer sees it.", rule),
+            Some("adopted") => println!(
+                "Added \"{}\": it was already in the settings of Claude Code, where it stays as it is.",
+                rule
+            ),
+            Some(_) => println!(
+                "Added \"{}\" to the list, not to Claude Code yet. {}",
+                rule,
+                value["detail"].as_str().unwrap_or_default()
+            ),
+            None if value["left_in_place"] == true => println!(
+                "Removed \"{}\" from the list. It is still in {}: McpHub did not put it there, remove it by hand if you no longer want it.",
+                rule,
+                value["file"].as_str().unwrap_or_default()
+            ),
+            None => println!("Removed \"{}\".", rule),
+        }
+        return code;
+    }
+    println!(
+        "Enforced settings: {}",
+        value["source"].as_str().unwrap_or_default()
+    );
+    if let Some(error) = value["source_error"].as_str() {
+        println!("  ✗ {}", error);
+    }
+    for client in value["clients"].as_array().into_iter().flatten() {
+        let rules = client["deny"].as_array().cloned().unwrap_or_default();
+        println!(
+            "{}, denied tools in {}: {}",
+            client["name"].as_str().unwrap_or_default(),
+            client["file"].as_str().unwrap_or_default(),
+            if rules.is_empty() { "none" } else { "" }
+        );
+        for rule in rules {
+            println!(
+                "  {:<8} {}{}",
+                rule["state"].as_str().unwrap_or_default(),
+                rule["rule"].as_str().unwrap_or_default(),
+                rule["detail"]
+                    .as_str()
+                    .map(|detail| format!("  ({})", detail))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    code
+}
+
 /// Une commande `McpHub agents <commande> ... --json` : écrit un seul document JSON sur la
 /// sortie standard et rend le code de sortie. `None` pour une commande qui n'a pas de
 /// variante `--json`.
@@ -1085,6 +1232,7 @@ pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
         "rollback-update" => rollback_json(args),
         "auto-update" => auto_update_json(),
         "move" => super::relocate::move_json(args),
+        "enforced" => enforced_json(args),
         _ => return None,
     };
     println!("{}", value);

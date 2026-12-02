@@ -13,6 +13,8 @@
 //! - [`catalog`] : `catalog.json`, tout ce que le dossier fournit et où c'est déployé ;
 //! - [`auto_update`] : mises à jour sans relecture (délai, contrôle, liste de confiance),
 //!   état, compte rendu et retour arrière ;
+//! - [`enforced`] : réglages imposés aux clients (`enforced.json`), dont les outils refusés à
+//!   Claude Code ;
 //! - [`layout`] : chemins du dossier, des fichiers d'état et des journaux ;
 //! - [`relocate`] : déménager le dossier de l'ancien emplacement vers celui du hub ;
 //! - [`manage`] : ce que le tableau de bord lit et demande (état, contenu, commandes `--json`).
@@ -21,6 +23,7 @@
 
 pub mod auto_update;
 pub mod catalog;
+pub mod enforced;
 pub mod layout;
 pub mod manage;
 pub mod plugins;
@@ -270,11 +273,14 @@ fn print_usage() {
   auto-update                                     Update the adopted third-party skills and plugins without review (delay, safety check)
   rollback-update NAME                            Put the previous copy of a vendor skill or plugin back
   move [--dry-run]                                Move ~/.MemoryPilot/agents into the McpHub folder and rewire your tools to it
+  enforced [list]                                 List the settings McpHub enforces in your tools (enforced.json) and where each one stands
+  enforced add-deny <rule>                        Deny a tool to Claude Code (permissions.deny of its user settings), for instance mcp__server
+  enforced remove-deny <rule>                     Stop enforcing a deny rule; McpHub removes it from Claude Code if it added it
 
   The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
   only that one exists.
 
-  sync, add-skill, update-skills, update-plugins, auto-update, rollback-update and move take --json: one
+  sync, add-skill, update-skills, update-plugins, auto-update, rollback-update, move and enforced take --json: one
   JSON document on standard output instead of text (with --apply, update-skills and update-plugins then
   need a NAME)"
     );
@@ -310,6 +316,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         Some("auto-update") => alone_on_updates(auto_update::run_once),
         Some("rollback-update") => alone_on_updates(|| auto_update::rollback_cli(rest)),
         Some("move") => relocate::move_cli(rest),
+        Some("enforced") => manage::enforced_cli(rest),
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             0

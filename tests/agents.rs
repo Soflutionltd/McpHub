@@ -1970,3 +1970,415 @@ fn une_passe_de_mise_a_jour_rend_un_document_json() {
         serde_json::from_str(&home.read(".McpHub/agents-state/state/agents-updates.json")).unwrap();
     assert!(state["last_run"].as_u64().unwrap() > 0);
 }
+
+// ─── Réglages imposés : les outils refusés à Claude Code ─────────────────
+
+/// Des réglages écrits à la main, avec leur propre mise en page : quatre espaces, un objet
+/// sur une ligne, une règle `deny` déjà là, et d'autres clés avant et après.
+const SETTINGS: &str = "{\n    \"model\": \"opus\",\n    \"permissions\": {\n        \"allow\": [\"Bash(ls *)\"],\n        \"deny\": [\n            \"Read(./.env)\",\n            \"mcp__Example_Server\"\n        ],\n        \"defaultMode\": \"auto\"\n    },\n    \"env\": {\"EXAMPLE\": \"1\"}\n}\n";
+const SETTINGS_FILE: &str = ".claude/settings.json";
+const ENFORCED: &str = ".McpHub/agents/enforced.json";
+const SETTINGS_BACKUPS: &str = ".McpHub/agents-state/state/enforced-backups";
+
+fn deny_entries(home: &Home) -> Vec<Value> {
+    home.manifest()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "deny_rule")
+        .cloned()
+        .collect()
+}
+
+fn enforced_json(home: &Home, args: &[&str]) -> (i32, Value) {
+    let mut all = vec!["agents", "enforced"];
+    all.extend(args);
+    all.push("--json");
+    let (code, out, err) = home.run_env(&all, &[]);
+    let value = serde_json::from_str(out.trim())
+        .unwrap_or_else(|e| panic!("{:?}: {} in {:?} ({})", args, e, out, err));
+    (code, value)
+}
+
+fn deny_states(home: &Home) -> Vec<(String, String)> {
+    let (_, listed) = enforced_json(home, &["list"]);
+    listed["clients"][0]["deny"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|rule| {
+            (
+                rule["rule"].as_str().unwrap().to_string(),
+                rule["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn une_regle_imposee_est_posee_adoptee_reposee_et_retiree() {
+    let home = Home::new("enforced");
+    home.write(SETTINGS_FILE, SETTINGS);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    // Pas de fichier source : rien n'est écrit, rien n'est noté.
+    assert_eq!(home.read(SETTINGS_FILE), SETTINGS);
+    assert!(!home.p(ENFORCED).exists());
+    assert!(deny_entries(&home).is_empty());
+
+    // Une ligne déjà écrite à la main est adoptée : ni doublon, ni écriture, ni copie gardée.
+    let out = home.stdout(&["agents", "enforced", "add-deny", "mcp__Example_Server"]);
+    assert!(
+        out.contains("already in the settings of Claude Code"),
+        "{}",
+        out
+    );
+    assert_eq!(home.read(SETTINGS_FILE), SETTINGS);
+    assert!(!home.p(SETTINGS_BACKUPS).exists());
+    let noted = deny_entries(&home);
+    assert_eq!(noted.len(), 1, "{:?}", noted);
+    assert_eq!(noted[0]["value"], "mcp__Example_Server");
+    assert_eq!(noted[0]["adopted"], true);
+    assert_eq!(noted[0]["tool"], "claude");
+
+    // Une nouvelle règle : une ligne de plus, à la mise en page du fichier, et rien d'autre.
+    let out = home.stdout(&["agents", "enforced", "add-deny", " WebSearch "]);
+    assert!(out.contains("Added \"WebSearch\""), "{}", out);
+    let with_rule = SETTINGS.replace(
+        "\"mcp__Example_Server\"\n",
+        "\"mcp__Example_Server\",\n            \"WebSearch\"\n",
+    );
+    assert_eq!(home.read(SETTINGS_FILE), with_rule);
+    let backups = files_under(&home.p(SETTINGS_BACKUPS));
+    assert_eq!(backups.len(), 1, "{:?}", backups);
+    assert_eq!(
+        home.read(&format!("{}/{}", SETTINGS_BACKUPS, backups[0])),
+        SETTINGS,
+        "la copie gardée est le fichier d'avant la première modification"
+    );
+    assert_eq!(
+        deny_states(&home),
+        [
+            ("mcp__Example_Server".to_string(), "adopted".to_string()),
+            ("WebSearch".to_string(), "applied".to_string())
+        ]
+    );
+    let source: Value = serde_json::from_str(&home.read(ENFORCED)).unwrap();
+    assert_eq!(
+        source,
+        serde_json::json!({"claude": {"deny": ["mcp__Example_Server", "WebSearch"]}})
+    );
+
+    // Une synchronisation sans changement n'écrit rien.
+    let watched = [
+        home.p(SETTINGS_FILE),
+        home.p(".McpHub/agents/.manifest.json"),
+    ];
+    let before = mtimes(&watched);
+    std::thread::sleep(Duration::from_millis(20));
+    home.run(&["agents", "sync"]);
+    assert_eq!(mtimes(&watched), before);
+
+    // La ligne posée disparaît (réglages réécrits à la main) : la synchronisation la repose.
+    home.write(SETTINGS_FILE, SETTINGS);
+    home.run(&["agents", "sync"]);
+    assert_eq!(home.read(SETTINGS_FILE), with_rule);
+    assert_eq!(
+        files_under(&home.p(SETTINGS_BACKUPS)).len(),
+        1,
+        "une seule copie"
+    );
+
+    // Une règle écrite à la main dans le fichier source est posée elle aussi ; une règle
+    // sans effet est laissée de côté et signalée.
+    home.write(
+        ENFORCED,
+        r#"{"claude": {"deny": ["mcp__Example_Server", "WebSearch", "mcp__other__tool(a:b)", "Bash(rm *)"]}, "codex": {"kept": true}}"#,
+    );
+    let (_, synced) = {
+        let (code, out, _) = home.run_env(&["agents", "sync", "--json"], &[]);
+        (code, serde_json::from_str::<Value>(out.trim()).unwrap())
+    };
+    assert!(
+        synced["done"].to_string().contains("Bash(rm *)"),
+        "{}",
+        synced
+    );
+    assert!(
+        synced["skipped"].to_string().contains("parentheses"),
+        "{}",
+        synced
+    );
+    let with_two = with_rule.replace(
+        "\"WebSearch\"\n",
+        "\"WebSearch\",\n            \"Bash(rm *)\"\n",
+    );
+    assert_eq!(home.read(SETTINGS_FILE), with_two);
+    assert!(
+        deny_states(&home).contains(&("mcp__other__tool(a:b)".to_string(), "error".to_string()))
+    );
+
+    // Retraits : la règle posée par McpHub part, la règle adoptée reste dans les réglages.
+    home.run(&["agents", "enforced", "remove-deny", "Bash(rm *)"]);
+    home.run(&["agents", "enforced", "remove-deny", "mcp__other__tool(a:b)"]);
+    let out = home.stdout(&["agents", "enforced", "remove-deny", "WebSearch"]);
+    assert!(out.contains("Removed \"WebSearch\"."), "{}", out);
+    assert_eq!(home.read(SETTINGS_FILE), SETTINGS, "octet pour octet");
+    let (code, removed) = enforced_json(&home, &["remove-deny", "mcp__Example_Server"]);
+    assert_eq!(code, 0, "{}", removed);
+    assert_eq!(removed["left_in_place"], true, "{}", removed);
+    assert_eq!(home.read(SETTINGS_FILE), SETTINGS);
+    assert!(deny_entries(&home).is_empty());
+    // Une section que McpHub ne lit pas encore reste dans le fichier source.
+    let source: Value = serde_json::from_str(&home.read(ENFORCED)).unwrap();
+    assert_eq!(source, serde_json::json!({"codex": {"kept": true}}));
+}
+
+#[test]
+fn un_fichier_de_reglages_absent_n_est_cree_que_pour_une_regle() {
+    let home = Home::new("enforced-new");
+    home.mkdirs(&[".claude"]);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    assert!(!home.p(SETTINGS_FILE).exists());
+
+    // Le fichier source arrive avec le dossier (nouvelle machine) : un essai à blanc
+    // l'annonce sans rien écrire, puis `setup` crée le fichier de réglages.
+    home.write(
+        ENFORCED,
+        "{\"claude\": {\"deny\": [\"mcp__Example_Server\"]}}\n",
+    );
+    let out = home.stdout(&["agents", "setup", "--tools", "claude", "--dry-run"]);
+    assert!(
+        out.contains("would add deny rule \"mcp__Example_Server\" to ~/.claude/settings.json"),
+        "{}",
+        out
+    );
+    assert!(!home.p(SETTINGS_FILE).exists());
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    let created =
+        "{\n  \"permissions\": {\n    \"deny\": [\n      \"mcp__Example_Server\"\n    ]\n  }\n}\n";
+    assert_eq!(home.read(SETTINGS_FILE), created);
+    assert!(
+        !home.p(SETTINGS_BACKUPS).exists(),
+        "rien à garder d'un fichier créé"
+    );
+    assert_eq!(deny_entries(&home)[0]["created"], "file");
+
+    // `uninstall` retire ce que McpHub a posé : ici le fichier entier, qu'il avait créé.
+    home.run(&["agents", "uninstall"]);
+    assert!(!home.p(SETTINGS_FILE).exists());
+    assert!(home.p(ENFORCED).is_file(), "le fichier source reste");
+
+    // Rebranché, puis une clé ajoutée à la main : le fichier n'est plus seulement le nôtre.
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    assert_eq!(home.read(SETTINGS_FILE), created);
+    let edited = created.replace(
+        "{\n  \"permissions\"",
+        "{\n  \"model\": \"opus\",\n  \"permissions\"",
+    );
+    home.write(SETTINGS_FILE, &edited);
+    home.run(&["agents", "uninstall", "--tools", "claude"]);
+    assert_eq!(home.read(SETTINGS_FILE), "{\n  \"model\": \"opus\"\n}\n");
+}
+
+#[test]
+fn desinstaller_retire_les_regles_posees_et_laisse_les_autres() {
+    let home = Home::new("enforced-uninstall");
+    home.write(SETTINGS_FILE, SETTINGS);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    home.run(&["agents", "enforced", "add-deny", "mcp__Example_Server"]);
+    home.run(&["agents", "enforced", "add-deny", "WebSearch"]);
+    home.run(&["agents", "enforced", "add-deny", "mcp__another__one_tool"]);
+    assert!(home.read(SETTINGS_FILE).contains("mcp__another__one_tool"));
+
+    let out = home.stdout(&["agents", "uninstall", "--dry-run"]);
+    assert!(
+        out.contains("would remove deny rule \"WebSearch\""),
+        "{}",
+        out
+    );
+    assert!(home.read(SETTINGS_FILE).contains("WebSearch"));
+
+    let out = home.stdout(&["agents", "uninstall"]);
+    assert!(out.contains("remove deny rule \"WebSearch\""), "{}", out);
+    assert!(
+        out.contains("deny rule \"mcp__Example_Server\" was there before McpHub, left in place"),
+        "{}",
+        out
+    );
+    assert_eq!(home.read(SETTINGS_FILE), SETTINGS, "octet pour octet");
+    assert!(deny_entries(&home).is_empty());
+}
+
+#[test]
+fn des_reglages_illisibles_ne_sont_jamais_ecrits() {
+    let home = Home::new("enforced-broken");
+    home.mkdirs(&[".claude"]);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    home.write(ENFORCED, "{\"claude\": {\"deny\": [\"WebSearch\"]}}\n");
+    let sync = |home: &Home| -> Value {
+        let (code, out, err) = home.run_env(&["agents", "sync", "--json"], &[]);
+        assert_eq!(code, 0, "{}{}", out, err);
+        serde_json::from_str(out.trim()).unwrap()
+    };
+    for (broken, said) in [
+        ("{\n  \"model\": \"opus\",\n", "is not valid JSON"),
+        ("[]\n", "is not a JSON object"),
+        (
+            "{\"permissions\": []}\n",
+            "\\\"permissions\\\" that is not an object",
+        ),
+        (
+            "{\"permissions\": {\"deny\": \"WebSearch\"}}\n",
+            "\\\"permissions.deny\\\" that is not a list",
+        ),
+        ("", "is not valid JSON"),
+    ] {
+        home.write(SETTINGS_FILE, broken);
+        // Le reste de la synchronisation se fait : un nouveau skill est lié malgré l'erreur.
+        let skill = format!("skill-{}", said.len() + broken.len());
+        home.add_skill(&skill);
+        let synced = sync(&home);
+        assert_eq!(synced["ok"], false, "{}", synced);
+        assert!(
+            synced["errors"].to_string().contains(said),
+            "{} / {}",
+            said,
+            synced
+        );
+        assert!(synced["done"].to_string().contains(&skill), "{}", synced);
+        assert_eq!(home.read(SETTINGS_FILE), broken, "pas une écriture");
+        assert_eq!(
+            deny_states(&home),
+            [("WebSearch".to_string(), "error".to_string())]
+        );
+    }
+    assert!(!home.p(SETTINGS_BACKUPS).exists());
+    // Le fichier source illisible : même prudence, et les règles posées restent.
+    home.write(SETTINGS_FILE, "{}\n");
+    assert_eq!(sync(&home)["ok"], true);
+    assert!(home.read(SETTINGS_FILE).contains("WebSearch"));
+    let posed = home.read(SETTINGS_FILE);
+    home.write(ENFORCED, "{\"claude\": {\"deny\": \"WebSearch\"}}\n");
+    let synced = sync(&home);
+    assert!(
+        synced["errors"]
+            .to_string()
+            .contains("claude.deny must be a list of strings"),
+        "{}",
+        synced
+    );
+    assert_eq!(home.read(SETTINGS_FILE), posed);
+    assert_eq!(deny_entries(&home).len(), 1, "toujours notée");
+    // Réparé : la synchronisation suivante reprend.
+    std::fs::remove_file(home.p(ENFORCED)).unwrap();
+    assert_eq!(sync(&home)["ok"], true);
+    assert_eq!(home.read(SETTINGS_FILE), "{}\n");
+}
+
+#[test]
+fn des_reglages_lies_sont_ecrits_dans_le_fichier_reel() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("enforced-link");
+    home.write("dotfiles/settings.json", SETTINGS);
+    std::fs::set_permissions(
+        home.p("dotfiles/settings.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    home.mkdirs(&[".claude"]);
+    std::os::unix::fs::symlink(home.p("dotfiles/settings.json"), home.p(SETTINGS_FILE)).unwrap();
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    home.run(&["agents", "enforced", "add-deny", "WebSearch"]);
+    assert!(is_link_to(
+        &home.p(SETTINGS_FILE),
+        &home.p("dotfiles/settings.json")
+    ));
+    assert!(home
+        .read("dotfiles/settings.json")
+        .contains("\"WebSearch\""));
+    let mode = std::fs::metadata(home.p("dotfiles/settings.json"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "les droits du fichier sont gardés");
+    assert_eq!(files_under(&home.p("dotfiles")), ["settings.json"]);
+    home.run(&["agents", "enforced", "remove-deny", "WebSearch"]);
+    assert_eq!(home.read("dotfiles/settings.json"), SETTINGS);
+    assert!(is_link_to(
+        &home.p(SETTINGS_FILE),
+        &home.p("dotfiles/settings.json")
+    ));
+}
+
+#[test]
+fn une_regle_sans_effet_vide_ou_en_double_est_refusee() {
+    let home = Home::new("enforced-invalid");
+    // Avant `setup` : le dossier n'existe pas, rien n'est créé.
+    let (code, refused) = enforced_json(&home, &["add-deny", "WebSearch"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("not_set_up")));
+    assert!(!home.p(".McpHub").exists());
+
+    home.write(SETTINGS_FILE, SETTINGS);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    home.run(&["agents", "enforced", "add-deny", "WebSearch"]);
+    let posed = home.read(SETTINGS_FILE);
+    for (rule, said) in [
+        ("mcp__example__tool(param:value)", "parentheses"),
+        ("mcp__example(*)", "parentheses"),
+        ("   ", "cannot be empty"),
+        ("WebSearch", "already in the list"),
+    ] {
+        let (code, refused) = enforced_json(&home, &["add-deny", rule]);
+        assert_eq!(code, 1, "{}", refused);
+        assert_eq!(refused["code"], "invalid", "{}", refused);
+        assert!(
+            refused["error"].as_str().unwrap().contains(said),
+            "{}",
+            refused
+        );
+        let (code, _, err) = home.run_env(&["agents", "enforced", "add-deny", rule], &[]);
+        assert_eq!(code, 2);
+        assert!(err.contains(said), "{}", err);
+    }
+    let (code, refused) = enforced_json(&home, &["add-deny"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("invalid")));
+    let (code, refused) = enforced_json(&home, &["remove-deny", "Unknown"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("not_found")));
+    let (code, refused) = enforced_json(&home, &["rename"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("invalid")));
+    assert_eq!(home.read(SETTINGS_FILE), posed);
+    assert_eq!(deny_states(&home).len(), 1);
+    // Une règle à parenthèses d'un outil intégré est une règle de Claude Code : acceptée.
+    let (code, added) = enforced_json(&home, &["add-deny", "Bash(rm *)"]);
+    assert_eq!(
+        (code, added["state"].as_str()),
+        (0, Some("applied")),
+        "{}",
+        added
+    );
+    let out = home.stdout(&["agents", "enforced"]);
+    assert!(out.contains("applied  Bash(rm *)"), "{}", out);
+}
+
+#[test]
+fn a_l_ancien_emplacement_rien_n_est_impose() {
+    let home = legacy_install("enforced-legacy");
+    home.run(&["agents", "setup"]);
+    home.write(SETTINGS_FILE, SETTINGS);
+    home.write(
+        &format!("{}/enforced.json", OLD),
+        "{\"claude\": {\"deny\": [\"WebSearch\"]}}\n",
+    );
+    let (code, out, err) = home.run_env(&["agents", "sync", "--json"], &[]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    assert!(out.contains("McpHub agents move"), "{}", out);
+    assert_eq!(home.read(SETTINGS_FILE), SETTINGS);
+    let manifest = home.read(&format!("{}/.manifest.json", OLD));
+    assert!(
+        !manifest.contains("deny_rule"),
+        "MemoryPilot relit ce manifeste"
+    );
+    let (_, listed) = enforced_json(&home, &["list"]);
+    assert_eq!(listed["available"], false, "{}", listed);
+    assert_eq!(listed["clients"][0]["deny"][0]["state"], "missing");
+}

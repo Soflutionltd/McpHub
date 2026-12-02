@@ -7,6 +7,8 @@
 //! dans `~/.cursor/plugins/local/`, et sans variante les autres outils reçoivent leurs skills.
 //! McpHub n'en fournit aucun : il crée seulement le dossier vide et le branche dans les outils
 //! choisis.
+//! `enforced.json`, s'il existe, liste les réglages imposés aux clients (voir `enforced.rs`) :
+//! les outils refusés à Claude Code sont reportés dans `permissions.deny` de ses réglages.
 //!
 //! `McpHub agents setup [--tools a,b] [--dry-run]` : crée le dossier s'il manque (ne touche
 //! jamais à un dossier existant), branche les outils, écrit `agents/.manifest.json`.
@@ -21,7 +23,7 @@
 //! marché sont ceux de MemoryPilot, qui tourne encore sur le dossier tant qu'il est à son
 //! ancien emplacement. `retarget` suit un dossier déplacé (`agents move`).
 
-use super::{catalog, layout, plugins};
+use super::{catalog, enforced, layout, plugins};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -220,6 +222,18 @@ enum Entry {
         name: String,
         sha256: String,
     },
+    /// Règle `value` de `permissions.deny` du fichier de réglages `path` (voir `enforced.rs`).
+    /// `adopted` : elle y était déjà, écrite à la main, et n'en sera jamais retirée.
+    /// `created` : ce que la pose des règles a dû créer dans le fichier.
+    DenyRule {
+        tool: String,
+        path: PathBuf,
+        value: String,
+        #[serde(default)]
+        adopted: bool,
+        #[serde(default, skip_serializing_if = "enforced::Created::is_nothing")]
+        created: enforced::Created,
+    },
 }
 
 impl Entry {
@@ -230,7 +244,8 @@ impl Entry {
             | Entry::Block { tool, .. }
             | Entry::File { tool, .. }
             | Entry::JsonArray { tool, .. }
-            | Entry::ClaudePlugin { tool, .. } => tool,
+            | Entry::ClaudePlugin { tool, .. }
+            | Entry::DenyRule { tool, .. } => tool,
         }
     }
 
@@ -241,7 +256,8 @@ impl Entry {
             | Entry::Block { path, .. }
             | Entry::File { path, .. }
             | Entry::JsonArray { path, .. }
-            | Entry::ClaudePlugin { path, .. } => path,
+            | Entry::ClaudePlugin { path, .. }
+            | Entry::DenyRule { path, .. } => path,
         }
     }
 }
@@ -350,8 +366,69 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
         paths.codex.display(),
         paths.gemini.display(),
         paths.opencode.display()
-    );
+    ) + &enforced_fingerprint(paths);
     sha256_hex(text.as_bytes())
+}
+
+/// Fichier de réglages utilisateur de Claude Code.
+fn claude_settings(paths: &Paths) -> PathBuf {
+    paths.claude.join("settings.json")
+}
+
+/// Les réglages imposés ne sont posés que depuis un dossier que McpHub tient seul : à l'ancien
+/// emplacement, MemoryPilot relit le manifeste et n'y connaît pas ces entrées.
+fn enforced_available() -> bool {
+    layout::location() != layout::Location::Legacy
+}
+
+/// Les règles `deny` du fichier source qui valent pour Claude Code : celles qu'il branche,
+/// sans doublon. Les autres sont rendues avec la raison de leur mise à l'écart.
+fn wanted_deny(source: &enforced::Source) -> (Vec<String>, Vec<String>) {
+    let mut wanted: Vec<String> = Vec::new();
+    let mut refused = Vec::new();
+    for rule in &source.claude_deny {
+        if let Err(reason) = enforced::check_rule(rule) {
+            refused.push(reason);
+        } else if !wanted.contains(rule) {
+            wanted.push(rule.clone());
+        }
+    }
+    (wanted, refused)
+}
+
+/// Part de l'empreinte qui vient des réglages imposés : le fichier source. Vide sans lui :
+/// l'empreinte d'un dossier qui n'en a pas ne change pas.
+fn enforced_fingerprint(paths: &Paths) -> String {
+    match std::fs::read(enforced::source_path(&paths.agents)) {
+        Ok(source) => format!("|enforced={}", sha256_hex(&source)),
+        Err(_) => String::new(),
+    }
+}
+
+/// Une règle du fichier source manque-t-elle au fichier de réglages de Claude Code (retirée
+/// à la main, fichier remplacé) ? L'empreinte ne le voit pas : la synchronisation la repose.
+/// Faux sans fichier source, et quand le fichier de réglages est illisible.
+fn enforced_drift(paths: &Paths, tools: &[String]) -> bool {
+    if !enforced::source_path(&paths.agents).is_file()
+        || !tools.iter().any(|tool| tool == "claude")
+        || !enforced_available()
+    {
+        return false;
+    }
+    let Ok(source) = enforced::read_source(&paths.agents) else {
+        return false;
+    };
+    let (wanted, _) = wanted_deny(&source);
+    if wanted.is_empty() {
+        return false;
+    }
+    match enforced::read_settings(&claude_settings(paths)) {
+        Ok(found) => {
+            let present = found.map(|(_, rules)| rules).unwrap_or_default();
+            wanted.iter().any(|rule| !present.contains(rule))
+        }
+        Err(_) => false,
+    }
 }
 
 fn load_manifest(paths: &Paths) -> Result<Option<Manifest>, String> {
@@ -367,7 +444,7 @@ fn load_manifest(paths: &Paths) -> Result<Option<Manifest>, String> {
 /// Fichier temporaire d'une écriture atomique de `path`, propre à ce processus. MemoryPilot
 /// écrit les mêmes fichiers en passant par `<fichier>.mp-tmp` : avec ce nom-là, deux
 /// synchronisations simultanées se disputeraient le même fichier temporaire.
-fn temp_sibling(path: &Path) -> PathBuf {
+pub(super) fn temp_sibling(path: &Path) -> PathBuf {
     let name = path
         .file_name()
         .unwrap_or_default()
@@ -377,7 +454,7 @@ fn temp_sibling(path: &Path) -> PathBuf {
 }
 
 /// Écriture atomique, sautée quand le contenu est déjà là.
-fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
+pub(super) fn write_if_changed(path: &Path, content: &str) -> Result<bool, String> {
     if std::fs::read_to_string(path).ok().as_deref() == Some(content) {
         return Ok(false);
     }
@@ -677,6 +754,10 @@ fn same_slot(a: &Entry, b: &Entry) -> bool {
     {
         // Un plugin renommé est un autre plugin pour Claude Code : l'ancien est désinstallé.
         return a_name == b_name && a.path() == b.path();
+    }
+    if let (Entry::DenyRule { value: a_value, .. }, Entry::DenyRule { value: b_value, .. }) = (a, b)
+    {
+        return a_value == b_value && a.path() == b.path();
     }
     std::mem::discriminant(a) == std::mem::discriminant(b) && a.path() == b.path()
 }
@@ -1031,6 +1112,9 @@ impl Ctx<'_> {
                     sha256,
                 })
             }
+            // Les règles d'un même fichier sont posées ensemble, en une écriture : voir
+            // `reconcile_deny`.
+            Entry::DenyRule { .. } => old.cloned(),
         }
     }
 
@@ -1039,6 +1123,9 @@ impl Ctx<'_> {
     fn remove(&mut self, entry: &Entry) -> bool {
         if let Entry::ClaudePlugin { name, .. } = entry {
             return self.uninstall_claude_plugin(name);
+        }
+        if let Entry::DenyRule { .. } = entry {
+            return self.remove_deny(entry);
         }
         self.remove_wiring(entry);
         true
@@ -1157,8 +1244,270 @@ impl Ctx<'_> {
                     self.write(path, &updated, format!("remove rules from {}", shown));
                 }
             }
-            Entry::ClaudePlugin { .. } => {}
+            Entry::ClaudePlugin { .. } | Entry::DenyRule { .. } => {}
         }
+    }
+
+    /// Garde une copie du fichier de réglages avant la première modification que McpHub y fait.
+    fn backup_settings(&mut self, path: &Path, real: &Path) -> bool {
+        match enforced::backup_claude_settings(real) {
+            Ok(Some(copy)) => {
+                self.did(format!(
+                    "keep a copy of {} in {}",
+                    display(self.paths, path),
+                    display(self.paths, &copy)
+                ));
+                true
+            }
+            Ok(None) => true,
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+
+    /// Retire du fichier de réglages une règle `deny` notée. Une règle adoptée y était avant
+    /// McpHub : elle reste. False quand le fichier n'a pas pu être modifié : l'entrée doit
+    /// rester notée.
+    fn remove_deny(&mut self, entry: &Entry) -> bool {
+        let Entry::DenyRule {
+            path,
+            value,
+            adopted,
+            created,
+            ..
+        } = entry
+        else {
+            return true;
+        };
+        let shown = display(self.paths, path);
+        let found = match enforced::read_settings(path) {
+            Ok(Some((text, rules))) if rules.contains(value) => text,
+            Ok(_) => return true,
+            Err(e) => {
+                self.fail(e);
+                return false;
+            }
+        };
+        if *adopted {
+            self.skip(format!(
+                "{}: deny rule \"{}\" was there before McpHub, left in place",
+                shown, value
+            ));
+            return true;
+        }
+        let removal = match enforced::deny_remove(&found, value, *created) {
+            Ok(removal) => removal,
+            Err(e) => {
+                self.fail(format!("{} {}", shown, e));
+                return false;
+            }
+        };
+        let what = format!("remove deny rule \"{}\" from {}", value, shown);
+        if removal == enforced::Removal::Absent {
+            return true;
+        }
+        if self.dry_run {
+            self.did(what);
+            return true;
+        }
+        let real = match enforced::real_path(path) {
+            Ok(real) => real,
+            Err(e) => {
+                self.fail(e);
+                return false;
+            }
+        };
+        if !self.backup_settings(path, &real) {
+            return false;
+        }
+        let written = match removal {
+            enforced::Removal::Text(updated) => {
+                enforced::write_settings(&real, Some(&found), &updated)
+            }
+            _ => std::fs::remove_file(&real).map_err(|e| format!("{}: {}", real.display(), e)),
+        };
+        match written {
+            Ok(()) => {
+                self.did(what);
+                true
+            }
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+
+    /// Ajoute `rules` à `permissions.deny` du fichier de réglages `path`, dont `text` est le
+    /// contenu lu (`None` : il n'existe pas, il est créé). Rend ce qu'il a fallu créer, ou
+    /// `None` quand rien n'a pu être écrit.
+    fn add_deny(
+        &mut self,
+        path: &Path,
+        text: Option<&str>,
+        rules: &[String],
+    ) -> Option<enforced::Created> {
+        let shown = display(self.paths, path);
+        let edited = match text {
+            Some(text) => enforced::deny_add(text, rules).map_err(|e| format!("{} {}", shown, e)),
+            None => enforced::deny_new_file(rules).map(|new| (new, enforced::Created::File)),
+        };
+        let (updated, made) = match edited {
+            Ok(edited) => edited,
+            Err(e) => {
+                self.fail(e);
+                return None;
+            }
+        };
+        if !self.dry_run {
+            let real = match enforced::real_path(path) {
+                Ok(real) => real,
+                Err(e) => {
+                    self.fail(e);
+                    return None;
+                }
+            };
+            if text.is_some() && !self.backup_settings(path, &real) {
+                return None;
+            }
+            if let Err(e) = enforced::write_settings(&real, text, &updated) {
+                self.fail(e);
+                return None;
+            }
+        }
+        for rule in rules {
+            self.did(format!("add deny rule \"{}\" to {}", rule, shown));
+        }
+        Some(made)
+    }
+
+    /// Met `permissions.deny` de Claude Code en accord avec le fichier source : retire les
+    /// règles notées qui n'y sont plus, pose celles qui manquent en une seule écriture, adopte
+    /// celles qui y sont déjà. Rend les entrées à noter. Sans fichier source ni règle notée,
+    /// rien n'est lu ni écrit.
+    fn reconcile_deny(&mut self, old: &[Entry], tools: &[String]) -> Vec<Entry> {
+        let noted: Vec<&Entry> = old
+            .iter()
+            .filter(|entry| matches!(entry, Entry::DenyRule { .. }))
+            .collect();
+        let keep_noted = || noted.iter().map(|entry| (*entry).clone()).collect();
+        let source = match enforced::read_source(&self.paths.agents) {
+            Ok(source) => source,
+            Err(e) => {
+                self.fail(e);
+                return keep_noted();
+            }
+        };
+        let (mut wanted, refused) = wanted_deny(&source);
+        for reason in refused {
+            self.skip(format!("{}: {}", enforced::SOURCE_FILE, reason));
+        }
+        if !tools.iter().any(|tool| tool == "claude") {
+            wanted.clear();
+        } else if !wanted.is_empty() && !enforced_available() {
+            self.skip(format!(
+                "{}: enforced settings need the agents folder in the McpHub folder (McpHub agents move)",
+                enforced::SOURCE_FILE
+            ));
+            wanted.clear();
+        }
+        let path = claude_settings(self.paths);
+        let mut kept = Vec::new();
+        for entry in &noted {
+            let still_wanted = matches!(entry, Entry::DenyRule { path: noted_path, value, .. }
+                if *noted_path == path && wanted.contains(value));
+            if still_wanted || !self.remove_deny(entry) {
+                kept.push((*entry).clone());
+            }
+        }
+        if wanted.is_empty() {
+            return kept;
+        }
+        let found = match enforced::read_settings(&path) {
+            Ok(found) => found,
+            Err(e) => {
+                self.fail(e);
+                return kept;
+            }
+        };
+        let present = found
+            .as_ref()
+            .map(|(_, rules)| rules.clone())
+            .unwrap_or_default();
+        let missing: Vec<String> = wanted
+            .iter()
+            .filter(|rule| !present.contains(rule))
+            .cloned()
+            .collect();
+        let previous = |rule: &String| {
+            kept.iter().find_map(|entry| match entry {
+                Entry::DenyRule {
+                    path: noted_path,
+                    value,
+                    adopted,
+                    ..
+                } if *noted_path == path && value == rule => Some(*adopted),
+                _ => None,
+            })
+        };
+        let mut created = kept
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::DenyRule {
+                    path: noted_path,
+                    created,
+                    ..
+                } if *noted_path == path => Some(*created),
+                _ => None,
+            })
+            .max()
+            .unwrap_or_default();
+        let posed = if missing.is_empty() {
+            Vec::new()
+        } else {
+            match self.add_deny(
+                &path,
+                found.as_ref().map(|(text, _)| text.as_str()),
+                &missing,
+            ) {
+                Some(made) => {
+                    created = created.max(made);
+                    missing
+                }
+                None => Vec::new(),
+            }
+        };
+        let mut entries: Vec<Entry> = kept
+            .iter()
+            .filter(|entry| {
+                !matches!(entry, Entry::DenyRule { path: noted_path, value, .. }
+                    if *noted_path == path && wanted.contains(value))
+            })
+            .cloned()
+            .collect();
+        for rule in &wanted {
+            let adopted = if posed.contains(rule) {
+                false
+            } else {
+                match (previous(rule), present.contains(rule)) {
+                    // Déjà notée : elle garde son origine, même si la pose vient d'échouer.
+                    (Some(adopted), _) => adopted,
+                    // Dans le fichier sans que McpHub l'y ait mise : écrite à la main, adoptée.
+                    (None, true) => true,
+                    (None, false) => continue,
+                }
+            };
+            entries.push(Entry::DenyRule {
+                tool: "claude".into(),
+                path: path.clone(),
+                value: rule.clone(),
+                adopted,
+                created,
+            });
+        }
+        entries
     }
 
     /// Quand plus aucun plugin n'est installé par elle, retire la place de marché `memorypilot`
@@ -1247,6 +1596,9 @@ impl Ctx<'_> {
         let wanted = desired(self.paths, tools);
         let mut kept = Vec::new();
         for entry in old {
+            if matches!(entry, Entry::DenyRule { .. }) {
+                continue;
+            }
             if !wanted
                 .iter()
                 .any(|w| same_slot(w, entry) && w.tool() == entry.tool())
@@ -1264,12 +1616,13 @@ impl Ctx<'_> {
         if old.iter().any(|e| matches!(e, Entry::ClaudePlugin { .. })) {
             self.drop_marketplace_if_unused(&kept);
         }
+        kept.extend(self.reconcile_deny(old, tools));
         kept
     }
 }
 
 /// Fin (exclue) de la chaîne JSON qui commence à `start` (un `"`).
-fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut i = start + 1;
     while i < bytes.len() {
         match bytes[i] {
@@ -1282,7 +1635,7 @@ fn json_string_end(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 /// Fin (exclue) de la valeur JSON qui commence à `start`.
-fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
+pub(super) fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
     let mut depth = 0usize;
     let mut i = start;
     while i < bytes.len() {
@@ -1312,7 +1665,7 @@ fn json_value_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(i)
 }
 
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+pub(super) fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
         i += 1;
     }
@@ -1703,7 +2056,7 @@ pub fn sync_now() -> SyncOutcome {
         }
     }
     let inputs = inputs_fingerprint(&paths, &manifest.tools);
-    if inputs == manifest.inputs {
+    if inputs == manifest.inputs && !enforced_drift(&paths, &manifest.tools) {
         return outcome;
     }
     let mut ctx = Ctx {
@@ -1925,6 +2278,7 @@ pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
                 }
             }
             Entry::Block { path, .. } | Entry::File { path, .. } => regenerated.push(path.clone()),
+            Entry::DenyRule { .. } => {}
         }
     }
     for file in &import_files {
@@ -2076,6 +2430,117 @@ pub fn tools_state() -> Result<Option<Vec<ToolState>>, String> {
             .filter(|tool| tool.wired || tool.detected)
             .collect(),
     ))
+}
+
+/// Où en est une règle imposée chez son client.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnforcedRule {
+    pub rule: String,
+    /// `applied` (posée par McpHub), `adopted` (déjà là, écrite à la main), `missing` (pas
+    /// dans le fichier du client) ou `error`.
+    pub state: &'static str,
+    pub detail: Option<String>,
+}
+
+/// Les réglages imposés à Claude Code : le fichier source et l'état de chaque règle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnforcedState {
+    pub source: String,
+    pub source_error: Option<String>,
+    /// Faux à l'ancien emplacement du dossier, où rien n'est posé.
+    pub available: bool,
+    pub wired: bool,
+    /// Le fichier de réglages du client, et le même tel qu'il est montré (`~/...`).
+    pub path: PathBuf,
+    pub file: String,
+    pub file_error: Option<String>,
+    pub deny: Vec<EnforcedRule>,
+}
+
+/// L'état des réglages imposés, lu dans le fichier source, le manifeste et le fichier de
+/// réglages de Claude Code. Ne fait que lire.
+pub fn enforced_state() -> Result<EnforcedState, String> {
+    let paths = Paths::from_env().ok_or("Cannot find home directory")?;
+    let manifest = load_manifest(&paths).ok().flatten().unwrap_or_default();
+    let path = claude_settings(&paths);
+    let mut state = EnforcedState {
+        source: display(&paths, &enforced::source_path(&paths.agents)),
+        source_error: None,
+        available: enforced_available(),
+        wired: manifest.tools.iter().any(|tool| tool == "claude"),
+        file: display(&paths, &path),
+        path: path.clone(),
+        file_error: None,
+        deny: Vec::new(),
+    };
+    let source = match enforced::read_source(&paths.agents) {
+        Ok(source) => source,
+        Err(error) => {
+            state.source_error = Some(error);
+            return Ok(state);
+        }
+    };
+    if source.claude_deny.is_empty() {
+        return Ok(state);
+    }
+    let present = match enforced::read_settings(&path) {
+        Ok(found) => found.map(|(_, rules)| rules).unwrap_or_default(),
+        Err(error) => {
+            state.file_error = Some(error);
+            Vec::new()
+        }
+    };
+    let adopted = |rule: &String| {
+        manifest.entries.iter().find_map(|entry| match entry {
+            Entry::DenyRule {
+                path: noted_path,
+                value,
+                adopted,
+                ..
+            } if *noted_path == path && value == rule => Some(*adopted),
+            _ => None,
+        })
+    };
+    let mut seen: Vec<&String> = Vec::new();
+    for rule in &source.claude_deny {
+        let (kind, detail) = if let Err(reason) = enforced::check_rule(rule) {
+            ("error", Some(reason))
+        } else if seen.contains(&rule) {
+            (
+                "error",
+                Some("Written twice in the source file.".to_string()),
+            )
+        } else if let Some(error) = &state.file_error {
+            ("error", Some(error.clone()))
+        } else if present.contains(rule) {
+            match adopted(rule) {
+                Some(false) => ("applied", None),
+                _ => ("adopted", None),
+            }
+        } else if !state.available {
+            (
+                "missing",
+                Some("The agents folder is still at ~/.MemoryPilot/agents: run McpHub agents move first.".to_string()),
+            )
+        } else if !state.wired {
+            (
+                "missing",
+                Some(
+                    "Claude Code is not connected: run McpHub agents setup --tools claude."
+                        .to_string(),
+                ),
+            )
+        } else {
+            ("missing", Some("Added at the next sync.".to_string()))
+        };
+        seen.push(rule);
+        state.deny.push(EnforcedRule {
+            rule: rule.clone(),
+            state: kind,
+            detail,
+        });
+    }
+    Ok(state)
 }
 
 /// Les `max` dernières lignes d'erreur du journal de synchronisation, de la plus ancienne à
