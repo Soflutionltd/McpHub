@@ -1992,8 +1992,9 @@ impl ProxyServer {
                     if calls > cfg.max_calls {
                         serde_json::json!({"id": req_id, "ok": false, "error": format!("limite de {} appels atteinte", cfg.max_calls)})
                     } else if let Some(Err(refusal)) = policy.as_ref().map(|p| {
-                        p.check_call(
+                        p.check_tool_call(
                             &call_server,
+                            msg.get("tool").and_then(|v| v.as_str()).unwrap_or(""),
                             msg.get("args").unwrap_or(&serde_json::Value::Null),
                         )
                     }) {
@@ -5220,6 +5221,49 @@ done
         hub.shutdown().await;
     }
 
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn code_mode_refuse_un_argument_sans_valeur_declaree() {
+        let hub = preload_hub(
+            "refus",
+            &["supabase"],
+            crate::config::Preload::None,
+            300_000,
+        );
+        if crate::codemode::find_node(&hub.config.lock().await.code_mode).is_none() {
+            return;
+        }
+        let response = hub
+            .handle_run(
+                Some(json!(1)),
+                json!({
+                    "code": "try { await mcp.call('Supa-Base', 'read_x', {options: {projectId: 'AUTRE'}}); return 'parti'; } catch (e) { return String(e.message || e); }",
+                    "policy": {"refused_args": {"supabase": [
+                        {"argument": "project_id", "message": "No Supabase project is declared for demo: add aliases.supabaseProjectId."}
+                    ]}}
+                }),
+            )
+            .await;
+        let text = response.result.expect("resultat")["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            text.contains(
+                "No Supabase project is declared for demo: add aliases.supabaseProjectId."
+            ),
+            "{}",
+            text
+        );
+        assert!(
+            text.contains("\"policy\": \"enforced\"") || text.contains("\"policy\":\"enforced\""),
+            "{}",
+            text
+        );
+        assert!(!hub.child_manager.is_running("supabase").await);
+        hub.shutdown().await;
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn ressources_et_prompts_passent_par_les_controles_des_serveurs() {
@@ -5439,6 +5483,7 @@ done
             json!({"denied_servers": [1]}),
             json!({"pinned_args": {"supabase": "xyz"}}),
             json!({"allowed_server": ["supabase"]}),
+            json!({"refused_args": {"supabase": [{"argument": "project_id"}]}}),
         ] {
             let response = hub
                 .handle_run(

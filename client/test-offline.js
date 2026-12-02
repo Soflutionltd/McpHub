@@ -1,7 +1,7 @@
 // Offline tests: index.js against a fake McpHub daemon (SSE), no real servers,
 // no user files. Run with `npm run test:offline`.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +19,10 @@ const runs = [];
 let declareRunPolicy = true;
 // A daemon that predates tenants does not declare `_mcphub_context` on mcphub_call.
 let declareTenantContext = true;
+// A daemon that predates refused arguments does not list `refused_args` in that policy.
+let declareRefusedArgs = true;
+// Servers the hub does not have: 'result' answers like a tool error, 'throw' like a protocol error.
+const unknownServers = new Map();
 
 function fakeHub() {
   const hub = new McpServer({ name: 'fake-hub', version: '1.0.0' });
@@ -36,6 +40,10 @@ function fakeHub() {
     },
     async (args) => {
       received.push(args);
+      if (unknownServers.get(args.server) === 'throw') throw new Error(`Unknown server: ${args.server}`);
+      if (unknownServers.has(args.server)) {
+        return { content: [{ type: 'text', text: `Unknown server: ${args.server}` }], isError: true };
+      }
       if (args.tool === 'send_email') return new Promise(() => {});
       if (args.tool === 'slow_report') {
         await new Promise((resolve) => setTimeout(resolve, 600));
@@ -91,7 +99,13 @@ function fakeHub() {
       inputSchema: z.object({
         code: z.string(),
         timeout_secs: z.number().optional(),
-        ...(declareRunPolicy ? { policy: z.record(z.string(), z.unknown()).optional() } : {})
+        ...(declareRunPolicy
+          ? {
+              policy: declareRefusedArgs
+                ? z.looseObject({ refused_args: z.unknown().optional() }).optional()
+                : z.record(z.string(), z.unknown()).optional()
+            }
+          : {})
       })
     },
     async (args) => {
@@ -171,6 +185,16 @@ await writeFile(
       // Neither workspaces nor aliases: chosen by name only, never a crash.
       bare: {
         allowedServers: ['supabase']
+      },
+      // Any server can pin any argument, next to the three alias shortcuts.
+      pinned: {
+        workspaces: [join(home, 'pinned')],
+        aliases: { appStoreAppId: '1234567890', cloudflareProject: 'pinned-web' },
+        allowedServers: ['*'],
+        pinnedArgs: {
+          weather: { region: 'eu', units: 2 },
+          'Task-Board': { board_id: 'b-1' }
+        }
       }
     }
   })
@@ -399,6 +423,27 @@ try {
   const toon = await client.callTool(call('list_rows', { format: 'toon', fields: ['id', 'name'] }));
   assert.equal(text(toon), 'rows[3]{id,name}:\n  1,alpha\n  2,beta\n  3,gamma\ntags: []');
 
+  // An alias a project leaves out refuses its argument in a script too, with the message of
+  // mcphub_call: the daemon applies these refused_args to every mcp.call.
+  const refusedArgs = (project, ...servers) => {
+    const message = (label, alias) =>
+      `No ${label} is declared for ${project}: add aliases.${alias} to this project in ${join(home, 'projects.json')} (read again on the next call).`;
+    const every = {
+      supabase: [{ argument: 'project_id', message: message('Supabase project', 'supabaseProjectId') }],
+      'app-store-connect': [{ argument: 'appId', message: message('App Store app', 'appStoreAppId') }],
+      'appstore-operator': [{ argument: 'appId', message: message('App Store app', 'appStoreAppId') }],
+      'cf-orchestrator': [
+        {
+          argument: 'cf_project_name',
+          tools: ['add_project'],
+          message: message('Cloudflare project', 'cloudflareProject')
+        }
+      ]
+    };
+    return Object.fromEntries(servers.map((server) => [server, every[server]]));
+  };
+  const appAndSite = ['app-store-connect', 'appstore-operator', 'cf-orchestrator'];
+
   // A script outside any project runs without a policy, except for servers owned by a project.
   const run = (extra = {}) => client.callTool({ name: 'mcphub_run', arguments: { code: 'return 42;', ...extra } });
   assert.equal(JSON.parse(text(await run())).result, 42);
@@ -435,7 +480,8 @@ try {
   assert.equal(JSON.parse(text(await run({ working_dir: acme }))).policy, 'enforced');
   assert.deepEqual(runs.at(-1).policy, {
     allowed_servers: ['db', 'supabase', 'acme-crm'],
-    pinned_args: { supabase: { project_id: 'ref-acme' } }
+    pinned_args: { supabase: { project_id: 'ref-acme' } },
+    refused_args: refusedArgs('acme', ...appAndSite)
   });
 
   // A project without aliases says what is missing instead of failing on undefined.
@@ -513,8 +559,219 @@ try {
   await run({ working_dir: open });
   assert.deepEqual(runs.at(-1).policy, {
     denied_servers: ['acme-crm'],
-    pinned_args: { supabase: { project_id: 'ref-open' } }
+    pinned_args: { supabase: { project_id: 'ref-open' } },
+    refused_args: refusedArgs('open', ...appAndSite)
   });
+
+  // pinnedArgs: any server pins any argument, with one check for call, batch and run.
+  const pinnedDir = join(home, 'pinned');
+  const pinnedCall = (server, tool, args, extra = {}) =>
+    client.callTool({
+      name: 'mcphub_call',
+      arguments: { server, tool, arguments: args, working_dir: pinnedDir, ...extra }
+    });
+  const sentTo = (tool) => received.filter((item) => item.tool === tool);
+  assert.equal(text(await pinnedCall('weather', 'forecast', { region: 'eu', units: 2, city: 'Lyon' })), 'done forecast');
+  // A pinned argument left out is neither refused nor filled in: the call goes as written.
+  assert.equal(text(await pinnedCall('weather', 'forecast', { city: 'Lyon' })), 'done forecast');
+  assert.deepEqual(sentTo('forecast').at(-1).arguments, { city: 'Lyon' });
+  assert.equal(text(await pinnedCall('weather', 'forecast', { region: null })), 'done forecast');
+  const forecasts = sentTo('forecast').length;
+  const otherRegion = await pinnedCall('weather', 'forecast', { region: 'us' });
+  assert.equal(otherRegion.isError, true);
+  assert.match(
+    text(otherRegion),
+    /Argument "region" of server "weather" is pinned for project "pinned": got "us" \(string\)\. Pass "eu" \(string\) or leave "region" out; the value comes from pinnedArgs\.weather\.region of this project in .*projects\.json\./
+  );
+  // The type counts: "2" is not 2.
+  const wrongType = await pinnedCall('weather', 'forecast', { units: '2' });
+  assert.equal(wrongType.isError, true);
+  assert.match(text(wrongType), /got "2" \(string\)\. Pass 2 \(number\)/);
+  assert.match(text(await pinnedCall('weather', 'forecast', { region: ['eu'] })), /got \["eu"\] \(array\)/);
+  // Neither the spelling of the server or of the argument, nor nesting, gets around a pin.
+  for (const [server, args] of [
+    ['WEATHER', { Region: 'us' }],
+    ['weather', { filters: [{ city: 'Lyon', region: 'us' }] }],
+    ['task_board', { boardId: 'b-2' }],
+    ['taskboard', { card: { 'Board-ID': 'b-2' } }]
+  ]) {
+    const variant = await pinnedCall(server, 'forecast', args);
+    assert.equal(variant.isError, true, JSON.stringify([server, args]));
+    assert.match(text(variant), /is pinned for project "pinned"/);
+  }
+  assert.equal(text(await pinnedCall('task_board', 'forecast', { boardId: 'b-1' })), 'done forecast');
+  assert.equal(sentTo('forecast').length, forecasts + 1);
+  // A batch checks each call on its own: the one aimed elsewhere is refused, the others run.
+  const pinnedBatch = JSON.parse(
+    text(
+      await client.callTool({
+        name: 'mcphub_batch',
+        arguments: {
+          working_dir: pinnedDir,
+          calls: [
+            { id: 'ok', server: 'weather', tool: 'forecast', arguments: { region: 'eu' } },
+            { id: 'elsewhere', server: 'weather', tool: 'forecast', arguments: { region: 'us' } },
+            { id: 'nested', server: 'Task-Board', tool: 'forecast', arguments: { cards: [{ board_id: 'b-9' }] } },
+            { id: 'app', server: 'app-store-connect', tool: 'forecast', arguments: { appId: '999' } }
+          ]
+        }
+      })
+    )
+  ).results;
+  assert.deepEqual(pinnedBatch.map((item) => [item.id, item.ok]), [
+    ['ok', true],
+    ['elsewhere', false],
+    ['nested', false],
+    ['app', false]
+  ]);
+  assert.match(pinnedBatch[1].error, /Argument "region" of server "weather" is pinned/);
+  assert.match(pinnedBatch[2].error, /Argument "board_id" of server "Task-Board" is pinned/);
+  assert.match(pinnedBatch[3].error, /App Store app mismatch for pinned: expected 1234567890\./);
+  assert.equal(sentTo('forecast').length, forecasts + 2);
+  // A script gets the same pins: the daemon applies them to every mcp.call.
+  await run({ working_dir: pinnedDir });
+  assert.deepEqual(runs.at(-1).policy, {
+    denied_servers: ['acme-crm'],
+    pinned_args: {
+      weather: { region: 'eu', units: 2 },
+      'Task-Board': { board_id: 'b-1' },
+      'app-store-connect': { appId: '1234567890' },
+      'appstore-operator': { appId: '1234567890' },
+      'cf-orchestrator': { cf_project_name: 'pinned-web' }
+    },
+    // Every alias it declares is pinned; only the one it leaves out is refused.
+    refused_args: refusedArgs('pinned', 'supabase')
+  });
+  // A project that declares none of the three aliases refuses all three arguments.
+  await run({ project: 'bare' });
+  assert.deepEqual(runs.at(-1).policy, {
+    allowed_servers: ['supabase'],
+    denied_servers: ['acme-crm'],
+    refused_args: refusedArgs('bare', 'supabase', ...appAndSite)
+  });
+  // Outside any project, still no rule on these arguments.
+  await run({ working_dir: join(home, 'elsewhere') });
+  assert.deepEqual(runs.at(-1).policy, { denied_servers: ['acme-crm'] });
+  // A daemon that predates refused_args gets the argument pinned to null, which it refuses
+  // too; the Cloudflare rule, limited to add_project, cannot be written that way.
+  declareRefusedArgs = false;
+  const olderDaemon = new Client({ name: 'mcphub-offline-older-daemon', version: '1.0.0' });
+  await olderDaemon.connect(
+    new StdioClientTransport({
+      command: process.execPath,
+      args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+      cwd: new URL('.', import.meta.url).pathname,
+      env: { ...process.env, ...clientEnv },
+      stderr: 'pipe'
+    })
+  );
+  try {
+    await olderDaemon.callTool({ name: 'mcphub_run', arguments: { code: 'return 42;', working_dir: pinnedDir } });
+    assert.deepEqual(runs.at(-1).policy, {
+      denied_servers: ['acme-crm'],
+      pinned_args: {
+        weather: { region: 'eu', units: 2 },
+        'Task-Board': { board_id: 'b-1' },
+        supabase: { project_id: null },
+        'app-store-connect': { appId: '1234567890' },
+        'appstore-operator': { appId: '1234567890' },
+        'cf-orchestrator': { cf_project_name: 'pinned-web' }
+      }
+    });
+    await olderDaemon.callTool({ name: 'mcphub_run', arguments: { code: 'return 42;', working_dir: open } });
+    assert.deepEqual(runs.at(-1).policy, {
+      denied_servers: ['acme-crm'],
+      pinned_args: {
+        supabase: { project_id: 'ref-open' },
+        'app-store-connect': { appId: null },
+        'appstore-operator': { appId: null }
+      }
+    });
+  } finally {
+    declareRefusedArgs = true;
+    await olderDaemon.close();
+  }
+  // The three alias shortcuts refuse what they always refused.
+  for (const server of ['app-store-connect', 'appstore_operator']) {
+    const otherApp = await pinnedCall(server, 'list_builds', { appId: '999' });
+    assert.equal(otherApp.isError, true, server);
+    assert.match(text(otherApp), /App Store app mismatch for pinned: expected 1234567890\./);
+    assert.equal(text(await pinnedCall(server, 'list_builds', { appId: '1234567890' })), 'done list_builds');
+    assert.equal(text(await pinnedCall(server, 'list_builds', {})), 'done list_builds');
+  }
+  const otherSite = await pinnedCall('cf-orchestrator', 'add_project', { cf_project_name: 'other-web' });
+  assert.equal(otherSite.isError, true);
+  assert.match(text(otherSite), /Cloudflare project mismatch for pinned: expected pinned-web\./);
+  assert.equal(
+    text(await pinnedCall('cf-orchestrator', 'add_project', { cf_project_name: 'pinned-web' })),
+    'done add_project'
+  );
+  // In mcphub_call the Cloudflare alias only guards add_project, as it always did.
+  assert.equal(
+    text(await pinnedCall('cf-orchestrator', 'deploy_status', { cf_project_name: 'other-web' })),
+    'done deploy_status'
+  );
+  // An alias left out refuses its argument and says which alias to add.
+  const noSupabase = await pinnedCall('supabase', 'read_row', { project_id: 'x' });
+  assert.equal(noSupabase.isError, true);
+  assert.match(text(noSupabase), /No Supabase project is declared for pinned: add aliases\.supabaseProjectId/);
+  const noApp = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'app-store-connect', tool: 'list_builds', arguments: { appId: '999' }, working_dir: open }
+  });
+  assert.equal(noApp.isError, true);
+  assert.match(text(noApp), /No App Store app is declared for open: add aliases\.appStoreAppId/);
+  // A project without a pin for a server, or no project at all, lets the argument through.
+  for (const extra of [{ working_dir: open }, { working_dir: join(home, 'elsewhere') }]) {
+    const free = await client.callTool({
+      name: 'mcphub_call',
+      arguments: { server: 'weather', tool: 'forecast', arguments: { region: 'us' }, ...extra }
+    });
+    assert.equal(text(free), 'done forecast');
+  }
+
+  // A pin that cannot be read is an error on every call until the file is fixed, never ignored.
+  const projectsFile = join(home, 'projects.json');
+  const validProjects = await readFile(projectsFile, 'utf8');
+  const withPinned = async (change) => {
+    const edited = JSON.parse(validProjects);
+    change(edited.projects.pinned);
+    await writeFile(projectsFile, JSON.stringify(edited));
+    try {
+      const answer = await pinnedCall('weather', 'forecast', { region: 'eu' });
+      return answer.isError ? text(answer) : 'accepted';
+    } catch (error) {
+      return error.message;
+    }
+  };
+  for (const [change, expected] of [
+    [(project) => (project.pinnedArgs = ['weather']), /"pinned"\.pinnedArgs must be an object/],
+    [(project) => (project.pinnedArgs = { weather: 'eu' }), /must map server "weather" to an object/],
+    [(project) => (project.pinnedArgs = { weather: { region: { code: 'eu' } } }), /must pin "weather"\."region" to a string, a number or a boolean/],
+    [(project) => (project.pinnedArgs = { weather: { region: null } }), /must pin "weather"\."region"/],
+    [(project) => (project.pinnedArgs = { weather: { region: 'eu' }, WEATHER: { region: 'us' } }), /names server "WEATHER" twice/],
+    [(project) => (project.pinnedArgs = { weather: { region: 'eu', Region: 'us' } }), /names argument "Region" of server "weather" twice/],
+    [
+      (project) => (project.pinnedArgs = { 'app-store-connect': { app_id: '999' } }),
+      /pins "app-store-connect"\."app_id" to "999" while aliases\.appStoreAppId says "1234567890": keep one of the two/
+    ]
+  ]) {
+    const answer = await withPinned(change);
+    assert.match(answer, /Invalid McpHub projects file .*projects\.json/);
+    assert.match(answer, expected);
+  }
+  // pinnedArgs may restate an alias, or pin the Cloudflare project for every tool of the server.
+  assert.equal(
+    await withPinned((project) => {
+      project.pinnedArgs = { 'cf-orchestrator': { cf_project_name: 'pinned-web' } };
+    }),
+    'accepted'
+  );
+  const everyTool = await pinnedCall('cf-orchestrator', 'deploy_status', { cf_project_name: 'other-web' });
+  assert.equal(everyTool.isError, true);
+  assert.match(text(everyTool), /Argument "cf_project_name" of server "cf-orchestrator" is pinned for project "pinned"/);
+  await writeFile(projectsFile, validProjects);
+  assert.equal(text(await pinnedCall('weather', 'forecast', { region: 'eu' })), 'done forecast');
 
   // A long text is cut and the rest is read by handle, to the last character.
   const cut = await client.callTool(call('big_text', { max_chars: 1000 }));
@@ -666,11 +923,34 @@ try {
     await claudeCode.callTool(bootstrap('deploy'));
     assert.deepEqual(recalls(), [1, 0], 'no trace: full recall');
 
+    // Without settings.memory, the recall is the MemoryPilot one, argument for argument.
+    const recallOf = ({ server, tool, arguments: args, bypass_cache }) => ({ server, tool, args, bypass_cache });
+    assert.deepEqual(recallOf(received.at(-1)), {
+      server: 'MemoryPilot',
+      tool: 'recall',
+      args: { working_dir: workspace, hints: 'deploy', mode: 'safe', compact: true },
+      bypass_cache: true
+    });
+    assert.equal(
+      (await claudeCode.listTools()).tools.find((tool) => tool.name === 'mcphub_bootstrap').description,
+      'Call once per conversation. Resolves project aliases and permissions, then recalls compact MemoryPilot context (in Claude Code, when the MemoryPilot SessionStart hook injected it in the last 10 minutes, only the episodes matching hints). This is the only tool that triggers MemoryPilot implicitly. When the result has securityAlerts, tell the user which tools McpHub blocked and why.'
+    );
+
     await writeTrace(60_000);
     const fresh = JSON.parse(text(await claudeCode.callTool(bootstrap('deploy'))));
     assert.deepEqual(recalls(), [1, 1], 'fresh trace: episodes only');
     assert.match(fresh.memory, /SessionStart hook/);
     assert.deepEqual(fresh.episodes, [{ id: 'ep-1' }]);
+    assert.deepEqual(recallOf(received.at(-1)), {
+      server: 'MemoryPilot',
+      tool: 'recall',
+      args: { working_dir: workspace, hints: 'deploy', episodes_only: true },
+      bypass_cache: true
+    });
+    assert.match(
+      fresh.memory,
+      /^Already in context: injected at \S+ by the MemoryPilot SessionStart hook\. Only episodes matching the hints follow\. For a targeted lookup, call mcphub_call with server MemoryPilot, tool recall and hints\.$/
+    );
 
     await claudeCode.callTool(bootstrap());
     assert.deepEqual(recalls(), [1, 1], 'fresh trace, no hints: no call');
@@ -687,6 +967,133 @@ try {
     await writeTrace(60_000, home);
     await claudeCode.callTool(bootstrap('deploy'));
     assert.deepEqual(recalls(), [4, 1], 'trace for ~: full recall');
+
+    // A hub without any memory server: bootstrap answers without memory and without an error.
+    await rm(traces);
+    const memoryCalls = () => received.filter((call) => ['recall', 'fetch_context'].includes(call.tool)).length;
+    for (const answer of ['result', 'throw']) {
+      unknownServers.set('MemoryPilot', answer);
+      const none = await claudeCode.callTool(bootstrap('deploy'));
+      assert.notEqual(none.isError, true, answer);
+      const plainBootstrap = JSON.parse(text(none));
+      assert.equal(plainBootstrap.workspace, workspace);
+      assert.equal(plainBootstrap.policy, 'none: no McpHub project mapping for this folder, every server is reachable');
+      assert.equal('memory' in plainBootstrap || 'memoryError' in plainBootstrap || 'episodes' in plainBootstrap, false, answer);
+    }
+    unknownServers.clear();
+
+    // settings.memory in config.json, read again at each bootstrap, names the memory server.
+    const hubConfig = join(home, 'config.json');
+    const withConfig = async (config, caller = claudeCode) => {
+      await writeFile(hubConfig, config);
+      return JSON.parse(text(await caller.callTool(bootstrap('deploy'))));
+    };
+    const withMemory = (memory, caller) => withConfig(JSON.stringify({ settings: { memory } }), caller);
+    // false: no memory server, nothing is called.
+    let before = memoryCalls();
+    const off = await withMemory(false);
+    assert.equal(memoryCalls(), before);
+    assert.equal('memory' in off || 'memoryError' in off, false);
+    assert.equal(off.workspace, workspace);
+    // Another server and tool, with fixed arguments next to working_dir, project and hints.
+    await writeTrace(60_000);
+    const notes = await withMemory({ server: 'notes', tool: 'fetch_context', arguments: { limit: 5 } });
+    assert.equal(notes.memory, 'done fetch_context');
+    assert.equal('episodes' in notes, false);
+    assert.deepEqual(recallOf(received.at(-1)), {
+      server: 'notes',
+      tool: 'fetch_context',
+      args: { working_dir: workspace, hints: 'deploy', limit: 5 },
+      bypass_cache: true
+    });
+    // Its own injection trace: absent, the context is recalled; fresh, it is not recalled again.
+    const notesTrace = join(home, 'notes-injections.json');
+    const tracedNotes = { server: 'notes', tool: 'fetch_context', injectionTrace: notesTrace };
+    before = memoryCalls();
+    assert.equal((await withMemory(tracedNotes)).memory, 'done fetch_context');
+    assert.equal(memoryCalls(), before + 1, 'no trace file: recalled');
+    await writeFile(notesTrace, JSON.stringify({ [workspace]: new Date(Date.now() - 60_000).toISOString() }));
+    const injectedNotes = await withMemory(tracedNotes);
+    assert.equal(memoryCalls(), before + 1, 'fresh trace: not recalled again');
+    assert.match(
+      injectedNotes.memory,
+      /^Already in context: injected at \S+ by the notes SessionStart hook\. For a targeted lookup, call mcphub_call with server notes, tool fetch_context and hints\.$/
+    );
+    assert.equal('episodes' in injectedNotes, false);
+    assert.equal((await withMemory(tracedNotes, client)).memory, 'done fetch_context');
+    assert.equal(memoryCalls(), before + 2, 'not Claude Code: recalled');
+    await writeFile(notesTrace, JSON.stringify({ [workspace]: new Date(Date.now() - 11 * 60_000).toISOString() }));
+    await withMemory(tracedNotes);
+    assert.equal(memoryCalls(), before + 3, 'stale trace: recalled');
+    // A known server named in the settings keeps its tool, arguments and trace.
+    const renamed = await withMemory({ server: 'memory_pilot' });
+    assert.deepEqual(renamed.episodes, [{ id: 'ep-1' }]);
+    assert.deepEqual(recallOf(received.at(-1)), {
+      server: 'memory_pilot',
+      tool: 'recall',
+      args: { working_dir: workspace, hints: 'deploy', episodes_only: true },
+      bypass_cache: true
+    });
+    // With another tool of that server, its recall arguments and trace no longer apply.
+    const otherTool = await withMemory({ server: 'MemoryPilot', tool: 'fetch_context' });
+    assert.equal(otherTool.memory, 'done fetch_context');
+    assert.deepEqual(received.at(-1).arguments, { working_dir: workspace, hints: 'deploy' });
+    // Other settings without a memory entry leave the default in place.
+    await withConfig(JSON.stringify({ settings: { agents: { serveSkills: false } } }));
+    assert.equal(received.at(-1).server, 'MemoryPilot');
+    // A configured server the hub does not have is an error that says where to fix it.
+    unknownServers.set('notes', 'result');
+    const missing = await withMemory({ server: 'notes', tool: 'fetch_context' });
+    assert.match(missing.memoryError, /Unknown server: notes Fix settings\.memory\.server in .*config\.json, or set settings\.memory to false\./);
+    assert.equal(missing.workspace, workspace);
+    unknownServers.clear();
+    // A setting that cannot be read is reported, and nothing is called.
+    before = memoryCalls();
+    for (const [memory, expected] of [
+      ['notes', /settings\.memory in .*config\.json is invalid: it must be false or an object\. Write false for no memory server, or \{ "server": "name", "tool": "name" \}/],
+      [true, /it must be false or an object/],
+      [{ tool: 'fetch_context' }, /"server" must be a server name/],
+      [{ server: 'notes' }, /"tool" must be a tool name/],
+      [{ server: 'notes', tool: 'fetch_context', arguments: ['limit'] }, /"arguments" must be an object/],
+      [{ server: 'notes', tool: 'fetch_context', injectionTrace: 'notes-injections.json' }, /"injectionTrace" must be an absolute path/],
+      [{ server: 'notes', tool: 'fetch_context', trace: notesTrace }, /"trace" is not a known field/]
+    ]) {
+      const invalid = await withMemory(memory);
+      assert.match(invalid.memoryError, expected);
+      assert.equal(invalid.workspace, workspace);
+      assert.equal('memory' in invalid, false);
+    }
+    assert.match((await withConfig('{ "settings": ')).memoryError, /settings\.memory cannot be read: .*config\.json is not valid JSON/);
+    assert.equal(memoryCalls(), before);
+    // The tool description names the memory server set when the client started.
+    const describe = async (memory) => {
+      await writeFile(hubConfig, JSON.stringify({ settings: { memory } }));
+      const started = new Client({ name: 'mcphub-offline-memory', version: '1.0.0' });
+      await started.connect(
+        new StdioClientTransport({
+          command: process.execPath,
+          args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+          cwd: new URL('.', import.meta.url).pathname,
+          env: { ...process.env, ...clientEnv },
+          stderr: 'pipe'
+        })
+      );
+      try {
+        return (await started.listTools()).tools.find((tool) => tool.name === 'mcphub_bootstrap').description;
+      } finally {
+        await started.close();
+      }
+    };
+    assert.equal(
+      await describe(false),
+      'Call once per conversation. Resolves project aliases and permissions. When the result has securityAlerts, tell the user which tools McpHub blocked and why.'
+    );
+    assert.equal(
+      await describe(tracedNotes),
+      'Call once per conversation. Resolves project aliases and permissions, then recalls compact notes context (in Claude Code, when the notes SessionStart hook injected it in the last 10 minutes, nothing is recalled again). This is the only tool that triggers notes implicitly. When the result has securityAlerts, tell the user which tools McpHub blocked and why.'
+    );
+    await rm(hubConfig);
+    await rm(traces);
 
     // Claude Code: names against names.
     const savings = JSON.parse(text(await claudeCode.callTool({ name: 'mcphub_savings', arguments: {} })));

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, normalize, parse, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, parse, sep } from 'node:path';
 
 import { Client, ProtocolError, SdkError, SdkErrorCode, SSEClientTransport } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -93,16 +93,27 @@ const cursorCatalogDescriptionLimit = 200;
 // outil par mcp__<nom>__.
 const hubServerName = 'McpHub';
 
-// Trace des injections du hook SessionStart de MemoryPilot : workspace →
-// horodatage de la dernière injection réussie. À côté de MEMORYPILOT_DB quand
-// il est défini (tests), sinon dans state/ (MemoryPilot --migrate-layout),
-// sinon à la racine pour une installation pas encore rangée.
-const memoryPilotRoot = join(homedir(), '.MemoryPilot');
-const hookInjectionsPath = process.env.MEMORYPILOT_DB
-  ? join(dirname(process.env.MEMORYPILOT_DB), 'session-hook-injections.json')
-  : existsSync(join(memoryPilotRoot, 'state'))
-    ? join(memoryPilotRoot, 'state', 'session-hook-injections.json')
-    : join(memoryPilotRoot, 'session-hook-injections.json');
+// Serveurs de mémoire reconnus sans réglage. `settings.memory` de config.json désigne un autre
+// serveur, ou remplace un de ces champs.
+// `injectionTrace` : fichier où un hook de début de session note, par dossier, l'heure de sa
+// dernière injection réussie. `injectedArguments` : arguments de l'appel réduit fait quand la
+// mémoire est déjà dans le contexte (sa réponse JSON porte `episodes`).
+const memoryPresets = [
+  {
+    server: 'MemoryPilot',
+    tool: 'recall',
+    arguments: { mode: 'safe', compact: true },
+    injectedArguments: { episodes_only: true },
+    // À côté de MEMORYPILOT_DB quand il est défini (tests), sinon dans state/
+    // (MemoryPilot --migrate-layout), sinon à la racine pour une installation pas encore rangée.
+    injectionTrace: ((root) =>
+      process.env.MEMORYPILOT_DB
+        ? join(dirname(process.env.MEMORYPILOT_DB), 'session-hook-injections.json')
+        : existsSync(join(root, 'state'))
+          ? join(root, 'state', 'session-hook-injections.json')
+          : join(root, 'session-hook-injections.json'))(join(homedir(), '.MemoryPilot'))
+  }
+];
 // Au-delà, la session a pu être compactée ou reprise ailleurs : recall complet.
 const hookInjectionMaxAgeMs = 10 * 60_000;
 
@@ -117,10 +128,32 @@ const agentsDirectory = resolveAgentsDirectory({
 // lecture l'attend, pas plus longtemps que ce délai : au-delà il reçoit ce qui est lu.
 const skillsFirstReadWaitMs = 10_000;
 
+// Alias historiques d'un projet : chacun épingle un argument d'un serveur, comme le ferait
+// `pinnedArgs`. Sans l'alias, l'argument est refusé (aucune valeur n'est déclarée).
+const aliasPins = [
+  { alias: 'supabaseProjectId', label: 'Supabase project', servers: ['supabase'], argument: 'project_id' },
+  {
+    alias: 'appStoreAppId',
+    label: 'App Store app',
+    servers: ['app-store-connect', 'appstore-operator'],
+    argument: 'appId'
+  },
+  // mcphub_call et mcphub_batch ne contrôlent que add_project, comme ils l'ont toujours fait.
+  {
+    alias: 'cloudflareProject',
+    label: 'Cloudflare project',
+    servers: ['cf-orchestrator'],
+    argument: 'cf_project_name',
+    tools: ['add_project']
+  }
+];
+
 // projects.json est relu dès qu'il change (date et taille) : une règle ajoutée ou
 // corrigée s'applique à l'appel suivant, sans relancer le client.
 let projectsConfig = { projects: {} };
 let serverOwners = new Map();
+/** @type {WeakMap<object, Map<string, { server: string, pins: object[] }>>} */
+let projectPins = new WeakMap();
 let projectsFingerprint;
 await refreshProjects();
 
@@ -235,8 +268,12 @@ async function refreshProjects() {
   if (fingerprint === projectsFingerprint) return;
   const config = await readProjects(projectsPath);
   const owners = buildServerOwners(config.projects);
+  const pins = new WeakMap(
+    Object.entries(config.projects).map(([name, project]) => [project, buildProjectPins(name, project)])
+  );
   projectsConfig = config;
   serverOwners = owners;
+  projectPins = pins;
   projectsFingerprint = fingerprint;
 }
 
@@ -266,6 +303,104 @@ function buildServerOwners(projects) {
     }
   }
   return owners;
+}
+
+// Nom d'argument comparé comme le moteur de mcphub_run le compare : `project_id`,
+// `projectId` et `Project-ID` désignent le même argument.
+function argumentKey(name) {
+  return String(name).replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+}
+
+// Arguments épinglés d'un projet, par serveur : `pinnedArgs` (n'importe quel serveur,
+// n'importe quel argument) et les alias historiques, vérifiés par le même contrôle dans
+// mcphub_call, mcphub_batch et, transmis au moteur, mcphub_run.
+function buildProjectPins(projectName, projectConfig) {
+  const invalid = (reason) =>
+    new Error(`Invalid McpHub projects file ${projectsPath}: "${projectName}".pinnedArgs ${reason}`);
+  const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const servers = new Map();
+  const pinsOf = (server) => {
+    const key = serverKey(server);
+    if (!servers.has(key)) servers.set(key, { server, pins: [] });
+    return servers.get(key).pins;
+  };
+
+  const declared = projectConfig.pinnedArgs ?? {};
+  if (!isObject(declared)) throw invalid('must be an object of { "server": { "argument": value } }.');
+  for (const [server, pinned] of Object.entries(declared)) {
+    if (!serverKey(server) || !isObject(pinned)) {
+      throw invalid(`must map server "${server}" to an object of { "argument": value }.`);
+    }
+    if (servers.has(serverKey(server))) {
+      throw invalid(`names server "${server}" twice (case, "-", "_" and spaces do not count).`);
+    }
+    const pins = pinsOf(server);
+    for (const [argument, value] of Object.entries(pinned)) {
+      const key = argumentKey(argument);
+      if (!key || !['string', 'number', 'boolean'].includes(typeof value)) {
+        throw invalid(`must pin "${server}"."${argument}" to a string, a number or a boolean.`);
+      }
+      if (pins.some((pin) => pin.key === key)) {
+        throw invalid(`names argument "${argument}" of server "${server}" twice (case and separators do not count).`);
+      }
+      pins.push({ argument, key, value, declared: true, source: `pinnedArgs.${server}.${argument}` });
+    }
+  }
+
+  const aliases = projectConfig.aliases ?? {};
+  for (const { alias, label, servers: aliasServers, argument, tools } of aliasPins) {
+    const value = aliases[alias];
+    for (const server of aliasServers) {
+      const pins = pinsOf(server);
+      const key = argumentKey(argument);
+      const explicit = pins.find((pin) => pin.key === key);
+      if (explicit && value && explicit.value !== value) {
+        throw invalid(
+          `pins "${server}"."${explicit.argument}" to ${JSON.stringify(explicit.value)} while aliases.${alias} says ${JSON.stringify(value)}: keep one of the two.`
+        );
+      }
+      if (explicit) continue;
+      pins.push({ argument, key, value, declared: Boolean(value), source: `aliases.${alias}`, alias, label, tools });
+    }
+  }
+  return servers;
+}
+
+// Première valeur d'un argument épinglé qui contredit le projet, à n'importe quelle
+// profondeur (même règle que le moteur de mcphub_run). Un argument absent ou null passe :
+// l'appel part tel quel, rien n'est ajouté.
+function pinnedMismatch(value, pin) {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = pinnedMismatch(item, pin);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (value === null || typeof value !== 'object') return undefined;
+  for (const [name, child] of Object.entries(value)) {
+    if (argumentKey(name) === pin.key && child !== null && child !== undefined) {
+      if (!pin.declared || child !== pin.value) return { name, value: child };
+    }
+    const found = pinnedMismatch(child, pin);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function describeValue(value) {
+  const text = JSON.stringify(value) ?? String(value);
+  const kind = Array.isArray(value) ? 'array' : typeof value;
+  return `${text.length > 80 ? `${text.slice(0, 80)}…` : text} (${kind})`;
+}
+
+function pinRefusal(pin, found, server, projectName) {
+  if (!pin.declared) {
+    return `No ${pin.label} is declared for ${projectName}: add aliases.${pin.alias} to this project in ${projectsPath} (read again on the next call).`;
+  }
+  const fix = `Pass ${describeValue(pin.value)} or leave "${found.name}" out; the value comes from ${pin.source} of this project in ${projectsPath}.`;
+  if (pin.alias) return `${pin.label} mismatch for ${projectName}: expected ${pin.value}. ${fix}`;
+  return `Argument "${found.name}" of server "${server}" is pinned for project "${projectName}": got ${describeValue(found.value)}. ${fix}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -994,7 +1129,7 @@ class UnknownOutcomeError extends Error {
   }
 }
 
-// `replaySafe` : lecture pure (recherche, recall MemoryPilot), rejouable même après
+// `replaySafe` : lecture pure (recherche, recall de mémoire), rejouable même après
 // une coupure. Les appels d'outils et le code mode ne sont jamais rejoués une fois
 // envoyés.
 // Le secours stdio lance son propre McpHub, avec sa propre copie des jetons OAuth :
@@ -1181,40 +1316,10 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
   }
 
   const securedArgs = { ...args };
-  const aliases = projectConfig.aliases ?? {};
-  const key = serverKey(server);
-
-  if (
-    key === 'supabase' &&
-    securedArgs.project_id &&
-    securedArgs.project_id !== aliases.supabaseProjectId
-  ) {
-    throw new Error(
-      aliases.supabaseProjectId
-        ? `Supabase project mismatch for ${projectName}: expected ${aliases.supabaseProjectId}.`
-        : `No Supabase project is declared for ${projectName}: add aliases.supabaseProjectId to this project in ${projectsPath} (read again on the next call).`
-    );
-  }
-
-  if (
-    (key === 'appstoreconnect' || key === 'appstoreoperator') &&
-    securedArgs.appId &&
-    securedArgs.appId !== aliases.appStoreAppId
-  ) {
-    throw new Error(
-      `App Store app mismatch for ${projectName}: expected ${aliases.appStoreAppId}.`
-    );
-  }
-
-  if (
-    key === 'cforchestrator' &&
-    tool === 'add_project' &&
-    securedArgs.cf_project_name &&
-    securedArgs.cf_project_name !== aliases.cloudflareProject
-  ) {
-    throw new Error(
-      `Cloudflare project mismatch for ${projectName}: expected ${aliases.cloudflareProject}.`
-    );
+  for (const pin of projectPins.get(projectConfig)?.get(serverKey(server))?.pins ?? []) {
+    if (pin.tools && !pin.tools.includes(tool)) continue;
+    const found = pinnedMismatch(securedArgs, pin);
+    if (found) throw new Error(pinRefusal(pin, found, server, projectName));
   }
 
   return securedArgs;
@@ -1222,27 +1327,41 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
 
 // Dans un script mcphub_run les appels partent du moteur, pas d'ici : les
 // règles du projet lui sont transmises et c'est lui qui les applique à chaque
-// mcp.call. Reprend exactement ce que enforceProjectPolicy vérifie.
-function runPolicyFor(projectConfig, workingDirectory) {
+// mcp.call. Les arguments épinglés sont ceux que enforceProjectPolicy vérifie.
+// `refusesArguments` : le moteur connaît `refused_args` (argument d'un alias non déclaré,
+// refusé avec le message de mcphub_call). Un moteur plus ancien reçoit à la place un
+// argument épinglé à null, qu'il refuse aussi, sauf pour une règle limitée à certains outils.
+function runPolicyFor(projectName, projectConfig, workingDirectory, refusesArguments) {
   // Noms tels qu'écrits dans projects.json (le démon les normalise comme ici).
   const denied = Object.values(projectsConfig.projects ?? {})
     .flatMap((config) => config.ownedServers ?? [])
     .filter((server) => !ownerAllows(server, workingDirectory));
   if (!projectConfig) return denied.length ? { denied_servers: denied } : undefined;
 
-  const aliases = projectConfig.aliases ?? {};
-  const pinned = {
-    ...(aliases.supabaseProjectId ? { supabase: { project_id: aliases.supabaseProjectId } } : {}),
-    ...(aliases.appStoreAppId
-      ? {
-          'app-store-connect': { appId: aliases.appStoreAppId },
-          'appstore-operator': { appId: aliases.appStoreAppId }
-        }
-      : {}),
-    ...(aliases.cloudflareProject
-      ? { 'cf-orchestrator': { cf_project_name: aliases.cloudflareProject } }
-      : {})
-  };
+  const perServer = (entry) =>
+    Object.fromEntries(
+      [...(projectPins.get(projectConfig)?.values() ?? [])]
+        .map(({ server, pins }) => [server, entry(pins)])
+        .filter(([, value]) => Object.keys(value).length)
+    );
+  const pinned = perServer((pins) =>
+    Object.fromEntries(
+      pins
+        .filter((pin) => pin.declared || (!refusesArguments && !pin.tools))
+        .map((pin) => [pin.argument, pin.declared ? pin.value : null])
+    )
+  );
+  const refused = refusesArguments
+    ? perServer((pins) =>
+        pins
+          .filter((pin) => !pin.declared)
+          .map((pin) => ({
+            argument: pin.argument,
+            ...(pin.tools ? { tools: pin.tools } : {}),
+            message: pinRefusal(pin, undefined, undefined, projectName)
+          }))
+      )
+    : {};
   return {
     ...(allowsEveryServer(projectConfig)
       ? {}
@@ -1252,7 +1371,8 @@ function runPolicyFor(projectConfig, workingDirectory) {
           )
         }),
     ...(denied.length ? { denied_servers: denied } : {}),
-    ...(Object.keys(pinned).length ? { pinned_args: pinned } : {})
+    ...(Object.keys(pinned).length ? { pinned_args: pinned } : {}),
+    ...(Object.keys(refused).length ? { refused_args: refused } : {})
   };
 }
 
@@ -1263,7 +1383,9 @@ async function daemonEnforcesRunPolicy() {
   if (connection.enforcesRunPolicy === undefined) {
     const { tools } = await connection.client.listTools();
     const run = tools.find((tool) => tool.name === 'mcphub_run');
-    connection.enforcesRunPolicy = Boolean(run?.inputSchema?.properties?.policy);
+    const policy = run?.inputSchema?.properties?.policy;
+    connection.enforcesRunPolicy = Boolean(policy);
+    connection.refusesRunArguments = Boolean(policy?.properties?.refused_args);
   }
   return connection.enforcesRunPolicy;
 }
@@ -1310,30 +1432,102 @@ async function assertTenantSupport(workingDirectory) {
   }
 }
 
-// Le recall MemoryPilot n'est déclenché que par mcphub_bootstrap : il ne doit
-// jamais retarder un appel Supabase ou Cloudflare qui n'en a pas besoin.
-// Le processus vit aussi longtemps que la fenêtre Cursor, donc sur plusieurs
-// conversations : seuls les appels simultanés identiques partagent un recall.
-function recallContext(projectName, workspace, hints) {
-  const key = JSON.stringify([projectName, workspace, hints || '']);
-  const pending = pendingBootstraps.get(key);
-  if (pending) return pending;
+// Serveur de mémoire du bootstrap : `settings.memory` de config.json, relu à chaque
+// bootstrap. Sans réglage, le premier serveur reconnu (memoryPresets), et un hub qui ne
+// l'a pas répond sans mémoire. `false` : aucun serveur de mémoire.
+async function readMemorySource() {
+  let text;
+  try {
+    text = await readFile(hubConfigPath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return { source: { ...memoryPresets[0], implicit: true } };
+    return { error: `settings.memory cannot be read: ${hubConfigPath}: ${errorMessage(error)}` };
+  }
+  let setting;
+  try {
+    setting = JSON.parse(text)?.settings?.memory;
+  } catch (error) {
+    return { error: `settings.memory cannot be read: ${hubConfigPath} is not valid JSON (${errorMessage(error)}).` };
+  }
+  if (setting === undefined) return { source: { ...memoryPresets[0], implicit: true } };
+  if (setting === false) return {};
 
-  const recall = callHubTool('mcphub_call', {
+  const invalid = (reason) => ({
+    error: `settings.memory in ${hubConfigPath} is invalid: ${reason}. Write false for no memory server, or { "server": "name", "tool": "name" } with optional "arguments" (an object) and "injectionTrace" (an absolute path).`
+  });
+  if (setting === null || typeof setting !== 'object' || Array.isArray(setting)) {
+    return invalid('it must be false or an object');
+  }
+  const unknown = Object.keys(setting).find(
+    (key) => !['server', 'tool', 'arguments', 'injectionTrace'].includes(key)
+  );
+  if (unknown) return invalid(`"${unknown}" is not a known field`);
+  const { server, arguments: fixedArguments, injectionTrace } = setting;
+  if (typeof server !== 'string' || !serverKey(server)) return invalid('"server" must be a server name');
+  const preset = memoryPresets.find((known) => serverKey(known.server) === serverKey(server));
+  const tool = setting.tool ?? preset?.tool;
+  if (typeof tool !== 'string' || !tool.trim()) return invalid('"tool" must be a tool name');
+  if (
+    fixedArguments !== undefined &&
+    (fixedArguments === null || typeof fixedArguments !== 'object' || Array.isArray(fixedArguments))
+  ) {
+    return invalid('"arguments" must be an object');
+  }
+  if (injectionTrace !== undefined && (typeof injectionTrace !== 'string' || !isAbsolute(injectionTrace))) {
+    return invalid('"injectionTrace" must be an absolute path');
+  }
+  return {
+    source: {
+      // Les champs du serveur reconnu ne valent que pour son outil.
+      ...(tool === preset?.tool ? preset : {}),
+      server,
+      tool,
+      ...(fixedArguments ? { arguments: fixedArguments } : {}),
+      ...(injectionTrace ? { injectionTrace } : {})
+    }
+  };
+}
+
+function memoryCall(source, projectName, workspace, hints, extraArguments) {
+  return callHubTool('mcphub_call', {
     ...hubContext(workspace),
-    server: 'MemoryPilot',
-    tool: 'recall',
+    server: source.server,
+    tool: source.tool,
     arguments: {
       working_dir: workspace,
       ...(projectName ? { project: projectName } : {}),
-      hints: hints || 'project context',
-      mode: 'safe',
-      compact: true
+      hints,
+      ...extraArguments
     },
     bypass_cache: true
-  }, { replaySafe: true })
-    .then((result) => ({ memory: extractText(result) }))
-    .catch((error) => ({ memoryError: errorMessage(error) }))
+  }, { replaySafe: true });
+}
+
+// Un hub sans le serveur de mémoire reconnu par défaut n'est pas une erreur : pas de mémoire.
+// Un serveur écrit dans les réglages et introuvable en est une, avec où la corriger.
+function memoryFailure(source, message) {
+  if (!unknownServerPattern.test(message)) return { memoryError: message };
+  if (source.implicit) return {};
+  return {
+    memoryError: `${message} Fix settings.memory.server in ${hubConfigPath}, or set settings.memory to false.`
+  };
+}
+
+// Le recall de mémoire n'est déclenché que par mcphub_bootstrap : il ne doit
+// jamais retarder un appel Supabase ou Cloudflare qui n'en a pas besoin.
+// Le processus vit aussi longtemps que la fenêtre Cursor, donc sur plusieurs
+// conversations : seuls les appels simultanés identiques partagent un recall.
+function recallContext(source, projectName, workspace, hints) {
+  const key = JSON.stringify([source.server, source.tool, projectName, workspace, hints || '']);
+  const pending = pendingBootstraps.get(key);
+  if (pending) return pending;
+
+  const recall = memoryCall(source, projectName, workspace, hints || 'project context', source.arguments)
+    .then((result) => {
+      const text = extractText(result);
+      return result.isError && unknownServerPattern.test(text) ? memoryFailure(source, text) : { memory: text };
+    })
+    .catch((error) => memoryFailure(source, errorMessage(error)))
     .finally(() => pendingBootstraps.delete(key));
 
   pendingBootstraps.set(key, recall);
@@ -1355,13 +1549,13 @@ function traceCovers(candidate, root) {
   return insideWorkspace(trimmed(candidate), base);
 }
 
-// Le hook SessionStart de MemoryPilot note chaque injection réussie. Pour
+// Le hook de début de session du serveur de mémoire note chaque injection réussie. Pour
 // Claude Code, une trace récente pour ce workspace veut dire que la mémoire est
 // déjà dans le contexte : la rappeler ici la ferait payer deux fois. Les autres
 // clients font toujours le recall complet.
-async function recentHookInjection(workspace) {
-  if (!isClaudeCodeClient()) return undefined;
-  const traces = await readJson(hookInjectionsPath, {});
+async function recentHookInjection(tracePath, workspace) {
+  if (!tracePath || !isClaudeCodeClient()) return undefined;
+  const traces = await readJson(tracePath, {});
   const candidate = normalize(workspace);
   for (const [root, at] of Object.entries(traces ?? {})) {
     if (!traceCovers(candidate, root)) continue;
@@ -1371,24 +1565,41 @@ async function recentHookInjection(workspace) {
   return undefined;
 }
 
-// Faits et jalons déjà injectés par le hook : seuls les épisodes liés à la
-// tâche sont nouveaux, et MemoryPilot les filtre contre ce qu'il a injecté.
-function recallEpisodes(projectName, workspace, hints) {
+// Faits et jalons déjà injectés par le hook : seuls les épisodes liés à la tâche sont
+// nouveaux, et le serveur de mémoire les filtre contre ce qu'il a injecté. Un serveur
+// sans appel réduit (injectedArguments) n'est pas rappelé.
+function recallEpisodes(source, projectName, workspace, hints) {
+  if (!source.injectedArguments) return Promise.resolve({});
   if (!hints?.trim()) return Promise.resolve({ episodes: [] });
-  return callHubTool('mcphub_call', {
-    ...hubContext(workspace),
-    server: 'MemoryPilot',
-    tool: 'recall',
-    arguments: {
-      working_dir: workspace,
-      ...(projectName ? { project: projectName } : {}),
-      hints,
-      episodes_only: true
-    },
-    bypass_cache: true
-  }, { replaySafe: true })
+  return memoryCall(source, projectName, workspace, hints, source.injectedArguments)
     .then((result) => ({ episodes: JSON.parse(extractText(result)).episodes ?? [] }))
     .catch((error) => ({ memoryError: errorMessage(error) }));
+}
+
+// Ce que mcphub_bootstrap rend comme mémoire, selon le serveur réglé et la trace du hook.
+async function bootstrapMemory(projectName, workspace, hints) {
+  const { source, error } = await readMemorySource();
+  if (error) return { memoryError: error };
+  if (!source) return {};
+  const injection = await recentHookInjection(source.injectionTrace, workspace);
+  if (!injection) return recallContext(source, projectName, workspace, hints);
+  return {
+    memory: `Already in context: injected at ${injection.injectedAt} by the ${source.server} SessionStart hook.${source.injectedArguments ? ' Only episodes matching the hints follow.' : ''} For a targeted lookup, call mcphub_call with server ${source.server}, tool ${source.tool} and hints.`,
+    ...(await recallEpisodes(source, projectName, workspace, hints))
+  };
+}
+
+// Description de mcphub_bootstrap, selon le serveur de mémoire réglé au démarrage.
+function bootstrapDescription(source) {
+  const whenInjected = source?.injectedArguments ? 'only the episodes matching hints' : 'nothing is recalled again';
+  const memory = source
+    ? `, then recalls compact ${source.server} context${
+        source.injectionTrace
+          ? ` (in Claude Code, when the ${source.server} SessionStart hook injected it in the last 10 minutes, ${whenInjected})`
+          : ''
+      }. This is the only tool that triggers ${source.server} implicitly.`
+    : '.';
+  return `Call once per conversation. Resolves project aliases and permissions${memory} When the result has securityAlerts, tell the user which tools McpHub blocked and why.`;
 }
 
 function parseSearchPayload(result) {
@@ -1819,8 +2030,7 @@ const projectFields = {
 registerHubTool(
   'mcphub_bootstrap',
   {
-    description:
-      'Call once per conversation. Resolves project aliases and permissions, then recalls compact MemoryPilot context (in Claude Code, when the MemoryPilot SessionStart hook injected it in the last 10 minutes, only the episodes matching hints). This is the only tool that triggers MemoryPilot implicitly. When the result has securityAlerts, tell the user which tools McpHub blocked and why.',
+    description: bootstrapDescription((await readMemorySource()).source),
     inputSchema: {
       ...projectFields,
       hints: z.string().optional().describe('Current task keywords.')
@@ -1844,14 +2054,8 @@ registerHubTool(
     }
     usage.bootstrapCalls += 1;
     markUsageDirty();
-    const injection = await recentHookInjection(workspace);
     const [context, securityAlerts] = await Promise.all([
-      injection
-        ? recallEpisodes(projectName, workspace, hints).then((episodes) => ({
-            memory: `Already in context: injected at ${injection.injectedAt} by the MemoryPilot SessionStart hook. Only episodes matching the hints follow. For a targeted lookup, call mcphub_call with server MemoryPilot, tool recall and hints.`,
-            ...episodes
-          }))
-        : recallContext(projectName, workspace, hints),
+      bootstrapMemory(projectName, workspace, hints),
       readDaemonStatus()
         .then((s) => s.securityAlerts)
         .catch(() => [])
@@ -2090,9 +2294,15 @@ registerHubTool(
   },
   async ({ code, timeout_secs, max_chars, project, working_dir }) => {
     try {
-      const [, projectConfig] = resolveProject(project, working_dir);
-      const policy = runPolicyFor(projectConfig, working_dir);
-      if (policy && !(await daemonEnforcesRunPolicy())) {
+      const [projectName, projectConfig] = resolveProject(project, working_dir);
+      const enforcesPolicy = await daemonEnforcesRunPolicy();
+      const policy = runPolicyFor(
+        projectName,
+        projectConfig,
+        working_dir,
+        (await connectHub()).refusesRunArguments
+      );
+      if (policy && !enforcesPolicy) {
         return textResult(
           'mcphub_run is unavailable here: this folder has project rules and the running McpHub daemon is too old to enforce them inside a script. Update McpHub, or use mcphub_call and mcphub_batch.',
           true

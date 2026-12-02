@@ -9,7 +9,10 @@
         "iosBundleId": "com.example.demo",
         "cloudflareProject": "demo-web"
       },
-      "allowedServers": ["MemoryPilot", "supabase", "cloudflare", "context7", "github"]
+      "allowedServers": ["MemoryPilot", "supabase", "cloudflare", "context7", "github", "weather"],
+      "pinnedArgs": {
+        "weather": { "region": "eu" }
+      }
     },
     "acme": {
       "workspaces": ["/Users/you/Clients/Acme"],
