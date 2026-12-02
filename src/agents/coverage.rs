@@ -73,11 +73,10 @@ pub struct Content {
 }
 
 impl Content {
-    /// Une réserve à montrer d'emblée : le contenu voulu n'arrive peut-être pas, ou n'est pas
-    /// livré du tout faute de liens (un plugin non pris en charge ailleurs que chez Claude
-    /// Code et Cursor reste, lui, un détail).
+    /// Une réserve à montrer d'emblée : le contenu voulu n'arrive peut-être pas (un plugin non
+    /// pris en charge ailleurs que chez Claude Code et Cursor reste, lui, un détail).
     pub fn needs_attention(&self) -> bool {
-        self.state.needs_attention() || (!LINKS_AVAILABLE && self.state == State::Unsupported)
+        self.state.needs_attention()
     }
 }
 
@@ -130,28 +129,40 @@ pub const CODEX_MAX_BYTES: u64 = 32 * 1024;
 
 pub const CODEX_RULES_SOURCE: &str = "https://developers.openai.com/codex/guides/agents-md";
 
-/// McpHub livre les skills, les règles de Cline et de Roo Code et les plugins de Cursor par
-/// des liens symboliques, qu'il ne crée que sous macOS et Linux (`make_symlink` de `sync.rs`
-/// rend une erreur ailleurs). Sous Windows, ces contenus ne sont donc pas livrés.
-pub const LINKS_AVAILABLE: bool = cfg!(unix);
+/// Sous Windows, McpHub livre un dossier (un skill, un plugin de Cursor) par une jonction et
+/// non par un lien symbolique, et les règles de Cline et de Roo Code par une copie générée :
+/// voir `link.rs`. L'état d'un outil le dit, avec ce qu'une jonction exige.
+pub const JUNCTIONS: bool = cfg!(windows);
 
-/// Ce qu'un contenu livré par lien devient là où McpHub ne crée pas de lien.
-pub fn without_links(what: &str) -> Reading {
-    Reading {
-        state: State::Unsupported,
-        detail: Some(format!(
-            "Not delivered on Windows: McpHub delivers {} through symbolic links, which it only creates on macOS and Linux.",
-            what
-        )),
-        action: None,
-        source: "",
+/// Ce qu'une jonction change à la lecture d'un dossier lié. Les pages citées ici parlent de
+/// liens symboliques ; aucune ne parle de jonction.
+const JUNCTION_NOTE: &str = "On Windows each link is a folder junction, not a symbolic link: it needs a local NTFS disk (no network share), and the documentation McpHub relies on does not mention junctions.";
+
+fn with_junctions(mut reading: Reading, junctions: bool) -> Reading {
+    if junctions {
+        reading.detail = Some(match reading.detail {
+            Some(detail) => format!("{} {}", detail, JUNCTION_NOTE),
+            None => JUNCTION_NOTE.to_string(),
+        });
     }
+    reading
 }
 
 /// Les règles : l'emplacement où `desired` les écrit est-il lu par l'outil ?
 /// `with_claude` : Claude Code est branché lui aussi.
 pub fn rules(tool: &str, with_claude: bool) -> Reading {
+    rules_on(tool, with_claude, JUNCTIONS)
+}
+
+/// `copied` : les règles de Cline et de Roo Code sont une copie générée, pas un lien.
+fn rules_on(tool: &str, with_claude: bool, copied: bool) -> Reading {
+    const COPY: &str = "Written as a generated copy in this tool's global rules folder, because McpHub cannot link a file on Windows. The copy follows your rules file at each sync: edit that file, not the copy.";
     match tool {
+        "cline" if copied => noted("https://docs.cline.bot/customization/cline-rules", COPY),
+        "roo" if copied => noted(
+            "https://docs.roocode.com/features/custom-instructions",
+            COPY,
+        ),
         // « CLAUDE.md files can import additional files using @path/to/import syntax. Both
         // relative and absolute paths are allowed. » La même page décrit une boîte
         // d'approbation des imports externes, par projet.
@@ -217,6 +228,10 @@ pub fn rules(tool: &str, with_claude: bool) -> Reading {
 /// Les skills. `through_claude` : l'outil ne reçoit aucun lien dans `~/.agents/skills` et lit
 /// ceux de `~/.claude/skills` (Cursor quand Claude Code est branché).
 pub fn skills(tool: &str, through_claude: bool) -> Reading {
+    with_junctions(skills_linked(tool, through_claude), JUNCTIONS)
+}
+
+fn skills_linked(tool: &str, through_claude: bool) -> Reading {
     // La documentation de ces outils nomme le dossier sans dire qu'un dossier lié y est suivi.
     const LINKS: &str = "Each skill is a link to its folder. This tool's documentation names the location, not whether it follows symbolic links.";
     match tool {
@@ -256,6 +271,12 @@ pub fn skills(tool: &str, through_claude: bool) -> Reading {
 /// Les plugins, tels que `desired` les livre : installés dans Claude Code, liés ou importés
 /// dans Cursor, rien ailleurs (seulement leurs skills, voir `desired`).
 pub fn plugins(tool: &str, with_claude: bool) -> Reading {
+    // Seul le plugin lié dans `~/.cursor/plugins/local` passe par un lien de dossier.
+    let linked = tool == "cursor" && !with_claude;
+    with_junctions(plugins_delivered(tool, with_claude), linked && JUNCTIONS)
+}
+
+fn plugins_delivered(tool: &str, with_claude: bool) -> Reading {
     match tool {
         "claude" => noted(
             "https://code.claude.com/docs/en/plugins",
@@ -323,15 +344,59 @@ mod tests {
     }
 
     #[test]
-    fn sans_lien_le_contenu_est_dit_non_livre() {
-        let reading = without_links("skills");
-        assert_eq!(reading.state, State::Unsupported);
-        assert!(reading.state.is_caveat());
+    fn sous_windows_l_etat_dit_la_jonction_et_ce_qu_elle_exige() {
+        for tool in TOOLS {
+            let plain = skills_linked(tool, false);
+            let linked = with_junctions(skills_linked(tool, false), true);
+            // L'emplacement reste celui que l'outil documente : seul le détail change.
+            assert_eq!(linked.state, plain.state, "{}", tool);
+            assert_eq!(linked.source, plain.source, "{}", tool);
+            let detail = linked.detail.unwrap();
+            assert!(detail.ends_with(JUNCTION_NOTE), "{}", tool);
+            assert!(detail.contains("local NTFS disk") && detail.contains("network share"));
+            if let Some(before) = plain.detail {
+                assert!(detail.starts_with(&before), "{}", tool);
+            }
+            let unchanged = with_junctions(skills_linked(tool, false), false);
+            assert_eq!(unchanged.detail, skills_linked(tool, false).detail);
+        }
+        assert_eq!(JUNCTIONS, cfg!(windows));
+        assert_eq!(skills("claude", false).detail.is_some(), JUNCTIONS);
         assert_eq!(
-            reading.detail.as_deref(),
-            Some("Not delivered on Windows: McpHub delivers skills through symbolic links, which it only creates on macOS and Linux.")
+            plugins("cursor", false)
+                .detail
+                .unwrap()
+                .ends_with(JUNCTION_NOTE),
+            JUNCTIONS
         );
-        assert_eq!(LINKS_AVAILABLE, cfg!(unix));
+        // Un plugin importé de Claude Code, ou non livré, ne passe par aucun lien.
+        assert!(!plugins("cursor", true).detail.unwrap().contains("junction"));
+        assert!(!plugins("codex", false).detail.unwrap().contains("junction"));
+    }
+
+    #[test]
+    fn sous_windows_les_regles_de_cline_et_de_roo_sont_une_copie() {
+        for tool in ["cline", "roo"] {
+            let copied = rules_on(tool, false, true);
+            assert_eq!(copied.state, State::Documented, "{}", tool);
+            assert!(copied.source.starts_with("https://"), "{}", tool);
+            let detail = copied.detail.unwrap();
+            assert!(detail.contains("generated copy") && detail.contains("at each sync"));
+            assert!(!detail.contains("Linked"), "{}", tool);
+        }
+        assert!(rules_on("cline", false, false)
+            .detail
+            .unwrap()
+            .starts_with("Linked into"));
+        // Les autres outils reçoivent leurs règles sans lien : rien ne change pour eux.
+        for tool in ["claude", "codex", "gemini", "opencode"] {
+            assert_eq!(
+                rules_on(tool, false, true).detail,
+                rules_on(tool, false, false).detail,
+                "{}",
+                tool
+            );
+        }
     }
 
     #[test]
