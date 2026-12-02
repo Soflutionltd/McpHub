@@ -248,20 +248,6 @@ pub fn get_json(root: &Path, name: &str, file: Option<&str>) -> Result<Value, St
     }
 }
 
-/// Une ligne pour les `instructions` MCP : les noms des skills, pour que le client sache
-/// qu'ils existent sans payer chaque description.
-pub fn instructions_line(root: &Path) -> Option<String> {
-    let skills = list(root);
-    if skills.is_empty() {
-        return None;
-    }
-    let names: Vec<&str> = skills.iter().map(|s| s.name.as_str()).collect();
-    Some(format!(
-        "Agent skills (the user's playbooks; before a task one of them covers, read it with get_agent_skill(name), descriptions in list_agent_skills): {}.",
-        names.join(", ")
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,17 +397,5 @@ mod tests {
             .unwrap();
             assert!(get_json(root.path(), "deploy", Some("link.md")).is_err());
         }
-    }
-
-    #[test]
-    fn la_ligne_d_instructions_liste_les_noms_ou_rien() {
-        let root = fixture();
-        let line = instructions_line(root.path()).unwrap();
-        assert!(
-            line.ends_with("deploy, stripe, kit:audit, other:audit, other:polish."),
-            "{}",
-            line
-        );
-        assert!(instructions_line(&root.path().join("absent")).is_none());
     }
 }
