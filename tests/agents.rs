@@ -760,6 +760,58 @@ fn un_import_modifie_a_la_main_reste_a_cote_du_bloc() {
 }
 
 #[test]
+fn chaque_reserve_a_sa_ligne_dans_la_sortie() {
+    let home = Home::new("caveats");
+    home.mkdirs(&[".cursor", ".codex"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    // Avant tout branchement, la liste dit déjà la réserve connue, en commentaire.
+    let listed = home.stdout(&["agents", "list-tools"]);
+    assert!(
+        listed.starts_with(
+            "cursor\tCursor\ncodex\tCodex\n# Cursor, rules: written, not guaranteed to be read."
+        ),
+        "{}",
+        listed
+    );
+    assert_eq!(listed.lines().count(), 3, "{}", listed);
+
+    let out = home.stdout(&["agents", "setup"]);
+    let caveats: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("  ! "))
+        .collect();
+    assert_eq!(caveats.len(), 1, "{}", out);
+    assert!(
+        caveats[0].starts_with("  ! Cursor, rules: written, not guaranteed to be read.")
+            && caveats[0].contains("self-hosted workers")
+            && caveats[0].ends_with("Paste your rules in Cursor: Customize → Rules → User Rules."),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains("A session that is already open keeps the rules it loaded when it started"),
+        "{}",
+        out
+    );
+    assert!(!out.to_lowercase().contains("verified"), "{}", out);
+
+    // Des règles au-delà de la limite que Codex documente : il n'est plus dit qu'il les lit.
+    std::fs::write(home.rules(), "Be brief, at length.\n".repeat(1700)).unwrap();
+    home.run(&["agents", "sync"]);
+    assert!(home.read(".codex/AGENTS.md").len() > 32 * 1024);
+    let listed = home.stdout(&["agents", "list-tools"]);
+    assert!(
+        listed.contains("# Codex, rules: written, not guaranteed to be read. This file is 36 KiB. Codex stops reading instructions once they reach 32 KiB"),
+        "{}",
+        listed
+    );
+
+    // Sans outil branché, rien à redire.
+    let out = home.stdout(&["agents", "uninstall"]);
+    assert!(!out.contains("  ! "), "{}", out);
+}
+
+#[test]
 fn windsurf_devenu_devin_est_detecte_et_recoit_les_regles() {
     // Chacun de ces signes suffit à proposer l'outil.
     for (tag, dir, command) in [

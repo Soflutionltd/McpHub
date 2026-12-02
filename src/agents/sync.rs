@@ -24,6 +24,7 @@
 //! marché sont ceux de MemoryPilot, qui tourne encore sur le dossier tant qu'il est à son
 //! ancien emplacement. `retarget` suit un dossier déplacé (`agents move`).
 
+use super::coverage::{self, Content, State};
 use super::{catalog, enforced, enforced_codex as codex, layout, plugins};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -652,6 +653,24 @@ fn render_cursor_rule(rules: &str, source: &str) -> String {
 
 fn import_text(rules: &Path) -> String {
     format!("{}\n@{}\n", IMPORT_MARKER, rules.display())
+}
+
+/// Le fichier de l'outil où ses règles sont écrites (import, bloc, fichier généré, valeur
+/// JSON ou lien, selon l'outil). `None` pour un identifiant inconnu.
+fn rules_file(paths: &Paths, tool: &str) -> Option<PathBuf> {
+    let home = &paths.home;
+    Some(match tool {
+        "claude" => paths.claude.join("CLAUDE.md"),
+        "cursor" => home.join(".cursor/rules/agents.mdc"),
+        "codex" => paths.codex.join("AGENTS.md"),
+        "gemini" => paths.gemini.join("GEMINI.md"),
+        "copilot" => home.join(".copilot/copilot-instructions.md"),
+        "windsurf" => devin_config(paths).join("AGENTS.md"),
+        "opencode" => paths.opencode.join("opencode.json"),
+        "cline" => home.join("Documents/Cline/Rules").join(LINKED_RULE_NAME),
+        "roo" => home.join(".roo/rules").join(LINKED_RULE_NAME),
+        _ => return None,
+    })
 }
 
 /// Si un outil a besoin des liens dans `~/.agents/skills`. Cursor lit `~/.claude/skills` et
@@ -2172,10 +2191,40 @@ pub fn list_tools() -> i32 {
         eprintln!("Cannot find home directory");
         return 1;
     };
+    let manifest = load_manifest(&paths).ok().flatten();
+    let enforced = manifest.as_ref().and_then(|_| enforced_state().ok());
+    let mut caveats = Vec::new();
     for (id, name) in TOOLS {
-        if detected(&paths, id) {
-            println!("{}\t{}", id, name);
+        if !detected(&paths, id) {
+            continue;
         }
+        println!("{}\t{}", id, name);
+        match &manifest {
+            Some(manifest) if manifest.tools.iter().any(|tool| tool == id) => caveats.extend(
+                caveat_lines(id, &tool_contents(&paths, manifest, enforced.as_ref(), id)),
+            ),
+            // Pas encore branché : la réserve connue d'avance, celle des règles.
+            _ => {
+                let reading = coverage::rules(id, false);
+                if reading.state.needs_attention() {
+                    caveats.extend(caveat_lines(
+                        id,
+                        &[Content {
+                            kind: "rules",
+                            state: reading.state,
+                            location: None,
+                            detail: reading.detail,
+                            action: reading.action.map(String::from),
+                            source: None,
+                        }],
+                    ));
+                }
+            }
+        }
+    }
+    // Les réserves après la liste, en lignes de commentaire : la liste reste lisible par un script.
+    for line in caveats {
+        println!("# {}", line);
     }
     0
 }
@@ -2361,6 +2410,19 @@ fn print_summary(
     }
     for line in &report.errors {
         println!("  ✗ {}", line);
+    }
+    // McpHub sait ce qu'il a écrit, pas ce que l'outil charge : une ligne par réserve.
+    let enforced = (!dry_run).then(|| enforced_state().ok()).flatten();
+    for tool in &manifest.tools {
+        for line in caveat_lines(
+            tool,
+            &tool_contents(paths, manifest, enforced.as_ref(), tool),
+        ) {
+            println!("  ! {}", line);
+        }
+    }
+    if !manifest.tools.is_empty() {
+        println!("  {}", coverage::SESSION_NOTE);
     }
     if created {
         println!();
@@ -2791,6 +2853,376 @@ pub struct ToolState {
     pub name: &'static str,
     pub wired: bool,
     pub detected: bool,
+    /// Ce que l'outil branché reçoit, par type de contenu (voir `coverage.rs`). Vide pour un
+    /// outil non branché.
+    pub contents: Vec<Content>,
+}
+
+/// L'entrée du manifeste qui porte les règles de `tool`.
+fn rules_entry<'a>(entries: &'a [Entry], tool: &str) -> Option<&'a Entry> {
+    entries.iter().find(|entry| {
+        entry.tool() == tool
+            && match entry {
+                Entry::Import { .. }
+                | Entry::Block { .. }
+                | Entry::File { .. }
+                | Entry::JsonArray { .. } => true,
+                Entry::Link { path, .. } => path
+                    .file_name()
+                    .is_some_and(|name| name == LINKED_RULE_NAME),
+                Entry::ClaudePlugin { .. }
+                | Entry::DenyRule { .. }
+                | Entry::CodexSetting { .. } => false,
+            }
+    })
+}
+
+/// Les règles sont-elles déjà chez l'outil par une ligne que l'utilisateur a écrite lui-même
+/// (`ensure` n'en note alors rien) : l'import dans CLAUDE.md, la valeur dans opencode.json ?
+fn rules_wired_by_hand(paths: &Paths, tool: &str, file: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return false;
+    };
+    match tool {
+        "claude" => {
+            let imports = import_lines(paths, &paths.agents);
+            text.lines()
+                .any(|line| imports.iter().any(|import| line.trim() == import))
+        }
+        "opencode" => serde_json::from_str::<Value>(&text).is_ok_and(|config| {
+            let rules = paths.rules().display().to_string();
+            config["instructions"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(&rules)))
+        }),
+        _ => false,
+    }
+}
+
+/// Les règles chez un outil branché : ce que McpHub a écrit, et ce que l'outil dit en lire.
+fn rules_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
+    let with_claude = manifest.tools.iter().any(|t| t == "claude");
+    let reading = coverage::rules(tool, with_claude);
+    let written = rules_entry(&manifest.entries, tool).map(|entry| entry.path().to_path_buf());
+    let file = written.clone().or_else(|| rules_file(paths, tool));
+    let location = file.as_deref().map(|path| display(paths, path));
+    let source = Some(reading.source).filter(|source| !source.is_empty());
+    let content = |state, detail: Option<String>, action: Option<&str>| Content {
+        kind: "rules",
+        state,
+        location: location.clone(),
+        detail,
+        action: action.map(String::from),
+        source,
+    };
+    if !coverage::LINKS_AVAILABLE && matches!(tool, "cline" | "roo") {
+        let reading = coverage::without_links("the rules of this tool");
+        return content(reading.state, reading.detail, None);
+    }
+    if !paths.rules().is_file() {
+        return content(
+            State::Empty,
+            Some(format!(
+                "No rules yet: write them in {}.",
+                display(paths, &paths.rules())
+            )),
+            None,
+        );
+    }
+    if written.is_none() {
+        if file
+            .as_deref()
+            .is_some_and(|file| rules_wired_by_hand(paths, tool, file))
+        {
+            return content(
+                reading.state,
+                Some("Already wired by a line you wrote yourself: McpHub left it as it is.".into()),
+                reading.action,
+            );
+        }
+        return content(
+            State::NotWritten,
+            Some("McpHub left this file alone: its place is taken, its block was edited by hand, or it cannot be written. Run McpHub agents setup to see the reason.".into()),
+            None,
+        );
+    }
+    let size = file
+        .as_deref()
+        .and_then(|file| std::fs::metadata(file).ok())
+        .map(|meta| meta.len())
+        .unwrap_or(0);
+    if tool == "codex" && size > coverage::CODEX_MAX_BYTES {
+        return content(
+            State::Unconfirmed,
+            Some(format!(
+                "This file is {} KiB. Codex stops reading instructions once they reach 32 KiB, unless project_doc_max_bytes is raised in its config.toml.",
+                size.div_ceil(1024)
+            )),
+            Some("Shorten your rules, or raise project_doc_max_bytes in Codex."),
+        );
+    }
+    content(reading.state, reading.detail, reading.action)
+}
+
+/// Les skills chez un outil branché : les liens notés au manifeste, là où l'outil les lit.
+fn skills_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
+    let with_claude = manifest.tools.iter().any(|t| t == "claude");
+    let shared = shared_skills_needed(&manifest.tools);
+    let through_claude = tool == "cursor" && with_claude && !shared;
+    let reading = coverage::skills(tool, through_claude);
+    let (owner, folder) = if tool == "claude" || through_claude {
+        ("claude", paths.claude.join("skills"))
+    } else {
+        (SHARED_SKILLS, paths.home.join(".agents").join("skills"))
+    };
+    let linked = manifest
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(entry, Entry::Link { tool, path, .. } if tool == owner && path.starts_with(&folder))
+        })
+        .count();
+    let location = Some(display(paths, &folder));
+    let source = Some(reading.source).filter(|source| !source.is_empty());
+    if !coverage::LINKS_AVAILABLE {
+        return Content {
+            kind: "skills",
+            state: State::Unsupported,
+            location,
+            detail: coverage::without_links("skills").detail,
+            action: None,
+            source: None,
+        };
+    }
+    if linked == 0 {
+        let nothing = list_skills(paths).is_empty();
+        return Content {
+            kind: "skills",
+            state: if nothing {
+                State::Empty
+            } else {
+                State::NotWritten
+            },
+            location,
+            detail: Some(if nothing {
+                "No skill in the agents folder yet.".to_string()
+            } else {
+                "No link written: the names are taken there, or the tool already has these skills in its own folder. Run McpHub agents setup to see the reason.".to_string()
+            }),
+            action: None,
+            source,
+        };
+    }
+    let mut detail = format!(
+        "{} {} linked.",
+        linked,
+        if linked == 1 { "skill" } else { "skills" }
+    );
+    if let Some(note) = &reading.detail {
+        detail = format!("{} {}", detail, note);
+    }
+    if tool == "cursor" && with_claude && shared {
+        // Cursor lit `~/.agents/skills` et, par compatibilité, `~/.claude/skills` : les deux
+        // jeux de liens existent dès qu'un autre outil a besoin du premier.
+        detail.push_str(
+            " Cursor also reads the links of ~/.claude/skills: it may list each skill twice.",
+        );
+    }
+    Content {
+        kind: "skills",
+        state: reading.state,
+        location,
+        detail: Some(detail),
+        action: reading.action.map(String::from),
+        source,
+    }
+}
+
+/// Les plugins chez un outil branché. `None` quand le dossier des agents n'en a aucun.
+fn plugins_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Option<Content> {
+    let known = plugins::list(&paths.plugins());
+    if known.is_empty() {
+        return None;
+    }
+    let with_claude = manifest.tools.iter().any(|t| t == "claude");
+    let reading = coverage::plugins(tool, with_claude);
+    let installed = manifest
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry, Entry::ClaudePlugin { .. }))
+        .count();
+    let local = paths.home.join(".cursor/plugins/local");
+    let linked = manifest
+        .entries
+        .iter()
+        .filter(
+            |entry| matches!(entry, Entry::Link { tool, path, .. } if tool == "cursor" && path.starts_with(&local)),
+        )
+        .count();
+    let variants = known
+        .iter()
+        .filter(|plugin| plugin.cursor_dir.is_some())
+        .count();
+    let source = Some(reading.source).filter(|source| !source.is_empty());
+    let content =
+        |state, location: Option<String>, detail: Option<String>, action: Option<&str>| Content {
+            kind: "plugins",
+            state,
+            location,
+            detail,
+            action: action.map(String::from),
+            source,
+        };
+    let missing = |written: usize, wanted: usize| {
+        Some(format!(
+            "{} of {} in place: the rest could not be installed (see the errors of the last sync).",
+            written, wanted
+        ))
+    };
+    // Avec Claude Code branché, Cursor ne reçoit rien à lui : il importe ses plugins.
+    let from_claude = tool == "claude" || (tool == "cursor" && with_claude);
+    Some(match tool {
+        _ if from_claude => {
+            let location = Some(format!(
+                "Claude Code marketplace {}",
+                plugins::MARKETPLACE
+            ));
+            if installed < known.len() {
+                content(
+                    State::NotWritten,
+                    location,
+                    missing(installed, known.len()),
+                    None,
+                )
+            } else {
+                content(reading.state, location, reading.detail, reading.action)
+            }
+        }
+        "cursor" if !coverage::LINKS_AVAILABLE => content(
+            State::Unsupported,
+            None,
+            coverage::without_links("plugins to Cursor").detail,
+            None,
+        ),
+        "cursor" if variants == 0 => content(
+            State::Unsupported,
+            None,
+            Some("None of your plugins has a Cursor variant (a cursor/ folder): only their skills are linked, as skills.".into()),
+            None,
+        ),
+        "cursor" if linked < variants => content(
+            State::NotWritten,
+            Some(display(paths, &local)),
+            missing(linked, variants),
+            None,
+        ),
+        "cursor" => content(
+            reading.state,
+            Some(display(paths, &local)),
+            reading.detail,
+            reading.action,
+        ),
+        _ => content(reading.state, None, reading.detail, reading.action),
+    })
+}
+
+/// Les réglages imposés chez Claude Code ou Codex. `None` pour un autre outil, et quand le
+/// fichier source n'en liste aucun pour lui. Le détail par réglage est dans `enforced_state`.
+fn enforced_content(enforced: &EnforcedState, tool: &str) -> Option<Content> {
+    // Claude Code : `permissions.deny` de `~/.claude/settings.json`
+    // (code.claude.com/docs/en/permissions). Codex : `mcp_servers.<id>.enabled`,
+    // `disabled_tools` et `plugins.<id>.enabled` de `config.toml`
+    // (developers.openai.com/codex/config-reference).
+    let (file, states, source): (&str, Vec<&str>, &'static str) = match tool {
+        "claude" => (
+            &enforced.file,
+            enforced.deny.iter().map(|rule| rule.state).collect(),
+            "https://code.claude.com/docs/en/permissions",
+        ),
+        "codex" => (
+            &enforced.codex.file,
+            enforced
+                .codex
+                .settings
+                .iter()
+                .map(|row| row.state)
+                .collect(),
+            "https://developers.openai.com/codex/config-reference",
+        ),
+        _ => return None,
+    };
+    if states.is_empty() {
+        return None;
+    }
+    let in_place = states
+        .iter()
+        .filter(|state| matches!(**state, "applied" | "adopted"))
+        .count();
+    let all = in_place == states.len();
+    Some(Content {
+        kind: "enforced",
+        state: if all {
+            State::Documented
+        } else {
+            State::NotWritten
+        },
+        location: Some(file.to_string()),
+        detail: Some(format!(
+            "{} of {} enforced {} in place{}",
+            in_place,
+            states.len(),
+            if states.len() == 1 {
+                "setting"
+            } else {
+                "settings"
+            },
+            if all {
+                "."
+            } else {
+                ": see Enforced settings for each one."
+            }
+        )),
+        action: None,
+        source: Some(source),
+    })
+}
+
+/// Ce qu'un outil branché reçoit, par type de contenu : règles et skills toujours, plugins
+/// et réglages imposés quand il y en a.
+fn tool_contents(
+    paths: &Paths,
+    manifest: &Manifest,
+    enforced: Option<&EnforcedState>,
+    tool: &str,
+) -> Vec<Content> {
+    let mut contents = vec![
+        rules_content(paths, manifest, tool),
+        skills_content(paths, manifest, tool),
+    ];
+    contents.extend(plugins_content(paths, manifest, tool));
+    contents.extend(enforced.and_then(|enforced| enforced_content(enforced, tool)));
+    contents
+}
+
+/// Une ligne par réserve qui demande un geste, pour la ligne de commande.
+fn caveat_lines(tool: &str, contents: &[Content]) -> Vec<String> {
+    contents
+        .iter()
+        .filter(|content| content.needs_attention())
+        .map(|content| {
+            let mut line = format!(
+                "{}, {}: {}.",
+                tool_name(tool),
+                content.kind,
+                content.state.label()
+            );
+            for part in [&content.detail, &content.action].into_iter().flatten() {
+                line.push(' ');
+                line.push_str(part);
+            }
+            line
+        })
+        .collect()
 }
 
 /// Tous les outils connus : branchés (lus dans le manifeste) ou non, détectés ou non, avec
@@ -2803,15 +3235,25 @@ pub fn tools_state() -> Result<(bool, Vec<ToolState>), String> {
         .as_ref()
         .map(|manifest| manifest.tools.as_slice())
         .unwrap_or_default();
+    let enforced = enforced_state().ok();
     Ok((
         manifest.is_some(),
         TOOLS
             .iter()
-            .map(|(id, name)| ToolState {
-                id,
-                name,
-                wired: wired.iter().any(|tool| tool == id),
-                detected: detected(&paths, id),
+            .map(|(id, name)| {
+                let is_wired = wired.iter().any(|tool| tool == id);
+                ToolState {
+                    id,
+                    name,
+                    wired: is_wired,
+                    detected: detected(&paths, id),
+                    contents: match &manifest {
+                        Some(manifest) if is_wired => {
+                            tool_contents(&paths, manifest, enforced.as_ref(), id)
+                        }
+                        _ => Vec::new(),
+                    },
+                }
             })
             .collect(),
     ))
@@ -3217,6 +3659,33 @@ pub fn uninstall_now(args: &[String]) -> Result<WiringOutcome, WiringRefusal> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l_etat_montre_le_fichier_ou_les_regles_sont_ecrites() {
+        let home = std::env::temp_dir().join(format!("mcphub-sync-rules-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let paths = Paths {
+            agents: home.join(".McpHub/agents"),
+            claude: home.join(".claude"),
+            codex: home.join(".codex"),
+            gemini: home.join(".gemini"),
+            opencode: home.join(".config/opencode"),
+            home: home.clone(),
+        };
+        std::fs::create_dir_all(paths.agents.join("rules")).unwrap();
+        std::fs::write(paths.rules(), "Be brief.\n").unwrap();
+        let tools: Vec<String> = TOOLS.iter().map(|(id, _)| id.to_string()).collect();
+        let wanted = desired(&paths, &tools);
+        // `rules_file` (l'emplacement montré tant que rien n'est écrit) et `desired` (ce qui
+        // est écrit) nomment le même fichier, pour chaque outil.
+        for (tool, _) in TOOLS {
+            let written = rules_entry(&wanted, tool).map(|entry| entry.path().to_path_buf());
+            assert!(written.is_some(), "{} has no rules entry", tool);
+            assert_eq!(written, rules_file(&paths, tool), "{}", tool);
+        }
+        assert_eq!(rules_file(&paths, "unknown"), None);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
 
     #[test]
     fn l_ecriture_atomique_ne_partage_pas_son_fichier_temporaire() {

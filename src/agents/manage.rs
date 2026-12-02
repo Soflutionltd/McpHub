@@ -12,7 +12,7 @@
 
 use super::enforced_codex::Setting;
 use super::plugins::{self, files, UNDONE_PREFIX};
-use super::{auto_update, catalog, enforced, enforced_codex, skills, sync, vendor};
+use super::{auto_update, catalog, coverage, enforced, enforced_codex, skills, sync, vendor};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -383,8 +383,27 @@ pub fn status() -> Result<Value, String> {
                 "name": tool.name,
                 "wired": tool.wired,
                 "detected": tool.detected,
+                // Par type de contenu : ce que McpHub a écrit et ce que l'outil dit en lire.
+                "contents": tool
+                    .contents
+                    .iter()
+                    .map(|content| json!({
+                        "kind": content.kind,
+                        "state": content.state.id(),
+                        "location": content.location,
+                        "detail": content.detail,
+                        "action": content.action,
+                        "source": content.source,
+                    }))
+                    .collect::<Vec<_>>(),
+                "needs_attention": tool
+                    .contents
+                    .iter()
+                    .filter(|content| content.needs_attention())
+                    .count(),
             }))
             .collect::<Vec<_>>(),
+        "session_note": coverage::SESSION_NOTE,
         "auto_update": {
             "auto": updates.auto,
             "auto_forced": auto_update::auto_forced(),

@@ -1576,6 +1576,180 @@ fn tool_states(state: &Value) -> Vec<(String, bool, bool)> {
         .collect()
 }
 
+/// Le contenu `kind` de l'outil `tool` dans l'état.
+fn tool_content(state: &Value, tool: &str, kind: &str) -> Value {
+    state["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .find(|entry| entry["id"] == tool)
+        .and_then(|entry| {
+            entry["contents"]
+                .as_array()
+                .expect("contents")
+                .iter()
+                .find(|content| content["kind"] == kind)
+        })
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[test]
+fn l_etat_dit_par_outil_et_par_contenu_ce_qui_est_ecrit_et_lu() {
+    let mut sandbox = Sandbox::new("contents");
+    sandbox.custom_agents = false;
+    std::fs::remove_dir_all(sandbox.p("home/.claude")).unwrap();
+    sandbox.write("hub/agents/rules/AGENTS.md", "Be brief.\n");
+    sandbox.write(
+        "hub/agents/skills/release/SKILL.md",
+        &skill_md("release", "Ship a release.", "Tag, then publish."),
+    );
+    sandbox.serve();
+    for tool in ["cursor", "codex", "gemini", "copilot", "windsurf"] {
+        let (status, connected) =
+            sandbox.page("POST", "/api/agents/tools/connect", json!({"tool": tool}));
+        assert_eq!(status, 200, "{}", connected);
+    }
+    let (status, state) = sandbox.get("/api/agents/status");
+    assert_eq!(status, 200, "{}", state);
+    // Les champs d'avant restent, les nouveaux s'ajoutent.
+    for (id, wired, detected) in tool_states(&state) {
+        assert_eq!(
+            wired,
+            ["cursor", "codex", "gemini", "copilot", "windsurf"].contains(&id.as_str()),
+            "{}",
+            id
+        );
+        // Brancher un outil crée son dossier : il est détecté depuis.
+        assert_eq!(detected, wired, "{}", id);
+    }
+    assert!(state["session_note"]
+        .as_str()
+        .is_some_and(|note| note.contains("restart")));
+
+    // Écrit là où l'outil dit lire : emplacement et source, jamais « vérifié ».
+    for (tool, location) in [
+        ("codex", "~/.codex/AGENTS.md"),
+        ("gemini", "~/.gemini/GEMINI.md"),
+        ("windsurf", "~/.config/devin/AGENTS.md"),
+    ] {
+        let rules = tool_content(&state, tool, "rules");
+        assert_eq!(rules["state"], "documented", "{} {}", tool, rules);
+        assert_eq!(rules["location"], location, "{}", rules);
+        assert!(
+            rules["source"]
+                .as_str()
+                .is_some_and(|source| source.starts_with("https://")),
+            "{}",
+            rules
+        );
+    }
+    assert!(
+        !state.to_string().to_lowercase().contains("verified"),
+        "{}",
+        state
+    );
+    // Sans Claude Code branché, pas de doublon possible à signaler chez Devin.
+    let devin = tool_content(&state, "windsurf", "rules");
+    assert!(
+        !devin["detail"].as_str().unwrap().contains("twice"),
+        "{}",
+        devin
+    );
+
+    // Écrit, lecture non garantie : la raison et ce que l'utilisateur peut faire.
+    let cursor = tool_content(&state, "cursor", "rules");
+    assert_eq!(cursor["state"], "unconfirmed", "{}", cursor);
+    assert_eq!(cursor["location"], "~/.cursor/rules/agents.mdc");
+    assert!(
+        cursor["detail"]
+            .as_str()
+            .unwrap()
+            .contains("self-hosted workers")
+            && cursor["action"]
+                .as_str()
+                .unwrap()
+                .contains("Customize → Rules"),
+        "{}",
+        cursor
+    );
+    let copilot = tool_content(&state, "copilot", "rules");
+    assert_eq!(copilot["state"], "unconfirmed", "{}", copilot);
+    assert!(
+        copilot["detail"].as_str().unwrap().contains("Local chat"),
+        "{}",
+        copilot
+    );
+    let attention = |state: &Value, tool: &str| {
+        state["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == tool)
+            .map(|entry| entry["needs_attention"].clone())
+    };
+    assert_eq!(attention(&state, "cursor"), Some(json!(1)));
+    assert_eq!(attention(&state, "codex"), Some(json!(0)));
+
+    // Les skills : le lien partagé, compté ; ni plugins ni réglages imposés ici.
+    for tool in ["cursor", "codex", "gemini", "copilot", "windsurf"] {
+        let skills = tool_content(&state, tool, "skills");
+        assert_eq!(skills["state"], "documented", "{} {}", tool, skills);
+        assert_eq!(skills["location"], "~/.agents/skills", "{}", skills);
+        assert!(
+            skills["detail"]
+                .as_str()
+                .unwrap()
+                .starts_with("1 skill linked."),
+            "{}",
+            skills
+        );
+        assert_eq!(tool_content(&state, tool, "plugins"), Value::Null);
+        assert_eq!(tool_content(&state, tool, "enforced"), Value::Null);
+    }
+    // Un outil non branché n'a aucun contenu.
+    let claude = state["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["id"] == "claude")
+        .unwrap();
+    assert_eq!(claude["contents"], json!([]));
+
+    // Un bloc modifié à la main n'est plus régénéré : l'état le dit au lieu de l'annoncer livré.
+    let edited = sandbox
+        .read("home/.codex/AGENTS.md")
+        .replace("Be brief.", "Be brief, edited by hand.");
+    sandbox.write("home/.codex/AGENTS.md", &edited);
+    sandbox.write("hub/agents/rules/AGENTS.md", "Be precise.\n");
+    let (status, synced) = sandbox.page("POST", "/api/agents/sync", json!({}));
+    assert_eq!(status, 200, "{}", synced);
+    let (_, state) = sandbox.get("/api/agents/status");
+    let codex = tool_content(&state, "codex", "rules");
+    assert_eq!(codex["state"], "not_written", "{}", codex);
+    assert_eq!(attention(&state, "codex"), Some(json!(1)));
+
+    // Avec Claude Code branché, Devin lit aussi son CLAUDE.md : le doublon possible est dit.
+    std::fs::create_dir_all(sandbox.p("home/.claude")).unwrap();
+    let (status, connected) = sandbox.page(
+        "POST",
+        "/api/agents/tools/connect",
+        json!({"tool": "claude"}),
+    );
+    assert_eq!(status, 200, "{}", connected);
+    let (_, state) = sandbox.get("/api/agents/status");
+    let devin = tool_content(&state, "windsurf", "rules");
+    assert_eq!(devin["state"], "documented", "{}", devin);
+    assert!(
+        devin["detail"].as_str().unwrap().contains("twice"),
+        "{}",
+        devin
+    );
+    let claude = tool_content(&state, "claude", "skills");
+    assert_eq!(claude["location"], "~/.claude/skills", "{}", claude);
+    assert_eq!(claude["state"], "documented", "{}", claude);
+}
+
 #[test]
 fn la_page_branche_et_debranche_un_outil_sur_une_machine_vierge() {
     // Un nouvel utilisateur : Codex installé, aucun dossier d'agents, `agents setup` jamais lancé.

@@ -25,6 +25,7 @@
 
 pub mod auto_update;
 pub mod catalog;
+pub mod coverage;
 pub mod enforced;
 pub mod enforced_codex;
 pub mod layout;

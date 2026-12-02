@@ -93,6 +93,7 @@
   .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--good); }
   .dot.bad { background: var(--bad); }
   .dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-muted); }
+  .dot.fair { background: var(--fair); }
 
   main { max-width: 1040px; margin: 0 auto; padding: 36px 24px 96px; }
   h1 { font-size: 1.75rem; line-height: 1.15; font-weight: 600; letter-spacing: -0.022em; }
@@ -254,6 +255,16 @@
   .agent-tools summary:hover { color: var(--ink); }
   .agent-tools details p { max-width: 68ch; }
   .agent-tools details .connect { margin-top: 10px; color: var(--ink); }
+  .agent-tools .svc .tag { margin-left: 0; }
+  .receives { margin-top: 4px; color: var(--ink); }
+  .receives > li { padding: 10px 0; border-top: 1px solid var(--hairline); }
+  .receives h3 { margin: 0 0 4px; font-size: 0.875rem; font-weight: 600; }
+  .receives dl { display: grid; grid-template-columns: 9.5em minmax(0, 1fr); gap: 6px 12px; }
+  .receives dt { color: var(--ink-muted); }
+  .receives dd { overflow-wrap: anywhere; }
+  .receives dd .tag { margin: 0 6px 0 0; }
+  .receives dd p { max-width: 72ch; margin-top: 2px; color: var(--ink-soft); }
+  .receives dd p.todo { color: var(--ink); font-weight: 500; }
   .rows .first-tools { padding: 8px 8px 28px; }
   .rows .first-tools .connect { margin-top: 0; }
 
@@ -369,6 +380,7 @@
   .vars label { display: inline-flex; align-items: center; gap: 6px; min-height: 32px; font-family: var(--mono); }
   .tag { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--hairline-strong); font-size: 0.75rem; font-weight: 500; color: var(--ink-soft); vertical-align: middle; }
   .tag.bad { border-color: var(--bad-line); color: var(--bad); }
+  .tag.fair { border-color: rgba(138, 90, 0, 0.32); color: var(--fair); }
   .steps { margin-top: 12px; padding: 12px 14px; border-radius: var(--radius); background: var(--panel); font-size: 0.875rem; color: var(--ink-soft); }
   .steps .act { justify-content: flex-start; margin: 8px 0; }
   .code { margin: 16px 0 12px; padding: 14px; border: 1px dashed var(--hairline-strong); border-radius: var(--radius); font: 600 1.75rem/1.2 var(--mono); letter-spacing: 0.14em; text-align: center; overflow-wrap: anywhere; }
@@ -482,6 +494,8 @@
     .servers .state { grid-column: 2; grid-row: 2; }
     .servers .state:not(.bad) { display: none; }
     .connect .btn { min-height: 36px; padding: 0 14px; }
+    .receives dl { grid-template-columns: minmax(0, 1fr); gap: 2px; }
+    .receives dt { margin-top: 6px; }
     .servers .act { grid-column: 3; grid-row: 1; }
     .servers .row.asleep .act { grid-column: 2 / -1; grid-row: 2; justify-content: flex-start; }
     .tools .row { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
@@ -1307,7 +1321,7 @@ async function regenerateCache(){
 let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendingUndo=null,pendingEnforced=null,pendingCodex=null,agentsResult='';
 // Connected tools : l'outil dont le débranchement attend une confirmation, celui en cours de
 // (dé)branchement, la dernière erreur, et la liste des outils non détectés, ouverte ou non.
-let toolPending=null,toolBusy=null,toolProblem='',toolsOpen=false;
+let toolPending=null,toolBusy=null,toolProblem='',toolsOpen=false,receivesOpen=false;
 const skillOrigins=new Set();
 const AGENT_TEXT={
   skill:{title:'Skills',one:'skill',many:'skills',lede:'A skill is a set of instructions an agent loads only when a task calls for it. Yours and the ones you adopt from others live in one folder, connected to each of your tools.'},
@@ -1412,7 +1426,30 @@ function agentToolPill(t){
   const button=toolPending===t.id?''
     :t.wired?`<button type="button" class="btn${running?' busy':''}" aria-label="${running?'Disconnecting':'Disconnect'} ${name}"${off} onclick="toolDisconnectAsk(this)">${running?'Disconnecting':'Disconnect'}</button>`
     :`<button type="button" class="btn${t.detected?' btn-tint':''}${running?' busy':''}" aria-label="${running?'Connecting':'Connect'} ${name}"${off} onclick="toolConnect(this)">${running?'Connecting':'Connect'}</button>`;
-  return `<span class="svc" data-tool="${esc(t.id)}" data-name="${name}"><i class="dot${t.wired?'':' off'}" aria-hidden="true"></i>${name}${button}</span>`;
+  const check=t.wired?toolAttention(t):0;
+  return `<span class="svc" data-tool="${esc(t.id)}" data-name="${name}"><i class="dot${t.wired?(check?' fair':''):' off'}" aria-hidden="true"></i>${name}${check?`<span class="tag fair">${count(check)} to check</span>`:''}${button}</span>`;
+}
+// Ce que chaque outil branché reçoit, par contenu. McpHub sait ce qu'il a écrit, pas ce que
+// l'outil a chargé : aucun libellé ne dit « vérifié ». Tout le texte vient de l'API : esc().
+const RECEIVE_KIND={rules:'Rules',skills:'Skills',plugins:'Plugins',enforced:'Enforced settings'};
+const RECEIVE_STATE={documented:['Written',''],unconfirmed:['May not be read','fair'],unsupported:['Not supported',''],not_written:['Not written','fair'],empty:['Nothing yet','']};
+function toolContents(t){return (Array.isArray(t.contents)?t.contents:[]).filter(c=>c&&RECEIVE_KIND[c.kind]&&RECEIVE_STATE[c.state])}
+function toolAttention(t){return toolContents(t).filter(c=>RECEIVE_STATE[c.state][1]==='fair').length}
+function receiveRow(c){
+  const [label,cls]=RECEIVE_STATE[c.state];
+  const where=c.location?(c.state==='documented'||c.state==='unconfirmed'?'in ':'')+`<span class="mono">${esc(c.location)}</span>`:'';
+  const source=typeof c.source==='string'&&c.source.startsWith('https://')?` <a href="${esc(c.source)}" target="_blank" rel="noopener noreferrer">What its documentation says</a>`:'';
+  return `<dt>${RECEIVE_KIND[c.kind]}</dt><dd><span class="tag${cls?' '+cls:''}">${label}</span>${where}`
+    +(c.detail?`<p>${esc(c.detail)}${source}</p>`:source?`<p>${source.trim()}</p>`:'')
+    +(c.action?`<p class="todo">${esc(c.action)}</p>`:'')+'</dd>';
+}
+function receivesHtml(status,wired){
+  const listed=wired.filter(t=>toolContents(t).length);
+  if(!listed.length)return '';
+  const check=listed.reduce((n,t)=>n+toolAttention(t),0);
+  return `<details${receivesOpen?' open':''} ontoggle="receivesOpen=this.open"><summary>What each tool receives${check?` <span class="tag fair">${count(check)} to check</span>`:''}</summary>`
+    +`<p>“Written” means McpHub wrote it where the tool's documentation says it reads. McpHub cannot see what a tool actually loaded.${typeof status.session_note==='string'?' '+esc(status.session_note):''}</p>`
+    +`<ul class="receives">${listed.map(t=>`<li><h3>${esc(t.name)}</h3><dl>${toolContents(t).map(receiveRow).join('')}</dl></li>`).join('')}</ul></details>`;
 }
 function agentsToolsHtml(status){
   const tools=agentTools(status),wired=tools.filter(t=>t.wired),found=tools.filter(t=>!t.wired&&t.detected),others=tools.filter(t=>!t.wired&&!t.detected);
@@ -1422,6 +1459,7 @@ function agentsToolsHtml(status){
     +wired.map(agentToolPill).join('')
     +(found.length?'<span class="muted">Found on this machine</span>'+found.map(agentToolPill).join(''):'')
     +`<span class="by">Folder <span class="mono">${esc(status.agents_dir)}</span></span>`
+    +receivesHtml(status,wired)
     +(asked?`<div class="confirm" role="alert" data-tool="${esc(asked.id)}" data-name="${esc(asked.name)}"><span>Disconnect <b>${esc(asked.name)}</b>? McpHub removes what it added there: your rules, the links to your skills, the plugins it installed and the enforced settings it wrote. Your agents folder keeps everything, and McpHub leaves alone what it did not write in ${esc(asked.name)}.</span><button type="button" class="btn" onclick="toolDisconnectCancel(this)">Keep connected</button><button type="button" class="btn btn-danger solid" onclick="toolDisconnect(this)">Disconnect</button></div>`:'')
     +(others.length?`<details${toolsOpen?' open':''} ontoggle="toolsOpen=this.open"><summary>${plural(others.length,'other tool')} McpHub can connect</summary><p>Not found on this machine. You can connect one anyway: McpHub writes your rules and skills where that tool reads them, ready for the day you install it.</p><div class="connect">${others.map(agentToolPill).join('')}</div></details>`:'')
     +toolProblem;
