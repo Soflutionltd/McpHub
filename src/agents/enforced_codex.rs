@@ -473,13 +473,16 @@ fn insert_key(text: &str, holder: &Holder, assignment: &str) -> Result<String, S
                     "describes this table without a [header] line of its own: not modified"
                         .to_string()
                 })?;
-            let at = line_end(text, header.end);
+            // Après la dernière clé de la table, là où on l'écrirait à la main ; sous
+            // l'en-tête quand elle n'en a pas.
+            let last_value = table.iter().filter_map(|(_, item)| item_end(item)).max();
+            let at = line_end(text, last_value.unwrap_or(header.end).max(header.end));
             // Le retrait des clés de la table, sinon celui de son en-tête.
             let first_key = table
                 .iter()
                 .filter_map(|(key, _)| table.key(key)?.span())
                 .map(|span| span.start)
-                .filter(|start| *start >= at)
+                .filter(|start| *start >= header.end)
                 .min();
             let indent_of = |at: usize| {
                 let lead = &text[line_start(text, at)..at];
@@ -844,13 +847,13 @@ name = "first"
 
     #[test]
     fn un_serveur_se_coupe_sans_toucher_au_reste() {
-        // Clé absente : une ligne sous l'en-tête, avant les clés de la table.
+        // Clé absente : une ligne après la dernière clé de la table.
         round_trip(
             BUSY,
             &server("example"),
             &BUSY.replace(
-                "[mcp_servers.example]\n",
-                "[mcp_servers.example]\nenabled = false\n",
+                "'literal \\ value' }\n",
+                "'literal \\ value' }\nenabled = false\n",
             ),
             Before::Unset,
         );
@@ -895,7 +898,7 @@ name = "first"
         round_trip(
             "model = \"m\"\n\n  [plugins.\"a@b\"] # le plugin\n  note = 1\n",
             &plugin("a@b"),
-            "model = \"m\"\n\n  [plugins.\"a@b\"] # le plugin\n  enabled = false\n  note = 1\n",
+            "model = \"m\"\n\n  [plugins.\"a@b\"] # le plugin\n  note = 1\n  enabled = false\n",
             Before::Unset,
         );
     }
@@ -909,13 +912,13 @@ name = "first"
             &BUSY.replace("[\"delete_item\"]", "[\"delete_item\", \"create_item\"]"),
             Before::Unset,
         );
-        // Pas de liste : une ligne sous l'en-tête, retirée avec son dernier outil.
+        // Pas de liste : une ligne de plus dans la table, retirée avec son dernier outil.
         round_trip(
             BUSY,
             &tool("example", "delete_item"),
             &BUSY.replace(
-                "[mcp_servers.example]\n",
-                "[mcp_servers.example]\ndisabled_tools = [\"delete_item\"]\n",
+                "'literal \\ value' }\n",
+                "'literal \\ value' }\ndisabled_tools = [\"delete_item\"]\n",
             ),
             Before::NoList,
         );
@@ -954,8 +957,8 @@ name = "first"
             original,
             &server("x"),
             &original.replace(
-                "[mcp_servers.x]\r\n",
-                "[mcp_servers.x]\r\nenabled = false\r\n",
+                "  \"one\",\r\n]\r\n",
+                "  \"one\",\r\n]\r\nenabled = false\r\n",
             ),
             Before::Unset,
         );
@@ -974,7 +977,7 @@ name = "first"
         round_trip(
             "[mcp_servers.x]\r\ncommand = \"a\"",
             &server("x"),
-            "[mcp_servers.x]\r\nenabled = false\r\ncommand = \"a\"",
+            "[mcp_servers.x]\r\ncommand = \"a\"\r\nenabled = false",
             Before::Unset,
         );
         round_trip(

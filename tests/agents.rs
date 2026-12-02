@@ -2483,8 +2483,8 @@ fn un_reglage_de_codex_est_pose_adopte_repose_et_defait() {
         out
     );
     let with_server = CODEX_CONFIG.replace(
-        "[mcp_servers.example]\n",
-        "[mcp_servers.example]\nenabled = false\n",
+        "'literal \\ value' }\n",
+        "'literal \\ value' }\nenabled = false\n",
     );
     assert_eq!(home.read(CODEX_FILE), with_server);
     let backups = files_under(&home.p(SETTINGS_BACKUPS));
@@ -2538,8 +2538,8 @@ fn un_reglage_de_codex_est_pose_adopte_repose_et_defait() {
     );
     let posed = with_server
         .replace(
-            "[mcp_servers.example]\n",
-            "[mcp_servers.example]\ndisabled_tools = [\"search\"]\n",
+            "enabled = false\n\n# Un serveur distant",
+            "enabled = false\ndisabled_tools = [\"search\"]\n\n# Un serveur distant",
         )
         .replace(
             "[plugins.\"example-plugin@example-market\"]\nenabled = true",
@@ -2715,8 +2715,8 @@ fn un_serveur_que_codex_n_a_pas_n_est_pas_cree() {
     assert_eq!(
         home.read(CODEX_FILE),
         CODEX_CONFIG.replace(
-            "[mcp_servers.example]\n",
-            "[mcp_servers.example]\nenabled = false\n",
+            "'literal \\ value' }\n",
+            "'literal \\ value' }\nenabled = false\n",
         ),
         "seul le serveur décrit est coupé"
     );
@@ -2736,7 +2736,7 @@ fn un_serveur_que_codex_n_a_pas_n_est_pas_cree() {
     assert_eq!(synced["ok"], true, "{}", synced);
     assert!(
         home.read(CODEX_FILE).ends_with(
-            "[mcp_servers.later]\ndisabled_tools = [\"drop\"]\nenabled = false\ncommand = \"later\"\n"
+            "[mcp_servers.later]\ncommand = \"later\"\nenabled = false\ndisabled_tools = [\"drop\"]\n"
         ),
         "{}",
         home.read(CODEX_FILE)
@@ -2817,7 +2817,7 @@ fn un_config_toml_illisible_n_est_jamais_ecrit() {
     let posed = home.read(CODEX_FILE);
     assert_eq!(
         posed,
-        "[mcp_servers.example]\ndisabled_tools = [\"search\"]\nenabled = false\ncommand = \"npx\"\n"
+        "[mcp_servers.example]\ncommand = \"npx\"\nenabled = false\ndisabled_tools = [\"search\"]\n"
     );
     for (source, said) in [
         ("{\"codex\": []}\n", "codex must be an object"),
@@ -2885,8 +2885,8 @@ fn desinstaller_rend_a_codex_son_fichier_octet_pour_octet() {
         posed,
         config
             .replace(
-                "[mcp_servers.example]\r\n",
-                "[mcp_servers.example]\r\ndisabled_tools = [\"search\", \"fetch\"]\r\nenabled = false\r\n",
+                "'literal \\ value' }\r\n",
+                "'literal \\ value' }\r\nenabled = false\r\ndisabled_tools = [\"search\", \"fetch\"]\r\n",
             )
             .replace("enabled = true", "enabled = false")
     );
@@ -2967,7 +2967,7 @@ fn rien_n_est_impose_a_un_codex_non_branche() {
     home.run(&["agents", "setup", "--tools", "claude,codex"]);
     assert!(home
         .read(CODEX_FILE)
-        .contains("[mcp_servers.example]\nenabled = false\n"));
+        .contains("'literal \\ value' }\nenabled = false\n"));
     assert_eq!(
         codex_states(&home),
         [("server \"example\"".to_string(), "applied".to_string())]
@@ -3005,7 +3005,7 @@ fn le_fichier_de_codex_suit_codex_home_et_un_lien() {
     ));
     assert!(home
         .read("dotfiles/config.toml")
-        .contains("[mcp_servers.example]\nenabled = false\n"));
+        .contains("'literal \\ value' }\nenabled = false\n"));
     let mode = std::fs::metadata(home.p("dotfiles/config.toml"))
         .unwrap()
         .permissions()
