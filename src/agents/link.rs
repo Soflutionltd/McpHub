@@ -14,7 +14,9 @@
 //! - `read_link` rend la cible d'une jonction (`IO_REPARSE_TAG_MOUNT_POINT` y est traité comme
 //!   `IO_REPARSE_TAG_SYMLINK`), sans le préfixe interne `\??\` ;
 //! - `remove_dir` appelle `RemoveDirectoryW`, qui retire la jonction et laisse la cible et son
-//!   contenu ; `remove_file` appelle `DeleteFileW`, qui refuse un dossier, jonction comprise ;
+//!   contenu ; `remove_file` appelle `DeleteFileW`, que la documentation de Win32 réserve aux
+//!   fichiers (le refus d'une jonction n'est pas dans le code de la bibliothèque : le test
+//!   `sous_windows_le_lien_est_une_jonction` le constate) ;
 //! - créer une jonction n'y est pas stable (`std::os::windows::fs::junction_point`, suivi
 //!   rust-lang/rust#121709) : la crate `junction` le fait.
 //!
@@ -54,11 +56,9 @@ pub(super) fn create(target: &Path, link: &Path) -> io::Result<()> {
     }
     if let Err(e) = junction::create(target, link) {
         // `junction::create` crée d'abord un dossier vide, puis en fait une jonction : après
-        // un échec de la seconde étape, ce dossier ne doit pas rester. `remove_dir` ne retire
-        // qu'un dossier vide ou un lien, jamais un contenu.
-        if e.kind() != io::ErrorKind::AlreadyExists {
-            let _ = std::fs::remove_dir(link);
-        }
+        // un échec de la seconde étape, ce dossier ne doit pas rester (le nom était libre
+        // juste avant). `remove_dir` ne retire qu'un dossier vide ou un lien, jamais un contenu.
+        let _ = std::fs::remove_dir(link);
         return Err(io::Error::new(
             e.kind(),
             format!(
