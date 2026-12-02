@@ -117,10 +117,32 @@ const agentsDirectory = resolveAgentsDirectory({
 // lecture l'attend, pas plus longtemps que ce délai : au-delà il reçoit ce qui est lu.
 const skillsFirstReadWaitMs = 10_000;
 
+// Alias historiques d'un projet : chacun épingle un argument d'un serveur, comme le ferait
+// `pinnedArgs`. Sans l'alias, l'argument est refusé (aucune valeur n'est déclarée).
+const aliasPins = [
+  { alias: 'supabaseProjectId', label: 'Supabase project', servers: ['supabase'], argument: 'project_id' },
+  {
+    alias: 'appStoreAppId',
+    label: 'App Store app',
+    servers: ['app-store-connect', 'appstore-operator'],
+    argument: 'appId'
+  },
+  // mcphub_call et mcphub_batch ne contrôlent que add_project, comme ils l'ont toujours fait.
+  {
+    alias: 'cloudflareProject',
+    label: 'Cloudflare project',
+    servers: ['cf-orchestrator'],
+    argument: 'cf_project_name',
+    tools: ['add_project']
+  }
+];
+
 // projects.json est relu dès qu'il change (date et taille) : une règle ajoutée ou
 // corrigée s'applique à l'appel suivant, sans relancer le client.
 let projectsConfig = { projects: {} };
 let serverOwners = new Map();
+/** @type {WeakMap<object, Map<string, { server: string, pins: object[] }>>} */
+let projectPins = new WeakMap();
 let projectsFingerprint;
 await refreshProjects();
 
@@ -235,8 +257,12 @@ async function refreshProjects() {
   if (fingerprint === projectsFingerprint) return;
   const config = await readProjects(projectsPath);
   const owners = buildServerOwners(config.projects);
+  const pins = new WeakMap(
+    Object.entries(config.projects).map(([name, project]) => [project, buildProjectPins(name, project)])
+  );
   projectsConfig = config;
   serverOwners = owners;
+  projectPins = pins;
   projectsFingerprint = fingerprint;
 }
 
@@ -266,6 +292,104 @@ function buildServerOwners(projects) {
     }
   }
   return owners;
+}
+
+// Nom d'argument comparé comme le moteur de mcphub_run le compare : `project_id`,
+// `projectId` et `Project-ID` désignent le même argument.
+function argumentKey(name) {
+  return String(name).replace(/[^A-Za-z0-9]/g, '').toLowerCase();
+}
+
+// Arguments épinglés d'un projet, par serveur : `pinnedArgs` (n'importe quel serveur,
+// n'importe quel argument) et les alias historiques, vérifiés par le même contrôle dans
+// mcphub_call, mcphub_batch et, transmis au moteur, mcphub_run.
+function buildProjectPins(projectName, projectConfig) {
+  const invalid = (reason) =>
+    new Error(`Invalid McpHub projects file ${projectsPath}: "${projectName}".pinnedArgs ${reason}`);
+  const isObject = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+  const servers = new Map();
+  const pinsOf = (server) => {
+    const key = serverKey(server);
+    if (!servers.has(key)) servers.set(key, { server, pins: [] });
+    return servers.get(key).pins;
+  };
+
+  const declared = projectConfig.pinnedArgs ?? {};
+  if (!isObject(declared)) throw invalid('must be an object of { "server": { "argument": value } }.');
+  for (const [server, pinned] of Object.entries(declared)) {
+    if (!serverKey(server) || !isObject(pinned)) {
+      throw invalid(`must map server "${server}" to an object of { "argument": value }.`);
+    }
+    if (servers.has(serverKey(server))) {
+      throw invalid(`names server "${server}" twice (case, "-", "_" and spaces do not count).`);
+    }
+    const pins = pinsOf(server);
+    for (const [argument, value] of Object.entries(pinned)) {
+      const key = argumentKey(argument);
+      if (!key || !['string', 'number', 'boolean'].includes(typeof value)) {
+        throw invalid(`must pin "${server}"."${argument}" to a string, a number or a boolean.`);
+      }
+      if (pins.some((pin) => pin.key === key)) {
+        throw invalid(`names argument "${argument}" of server "${server}" twice (case and separators do not count).`);
+      }
+      pins.push({ argument, key, value, declared: true, source: `pinnedArgs.${server}.${argument}` });
+    }
+  }
+
+  const aliases = projectConfig.aliases ?? {};
+  for (const { alias, label, servers: aliasServers, argument, tools } of aliasPins) {
+    const value = aliases[alias];
+    for (const server of aliasServers) {
+      const pins = pinsOf(server);
+      const key = argumentKey(argument);
+      const explicit = pins.find((pin) => pin.key === key);
+      if (explicit && value && explicit.value !== value) {
+        throw invalid(
+          `pins "${server}"."${explicit.argument}" to ${JSON.stringify(explicit.value)} while aliases.${alias} says ${JSON.stringify(value)}: keep one of the two.`
+        );
+      }
+      if (explicit) continue;
+      pins.push({ argument, key, value, declared: Boolean(value), source: `aliases.${alias}`, alias, label, tools });
+    }
+  }
+  return servers;
+}
+
+// Première valeur d'un argument épinglé qui contredit le projet, à n'importe quelle
+// profondeur (même règle que le moteur de mcphub_run). Un argument absent ou null passe :
+// l'appel part tel quel, rien n'est ajouté.
+function pinnedMismatch(value, pin) {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = pinnedMismatch(item, pin);
+      if (found) return found;
+    }
+    return undefined;
+  }
+  if (value === null || typeof value !== 'object') return undefined;
+  for (const [name, child] of Object.entries(value)) {
+    if (argumentKey(name) === pin.key && child !== null && child !== undefined) {
+      if (!pin.declared || child !== pin.value) return { name, value: child };
+    }
+    const found = pinnedMismatch(child, pin);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function describeValue(value) {
+  const text = JSON.stringify(value) ?? String(value);
+  const kind = Array.isArray(value) ? 'array' : typeof value;
+  return `${text.length > 80 ? `${text.slice(0, 80)}…` : text} (${kind})`;
+}
+
+function pinRefusal(pin, found, server, projectName) {
+  if (!pin.declared) {
+    return `No ${pin.label} is declared for ${projectName}: add aliases.${pin.alias} to this project in ${projectsPath} (read again on the next call).`;
+  }
+  const fix = `Pass ${describeValue(pin.value)} or leave "${found.name}" out; the value comes from ${pin.source} of this project in ${projectsPath}.`;
+  if (pin.alias) return `${pin.label} mismatch for ${projectName}: expected ${pin.value}. ${fix}`;
+  return `Argument "${found.name}" of server "${server}" is pinned for project "${projectName}": got ${describeValue(found.value)}. ${fix}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -1181,40 +1305,10 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
   }
 
   const securedArgs = { ...args };
-  const aliases = projectConfig.aliases ?? {};
-  const key = serverKey(server);
-
-  if (
-    key === 'supabase' &&
-    securedArgs.project_id &&
-    securedArgs.project_id !== aliases.supabaseProjectId
-  ) {
-    throw new Error(
-      aliases.supabaseProjectId
-        ? `Supabase project mismatch for ${projectName}: expected ${aliases.supabaseProjectId}.`
-        : `No Supabase project is declared for ${projectName}: add aliases.supabaseProjectId to this project in ${projectsPath} (read again on the next call).`
-    );
-  }
-
-  if (
-    (key === 'appstoreconnect' || key === 'appstoreoperator') &&
-    securedArgs.appId &&
-    securedArgs.appId !== aliases.appStoreAppId
-  ) {
-    throw new Error(
-      `App Store app mismatch for ${projectName}: expected ${aliases.appStoreAppId}.`
-    );
-  }
-
-  if (
-    key === 'cforchestrator' &&
-    tool === 'add_project' &&
-    securedArgs.cf_project_name &&
-    securedArgs.cf_project_name !== aliases.cloudflareProject
-  ) {
-    throw new Error(
-      `Cloudflare project mismatch for ${projectName}: expected ${aliases.cloudflareProject}.`
-    );
+  for (const pin of projectPins.get(projectConfig)?.get(serverKey(server))?.pins ?? []) {
+    if (pin.tools && !pin.tools.includes(tool)) continue;
+    const found = pinnedMismatch(securedArgs, pin);
+    if (found) throw new Error(pinRefusal(pin, found, server, projectName));
   }
 
   return securedArgs;
@@ -1222,7 +1316,7 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
 
 // Dans un script mcphub_run les appels partent du moteur, pas d'ici : les
 // règles du projet lui sont transmises et c'est lui qui les applique à chaque
-// mcp.call. Reprend exactement ce que enforceProjectPolicy vérifie.
+// mcp.call. Les arguments épinglés sont ceux que enforceProjectPolicy vérifie.
 function runPolicyFor(projectConfig, workingDirectory) {
   // Noms tels qu'écrits dans projects.json (le démon les normalise comme ici).
   const denied = Object.values(projectsConfig.projects ?? {})
@@ -1230,19 +1324,14 @@ function runPolicyFor(projectConfig, workingDirectory) {
     .filter((server) => !ownerAllows(server, workingDirectory));
   if (!projectConfig) return denied.length ? { denied_servers: denied } : undefined;
 
-  const aliases = projectConfig.aliases ?? {};
-  const pinned = {
-    ...(aliases.supabaseProjectId ? { supabase: { project_id: aliases.supabaseProjectId } } : {}),
-    ...(aliases.appStoreAppId
-      ? {
-          'app-store-connect': { appId: aliases.appStoreAppId },
-          'appstore-operator': { appId: aliases.appStoreAppId }
-        }
-      : {}),
-    ...(aliases.cloudflareProject
-      ? { 'cf-orchestrator': { cf_project_name: aliases.cloudflareProject } }
-      : {})
-  };
+  const pinned = Object.fromEntries(
+    [...(projectPins.get(projectConfig)?.values() ?? [])]
+      .map(({ server, pins }) => [
+        server,
+        Object.fromEntries(pins.filter((pin) => pin.declared).map((pin) => [pin.argument, pin.value]))
+      ])
+      .filter(([, args]) => Object.keys(args).length)
+  );
   return {
     ...(allowsEveryServer(projectConfig)
       ? {}

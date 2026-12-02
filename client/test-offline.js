@@ -1,7 +1,7 @@
 // Offline tests: index.js against a fake McpHub daemon (SSE), no real servers,
 // no user files. Run with `npm run test:offline`.
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -171,6 +171,16 @@ await writeFile(
       // Neither workspaces nor aliases: chosen by name only, never a crash.
       bare: {
         allowedServers: ['supabase']
+      },
+      // Any server can pin any argument, next to the three alias shortcuts.
+      pinned: {
+        workspaces: [join(home, 'pinned')],
+        aliases: { appStoreAppId: '1234567890', cloudflareProject: 'pinned-web' },
+        allowedServers: ['*'],
+        pinnedArgs: {
+          weather: { region: 'eu', units: 2 },
+          'Task-Board': { board_id: 'b-1' }
+        }
       }
     }
   })
@@ -515,6 +525,165 @@ try {
     denied_servers: ['acme-crm'],
     pinned_args: { supabase: { project_id: 'ref-open' } }
   });
+
+  // pinnedArgs: any server pins any argument, with one check for call, batch and run.
+  const pinnedDir = join(home, 'pinned');
+  const pinnedCall = (server, tool, args, extra = {}) =>
+    client.callTool({
+      name: 'mcphub_call',
+      arguments: { server, tool, arguments: args, working_dir: pinnedDir, ...extra }
+    });
+  const sentTo = (tool) => received.filter((item) => item.tool === tool);
+  assert.equal(text(await pinnedCall('weather', 'forecast', { region: 'eu', units: 2, city: 'Lyon' })), 'done forecast');
+  // A pinned argument left out is neither refused nor filled in: the call goes as written.
+  assert.equal(text(await pinnedCall('weather', 'forecast', { city: 'Lyon' })), 'done forecast');
+  assert.deepEqual(sentTo('forecast').at(-1).arguments, { city: 'Lyon' });
+  assert.equal(text(await pinnedCall('weather', 'forecast', { region: null })), 'done forecast');
+  const forecasts = sentTo('forecast').length;
+  const otherRegion = await pinnedCall('weather', 'forecast', { region: 'us' });
+  assert.equal(otherRegion.isError, true);
+  assert.match(
+    text(otherRegion),
+    /Argument "region" of server "weather" is pinned for project "pinned": got "us" \(string\)\. Pass "eu" \(string\) or leave "region" out; the value comes from pinnedArgs\.weather\.region of this project in .*projects\.json\./
+  );
+  // The type counts: "2" is not 2.
+  const wrongType = await pinnedCall('weather', 'forecast', { units: '2' });
+  assert.equal(wrongType.isError, true);
+  assert.match(text(wrongType), /got "2" \(string\)\. Pass 2 \(number\)/);
+  assert.match(text(await pinnedCall('weather', 'forecast', { region: ['eu'] })), /got \["eu"\] \(array\)/);
+  // Neither the spelling of the server or of the argument, nor nesting, gets around a pin.
+  for (const [server, args] of [
+    ['WEATHER', { Region: 'us' }],
+    ['weather', { filters: [{ city: 'Lyon', region: 'us' }] }],
+    ['task_board', { boardId: 'b-2' }],
+    ['taskboard', { card: { 'Board-ID': 'b-2' } }]
+  ]) {
+    const variant = await pinnedCall(server, 'forecast', args);
+    assert.equal(variant.isError, true, JSON.stringify([server, args]));
+    assert.match(text(variant), /is pinned for project "pinned"/);
+  }
+  assert.equal(text(await pinnedCall('task_board', 'forecast', { boardId: 'b-1' })), 'done forecast');
+  assert.equal(sentTo('forecast').length, forecasts + 1);
+  // A batch checks each call on its own: the one aimed elsewhere is refused, the others run.
+  const pinnedBatch = JSON.parse(
+    text(
+      await client.callTool({
+        name: 'mcphub_batch',
+        arguments: {
+          working_dir: pinnedDir,
+          calls: [
+            { id: 'ok', server: 'weather', tool: 'forecast', arguments: { region: 'eu' } },
+            { id: 'elsewhere', server: 'weather', tool: 'forecast', arguments: { region: 'us' } },
+            { id: 'nested', server: 'Task-Board', tool: 'forecast', arguments: { cards: [{ board_id: 'b-9' }] } },
+            { id: 'app', server: 'app-store-connect', tool: 'forecast', arguments: { appId: '999' } }
+          ]
+        }
+      })
+    )
+  ).results;
+  assert.deepEqual(pinnedBatch.map((item) => [item.id, item.ok]), [
+    ['ok', true],
+    ['elsewhere', false],
+    ['nested', false],
+    ['app', false]
+  ]);
+  assert.match(pinnedBatch[1].error, /Argument "region" of server "weather" is pinned/);
+  assert.match(pinnedBatch[2].error, /Argument "board_id" of server "Task-Board" is pinned/);
+  assert.match(pinnedBatch[3].error, /App Store app mismatch for pinned: expected 1234567890\./);
+  assert.equal(sentTo('forecast').length, forecasts + 2);
+  // A script gets the same pins: the daemon applies them to every mcp.call.
+  await run({ working_dir: pinnedDir });
+  assert.deepEqual(runs.at(-1).policy, {
+    denied_servers: ['acme-crm'],
+    pinned_args: {
+      weather: { region: 'eu', units: 2 },
+      'Task-Board': { board_id: 'b-1' },
+      'app-store-connect': { appId: '1234567890' },
+      'appstore-operator': { appId: '1234567890' },
+      'cf-orchestrator': { cf_project_name: 'pinned-web' }
+    }
+  });
+  // The three alias shortcuts refuse what they always refused.
+  for (const server of ['app-store-connect', 'appstore_operator']) {
+    const otherApp = await pinnedCall(server, 'list_builds', { appId: '999' });
+    assert.equal(otherApp.isError, true, server);
+    assert.match(text(otherApp), /App Store app mismatch for pinned: expected 1234567890\./);
+    assert.equal(text(await pinnedCall(server, 'list_builds', { appId: '1234567890' })), 'done list_builds');
+    assert.equal(text(await pinnedCall(server, 'list_builds', {})), 'done list_builds');
+  }
+  const otherSite = await pinnedCall('cf-orchestrator', 'add_project', { cf_project_name: 'other-web' });
+  assert.equal(otherSite.isError, true);
+  assert.match(text(otherSite), /Cloudflare project mismatch for pinned: expected pinned-web\./);
+  assert.equal(
+    text(await pinnedCall('cf-orchestrator', 'add_project', { cf_project_name: 'pinned-web' })),
+    'done add_project'
+  );
+  // In mcphub_call the Cloudflare alias only guards add_project, as it always did.
+  assert.equal(
+    text(await pinnedCall('cf-orchestrator', 'deploy_status', { cf_project_name: 'other-web' })),
+    'done deploy_status'
+  );
+  // An alias left out refuses its argument and says which alias to add.
+  const noSupabase = await pinnedCall('supabase', 'read_row', { project_id: 'x' });
+  assert.equal(noSupabase.isError, true);
+  assert.match(text(noSupabase), /No Supabase project is declared for pinned: add aliases\.supabaseProjectId/);
+  const noApp = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'app-store-connect', tool: 'list_builds', arguments: { appId: '999' }, working_dir: open }
+  });
+  assert.equal(noApp.isError, true);
+  assert.match(text(noApp), /No App Store app is declared for open: add aliases\.appStoreAppId/);
+  // A project without a pin for a server, or no project at all, lets the argument through.
+  for (const extra of [{ working_dir: open }, { working_dir: join(home, 'elsewhere') }]) {
+    const free = await client.callTool({
+      name: 'mcphub_call',
+      arguments: { server: 'weather', tool: 'forecast', arguments: { region: 'us' }, ...extra }
+    });
+    assert.equal(text(free), 'done forecast');
+  }
+
+  // A pin that cannot be read is an error on every call until the file is fixed, never ignored.
+  const projectsFile = join(home, 'projects.json');
+  const validProjects = await readFile(projectsFile, 'utf8');
+  const withPinned = async (change) => {
+    const edited = JSON.parse(validProjects);
+    change(edited.projects.pinned);
+    await writeFile(projectsFile, JSON.stringify(edited));
+    try {
+      const answer = await pinnedCall('weather', 'forecast', { region: 'eu' });
+      return answer.isError ? text(answer) : 'accepted';
+    } catch (error) {
+      return error.message;
+    }
+  };
+  for (const [change, expected] of [
+    [(project) => (project.pinnedArgs = ['weather']), /"pinned"\.pinnedArgs must be an object/],
+    [(project) => (project.pinnedArgs = { weather: 'eu' }), /must map server "weather" to an object/],
+    [(project) => (project.pinnedArgs = { weather: { region: { code: 'eu' } } }), /must pin "weather"\."region" to a string, a number or a boolean/],
+    [(project) => (project.pinnedArgs = { weather: { region: null } }), /must pin "weather"\."region"/],
+    [(project) => (project.pinnedArgs = { weather: { region: 'eu' }, WEATHER: { region: 'us' } }), /names server "WEATHER" twice/],
+    [(project) => (project.pinnedArgs = { weather: { region: 'eu', Region: 'us' } }), /names argument "Region" of server "weather" twice/],
+    [
+      (project) => (project.pinnedArgs = { 'app-store-connect': { app_id: '999' } }),
+      /pins "app-store-connect"\."app_id" to "999" while aliases\.appStoreAppId says "1234567890": keep one of the two/
+    ]
+  ]) {
+    const answer = await withPinned(change);
+    assert.match(answer, /Invalid McpHub projects file .*projects\.json/);
+    assert.match(answer, expected);
+  }
+  // pinnedArgs may restate an alias, or pin the Cloudflare project for every tool of the server.
+  assert.equal(
+    await withPinned((project) => {
+      project.pinnedArgs = { 'cf-orchestrator': { cf_project_name: 'pinned-web' } };
+    }),
+    'accepted'
+  );
+  const everyTool = await pinnedCall('cf-orchestrator', 'deploy_status', { cf_project_name: 'other-web' });
+  assert.equal(everyTool.isError, true);
+  assert.match(text(everyTool), /Argument "cf_project_name" of server "cf-orchestrator" is pinned for project "pinned"/);
+  await writeFile(projectsFile, validProjects);
+  assert.equal(text(await pinnedCall('weather', 'forecast', { region: 'eu' })), 'done forecast');
 
   // A long text is cut and the rest is read by handle, to the last character.
   const cut = await client.callTool(call('big_text', { max_chars: 1000 }));
