@@ -6,15 +6,10 @@ import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join, normalize, parse, sep } from 'node:path';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import {
-  getDefaultEnvironment,
-  StdioClientTransport
-} from '@modelcontextprotocol/sdk/client/stdio.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
+import { Client, ProtocolError, SdkError, SdkErrorCode, SSEClientTransport } from '@modelcontextprotocol/client';
+import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { McpServer } from '@modelcontextprotocol/server';
+import { StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { encode as encodeToon } from '@toon-format/toon';
 import { z } from 'zod';
 import { resultTokens } from './tokens.js';
@@ -393,7 +388,18 @@ function extractText(result) {
     .join('\n');
 }
 
+// Une erreur JSON-RPC du hub, un délai ou une fermeture gardent le préfixe que le SDK 1.x
+// leur donnait : l'agent lit le même texte qu'avant.
+const legacySdkErrorCodes = new Map([
+  [SdkErrorCode.ConnectionClosed, -32000],
+  [SdkErrorCode.RequestTimeout, -32001]
+]);
+
 function errorMessage(error) {
+  if (error instanceof ProtocolError) return `MCP error ${error.code}: ${error.message}`;
+  if (error instanceof SdkError && legacySdkErrorCodes.has(error.code)) {
+    return `MCP error ${legacySdkErrorCodes.get(error.code)}: ${error.message}`;
+  }
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -935,19 +941,15 @@ async function resetHubConnection() {
 
 // Une erreur JSON-RPC renvoyée par le hub (outil inconnu, arguments invalides,
 // échec métier) est une réponse valide : on ne doit ni reconnecter ni rejouer.
-function isTransportFailure(error) {
-  if (!(error instanceof McpError)) return true;
-  return error.code === ErrorCode.ConnectionClosed || isLocalTimeout(error);
-}
-
 // Le démon répond aussi -32001 pour ses refus (« Bloque par McpHub », serveur hors
-// profil) : ce sont des réponses, pas des coupures. Seul le délai levé ici par le SDK,
-// reconnaissable aux données qu'il joint, laisse l'issue de l'appel inconnue.
-function isLocalTimeout(error) {
-  return (
-    error.code === ErrorCode.RequestTimeout &&
-    (error.data?.timeout !== undefined || error.data?.maxTotalTimeout !== undefined)
-  );
+// profil) : ce sont des réponses, pas des coupures. Le délai et la fermeture constatés
+// ici par le SDK sont des SdkError, jamais des ProtocolError ; seule une réponse -32000
+// reste lue comme une connexion fermée, comme avec le SDK 1.x.
+const connectionClosedWireCode = -32000;
+
+function isTransportFailure(error) {
+  if (!(error instanceof ProtocolError)) return true;
+  return error.code === connectionClosedWireCode;
 }
 
 // La requête n'a jamais atteint le hub : transport fermé avant l'envoi, connexion
@@ -956,7 +958,13 @@ function isLocalTimeout(error) {
 const connectionRefusedCodes = new Set(['ECONNREFUSED', 'ENOENT', 'ENOTFOUND', 'EAI_AGAIN']);
 
 function requestNeverReachedHub(error) {
-  if (error instanceof McpError) return false;
+  if (error instanceof ProtocolError) return false;
+  if (
+    error instanceof SdkError &&
+    (error.code === SdkErrorCode.ConnectionClosed || error.code === SdkErrorCode.RequestTimeout)
+  ) {
+    return false;
+  }
   const message = errorMessage(error);
   if (message === 'Not connected') return true;
   if (message.startsWith('Error POSTing to endpoint (HTTP 404)')) return true;
@@ -1009,7 +1017,6 @@ async function callHubToolOnce(name, args, { replaySafe = false, retry = true } 
   try {
     const result = await connection.client.callTool(
       { name, arguments: args },
-      undefined,
       {
         timeout: childCallTimeoutMs,
         resetTimeoutOnProgress: true,
@@ -1447,7 +1454,7 @@ async function callChildWithSuggestions({
       ...(confirmation_token ? { confirmation_token } : {})
     });
   } catch (error) {
-    if (!(error instanceof McpError)) throw error;
+    if (!(error instanceof ProtocolError)) throw error;
     result = errorToResult(error);
   }
   return withUnknownSuggestions(result, { server, tool, visible });
@@ -1647,7 +1654,9 @@ const server = new McpServer(
 const hubTools = new Map();
 function registerHubTool(name, config, handler) {
   hubTools.set(name, config);
-  return server.registerTool(name, config, async (...handlerArgs) => {
+  // Le SDK 2.x attend un schéma complet, plus la forme brute des champs.
+  const registered = { ...config, inputSchema: z.object(config.inputSchema) };
+  return server.registerTool(name, registered, async (...handlerArgs) => {
     await refreshProjects();
     return answerInTime(name, handler(...handlerArgs));
   });
@@ -2100,7 +2109,7 @@ function measureHubCatalog() {
       JSON.stringify({
         name,
         description: config.description,
-        inputSchema: z.toJSONSchema(z.object(config.inputSchema ?? {}))
+        inputSchema: z.toJSONSchema(z.object(config.inputSchema))
       })
     );
     nameBytes += Buffer.byteLength(`mcp__${hubServerName}__${name}\n`);

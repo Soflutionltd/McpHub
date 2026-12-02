@@ -6,10 +6,10 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { Client } from '@modelcontextprotocol/client';
+import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { McpServer } from '@modelcontextprotocol/server';
+import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import { z } from 'zod';
 
 const token = 'mcphub_test_token';
@@ -25,14 +25,14 @@ function fakeHub() {
   hub.registerTool(
     'mcphub_call',
     {
-      inputSchema: {
+      inputSchema: z.object({
         server: z.string(),
         tool: z.string(),
         arguments: z.record(z.string(), z.unknown()).optional(),
         bypass_cache: z.boolean().optional(),
         confirmation_token: z.string().optional(),
         ...(declareTenantContext ? { _mcphub_context: z.record(z.string(), z.unknown()).optional() } : {})
-      }
+      })
     },
     async (args) => {
       received.push(args);
@@ -88,11 +88,11 @@ function fakeHub() {
   hub.registerTool(
     'mcphub_run',
     {
-      inputSchema: {
+      inputSchema: z.object({
         code: z.string(),
         timeout_secs: z.number().optional(),
         ...(declareRunPolicy ? { policy: z.record(z.string(), z.unknown()).optional() } : {})
-      }
+      })
     },
     async (args) => {
       runs.push(args);
