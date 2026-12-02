@@ -15,6 +15,8 @@
 //!   état, compte rendu et retour arrière ;
 //! - [`enforced`] : réglages imposés aux clients (`enforced.json`), dont les outils refusés à
 //!   Claude Code ;
+//! - [`enforced_codex`] : ceux de Codex, serveurs MCP, outils et plugins coupés dans son
+//!   `config.toml` ;
 //! - [`layout`] : chemins du dossier, des fichiers d'état et des journaux ;
 //! - [`relocate`] : déménager le dossier de l'ancien emplacement vers celui du hub ;
 //! - [`manage`] : ce que le tableau de bord lit et demande (état, contenu, commandes `--json`).
@@ -24,6 +26,7 @@
 pub mod auto_update;
 pub mod catalog;
 pub mod enforced;
+pub mod enforced_codex;
 pub mod layout;
 pub mod manage;
 pub mod plugins;
@@ -276,6 +279,10 @@ fn print_usage() {
   enforced [list]                                 List the settings McpHub enforces in your tools (enforced.json) and where each one stands
   enforced add-deny <rule>                        Deny a tool to Claude Code (permissions.deny of its user settings), for instance mcp__server
   enforced remove-deny <rule>                     Stop enforcing a deny rule; McpHub removes it from Claude Code if it added it
+  enforced add-codex server <id>                  Disable an MCP server in Codex (mcp_servers.<id>.enabled = false in its config.toml)
+  enforced add-codex tool <server> <tool>         Disable one tool of an MCP server in Codex (mcp_servers.<server>.disabled_tools)
+  enforced add-codex plugin <name@marketplace>    Disable a plugin in Codex (plugins.\"<name@marketplace>\".enabled = false)
+  enforced remove-codex server|tool|plugin ...    Stop enforcing it; McpHub puts back what was there if it changed it
 
   The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
   only that one exists.

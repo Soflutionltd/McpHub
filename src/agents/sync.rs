@@ -8,7 +8,8 @@
 //! McpHub n'en fournit aucun : il crée seulement le dossier vide et le branche dans les outils
 //! choisis.
 //! `enforced.json`, s'il existe, liste les réglages imposés aux clients (voir `enforced.rs`) :
-//! les outils refusés à Claude Code sont reportés dans `permissions.deny` de ses réglages.
+//! les outils refusés à Claude Code sont reportés dans `permissions.deny` de ses réglages, les
+//! serveurs MCP, outils et plugins coupés à Codex dans son `config.toml`.
 //!
 //! `McpHub agents setup [--tools a,b] [--dry-run]` : crée le dossier s'il manque (ne touche
 //! jamais à un dossier existant), branche les outils, écrit `agents/.manifest.json`.
@@ -23,7 +24,7 @@
 //! marché sont ceux de MemoryPilot, qui tourne encore sur le dossier tant qu'il est à son
 //! ancien emplacement. `retarget` suit un dossier déplacé (`agents move`).
 
-use super::{catalog, enforced, layout, plugins};
+use super::{catalog, enforced, enforced_codex as codex, layout, plugins};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -234,6 +235,18 @@ enum Entry {
         #[serde(default, skip_serializing_if = "enforced::Created::is_nothing")]
         created: enforced::Created,
     },
+    /// Réglage `setting` de Codex dans son fichier `path` (voir `enforced_codex.rs`).
+    /// `adopted` : il y était déjà, écrit à la main, et n'en sera jamais retiré.
+    /// `before` : ce que la pose a trouvé à sa place, rendu au retrait.
+    CodexSetting {
+        tool: String,
+        path: PathBuf,
+        setting: codex::Setting,
+        #[serde(default)]
+        adopted: bool,
+        #[serde(default, skip_serializing_if = "codex::Before::is_unset")]
+        before: codex::Before,
+    },
 }
 
 impl Entry {
@@ -245,7 +258,8 @@ impl Entry {
             | Entry::File { tool, .. }
             | Entry::JsonArray { tool, .. }
             | Entry::ClaudePlugin { tool, .. }
-            | Entry::DenyRule { tool, .. } => tool,
+            | Entry::DenyRule { tool, .. }
+            | Entry::CodexSetting { tool, .. } => tool,
         }
     }
 
@@ -257,7 +271,8 @@ impl Entry {
             | Entry::File { path, .. }
             | Entry::JsonArray { path, .. }
             | Entry::ClaudePlugin { path, .. }
-            | Entry::DenyRule { path, .. } => path,
+            | Entry::DenyRule { path, .. }
+            | Entry::CodexSetting { path, .. } => path,
         }
     }
 }
@@ -396,6 +411,26 @@ fn wanted_deny(source: &enforced::Source) -> (Vec<String>, Vec<String>) {
     (wanted, refused)
 }
 
+/// Fichier de configuration utilisateur de Codex.
+fn codex_config(paths: &Paths) -> PathBuf {
+    paths.codex.join(codex::CONFIG_FILE)
+}
+
+/// Les réglages du fichier source qui valent pour Codex, sans doublon. Les autres sont
+/// rendus avec la raison de leur mise à l'écart.
+fn wanted_codex(source: &enforced::Source) -> (Vec<codex::Setting>, Vec<String>) {
+    let mut wanted: Vec<codex::Setting> = Vec::new();
+    let mut refused = Vec::new();
+    for setting in &source.codex {
+        if let Err(reason) = setting.check() {
+            refused.push(reason);
+        } else if !wanted.contains(setting) {
+            wanted.push(setting.clone());
+        }
+    }
+    (wanted, refused)
+}
+
 /// Part de l'empreinte qui vient des réglages imposés : le fichier source. Vide sans lui :
 /// l'empreinte d'un dossier qui n'en a pas ne change pas.
 fn enforced_fingerprint(paths: &Paths) -> String {
@@ -405,20 +440,23 @@ fn enforced_fingerprint(paths: &Paths) -> String {
     }
 }
 
-/// Une règle du fichier source manque-t-elle au fichier de réglages de Claude Code (retirée
-/// à la main, fichier remplacé) ? L'empreinte ne le voit pas : la synchronisation la repose.
-/// Faux sans fichier source, et quand le fichier de réglages est illisible.
+/// Un réglage du fichier source manque-t-il au fichier de son client (retiré à la main,
+/// fichier remplacé, serveur ajouté depuis) ? L'empreinte ne le voit pas : la synchronisation
+/// le repose. Faux sans fichier source, et quand le fichier du client est illisible.
 fn enforced_drift(paths: &Paths, tools: &[String]) -> bool {
-    if !enforced::source_path(&paths.agents).is_file()
-        || !tools.iter().any(|tool| tool == "claude")
-        || !enforced_available()
-    {
+    if !enforced::source_path(&paths.agents).is_file() || !enforced_available() {
         return false;
     }
     let Ok(source) = enforced::read_source(&paths.agents) else {
         return false;
     };
-    let (wanted, _) = wanted_deny(&source);
+    let wired = |id: &str| tools.iter().any(|tool| tool == id);
+    (wired("claude") && deny_drift(paths, &source))
+        || (wired("codex") && codex_drift(paths, &source))
+}
+
+fn deny_drift(paths: &Paths, source: &enforced::Source) -> bool {
+    let (wanted, _) = wanted_deny(source);
     if wanted.is_empty() {
         return false;
     }
@@ -428,6 +466,21 @@ fn enforced_drift(paths: &Paths, tools: &[String]) -> bool {
             wanted.iter().any(|rule| !present.contains(rule))
         }
         Err(_) => false,
+    }
+}
+
+/// Un serveur, un outil ou un plugin que le fichier de Codex décrit n'y est-il pas coupé ?
+/// Ce que le fichier ne décrit pas n'est pas un écart : il n'y a rien à y écrire.
+fn codex_drift(paths: &Paths, source: &enforced::Source) -> bool {
+    let (wanted, _) = wanted_codex(source);
+    if wanted.is_empty() {
+        return false;
+    }
+    match codex::read_config(&codex_config(paths)) {
+        Ok(Some(text)) => wanted
+            .iter()
+            .any(|setting| codex::find(&text, setting) == Ok(codex::Found::Off)),
+        _ => false,
     }
 }
 
@@ -758,6 +811,17 @@ fn same_slot(a: &Entry, b: &Entry) -> bool {
     if let (Entry::DenyRule { value: a_value, .. }, Entry::DenyRule { value: b_value, .. }) = (a, b)
     {
         return a_value == b_value && a.path() == b.path();
+    }
+    if let (
+        Entry::CodexSetting {
+            setting: a_setting, ..
+        },
+        Entry::CodexSetting {
+            setting: b_setting, ..
+        },
+    ) = (a, b)
+    {
+        return a_setting == b_setting && a.path() == b.path();
     }
     std::mem::discriminant(a) == std::mem::discriminant(b) && a.path() == b.path()
 }
@@ -1112,20 +1176,24 @@ impl Ctx<'_> {
                     sha256,
                 })
             }
-            // Les règles d'un même fichier sont posées ensemble, en une écriture : voir
-            // `reconcile_deny`.
-            Entry::DenyRule { .. } => old.cloned(),
+            // Les réglages d'un même fichier sont posés ensemble, en une écriture : voir
+            // `reconcile_deny` et `reconcile_codex`.
+            Entry::DenyRule { .. } | Entry::CodexSetting { .. } => old.cloned(),
         }
     }
 
     /// Défait une entrée notée si elle est encore exactement la nôtre. False seulement quand un
-    /// plugin de Claude Code n'a pas pu être désinstallé : l'entrée doit rester notée.
+    /// plugin de Claude Code n'a pas pu être désinstallé, ou un réglage imposé retiré du
+    /// fichier de son client : l'entrée doit rester notée.
     fn remove(&mut self, entry: &Entry) -> bool {
         if let Entry::ClaudePlugin { name, .. } = entry {
             return self.uninstall_claude_plugin(name);
         }
         if let Entry::DenyRule { .. } = entry {
             return self.remove_deny(entry);
+        }
+        if let Entry::CodexSetting { .. } = entry {
+            return self.remove_codex(entry);
         }
         self.remove_wiring(entry);
         true
@@ -1244,13 +1312,13 @@ impl Ctx<'_> {
                     self.write(path, &updated, format!("remove rules from {}", shown));
                 }
             }
-            Entry::ClaudePlugin { .. } | Entry::DenyRule { .. } => {}
+            Entry::ClaudePlugin { .. } | Entry::DenyRule { .. } | Entry::CodexSetting { .. } => {}
         }
     }
 
     /// Garde une copie du fichier de réglages avant la première modification que McpHub y fait.
-    fn backup_settings(&mut self, path: &Path, real: &Path) -> bool {
-        match enforced::backup_claude_settings(real) {
+    fn backup_settings(&mut self, path: &Path, real: &Path, kind: (&str, &str)) -> bool {
+        match enforced::backup_settings(real, kind) {
             Ok(Some(copy)) => {
                 self.did(format!(
                     "keep a copy of {} in {}",
@@ -1319,7 +1387,7 @@ impl Ctx<'_> {
                 return false;
             }
         };
-        if !self.backup_settings(path, &real) {
+        if !self.backup_settings(path, &real, enforced::CLAUDE_BACKUP) {
             return false;
         }
         let written = match removal {
@@ -1369,7 +1437,7 @@ impl Ctx<'_> {
                     return None;
                 }
             };
-            if text.is_some() && !self.backup_settings(path, &real) {
+            if text.is_some() && !self.backup_settings(path, &real, enforced::CLAUDE_BACKUP) {
                 return None;
             }
             if let Err(e) = enforced::write_settings(&real, text, &updated) {
@@ -1383,36 +1451,55 @@ impl Ctx<'_> {
         Some(made)
     }
 
-    /// Met `permissions.deny` de Claude Code en accord avec le fichier source : retire les
-    /// règles notées qui n'y sont plus, pose celles qui manquent en une seule écriture, adopte
-    /// celles qui y sont déjà. Rend les entrées à noter. Sans fichier source ni règle notée,
-    /// rien n'est lu ni écrit.
-    fn reconcile_deny(&mut self, old: &[Entry], tools: &[String]) -> Vec<Entry> {
-        let noted: Vec<&Entry> = old
-            .iter()
-            .filter(|entry| matches!(entry, Entry::DenyRule { .. }))
-            .collect();
-        let keep_noted = || noted.iter().map(|entry| (*entry).clone()).collect();
+    /// Met les réglages imposés en accord avec le fichier source, client par client. Rend les
+    /// entrées à noter. Sans fichier source ni réglage noté, rien n'est lu ni écrit.
+    fn reconcile_enforced(&mut self, old: &[Entry], tools: &[String]) -> Vec<Entry> {
         let source = match enforced::read_source(&self.paths.agents) {
             Ok(source) => source,
             Err(e) => {
                 self.fail(e);
-                return keep_noted();
+                return old
+                    .iter()
+                    .filter(|entry| {
+                        matches!(entry, Entry::DenyRule { .. } | Entry::CodexSetting { .. })
+                    })
+                    .cloned()
+                    .collect();
             }
         };
-        let (mut wanted, refused) = wanted_deny(&source);
-        for reason in refused {
+        let (mut deny, refused_deny) = wanted_deny(&source);
+        let (mut settings, refused_settings) = wanted_codex(&source);
+        for reason in refused_deny.into_iter().chain(refused_settings) {
             self.skip(format!("{}: {}", enforced::SOURCE_FILE, reason));
         }
-        if !tools.iter().any(|tool| tool == "claude") {
-            wanted.clear();
-        } else if !wanted.is_empty() && !enforced_available() {
+        let wired = |id: &str| tools.iter().any(|tool| tool == id);
+        if !wired("claude") {
+            deny.clear();
+        }
+        if !wired("codex") {
+            settings.clear();
+        }
+        if !(deny.is_empty() && settings.is_empty()) && !enforced_available() {
             self.skip(format!(
                 "{}: enforced settings need the agents folder in the McpHub folder (McpHub agents move)",
                 enforced::SOURCE_FILE
             ));
-            wanted.clear();
+            deny.clear();
+            settings.clear();
         }
+        let mut entries = self.reconcile_deny(old, deny);
+        entries.extend(self.reconcile_codex(old, settings));
+        entries
+    }
+
+    /// Met `permissions.deny` de Claude Code en accord avec les règles voulues `wanted` :
+    /// retire les règles notées qui n'y sont plus, pose celles qui manquent en une seule
+    /// écriture, adopte celles qui y sont déjà. Rend les entrées à noter.
+    fn reconcile_deny(&mut self, old: &[Entry], wanted: Vec<String>) -> Vec<Entry> {
+        let noted: Vec<&Entry> = old
+            .iter()
+            .filter(|entry| matches!(entry, Entry::DenyRule { .. }))
+            .collect();
         let path = claude_settings(self.paths);
         let mut kept = Vec::new();
         for entry in &noted {
@@ -1510,6 +1597,207 @@ impl Ctx<'_> {
         entries
     }
 
+    /// Écrit `updated` dans le fichier de Codex `path`, dont `found` est le texte lu, après
+    /// la copie gardée avant la première modification. False quand rien n'a pu être écrit.
+    fn write_codex(&mut self, path: &Path, found: &str, updated: &str) -> bool {
+        let real = match enforced::real_path(path) {
+            Ok(real) => real,
+            Err(e) => {
+                self.fail(e);
+                return false;
+            }
+        };
+        if !self.backup_settings(path, &real, enforced::CODEX_BACKUP) {
+            return false;
+        }
+        match enforced::write_settings(&real, Some(found), updated) {
+            Ok(()) => true,
+            Err(e) => {
+                self.fail(e);
+                false
+            }
+        }
+    }
+
+    /// Défait dans le fichier de Codex un réglage noté : ce qu'il y avait à sa place y
+    /// revient. Un réglage adopté y était avant McpHub : il reste. False quand le fichier n'a
+    /// pas pu être modifié : l'entrée doit rester notée.
+    fn remove_codex(&mut self, entry: &Entry) -> bool {
+        let Entry::CodexSetting {
+            path,
+            setting,
+            adopted,
+            before,
+            ..
+        } = entry
+        else {
+            return true;
+        };
+        let shown = display(self.paths, path);
+        let found = match codex::read_config(path) {
+            Ok(Some(text)) => text,
+            Ok(None) => return true,
+            Err(e) => {
+                self.fail(e);
+                return false;
+            }
+        };
+        let refused = |e: String| format!("{}: {} {}", setting.label(), shown, e);
+        if *adopted {
+            return match codex::find(&found, setting) {
+                Ok(codex::Found::On) => {
+                    self.skip(format!(
+                        "{}: {} was disabled there before McpHub, left as it is",
+                        shown,
+                        setting.label()
+                    ));
+                    true
+                }
+                Ok(_) => true,
+                Err(e) => {
+                    self.fail(refused(e));
+                    false
+                }
+            };
+        }
+        let updated = match codex::restore(&found, setting, *before) {
+            Ok(Some(updated)) => updated,
+            Ok(None) => return true,
+            Err(e) => {
+                self.fail(refused(e));
+                return false;
+            }
+        };
+        if !self.dry_run && !self.write_codex(path, &found, &updated) {
+            return false;
+        }
+        self.did(format!("stop disabling {} in {}", setting.label(), shown));
+        true
+    }
+
+    /// Met le fichier de Codex en accord avec les réglages voulus `wanted` : défait les
+    /// réglages notés qui ne le sont plus, pose ceux qui manquent en une seule écriture,
+    /// adopte ceux qui y sont déjà. Un serveur ou un plugin que le fichier ne décrit pas
+    /// n'y est pas créé. Rend les entrées à noter.
+    fn reconcile_codex(&mut self, old: &[Entry], wanted: Vec<codex::Setting>) -> Vec<Entry> {
+        let path = codex_config(self.paths);
+        let still_wanted = |entry: &Entry| {
+            matches!(entry, Entry::CodexSetting { path: noted_path, setting, .. }
+                if *noted_path == path && wanted.contains(setting))
+        };
+        let mut kept = Vec::new();
+        for entry in old {
+            if !matches!(entry, Entry::CodexSetting { .. }) {
+                continue;
+            }
+            if still_wanted(entry) || !self.remove_codex(entry) {
+                kept.push(entry.clone());
+            }
+        }
+        if wanted.is_empty() {
+            return kept;
+        }
+        let (mut entries, noted): (Vec<Entry>, Vec<Entry>) =
+            kept.into_iter().partition(|entry| !still_wanted(entry));
+        let text = match codex::read_config(&path) {
+            Ok(Some(text)) => text,
+            // Sans fichier, Codex n'a ni serveur ni plugin à couper, et plus rien de McpHub.
+            Ok(None) => return entries,
+            Err(e) => {
+                self.fail(e);
+                entries.extend(noted);
+                return entries;
+            }
+        };
+        let shown = display(self.paths, &path);
+        let previous = |wanted: &codex::Setting| {
+            noted
+                .iter()
+                .find(|entry| matches!(entry, Entry::CodexSetting { setting, .. } if setting == wanted))
+                .cloned()
+        };
+        let entry_for =
+            |setting: &codex::Setting, adopted: bool, before: codex::Before| Entry::CodexSetting {
+                tool: "codex".into(),
+                path: path.clone(),
+                setting: setting.clone(),
+                adopted,
+                before,
+            };
+        // Ce que devient chaque réglage voulu, dans l'ordre : son entrée, ou la pose à écrire.
+        let mut working = text.clone();
+        let mut outcomes: Vec<(&codex::Setting, Result<Entry, codex::Before>)> = Vec::new();
+        for setting in &wanted {
+            let refused = |e: String| format!("{}: {} {}", setting.label(), shown, e);
+            let step = match codex::find(&working, setting) {
+                // Rien à couper dans le fichier : rien de McpHub n'y reste non plus.
+                Ok(codex::Found::NoTarget) => continue,
+                Ok(codex::Found::On) => Ok(None),
+                Ok(codex::Found::Off) => codex::apply(&working, setting).map(Some),
+                Err(e) => Err(e),
+            };
+            match step {
+                Ok(Some((updated, before))) => {
+                    working = updated;
+                    outcomes.push((setting, Err(before)));
+                }
+                // Déjà coupé : noté, il garde son origine ; sinon il a été écrit à la main.
+                Ok(None) => outcomes.push((
+                    setting,
+                    Ok(previous(setting)
+                        .unwrap_or_else(|| entry_for(setting, true, codex::Before::Unset))),
+                )),
+                Err(e) => {
+                    self.fail(refused(e));
+                    if let Some(entry) = previous(setting) {
+                        outcomes.push((setting, Ok(entry)));
+                    }
+                }
+            }
+        }
+        let written = working == text || self.dry_run || self.write_codex(&path, &text, &working);
+        let mut settled = Vec::new();
+        for (setting, outcome) in outcomes {
+            match outcome {
+                Ok(entry) => settled.push(entry),
+                Err(before) if written => {
+                    self.did(format!("disable {} in {}", setting.label(), shown));
+                    settled.push(entry_for(setting, false, before));
+                }
+                Err(_) => settled.extend(previous(setting)),
+            }
+        }
+        // Les outils d'un serveur partagent sa liste : créée par McpHub, elle part avec le
+        // dernier d'entre eux, quel que soit celui dont la pose l'a créée.
+        let created: Vec<String> = settled
+            .iter()
+            .filter_map(|entry| match entry {
+                Entry::CodexSetting {
+                    setting: codex::Setting::Tool { server, .. },
+                    adopted: false,
+                    before: codex::Before::NoList,
+                    ..
+                } => Some(server.clone()),
+                _ => None,
+            })
+            .collect();
+        for entry in &mut settled {
+            if let Entry::CodexSetting {
+                setting: codex::Setting::Tool { server, .. },
+                adopted: false,
+                before,
+                ..
+            } = entry
+            {
+                if created.contains(server) {
+                    *before = codex::Before::NoList;
+                }
+            }
+        }
+        entries.extend(settled);
+        entries
+    }
+
     /// Quand plus aucun plugin n'est installé par elle, retire la place de marché `memorypilot`
     /// de Claude Code et son fichier généré.
     fn drop_marketplace_if_unused(&mut self, entries: &[Entry]) {
@@ -1596,7 +1884,7 @@ impl Ctx<'_> {
         let wanted = desired(self.paths, tools);
         let mut kept = Vec::new();
         for entry in old {
-            if matches!(entry, Entry::DenyRule { .. }) {
+            if matches!(entry, Entry::DenyRule { .. } | Entry::CodexSetting { .. }) {
                 continue;
             }
             if !wanted
@@ -1616,7 +1904,7 @@ impl Ctx<'_> {
         if old.iter().any(|e| matches!(e, Entry::ClaudePlugin { .. })) {
             self.drop_marketplace_if_unused(&kept);
         }
-        kept.extend(self.reconcile_deny(old, tools));
+        kept.extend(self.reconcile_enforced(old, tools));
         kept
     }
 }
@@ -2278,7 +2566,7 @@ pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
                 }
             }
             Entry::Block { path, .. } | Entry::File { path, .. } => regenerated.push(path.clone()),
-            Entry::DenyRule { .. } => {}
+            Entry::DenyRule { .. } | Entry::CodexSetting { .. } => {}
         }
     }
     for file in &import_files {
@@ -2455,13 +2743,111 @@ pub struct EnforcedState {
     pub file: String,
     pub file_error: Option<String>,
     pub deny: Vec<EnforcedRule>,
+    pub codex: EnforcedCodex,
+}
+
+/// Où en est un réglage imposé à Codex : mêmes états qu'une règle de Claude Code. `missing`
+/// vaut aussi pour un serveur ou un plugin que le fichier de Codex ne décrit pas.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodexRow {
+    pub setting: codex::Setting,
+    pub state: &'static str,
+    pub detail: Option<String>,
+}
+
+/// Les réglages imposés à Codex : son fichier et l'état de chaque réglage.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnforcedCodex {
+    pub wired: bool,
+    pub path: PathBuf,
+    pub file: String,
+    pub file_error: Option<String>,
+    pub settings: Vec<CodexRow>,
 }
 
 /// Détail d'une règle de la source qui attend la prochaine synchronisation.
 pub const NEXT_SYNC: &str = "Added at the next sync.";
 
+/// L'état des réglages de Codex du fichier source, lu dans le manifeste et son fichier.
+fn codex_rows(
+    state: &mut EnforcedCodex,
+    available: bool,
+    wanted: &[codex::Setting],
+    manifest: &Manifest,
+) {
+    if wanted.is_empty() {
+        return;
+    }
+    let text = match codex::read_config(&state.path) {
+        Ok(text) => text,
+        Err(error) => {
+            state.file_error = Some(error);
+            None
+        }
+    };
+    let adopted = |wanted: &codex::Setting| {
+        manifest.entries.iter().find_map(|entry| match entry {
+            Entry::CodexSetting {
+                path,
+                setting,
+                adopted,
+                ..
+            } if *path == state.path && setting == wanted => Some(*adopted),
+            _ => None,
+        })
+    };
+    let mut rows: Vec<CodexRow> = Vec::new();
+    for setting in wanted {
+        let found = match &text {
+            Some(text) => codex::find(text, setting),
+            None => Ok(codex::Found::NoTarget),
+        };
+        let (kind, detail) = if let Err(reason) = setting.check() {
+            ("error", Some(reason))
+        } else if rows.iter().any(|row| row.setting == *setting) {
+            (
+                "error",
+                Some("Written twice in the source file.".to_string()),
+            )
+        } else if let Some(error) = &state.file_error {
+            ("error", Some(error.clone()))
+        } else {
+            match found {
+                Err(reason) => ("error", Some(format!("{} {}", state.file, reason))),
+                Ok(codex::Found::On) => match adopted(setting) {
+                    Some(false) => ("applied", None),
+                    _ => ("adopted", None),
+                },
+                Ok(_) if !available => (
+                    "missing",
+                    Some("The agents folder is still at ~/.MemoryPilot/agents: run McpHub agents move first.".to_string()),
+                ),
+                Ok(_) if !state.wired => (
+                    "missing",
+                    Some("Codex is not connected: run McpHub agents setup --tools codex.".to_string()),
+                ),
+                Ok(codex::Found::NoTarget) => (
+                    "missing",
+                    Some(format!(
+                        "Codex has no {} in {}: nothing to disable. McpHub disables it once it is there.",
+                        setting.target(),
+                        state.file
+                    )),
+                ),
+                Ok(codex::Found::Off) => ("missing", Some(NEXT_SYNC.to_string())),
+            }
+        };
+        rows.push(CodexRow {
+            setting: setting.clone(),
+            state: kind,
+            detail,
+        });
+    }
+    state.settings = rows;
+}
+
 /// L'état des réglages imposés, lu dans le fichier source, le manifeste et le fichier de
-/// réglages de Claude Code. Ne fait que lire.
+/// réglages de chaque client. Ne fait que lire.
 pub fn enforced_state() -> Result<EnforcedState, String> {
     let paths = Paths::from_env().ok_or("Cannot find home directory")?;
     let manifest = load_manifest(&paths).ok().flatten().unwrap_or_default();
@@ -2475,6 +2861,13 @@ pub fn enforced_state() -> Result<EnforcedState, String> {
         path: path.clone(),
         file_error: None,
         deny: Vec::new(),
+        codex: EnforcedCodex {
+            wired: manifest.tools.iter().any(|tool| tool == "codex"),
+            file: display(&paths, &codex_config(&paths)),
+            path: codex_config(&paths),
+            file_error: None,
+            settings: Vec::new(),
+        },
     };
     let source = match enforced::read_source(&paths.agents) {
         Ok(source) => source,
@@ -2483,6 +2876,7 @@ pub fn enforced_state() -> Result<EnforcedState, String> {
             return Ok(state);
         }
     };
+    codex_rows(&mut state.codex, state.available, &source.codex, &manifest);
     if source.claude_deny.is_empty() {
         return Ok(state);
     }

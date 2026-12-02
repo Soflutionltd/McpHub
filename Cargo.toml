@@ -26,6 +26,8 @@ reqwest = { version = "0.12", features = ["json", "rustls-tls"], default-feature
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
 scrypt = { version = "0.11", default-features = false }
 minisign-verify = "0.3"
+# Réglages imposés à Codex : analyse de config.toml avec la position de chaque valeur.
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
 
 # Notifications natives de Windows et Linux ; macOS passe par osascript (health.rs).
 [target.'cfg(not(target_os = "macos"))'.dependencies]

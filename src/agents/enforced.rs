@@ -11,10 +11,11 @@
 //! }
 //! ```
 //!
-//! Seule la section `claude` est lue aujourd'hui : ses règles `deny` sont reportées dans
-//! `permissions.deny` des réglages utilisateur de Claude Code (`~/.claude/settings.json`). Une
-//! section inconnue est gardée telle quelle quand le fichier est réécrit. Fichier absent : rien
-//! à faire, rien d'écrit.
+//! Les règles `deny` de la section `claude` sont reportées dans `permissions.deny` des
+//! réglages utilisateur de Claude Code (`~/.claude/settings.json`). La section `codex` coupe
+//! des serveurs MCP, des outils et des plugins dans `config.toml` de Codex : voir
+//! `enforced_codex.rs`. Une section inconnue est gardée telle quelle quand le fichier est
+//! réécrit. Fichier absent : rien à faire, rien d'écrit.
 //!
 //! Ce module tient le fichier source, la validation d'une règle et la modification du fichier
 //! de réglages : celle-ci se fait sur le texte, pour que tout le reste du fichier (ordre des
@@ -22,6 +23,7 @@
 //! même modification faite sur le JSON analysé. `sync.rs` décide de ce qui est posé ou retiré
 //! et le note au manifeste.
 
+use super::enforced_codex::{self as codex, Setting};
 use super::sync::{json_string_end, json_value_end, skip_ws};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -30,11 +32,14 @@ use std::path::{Path, PathBuf};
 /// Nom du fichier source dans le dossier des agents.
 pub const SOURCE_FILE: &str = "enforced.json";
 const CLAUDE: &str = "claude";
+const CODEX: &str = "codex";
 const DENY: &str = "deny";
 const PERMISSIONS: &str = "permissions";
 /// Dossier des copies gardées d'un fichier de réglages, parmi les fichiers d'état.
 const BACKUPS_DIR: &str = "enforced-backups";
-const CLAUDE_BACKUP_PREFIX: &str = "claude-settings-";
+/// Début du nom et extension de la copie gardée du fichier de réglages d'un client.
+pub const CLAUDE_BACKUP: (&str, &str) = ("claude-settings-", "json");
+pub const CODEX_BACKUP: (&str, &str) = ("codex-config-", "toml");
 
 pub fn source_path(agents: &Path) -> PathBuf {
     agents.join(SOURCE_FILE)
@@ -65,12 +70,13 @@ pub fn check_rule(rule: &str) -> Result<(), String> {
 
 // ─── Fichier source ──────────────────────────────────────────────────────
 
-/// Le fichier source : le document entier, et les règles `deny` de Claude Code dans l'ordre
-/// du fichier.
+/// Le fichier source : le document entier, les règles `deny` de Claude Code dans l'ordre du
+/// fichier, et les réglages de Codex.
 #[derive(Debug, Default, PartialEq)]
 pub struct Source {
     doc: Map<String, Value>,
     pub claude_deny: Vec<String>,
+    pub codex: Vec<Setting>,
 }
 
 /// Lit le fichier source de `agents`. Absent : une source vide. Illisible ou d'une forme
@@ -101,33 +107,56 @@ pub fn read_source(agents: &Path) -> Result<Source, String> {
         },
         Some(_) => return Err(wrong("claude must be an object")),
     };
-    Ok(Source { doc, claude_deny })
+    let codex = match doc.get(CODEX) {
+        None => Vec::new(),
+        Some(section) => codex::read_section(section).map_err(|what| wrong(&what))?,
+    };
+    Ok(Source {
+        doc,
+        claude_deny,
+        codex,
+    })
 }
 
-/// Écrit `rules` comme règles `deny` de Claude Code. Une section vidée est retirée, et le
-/// fichier supprimé quand plus rien n'y reste.
+/// Écrit `rules` comme règles `deny` de Claude Code.
 fn write_source(agents: &Path, mut source: Source, rules: Vec<String>) -> Result<(), String> {
-    let path = source_path(agents);
-    let mut section = match source.doc.remove(CLAUDE) {
-        Some(Value::Object(section)) => section,
-        _ => Map::new(),
-    };
+    let mut section = take_section(&mut source.doc, CLAUDE);
     if rules.is_empty() {
         section.remove(DENY);
     } else {
         section.insert(DENY.into(), json!(rules));
     }
-    if !section.is_empty() {
-        source.doc.insert(CLAUDE.into(), Value::Object(section));
+    store(agents, source.doc, CLAUDE, section)
+}
+
+/// La section `client` du document, sortie de celui-ci pour être modifiée.
+fn take_section(doc: &mut Map<String, Value>, client: &str) -> Map<String, Value> {
+    match doc.remove(client) {
+        Some(Value::Object(section)) => section,
+        _ => Map::new(),
     }
-    if source.doc.is_empty() {
+}
+
+/// Écrit le fichier source avec `section` pour `client`. Une section vidée est retirée, et le
+/// fichier supprimé quand plus rien n'y reste.
+fn store(
+    agents: &Path,
+    mut doc: Map<String, Value>,
+    client: &str,
+    section: Map<String, Value>,
+) -> Result<(), String> {
+    let path = source_path(agents);
+    if !section.is_empty() {
+        doc.insert(client.into(), Value::Object(section));
+    }
+    if doc.is_empty() {
         return match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{}: {}", path.display(), e)),
         };
     }
-    let rendered = serde_json::to_string_pretty(&source.doc).map_err(|e| e.to_string())? + "\n";
+    let rendered = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
     super::sync::write_if_changed(&path, &rendered).map(|_| ())
 }
 
@@ -164,6 +193,30 @@ pub fn remove_claude_deny(agents: &Path, rule: &str) -> Result<String, Refusal> 
         .collect();
     write_source(agents, source, rules).map_err(|message| ("failed", message))?;
     Ok(rule.to_string())
+}
+
+/// Ajoute (`add`) ou retire un réglage de Codex du fichier source.
+pub fn edit_codex(agents: &Path, setting: &Setting, add: bool) -> Result<(), Refusal> {
+    if add {
+        setting.check().map_err(|message| ("invalid", message))?;
+    }
+    let mut source = read_source(agents).map_err(|message| ("failed", message))?;
+    let known = source.codex.contains(setting);
+    if add && known {
+        return Err((
+            "invalid",
+            format!("The {} is already in the list.", setting.label()),
+        ));
+    }
+    if !add && !known {
+        return Err((
+            "not_found",
+            format!("The {} is not in the list.", setting.label()),
+        ));
+    }
+    let mut section = take_section(&mut source.doc, CODEX);
+    codex::edit_section(&mut section, setting, add);
+    store(agents, source.doc, CODEX, section).map_err(|message| ("failed", message))
 }
 
 // ─── Fichier de réglages du client ───────────────────────────────────────
@@ -269,31 +322,26 @@ pub fn write_settings(real: &Path, expected: Option<&str>, content: &str) -> Res
     Ok(())
 }
 
-/// Garde une copie horodatée du fichier de réglages de Claude Code avant sa première
-/// modification par McpHub. Rend le chemin de la copie quand elle vient d'être faite, `None`
-/// quand une copie existe déjà.
-pub fn backup_claude_settings(real: &Path) -> Result<Option<PathBuf>, String> {
+/// Garde une copie horodatée du fichier de réglages d'un client avant sa première
+/// modification par McpHub : `(prefix, extension)` nomme la copie ([`CLAUDE_BACKUP`],
+/// [`CODEX_BACKUP`]). Rend le chemin de la copie quand elle vient d'être faite, `None` quand
+/// une copie existe déjà.
+pub fn backup_settings(
+    real: &Path,
+    (prefix, extension): (&str, &str),
+) -> Result<Option<PathBuf>, String> {
     let dir = super::layout::path(super::layout::Area::State, BACKUPS_DIR)
         .ok_or("Cannot find where to keep a copy of the settings file")?;
     let already = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(CLAUDE_BACKUP_PREFIX)
-        });
+        .any(|entry| entry.file_name().to_string_lossy().starts_with(prefix));
     if already {
         return Ok(None);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
-    let copy = dir.join(format!(
-        "{}{}.json",
-        CLAUDE_BACKUP_PREFIX,
-        super::backup_stamp()
-    ));
+    let copy = dir.join(format!("{}{}.{}", prefix, super::backup_stamp(), extension));
     std::fs::copy(real, &copy).map_err(|e| format!("{}: {}", copy.display(), e))?;
     Ok(Some(copy))
 }

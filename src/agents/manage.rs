@@ -10,8 +10,9 @@
 //!   Une commande `--json` écrit un seul document JSON sur sa sortie standard ; en cas de
 //!   refus, `{"error": ..., "code": ...}` et un code de sortie non nul.
 
+use super::enforced_codex::Setting;
 use super::plugins::{self, files, UNDONE_PREFIX};
-use super::{auto_update, catalog, enforced, skills, sync, vendor};
+use super::{auto_update, catalog, enforced, enforced_codex, skills, sync, vendor};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -428,8 +429,25 @@ fn enforced_value() -> Result<Value, String> {
                     "detail": rule.detail,
                 }))
                 .collect::<Vec<_>>(),
+        }, {
+            "id": "codex",
+            "name": "Codex",
+            "wired": state.codex.wired,
+            "file": state.codex.file,
+            "error": state.codex.file_error,
+            "settings": state.codex.settings.iter().map(codex_row).collect::<Vec<_>>(),
         }],
     }))
+}
+
+/// Un réglage imposé à Codex : sa forme (`form`, et `server`, `tool` ou `plugin`), son nom
+/// dans un message et où il en est.
+fn codex_row(row: &sync::CodexRow) -> Value {
+    let mut value = json!(row.setting);
+    value["label"] = json!(row.setting.label());
+    value["state"] = json!(row.state);
+    value["detail"] = json!(row.detail);
+    value
 }
 
 /// Lit un fichier texte sous `base` sans en sortir par un lien symbolique, dans la limite de
@@ -1088,9 +1106,83 @@ fn auto_update_json() -> Answer {
     answer
 }
 
-/// `agents enforced [list | add-deny <rule> | remove-deny <rule>]` : les réglages imposés aux
-/// clients. Un ajout ou un retrait écrit le fichier source puis synchronise, pour que le
-/// fichier de réglages du client suive aussitôt.
+/// Le réglage de Codex que nomment les arguments : `server <id>`, `tool <server> <tool>` ou
+/// `plugin <name@marketplace>`.
+fn codex_setting(args: &[String]) -> Result<Setting, String> {
+    let names: Vec<&str> = args.iter().map(|arg| arg.trim()).collect();
+    match names.as_slice() {
+        ["server", server] => Ok(Setting::Server {
+            server: server.to_string(),
+        }),
+        ["tool", server, tool] => Ok(Setting::Tool {
+            server: server.to_string(),
+            tool: tool.to_string(),
+        }),
+        ["plugin", plugin] => Ok(Setting::Plugin {
+            plugin: plugin.to_string(),
+        }),
+        _ => Err(
+            "Name what Codex must not use: server <id>, tool <server> <tool> or plugin <name@marketplace>."
+                .into(),
+        ),
+    }
+}
+
+/// `agents enforced add-codex | remove-codex ...` : couper un serveur MCP, un outil ou un
+/// plugin à Codex, ou cesser de le faire.
+fn enforced_codex_json(adding: bool, args: &[String]) -> Answer {
+    let setting = match codex_setting(args) {
+        Ok(setting) => setting,
+        Err(message) => return fail("invalid", message),
+    };
+    let agents = match agents_root() {
+        Ok(agents) => agents,
+        Err(answer) => return answer,
+    };
+    if let Err((code, message)) = enforced::edit_codex(&agents, &setting, adding) {
+        return fail(code, message);
+    }
+    let outcome = sync::sync_now();
+    let state = match sync::enforced_state() {
+        Ok(state) => state.codex,
+        Err(error) => return fail("failed", error),
+    };
+    let mut answer = json!({
+        "ok": true,
+        "setting": setting,
+        "label": setting.label(),
+        "sync": sync_value(&outcome),
+    });
+    if adding {
+        let found = state.settings.iter().find(|row| row.setting == setting);
+        let mut kind = found.map(|row| row.state).unwrap_or("missing");
+        let mut detail = found.and_then(|row| row.detail.clone());
+        // Refusé par cette synchronisation même : la suivante ne le posera pas davantage.
+        if kind == "missing" && detail.as_deref() == Some(sync::NEXT_SYNC) {
+            if let Some(error) = outcome.errors.first() {
+                kind = "error";
+                detail = Some(error.clone());
+            }
+        }
+        answer["state"] = json!(kind);
+        answer["detail"] = json!(detail);
+    } else {
+        // Un réglage adopté, ou que McpHub n'a pas pu défaire, est encore chez le client.
+        let left = enforced_codex::read_config(&state.path)
+            .ok()
+            .flatten()
+            .is_some_and(|text| {
+                enforced_codex::find(&text, &setting) == Ok(enforced_codex::Found::On)
+            });
+        answer["left_in_place"] = json!(left);
+        answer["file"] = json!(state.file);
+    }
+    (0, answer)
+}
+
+/// `agents enforced [list | add-deny <rule> | remove-deny <rule> | add-codex ... |
+/// remove-codex ...]` : les réglages imposés aux clients. Un ajout ou un retrait écrit le
+/// fichier source puis synchronise, pour que le fichier de réglages du client suive aussitôt.
 fn enforced_json(args: &[String]) -> Answer {
     let command = args.first().map(String::as_str).unwrap_or("list");
     if command == "list" {
@@ -1099,11 +1191,14 @@ fn enforced_json(args: &[String]) -> Answer {
             Err(error) => fail("failed", error),
         };
     }
+    if matches!(command, "add-codex" | "remove-codex") {
+        return enforced_codex_json(command == "add-codex", &args[1..]);
+    }
     if !matches!(command, "add-deny" | "remove-deny") {
         return fail(
             "invalid",
             format!(
-                "Unknown command '{}': use list, add-deny <rule> or remove-deny <rule>.",
+                "Unknown command '{}': use list, add-deny <rule>, remove-deny <rule>, add-codex or remove-codex (server <id>, tool <server> <tool>, plugin <name@marketplace>).",
                 command
             ),
         );
@@ -1162,6 +1257,30 @@ pub fn enforced_cli(args: &[String]) -> i32 {
         eprintln!("{}", error);
         return if value["code"] == "invalid" { 2 } else { code };
     }
+    if let Some(label) = value["label"].as_str() {
+        for line in value["sync"]["errors"].as_array().into_iter().flatten() {
+            println!("  ✗ {}", line.as_str().unwrap_or_default());
+        }
+        match value["state"].as_str() {
+            Some("applied") => println!("Disabled {} in Codex.", label),
+            Some("adopted") => println!(
+                "Added {}: it was already disabled in the config of Codex, where it stays as it is.",
+                label
+            ),
+            Some(_) => println!(
+                "Added {} to the list, not disabled in Codex yet. {}",
+                label,
+                value["detail"].as_str().unwrap_or_default()
+            ),
+            None if value["left_in_place"] == true => println!(
+                "Removed {} from the list. It is still disabled in {}: McpHub did not do that, change it by hand if you no longer want it.",
+                label,
+                value["file"].as_str().unwrap_or_default()
+            ),
+            None => println!("Removed {} from the list.", label),
+        }
+        return code;
+    }
     if let Some(rule) = value["rule"].as_str() {
         for line in value["sync"]["errors"].as_array().into_iter().flatten() {
             println!("  ✗ {}", line.as_str().unwrap_or_default());
@@ -1194,10 +1313,19 @@ pub fn enforced_cli(args: &[String]) -> i32 {
         println!("  ✗ {}", error);
     }
     for client in value["clients"].as_array().into_iter().flatten() {
-        let rules = client["deny"].as_array().cloned().unwrap_or_default();
+        // Claude Code porte des règles `deny`, Codex des réglages coupés.
+        let (rules, what, name) = match client["deny"].as_array() {
+            Some(rules) => (rules.clone(), "denied tools", "rule"),
+            None => (
+                client["settings"].as_array().cloned().unwrap_or_default(),
+                "disabled",
+                "label",
+            ),
+        };
         println!(
-            "{}, denied tools in {}: {}",
+            "{}, {} in {}: {}",
             client["name"].as_str().unwrap_or_default(),
+            what,
             client["file"].as_str().unwrap_or_default(),
             if rules.is_empty() { "none" } else { "" }
         );
@@ -1205,7 +1333,7 @@ pub fn enforced_cli(args: &[String]) -> i32 {
             println!(
                 "  {:<8} {}{}",
                 rule["state"].as_str().unwrap_or_default(),
-                rule["rule"].as_str().unwrap_or_default(),
+                rule[name].as_str().unwrap_or_default(),
                 rule["detail"]
                     .as_str()
                     .map(|detail| format!("  ({})", detail))

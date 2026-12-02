@@ -2382,3 +2382,746 @@ fn a_l_ancien_emplacement_rien_n_est_impose() {
     assert_eq!(listed["available"], false, "{}", listed);
     assert_eq!(listed["clients"][0]["deny"][0]["state"], "missing");
 }
+
+// ─── Réglages imposés à Codex ────────────────────────────────────────────
+
+/// Un `config.toml` écrit à la main : commentaires, clés entre guillemets, table en ligne,
+/// tableau sur plusieurs lignes, un serveur déjà coupé et un plugin activé.
+const CODEX_CONFIG: &str = r#"# Réglages de Codex
+model = "example-model" # le modèle
+
+[mcp_servers.example]
+command = "npx" # lanceur
+args = [
+  "-y", # sans question
+  "example-server",
+]
+env = { TOKEN_FILE = "~/.example", "quoted key" = 'literal \ value' }
+
+# Un serveur distant
+[mcp_servers."second server"]
+url = "https://example.com/mcp"
+enabled = true # rallumé de temps en temps
+disabled_tools = ["delete_item"]
+
+[mcp_servers.already-off]
+command = "example"
+enabled = false
+
+[plugins."example-plugin@example-market"]
+enabled = true
+
+[tui]
+theme = "dark"
+"#;
+const CODEX_FILE: &str = ".codex/config.toml";
+
+fn codex_entries(home: &Home) -> Vec<Value> {
+    home.manifest()["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["kind"] == "codex_setting")
+        .cloned()
+        .collect()
+}
+
+fn codex_states(home: &Home) -> Vec<(String, String)> {
+    let (_, listed) = enforced_json(home, &["list"]);
+    assert_eq!(listed["clients"][1]["id"], "codex", "{}", listed);
+    listed["clients"][1]["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["label"].as_str().unwrap().to_string(),
+                row["state"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn sync_json(home: &Home) -> Value {
+    let (code, out, err) = home.run_env(&["agents", "sync", "--json"], &[]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    serde_json::from_str(out.trim()).unwrap()
+}
+
+#[test]
+fn un_reglage_de_codex_est_pose_adopte_repose_et_defait() {
+    let home = Home::new("codex");
+    home.write(CODEX_FILE, CODEX_CONFIG);
+    home.run(&["agents", "setup", "--tools", "codex"]);
+    // Pas de fichier source : rien n'est écrit, rien n'est noté.
+    assert_eq!(home.read(CODEX_FILE), CODEX_CONFIG);
+    assert!(codex_entries(&home).is_empty());
+
+    // Un serveur déjà coupé à la main est adopté : ni écriture, ni copie gardée.
+    let out = home.stdout(&["agents", "enforced", "add-codex", "server", "already-off"]);
+    assert!(
+        out.contains("already disabled in the config of Codex"),
+        "{}",
+        out
+    );
+    assert_eq!(home.read(CODEX_FILE), CODEX_CONFIG);
+    assert!(!home.p(SETTINGS_BACKUPS).exists());
+    let noted = codex_entries(&home);
+    assert_eq!(noted.len(), 1, "{:?}", noted);
+    assert_eq!(noted[0]["adopted"], true);
+    assert_eq!(noted[0]["tool"], "codex");
+    assert_eq!(
+        noted[0]["setting"],
+        serde_json::json!({"form": "server", "server": "already-off"})
+    );
+
+    // Les trois formes : une ligne sous l'en-tête, une valeur changée, un outil de plus.
+    let out = home.stdout(&["agents", "enforced", "add-codex", "server", "example"]);
+    assert!(
+        out.contains("Disabled server \"example\" in Codex."),
+        "{}",
+        out
+    );
+    let with_server = CODEX_CONFIG.replace(
+        "[mcp_servers.example]\n",
+        "[mcp_servers.example]\nenabled = false\n",
+    );
+    assert_eq!(home.read(CODEX_FILE), with_server);
+    let backups = files_under(&home.p(SETTINGS_BACKUPS));
+    assert_eq!(backups.len(), 1, "{:?}", backups);
+    assert!(
+        backups[0].starts_with("codex-config-") && backups[0].ends_with(".toml"),
+        "{:?}",
+        backups
+    );
+    assert_eq!(
+        home.read(&format!("{}/{}", SETTINGS_BACKUPS, backups[0])),
+        CODEX_CONFIG,
+        "la copie gardée est le fichier d'avant la première modification"
+    );
+    let (code, added) = enforced_json(
+        &home,
+        &["add-codex", "plugin", "example-plugin@example-market"],
+    );
+    assert_eq!(
+        (code, added["state"].as_str()),
+        (0, Some("applied")),
+        "{}",
+        added
+    );
+    let (code, added) = enforced_json(
+        &home,
+        &["add-codex", "tool", "second server", "create_item"],
+    );
+    assert_eq!(
+        (code, added["state"].as_str()),
+        (0, Some("applied")),
+        "{}",
+        added
+    );
+    let (code, added) = enforced_json(
+        &home,
+        &["add-codex", "tool", "second server", "delete_item"],
+    );
+    assert_eq!(
+        (code, added["state"].as_str()),
+        (0, Some("adopted")),
+        "{}",
+        added
+    );
+    let (code, added) = enforced_json(&home, &["add-codex", "tool", "example", "search"]);
+    assert_eq!(
+        (code, added["state"].as_str()),
+        (0, Some("applied")),
+        "{}",
+        added
+    );
+    let posed = with_server
+        .replace(
+            "[mcp_servers.example]\n",
+            "[mcp_servers.example]\ndisabled_tools = [\"search\"]\n",
+        )
+        .replace(
+            "[plugins.\"example-plugin@example-market\"]\nenabled = true",
+            "[plugins.\"example-plugin@example-market\"]\nenabled = false",
+        )
+        .replace("[\"delete_item\"]", "[\"delete_item\", \"create_item\"]");
+    assert_eq!(home.read(CODEX_FILE), posed, "rien d'autre ne change");
+    assert_eq!(
+        files_under(&home.p(SETTINGS_BACKUPS)).len(),
+        1,
+        "une seule copie"
+    );
+    assert_eq!(
+        codex_states(&home),
+        [
+            ("server \"already-off\"", "adopted"),
+            ("server \"example\"", "applied"),
+            ("tool \"search\" of server \"example\"", "applied"),
+            (
+                "tool \"create_item\" of server \"second server\"",
+                "applied"
+            ),
+            (
+                "tool \"delete_item\" of server \"second server\"",
+                "adopted"
+            ),
+            ("plugin \"example-plugin@example-market\"", "applied"),
+        ]
+        .map(|(label, state)| (label.to_string(), state.to_string()))
+    );
+    let source: Value = serde_json::from_str(&home.read(ENFORCED)).unwrap();
+    assert_eq!(
+        source,
+        serde_json::json!({"codex": {
+            "disabled_servers": ["already-off", "example"],
+            "disabled_tools": {
+                "example": ["search"],
+                "second server": ["create_item", "delete_item"],
+            },
+            "disabled_plugins": ["example-plugin@example-market"],
+        }})
+    );
+    // Ce que la pose a trouvé est noté, pour le rendre au retrait.
+    let before = |form: &str, name: &str| {
+        codex_entries(&home)
+            .into_iter()
+            .find(|entry| entry["setting"]["form"] == form && entry["setting"][form] == name)
+            .map(|entry| entry["before"].clone())
+            .unwrap()
+    };
+    assert_eq!(before("plugin", "example-plugin@example-market"), "enabled");
+    assert_eq!(before("tool", "search"), "no_list");
+    assert_eq!(before("tool", "create_item"), Value::Null);
+
+    // Rien à faire : la synchronisation n'écrit rien.
+    let synced = sync_json(&home);
+    assert_eq!(synced["done"], serde_json::json!([]), "{}", synced);
+
+    // Rallumé à la main, ou réécrit par Codex : la synchronisation suivante le recoupe.
+    home.write(CODEX_FILE, &with_server);
+    let synced = sync_json(&home);
+    assert!(
+        synced["done"].to_string().contains(
+            "disable plugin \\\"example-plugin@example-market\\\" in ~/.codex/config.toml"
+        ),
+        "{}",
+        synced
+    );
+    assert_eq!(home.read(CODEX_FILE), posed);
+
+    // Le retrait rend ce qu'il y avait : la clé absente, `true`, la liste d'avant.
+    let (code, removed) = enforced_json(&home, &["remove-codex", "server", "already-off"]);
+    assert_eq!(
+        (code, removed["left_in_place"].as_bool()),
+        (0, Some(true)),
+        "{}",
+        removed
+    );
+    assert_eq!(removed["file"], "~/.codex/config.toml");
+    assert_eq!(
+        home.read(CODEX_FILE),
+        posed,
+        "un réglage adopté n'est jamais défait"
+    );
+    let out = home.stdout(&[
+        "agents",
+        "enforced",
+        "remove-codex",
+        "tool",
+        "second server",
+        "delete_item",
+    ]);
+    assert!(
+        out.contains("still disabled in ~/.codex/config.toml"),
+        "{}",
+        out
+    );
+    for args in [
+        vec!["server", "example"],
+        vec!["tool", "example", "search"],
+        vec!["tool", "second server", "create_item"],
+    ] {
+        let mut all = vec!["remove-codex"];
+        all.extend(args);
+        let (code, removed) = enforced_json(&home, &all);
+        assert_eq!(
+            (code, removed["left_in_place"].as_bool()),
+            (0, Some(false)),
+            "{}",
+            removed
+        );
+    }
+    let out = home.stdout(&[
+        "agents",
+        "enforced",
+        "remove-codex",
+        "plugin",
+        "example-plugin@example-market",
+    ]);
+    assert!(
+        out.contains("Removed plugin \"example-plugin@example-market\" from the list."),
+        "{}",
+        out
+    );
+    assert_eq!(home.read(CODEX_FILE), CODEX_CONFIG, "octet pour octet");
+    assert!(codex_entries(&home).is_empty());
+    assert!(
+        !home.p(ENFORCED).exists(),
+        "le fichier source vidé est retiré"
+    );
+}
+
+#[test]
+fn un_serveur_que_codex_n_a_pas_n_est_pas_cree() {
+    let home = Home::new("codex-absent");
+    home.mkdirs(&[".codex"]);
+    home.run(&["agents", "setup", "--tools", "codex"]);
+    // Pas de `config.toml` : il n'est pas créé.
+    let (code, added) = enforced_json(&home, &["add-codex", "server", "example"]);
+    assert_eq!(
+        (code, added["state"].as_str()),
+        (0, Some("missing")),
+        "{}",
+        added
+    );
+    assert!(
+        added["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Codex has no MCP server \"example\" in ~/.codex/config.toml"),
+        "{}",
+        added
+    );
+    assert_eq!(added["sync"]["ok"], true, "{}", added);
+    assert!(!home.p(CODEX_FILE).exists());
+
+    // Un fichier qui ne décrit ni ce serveur ni ce plugin : rien n'y est écrit.
+    home.write(CODEX_FILE, CODEX_CONFIG);
+    home.run(&["agents", "enforced", "add-codex", "server", "later"]);
+    home.run(&["agents", "enforced", "add-codex", "tool", "later", "drop"]);
+    let out = home.stdout(&[
+        "agents",
+        "enforced",
+        "add-codex",
+        "plugin",
+        "later@example-market",
+    ]);
+    assert!(
+        out.contains("not disabled in Codex yet. Codex has no plugin \"later@example-market\""),
+        "{}",
+        out
+    );
+    assert_eq!(
+        home.read(CODEX_FILE),
+        CODEX_CONFIG.replace(
+            "[mcp_servers.example]\n",
+            "[mcp_servers.example]\nenabled = false\n",
+        ),
+        "seul le serveur décrit est coupé"
+    );
+    assert!(codex_states(&home)[1..]
+        .iter()
+        .all(|(_, state)| state == "missing"));
+    assert_eq!(codex_entries(&home).len(), 1);
+    assert_eq!(sync_json(&home)["done"], serde_json::json!([]));
+
+    // Le serveur est ajouté à Codex plus tard : la synchronisation suivante le coupe.
+    let with_later = format!(
+        "{}\n[mcp_servers.later]\ncommand = \"later\"\n",
+        home.read(CODEX_FILE)
+    );
+    home.write(CODEX_FILE, &with_later);
+    let synced = sync_json(&home);
+    assert_eq!(synced["ok"], true, "{}", synced);
+    assert!(
+        home.read(CODEX_FILE).ends_with(
+            "[mcp_servers.later]\ndisabled_tools = [\"drop\"]\nenabled = false\ncommand = \"later\"\n"
+        ),
+        "{}",
+        home.read(CODEX_FILE)
+    );
+    // Retiré de Codex : rien de McpHub n'y reste, l'entrée n'est plus notée.
+    home.write(CODEX_FILE, CODEX_CONFIG);
+    home.add_skill("after");
+    sync_json(&home);
+    assert_eq!(codex_entries(&home).len(), 1, "{:?}", codex_entries(&home));
+}
+
+#[test]
+fn un_config_toml_illisible_n_est_jamais_ecrit() {
+    let home = Home::new("codex-broken");
+    home.mkdirs(&[".codex"]);
+    home.run(&["agents", "setup", "--tools", "codex"]);
+    home.write(
+        ENFORCED,
+        "{\"codex\": {\"disabled_servers\": [\"example\"], \"disabled_tools\": {\"example\": [\"search\"]}}}\n",
+    );
+    for (broken, said) in [
+        ("[mcp_servers.example\ncommand = \"npx\"\n", "is not valid TOML (line 1"),
+        (
+            "[mcp_servers.example]\ncommand = \"a\"\ncommand = \"b\"\n",
+            "is not valid TOML (line 3",
+        ),
+        ("mcp_servers = 3\n", "\\\"mcp_servers\\\" that is not a table"),
+        (
+            "[mcp_servers]\nexample = \"npx\"\n",
+            "\\\"mcp_servers.example\\\" that is not a table",
+        ),
+        (
+            "[mcp_servers.example]\ncommand = \"npx\"\nenabled = \"no\"\ndisabled_tools = [\"search\"]\n",
+            "\\\"mcp_servers.example.enabled\\\" that is neither true nor false",
+        ),
+        (
+            "[mcp_servers.example]\ncommand = \"npx\"\nenabled = false\ndisabled_tools = \"search\"\n",
+            "\\\"mcp_servers.example.disabled_tools\\\" that is not a list of strings",
+        ),
+        (
+            "mcp_servers.example.command = \"npx\"\n",
+            "without a [header] line of its own",
+        ),
+    ] {
+        home.write(CODEX_FILE, broken);
+        // Le reste de la synchronisation se fait : un nouveau skill est lié malgré l'erreur.
+        let skill = format!("skill-{}", said.len() + broken.len());
+        home.add_skill(&skill);
+        let synced = sync_json(&home);
+        assert_eq!(synced["ok"], false, "{}", synced);
+        assert!(
+            synced["errors"].to_string().contains(said),
+            "{} / {}",
+            said,
+            synced
+        );
+        assert!(synced["done"].to_string().contains(&skill), "{}", synced);
+        assert_eq!(home.read(CODEX_FILE), broken, "pas une écriture");
+    }
+    assert!(!home.p(SETTINGS_BACKUPS).exists());
+    home.write(CODEX_FILE, "[mcp_servers.example\n");
+    assert!(codex_states(&home)
+        .iter()
+        .all(|(_, state)| state == "error"));
+    let (_, listed) = enforced_json(&home, &["list"]);
+    assert!(
+        listed["clients"][1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("is not valid TOML"),
+        "{}",
+        listed
+    );
+
+    // Le fichier source illisible : même prudence, et ce qui est posé reste.
+    home.write(CODEX_FILE, "[mcp_servers.example]\ncommand = \"npx\"\n");
+    assert_eq!(sync_json(&home)["ok"], true);
+    let posed = home.read(CODEX_FILE);
+    assert_eq!(
+        posed,
+        "[mcp_servers.example]\ndisabled_tools = [\"search\"]\nenabled = false\ncommand = \"npx\"\n"
+    );
+    for (source, said) in [
+        ("{\"codex\": []}\n", "codex must be an object"),
+        (
+            "{\"codex\": {\"disabled_servers\": \"example\"}}\n",
+            "codex.disabled_servers must be a list of strings",
+        ),
+        (
+            "{\"codex\": {\"disabled_tools\": [\"search\"]}}\n",
+            "codex.disabled_tools must be an object",
+        ),
+    ] {
+        home.write(ENFORCED, source);
+        let synced = sync_json(&home);
+        assert!(synced["errors"].to_string().contains(said), "{}", synced);
+        assert_eq!(home.read(CODEX_FILE), posed);
+        assert_eq!(codex_entries(&home).len(), 2, "toujours notés");
+    }
+    // Réparé : la synchronisation suivante reprend, et rend le fichier d'avant.
+    std::fs::remove_file(home.p(ENFORCED)).unwrap();
+    assert_eq!(sync_json(&home)["ok"], true);
+    assert_eq!(
+        home.read(CODEX_FILE),
+        "[mcp_servers.example]\ncommand = \"npx\"\n"
+    );
+}
+
+#[test]
+fn desinstaller_rend_a_codex_son_fichier_octet_pour_octet() {
+    let home = Home::new("codex-uninstall");
+    // Fins de ligne CRLF : elles sont gardées, y compris dans ce qui est ajouté.
+    let config = CODEX_CONFIG.replace('\n', "\r\n");
+    home.write(CODEX_FILE, &config);
+    home.write(SETTINGS_FILE, SETTINGS);
+    home.run(&["agents", "setup", "--tools", "claude,codex"]);
+    home.run(&["agents", "enforced", "add-deny", "WebSearch"]);
+    home.run(&["agents", "enforced", "add-codex", "server", "example"]);
+    home.run(&["agents", "enforced", "add-codex", "server", "second server"]);
+    home.run(&["agents", "enforced", "add-codex", "server", "already-off"]);
+    home.run(&[
+        "agents",
+        "enforced",
+        "add-codex",
+        "tool",
+        "example",
+        "search",
+    ]);
+    home.run(&[
+        "agents",
+        "enforced",
+        "add-codex",
+        "tool",
+        "example",
+        "fetch",
+    ]);
+    home.run(&[
+        "agents",
+        "enforced",
+        "add-codex",
+        "plugin",
+        "example-plugin@example-market",
+    ]);
+    let posed = home.read(CODEX_FILE);
+    assert_eq!(
+        posed,
+        config
+            .replace(
+                "[mcp_servers.example]\r\n",
+                "[mcp_servers.example]\r\ndisabled_tools = [\"search\", \"fetch\"]\r\nenabled = false\r\n",
+            )
+            .replace("enabled = true", "enabled = false")
+    );
+    assert!(
+        !posed.replace("\r\n", "").contains('\n'),
+        "pas de fin de ligne mêlée"
+    );
+
+    let out = home.stdout(&["agents", "uninstall", "--tools", "codex", "--dry-run"]);
+    assert!(
+        out.contains("would stop disabling server \"example\" in ~/.codex/config.toml"),
+        "{}",
+        out
+    );
+    assert_eq!(home.read(CODEX_FILE), posed);
+
+    // Seul Codex est débranché : la règle de Claude Code reste.
+    let out = home.stdout(&["agents", "uninstall", "--tools", "codex"]);
+    assert!(
+        out.contains("stop disabling tool \"fetch\" of server \"example\""),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains("server \"already-off\" was disabled there before McpHub, left as it is"),
+        "{}",
+        out
+    );
+    assert_eq!(home.read(CODEX_FILE), config, "octet pour octet");
+    assert!(codex_entries(&home).is_empty());
+    assert!(home.read(SETTINGS_FILE).contains("WebSearch"));
+    // Codex n'est plus branché : la liste est gardée, rien n'est reposé.
+    let synced = sync_json(&home);
+    assert_eq!(synced["ok"], true, "{}", synced);
+    assert_eq!(home.read(CODEX_FILE), config);
+    let (_, listed) = enforced_json(&home, &["list"]);
+    assert_eq!(listed["clients"][1]["wired"], false, "{}", listed);
+    assert!(
+        listed["clients"][1]["settings"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Codex is not connected"),
+        "{}",
+        listed
+    );
+}
+
+#[test]
+fn rien_n_est_impose_a_un_codex_non_branche() {
+    let home = Home::new("codex-unwired");
+    home.write(CODEX_FILE, CODEX_CONFIG);
+    home.write(SETTINGS_FILE, SETTINGS);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    let (code, added) = enforced_json(&home, &["add-codex", "server", "example"]);
+    assert_eq!(
+        (code, added["state"].as_str()),
+        (0, Some("missing")),
+        "{}",
+        added
+    );
+    assert!(
+        added["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Codex is not connected"),
+        "{}",
+        added
+    );
+    assert_eq!(home.read(CODEX_FILE), CODEX_CONFIG);
+    assert!(codex_entries(&home).is_empty());
+    assert_eq!(
+        home.read(SETTINGS_FILE),
+        SETTINGS,
+        "Claude Code n'est pas touché"
+    );
+    assert!(home.read(ENFORCED).contains("disabled_servers"));
+    // Branché ensuite : le réglage gardé dans la liste est posé.
+    home.run(&["agents", "setup", "--tools", "claude,codex"]);
+    assert!(home
+        .read(CODEX_FILE)
+        .contains("[mcp_servers.example]\nenabled = false\n"));
+    assert_eq!(
+        codex_states(&home),
+        [("server \"example\"".to_string(), "applied".to_string())]
+    );
+}
+
+#[test]
+fn le_fichier_de_codex_suit_codex_home_et_un_lien() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = Home::new("codex-home");
+    home.write("dotfiles/config.toml", CODEX_CONFIG);
+    std::fs::set_permissions(
+        home.p("dotfiles/config.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    home.mkdirs(&["elsewhere", ".codex"]);
+    std::os::unix::fs::symlink(
+        home.p("dotfiles/config.toml"),
+        home.p("elsewhere/config.toml"),
+    )
+    .unwrap();
+    let codex_home = home.p("elsewhere");
+    let vars: [(&str, &Path); 1] = [("CODEX_HOME", &codex_home)];
+    let run = |args: &[&str]| {
+        let (code, out, err) = home.run_env(args, &vars);
+        assert_eq!(code, 0, "{:?}: {}{}", args, out, err);
+        out
+    };
+    run(&["agents", "setup", "--tools", "codex"]);
+    run(&["agents", "enforced", "add-codex", "server", "example"]);
+    assert!(is_link_to(
+        &home.p("elsewhere/config.toml"),
+        &home.p("dotfiles/config.toml")
+    ));
+    assert!(home
+        .read("dotfiles/config.toml")
+        .contains("[mcp_servers.example]\nenabled = false\n"));
+    let mode = std::fs::metadata(home.p("dotfiles/config.toml"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "les droits du fichier sont gardés");
+    assert_eq!(files_under(&home.p("dotfiles")), ["config.toml"]);
+    assert!(
+        !home.p(CODEX_FILE).exists(),
+        "~/.codex n'est pas le dossier de Codex ici"
+    );
+    run(&["agents", "enforced", "remove-codex", "server", "example"]);
+    assert_eq!(home.read("dotfiles/config.toml"), CODEX_CONFIG);
+}
+
+#[test]
+fn un_reglage_de_codex_vide_mal_nomme_ou_en_double_est_refuse() {
+    let home = Home::new("codex-invalid");
+    // Avant `setup` : le dossier n'existe pas, rien n'est créé.
+    let (code, refused) = enforced_json(&home, &["add-codex", "server", "example"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("not_set_up")));
+    assert!(!home.p(".McpHub").exists());
+
+    home.write(CODEX_FILE, CODEX_CONFIG);
+    home.run(&["agents", "setup", "--tools", "codex"]);
+    home.run(&["agents", "enforced", "add-codex", "server", "example"]);
+    let posed = home.read(CODEX_FILE);
+    for (args, said) in [
+        (vec!["server", "example"], "already in the list"),
+        (vec!["server", "   "], "cannot be empty"),
+        (vec!["server", "a\tb"], "nor hold a tab"),
+        (vec!["tool", "example", ""], "A tool name cannot be empty"),
+        (vec!["tool", "example"], "Name what Codex must not use"),
+        (vec!["server"], "Name what Codex must not use"),
+        (
+            vec!["feature", "web_search"],
+            "Name what Codex must not use",
+        ),
+        (
+            vec!["plugin", "example-plugin"],
+            "plugin-name@marketplace-name",
+        ),
+        (
+            vec!["plugin", "@example-market"],
+            "plugin-name@marketplace-name",
+        ),
+    ] {
+        let mut all = vec!["add-codex"];
+        all.extend(args.iter().copied());
+        let (code, refused) = enforced_json(&home, &all);
+        assert_eq!(code, 1, "{}", refused);
+        assert_eq!(refused["code"], "invalid", "{}", refused);
+        assert!(
+            refused["error"].as_str().unwrap().contains(said),
+            "{}",
+            refused
+        );
+        let mut plain = vec!["agents", "enforced", "add-codex"];
+        plain.extend(args.iter().copied());
+        let (code, _, err) = home.run_env(&plain, &[]);
+        assert_eq!(code, 2);
+        assert!(err.contains(said), "{}", err);
+    }
+    let (code, refused) = enforced_json(&home, &["remove-codex", "server", "unknown"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("not_found")));
+    assert_eq!(home.read(CODEX_FILE), posed);
+    assert_eq!(codex_states(&home).len(), 1);
+    let out = home.stdout(&["agents", "enforced"]);
+    assert!(
+        out.contains("Codex, disabled in ~/.codex/config.toml"),
+        "{}",
+        out
+    );
+    assert!(out.contains("applied  server \"example\""), "{}", out);
+    // Un réglage écrit à la main dans le fichier source sans être acceptable : écarté, dit,
+    // et il peut en être retiré.
+    home.write(
+        ENFORCED,
+        "{\"codex\": {\"disabled_servers\": [\"example\"], \"disabled_plugins\": [\"no-market\"]}}\n",
+    );
+    home.add_skill("fresh");
+    let (_, out, _) = home.run_env(&["agents", "sync", "--json"], &[]);
+    assert!(out.contains("plugin-name@marketplace-name"), "{}", out);
+    assert_eq!(home.read(CODEX_FILE), posed);
+    assert_eq!(codex_states(&home)[1].1, "error");
+    let (code, _) = enforced_json(&home, &["remove-codex", "plugin", "no-market"]);
+    assert_eq!(code, 0);
+    assert_eq!(codex_states(&home).len(), 1);
+}
+
+#[test]
+fn a_l_ancien_emplacement_rien_n_est_impose_a_codex() {
+    let home = legacy_install("codex-legacy");
+    home.run(&["agents", "setup"]);
+    home.write(CODEX_FILE, CODEX_CONFIG);
+    home.write(
+        &format!("{}/enforced.json", OLD),
+        "{\"codex\": {\"disabled_servers\": [\"example\"]}}\n",
+    );
+    let (code, out, err) = home.run_env(&["agents", "sync", "--json"], &[]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    assert!(out.contains("McpHub agents move"), "{}", out);
+    assert_eq!(home.read(CODEX_FILE), CODEX_CONFIG);
+    let manifest = home.read(&format!("{}/.manifest.json", OLD));
+    assert!(
+        !manifest.contains("codex_setting"),
+        "MemoryPilot relit ce manifeste"
+    );
+    let (_, listed) = enforced_json(&home, &["list"]);
+    assert_eq!(listed["available"], false, "{}", listed);
+    assert_eq!(listed["clients"][1]["settings"][0]["state"], "missing");
+    assert!(
+        listed["clients"][1]["settings"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("McpHub agents move"),
+        "{}",
+        listed
+    );
+}
