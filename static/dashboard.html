@@ -310,6 +310,12 @@
   .servers .row { grid-template-columns: 40px minmax(0, 1fr) auto auto; }
   .skills .row { grid-template-columns: 40px minmax(0, 1fr) auto; }
   .skills .name .tag { margin-left: 0; }
+  .cost .stats { margin-top: 12px; }
+  .cost details { margin-top: 12px; font-size: 0.875rem; }
+  .cost summary { width: fit-content; padding: 6px 0; cursor: pointer; font-weight: 600; }
+  .cost details ul { margin: 4px 0 0; padding-left: 18px; color: var(--ink-soft); }
+  .cost details li { margin-top: 4px; max-width: 80ch; overflow-wrap: anywhere; }
+  .cost .note { margin-top: 10px; max-width: 80ch; }
   .skills .name .rule { font-family: var(--mono); font-size: 0.875rem; font-weight: 600; overflow-wrap: anywhere; }
   .skills .client { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 10px; padding: 20px 8px 8px; border-bottom: 1px solid var(--hairline); font-size: 0.8125rem; color: var(--ink-muted); }
   .skills .client strong { font-size: 0.875rem; color: var(--ink); }
@@ -676,10 +682,15 @@
           <button type="button" class="facet" data-origin="vendor" aria-pressed="false" title="Written by someone else, adopted and kept up to date" onclick="skillToggleOrigin('vendor')">Adopted</button>
           <button type="button" class="facet" data-origin="external" aria-pressed="false" title="Installed by another tool" onclick="skillToggleOrigin('external')">Other tools</button>
         </div>
+        <div class="segmented hidden" role="radiogroup" aria-label="Sort skills" id="skill-sort">
+          <button type="button" role="radio" data-sort="name" aria-checked="true" onclick="skillSetSort('name')">By name</button>
+          <button type="button" role="radio" data-sort="cost" aria-checked="false" onclick="skillSetSort('cost')">By estimated startup cost</button>
+        </div>
         <div class="count num" id="skill-count" role="status"></div>
       </div>
     </div>
     <ul class="rows skills" id="skill-list"></ul>
+    <div class="cost" id="agents-cost"></div>
     <div id="agents-auto"></div>
   </section>
 
@@ -1325,6 +1336,8 @@ let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendin
 // Connected tools : l'outil dont le débranchement attend une confirmation, celui en cours de
 // (dé)branchement, la dernière erreur, et la liste des outils non détectés, ouverte ou non.
 let toolPending=null,toolBusy=null,toolProblem='',toolsOpen=false,receivesOpen=false;
+// Skills : tri par nom ou par coût estimé au démarrage, et la liste des signalements, ouverte ou non.
+let skillSort='name',findingsOpen=false;
 const skillOrigins=new Set();
 const AGENT_TEXT={
   skill:{title:'Skills',one:'skill',many:'skills',lede:'A skill is a set of instructions an agent loads only when a task calls for it. Yours and the ones you adopt from others live in one folder, connected to each of your tools.'},
@@ -1383,14 +1396,77 @@ function agentAuto(kind,name){
   return {waiting:pick(updates.waiting),held:pick(updates.held),rejected:pick(updates.rejected)};
 }
 function agentRow(el){const row=el.closest('.row');return {kind:row.dataset.kind,name:row.dataset.name,label:row.dataset.label}}
+// Coût estimé au démarrage (/api/agents/status, champ cost) : jamais une mesure, toujours dit « estimated ».
+function agentCost(){const c=agentStatus&&agentStatus.cost;return c&&typeof c==='object'&&c.skills&&Array.isArray(c.skills.items)?c:null}
+// Jetons estimés qu'un élément du catalogue coûte au démarrage : un skill par son nom, un plugin par la
+// somme de ses skills. null quand le compte ne le connaît pas.
+function agentStartupTokens(x){
+  const cost=agentCost();
+  if(!cost)return null;
+  if(x.type==='plugin'){
+    const own=cost.skills.items.filter(i=>i.origin==='plugin:'+agentName(x));
+    return own.length?own.reduce((sum,i)=>sum+(Number(i.startup_tokens_estimated)||0),0):null;
+  }
+  const own=cost.skills.items.find(i=>i.name===x.name&&(i.origin==='external')===(x.origin==='external'));
+  return own?Number(own.startup_tokens_estimated)||0:null;
+}
+function skillCut(x){
+  const cost=agentCost(),own=cost&&x.type==='skill'?cost.skills.items.find(i=>i.name===x.name&&(i.origin==='external')===(x.origin==='external')):null;
+  return own&&own.truncated_chars>0?own.truncated_chars:0;
+}
+function skillSetSort(sort){skillSort=sort;renderSkills()}
+function costStat(label,value,unit){return `<div><dt>${label}</dt><dd>${value}${unit?` <small>${unit}</small>`:''}</dd></div>`}
+function costWindow(w){return `<td class="r${w.over?' is-bad':''}">${count(w.used_percent)} % of ${count(w.budget_tokens)}${w.over?', over':''}</td>`}
+// Le coût des skills ou des règles au début de chaque conversation. Les textes du compte viennent de l'API : esc().
+function agentsCostHtml(status){
+  const cost=status.cost;
+  if(!cost||typeof cost!=='object'||!cost.skills||!cost.rules)return '';
+  if(skillKind==='rule'){
+    const r=cost.rules;
+    if(!r.exists)return '';
+    return `<h2>Cost at the start of every conversation</h2>
+      <p class="group-note">Your rules file is loaded in full at the start of every conversation, by every tool it is connected to.</p>
+      <dl class="stats">
+        ${costStat('Size',count(r.chars),'characters')}
+        ${costStat('Estimated cost','About '+count(r.tokens_estimated),'estimated tokens')}
+        ${costStat('Codex limit for AGENTS.md',`<span${r.over_codex_limit?' class="is-bad"':''}>${count(r.codex_used_percent)} %</span>`,`of ${count(r.codex_limit_bytes)} bytes${r.over_codex_limit?', over: Codex stops reading there':''}`)}
+      </dl><p class="note">${esc(cost.method)} For the real figure, run /context in Claude Code.</p>`;
+  }
+  if(skillKind!=='skill'||!cost.skills.count)return '';
+  const k=cost.skills,budgets=Array.isArray(cost.budgets)?cost.budgets:[],documented=budgets.filter(b=>b.documented&&Array.isArray(b.windows));
+  const windows=documented.length?documented[0].windows:[];
+  const origins={perso:'Yours',vendor:'Adopted',external:'Other tools',plugin:'From plugins'};
+  const split=(Array.isArray(k.by_origin)?k.by_origin:[]).map(o=>`${esc(origins[o.origin]||o.origin)}: ${plural(o.count,'skill')}, about ${count(o.startup_tokens_estimated)} estimated tokens`).join('. ');
+  const found=Array.isArray(cost.findings)?cost.findings:[];
+  return `<h2>Cost at the start of every conversation</h2>
+    <p class="group-note">Every tool loads the name and description of each skill when a conversation starts. The body of a skill is loaded only when the skill is used.</p>
+    <dl class="stats">
+      ${costStat('Skills listed',count(k.count))}
+      ${costStat('Names and descriptions','About '+count(k.startup_tokens_estimated),`estimated tokens, ${count(k.startup_chars)} characters`)}
+      ${costStat('Bodies, loaded on use','About '+count(k.body_tokens_estimated),'estimated tokens')}
+    </dl>
+    ${split?`<p class="note">${split}.</p>`:''}
+    <div class="tbl-wrap" role="region" tabindex="0" aria-label="The skill listing against the budget each tool documents, in estimated tokens"><table style="min-width:640px">
+      <thead><tr><th scope="col">Tool</th><th scope="col" class="r">Listing, estimated tokens</th>${windows.map(w=>`<th scope="col" class="r">${count(w.context_tokens)} token window</th>`).join('')}</tr></thead>
+      <tbody>${budgets.map(b=>b.documented&&Array.isArray(b.windows)
+        ?`<tr><td style="min-width:150px">${esc(b.name)}<div class="muted">Budget: ${count(b.percent_of_context)} % of the context window</div></td><td class="r">About ${count(b.listing_tokens_estimated)}</td>${b.windows.map(costWindow).join('')}</tr>`
+        :`<tr><td>${esc(b.name)}</td><td colspan="${windows.length+1}" class="muted">${esc(b.note)}</td></tr>`).join('')}</tbody>
+    </table></div>
+    ${documented.map(b=>`<p class="note"><b>${esc(b.name)}.</b> ${esc(b.note)}${b.unknown_window_budget_chars?` When it does not know the window, its budget is ${count(b.unknown_window_budget_chars)} characters${b.over_unknown_window_budget?', which this listing exceeds':''}.`:''}</p>`).join('')}
+    ${found.length?`<details${findingsOpen?' open':''} ontoggle="findingsOpen=this.open"><summary>${plural(found.length,'thing')} to look at</summary><ul>${found.map(f=>`<li>${esc(f.message)}</li>`).join('')}</ul></details>`:''}
+    <p class="note">${esc(cost.method)} ${esc(cost.real_cost)}</p>`;
+}
 function skillRow(x){
   const name=agentName(x),third=agentThird(x),key=x.type+':'+name;
   const auto=third?agentAuto(x.type,name):{};
   const targets=x.targets&&typeof x.targets==='object'?SKILL_TARGETS.filter(([target])=>x.targets[target]===true).map(([,label])=>label):null;
   const updated=x.updated?new Date(x.updated):null;
   const automatic=agentStatus&&agentStatus.auto_update&&agentStatus.auto_update.auto;
+  const startup=agentStartupTokens(x),cut=skillCut(x);
   const meta=[
     esc(SKILL_ORIGIN[x.origin]||''),
+    startup===null?'':`About ${count(startup)} estimated tokens at startup${x.type==='plugin'?' for its skills':''}`,
+    cut?`Claude Code cuts the last ${count(cut)} characters of the description`:'',
     x.managed_by?'Managed by '+esc(x.managed_by):'',
     skillSource(x),
     targets?(targets.length?'In '+targets.join(', '):'Not connected to any tool'):'',
@@ -1530,16 +1606,16 @@ function renderSkills(){
   document.getElementById('agents-title').textContent=text.title;
   document.getElementById('agents-lede').textContent=text.lede;
   document.getElementById('agents-layers').classList.toggle('hidden',skillKind!=='enforced');
-  const list=document.getElementById('skill-list'),body=document.getElementById('agents-body'),autoBox=document.getElementById('agents-auto');
+  const list=document.getElementById('skill-list'),body=document.getElementById('agents-body'),autoBox=document.getElementById('agents-auto'),costBox=document.getElementById('agents-cost');
   const c=skillCatalog,s=agentStatus;
   if(!c||!s){
-    body.classList.add('hidden');autoBox.innerHTML='';
+    body.classList.add('hidden');autoBox.innerHTML='';costBox.innerHTML='';
     if(agentsError)list.innerHTML=`<li>${problemPanel('Your skills, rules and plugins could not be read',agentsError)}<p class="note" style="margin-top:12px"><button type="button" class="btn" onclick="fetchSkills()">Try again</button></p></li>`;
     return;
   }
   const dir=esc(s.agents_dir);
   if(!c.available||!s.set_up){
-    body.classList.add('hidden');autoBox.innerHTML='';
+    body.classList.add('hidden');autoBox.innerHTML='';costBox.innerHTML='';
     // La liste des outils n'existe qu'une fois dans la page : ici, pas dans le corps caché.
     document.getElementById('agents-tools').innerHTML='';
     list.innerHTML=emptyState('Nothing is connected yet',
@@ -1560,6 +1636,10 @@ function renderSkills(){
   document.querySelectorAll('#skill-origins .facet').forEach(b=>b.setAttribute('aria-pressed',skillOrigins.has(b.dataset.origin)));
   document.getElementById('agents-tools').innerHTML=agentsToolsHtml(s);
   document.getElementById('agents-notices').innerHTML=agentsNoticesHtml(s);
+  costBox.innerHTML=agentsCostHtml(s);
+  const sortable=skillKind==='skill'&&pool.length>1&&!!agentCost();
+  document.getElementById('skill-sort').classList.toggle('hidden',!sortable);
+  document.querySelectorAll('#skill-sort button').forEach(b=>b.setAttribute('aria-checked',b.dataset.sort===skillSort));
   document.getElementById('agents-result').innerHTML=agentsResult;
   if(skillKind==='enforced'){
     document.getElementById('skill-count').textContent='';autoBox.innerHTML='';
@@ -1570,9 +1650,10 @@ function renderSkills(){
   const raw=document.getElementById('skill-search').value.trim(),q=raw.toLowerCase();
   const filtered=skillKind==='skill'&&skillOrigins.size>0;
   const shown=pool.filter(x=>(!filtered||skillOrigins.has(x.origin))&&(!q||x.name.toLowerCase().includes(q)||String(x.description||'').toLowerCase().includes(q)))
-    .sort((a,b)=>a.name.localeCompare(b.name));
+    .sort((a,b)=>(sortable&&skillSort==='cost'?(agentStartupTokens(b)??-1)-(agentStartupTokens(a)??-1):0)||a.name.localeCompare(b.name));
   if(pendingUndo&&!shown.some(x=>x.type+':'+agentName(x)===pendingUndo))pendingUndo=null;
-  document.getElementById('skill-count').textContent=!pool.length||skillKind==='rule'?'':shown.length===pool.length?plural(pool.length,text.one):`${count(shown.length)} of ${count(pool.length)} ${text.many}`;
+  const startupAll=sortable?`, about ${count(pool.reduce((sum,x)=>sum+(agentStartupTokens(x)||0),0))} estimated tokens at the start of every conversation`:'';
+  document.getElementById('skill-count').textContent=!pool.length||skillKind==='rule'?'':shown.length===pool.length?plural(pool.length,text.one)+startupAll:`${count(shown.length)} of ${count(pool.length)} ${text.many}`;
   if(shown.length)list.innerHTML=shown.map(skillRow).join('');
   else if(pool.length)list.innerHTML=emptyState(raw?`No ${text.one} matches “${esc(raw)}”${filtered?' with this origin':''}`:`No ${text.one} with this origin`,'Search looks at names and descriptions.','<button type="button" class="btn" onclick="skillClear()">Clear search and filters</button>');
   else if(skillKind==='skill')list.innerHTML=emptyState('No skill yet',`Write one in <code>${dir}/skills/&lt;name&gt;/SKILL.md</code>, or add one that someone else wrote from its Git repository. Sync now then connects it to your tools.`,'<button type="button" class="btn btn-primary" aria-haspopup="dialog" onclick="skillAddOpen()">Add a skill</button>');
