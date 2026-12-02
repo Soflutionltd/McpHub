@@ -304,9 +304,23 @@ fn parse_settings(file: Option<&str>, variable: Option<&str>) -> Settings {
     }
 }
 
+/// Le texte du fichier de réglages. `None` seulement quand il n'existe pas : c'est le cas où
+/// le réglage par défaut s'applique. Un fichier présent que rien ne peut lire (droits, octets
+/// qui ne sont pas du texte), ou un emplacement introuvable, rend un texte vide, que
+/// `parse_settings` lit comme un fichier illisible.
+fn settings_text(path: Option<PathBuf>) -> Option<String> {
+    let Some(path) = path else {
+        return Some(String::new());
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(String::new()),
+    }
+}
+
 pub fn settings() -> Settings {
-    let file = layout::path(Area::Config, SETTINGS_FILE)
-        .and_then(|path| std::fs::read_to_string(path).ok());
+    let file = settings_text(layout::path(Area::Config, SETTINGS_FILE));
     let variable = SETTING_VARIABLES
         .into_iter()
         .find_map(|key| std::env::var(key).ok());
@@ -1859,6 +1873,17 @@ mod tests {
         assert!(!parse_settings(Some("not json"), None).auto);
         assert!(!parse_settings(Some(r#"["auto"]"#), None).auto);
         assert!(!parse_settings(Some(r#"{"auto": "yes"}"#), None).auto);
+        // Un fichier absent n'est pas un fichier illisible : seul le premier laisse le défaut.
+        let dir = temp_dir("settings-text");
+        assert_eq!(settings_text(Some(dir.0.join("absent.json"))), None);
+        assert_eq!(settings_text(Some(dir.0.clone())), Some(String::new()));
+        std::fs::write(dir.0.join("octets.json"), [0xff, 0xfe]).unwrap();
+        assert_eq!(
+            settings_text(Some(dir.0.join("octets.json"))),
+            Some(String::new())
+        );
+        assert_eq!(settings_text(None), Some(String::new()));
+        assert!(!parse_settings(Some(""), None).auto);
         assert_eq!(
             parse_settings(
                 Some(r#"{"auto": true, "delay_days": 7, "trusted": ["kit", 3]}"#),
