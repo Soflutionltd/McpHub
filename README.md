@@ -824,6 +824,26 @@ Installations never go back to an older version: to undo a release, publish a fi
 
 `McpHub agents move` takes the folder from `~/.MemoryPilot/agents` to `~/.McpHub/agents`: it renames the folder (never copies it), moves the `agents-*` state files, repoints every link, rules import, generated copy and the Claude Code marketplace (which keeps its name, `memorypilot`, so your enabled plugins stay enabled), and leaves at the old path a small folder of links (`skills`, `vendor`, `plugins`, `rules`) so that agent sessions already open keep working. `--dry-run` shows what it would do; running it again only redoes the rewiring. Once the folder is in `~/.McpHub`, the daemon keeps your tools in sync with it: every two minutes it wires new skills and rule changes (nothing is written when nothing changed) and, when automatic updates are on, runs them once a day. Turn that off in the dashboard (Settings, "Keep tools in sync") or with `"agents": { "autoSync": false }` under `settings`.
 
+**Enforced settings.** The same folder can hold `enforced.json`, the settings McpHub writes into a tool and keeps there, one section per tool. Today it reads one: the tools Claude Code is denied.
+
+```json
+{
+  "claude": {
+    "deny": ["mcp__example", "WebSearch"]
+  }
+}
+```
+
+Each rule is copied to `permissions.deny` in the user settings of Claude Code (`~/.claude/settings.json`), where a bare tool name, an MCP server (`mcp__server`) or one of its tools (`mcp__server__tool`) removes the tool from what the agent sees. Edit the file by hand, use the Enforced settings tab of the dashboard, or the command line:
+
+```bash
+McpHub agents enforced                        # the rules and where each one stands
+McpHub agents enforced add-deny mcp__example
+McpHub agents enforced remove-deny mcp__example
+```
+
+`agents setup`, `agents sync` and the daemon apply the file, so a new machine gets the rules with the folder. McpHub adds and removes only its own lines in `settings.json`: nothing else in the file changes (key order, layout, final newline), the write is atomic and goes to the real file when `settings.json` is a symbolic link, and a copy of the file is kept in `agents-state/state/enforced-backups/` before the first change. A line you had already written by hand is adopted, not duplicated, and is never removed, even when you take the rule out of the list. A line McpHub added is put back if it disappears, and removed when you take the rule out of the list or run `agents uninstall`. When `settings.json` does not exist, it is created only if there is a rule to write. When it is not valid JSON, or `permissions` or `deny` is not what Claude Code expects, McpHub writes nothing to it and reports the error in the sync result. A rule that would have no effect is refused: an empty one, one already in the list, or an `mcp__` rule with parentheses, which Claude Code ignores. Enforced settings are applied from `~/.McpHub/agents` only, not while the folder is still at `~/.MemoryPilot/agents`.
+
 Files: `~/.McpHub/` (config, cache, pins, audit log, token, `agents/` and `agents-state/`; `~/.McpHub-<name>/` for a [named instance](#working-on-client-accounts)) and `~/Library/Logs/McpHub/<server>.stderr.log` (each server's error output).
 
 ---
