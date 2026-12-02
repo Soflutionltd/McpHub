@@ -2143,44 +2143,66 @@ pub fn list_tools() -> i32 {
     0
 }
 
-/// Point d'entrée de `agents setup [--tools a,b] [--dry-run]`.
-pub fn setup_agents(args: &[String]) -> i32 {
-    let Some(paths) = Paths::from_env() else {
-        eprintln!("Cannot find home directory");
-        return 1;
-    };
+/// Ce qu'un branchement (`setup`) ou un débranchement (`uninstall`) a fait, pour `--json`.
+#[derive(Debug, Default, PartialEq)]
+pub struct WiringOutcome {
+    pub dry_run: bool,
+    /// Le dossier des agents vient d'être créé (`setup` seulement).
+    pub created: bool,
+    /// Les outils retirés (`uninstall` seulement).
+    pub removed: Vec<String>,
+    /// Les outils branchés une fois la commande passée.
+    pub tools: Vec<String>,
+    pub done: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
+/// Un refus de `setup` ou d'`uninstall` avant toute écriture : le code de sortie de la ligne
+/// de commande et le message.
+pub struct WiringRefusal {
+    pub exit: i32,
+    pub message: String,
+}
+
+fn refusal(exit: i32, message: String) -> WiringRefusal {
+    WiringRefusal { exit, message }
+}
+
+/// `identifiant` est-il celui d'un outil que `setup --tools` accepte ?
+pub fn known_tool(id: &str) -> bool {
+    TOOLS.iter().any(|(tool, _)| *tool == id)
+}
+
+/// Le branchement de `agents setup` : crée le dossier s'il manque, puis branche les outils
+/// demandés (ceux détectés sans `--tools`) en plus de ceux qui le sont déjà.
+fn setup_run(paths: &Paths, args: &[String]) -> Result<(Manifest, Report, bool), WiringRefusal> {
     let dry_run = args.iter().any(|a| a == "--dry-run");
-    let chosen = match parse_tools(args) {
-        Ok(chosen) => chosen,
-        Err(e) => {
-            eprintln!("{}", e);
-            return 2;
-        }
-    };
-    let created = match create_agents_dir(&paths, dry_run) {
-        Ok(created) => created,
-        Err(e) => {
-            eprintln!("Cannot create {}: {}", paths.agents.display(), e);
-            return 1;
-        }
-    };
-    let manifest = match load_manifest(&paths) {
-        Ok(m) => m.unwrap_or_default(),
-        Err(e) => {
-            eprintln!("Unreadable manifest, not modifying anything: {}", e);
-            return 1;
-        }
-    };
+    let chosen = parse_tools(args).map_err(|e| refusal(2, e))?;
+    let created = create_agents_dir(paths, dry_run).map_err(|e| {
+        refusal(
+            1,
+            format!("Cannot create {}: {}", paths.agents.display(), e),
+        )
+    })?;
+    let manifest = load_manifest(paths)
+        .map_err(|e| {
+            refusal(
+                1,
+                format!("Unreadable manifest, not modifying anything: {}", e),
+            )
+        })?
+        .unwrap_or_default();
     let picked = chosen.unwrap_or_else(|| {
         TOOLS
             .iter()
             .map(|(t, _)| t.to_string())
-            .filter(|t| detected(&paths, t))
+            .filter(|t| detected(paths, t))
             .collect()
     });
     let tools = ordered(manifest.tools.iter().cloned().chain(picked));
     let mut ctx = Ctx {
-        paths: &paths,
+        paths,
         dry_run,
         report: Report::default(),
     };
@@ -2188,20 +2210,54 @@ pub fn setup_agents(args: &[String]) -> i32 {
     let new_manifest = Manifest {
         version: MANIFEST_VERSION,
         agents_dir: paths.agents.clone(),
-        inputs: inputs_fingerprint(&paths, &tools),
+        inputs: inputs_fingerprint(paths, &tools),
         tools: tools.clone(),
         entries,
     };
     if !dry_run {
-        if let Err(e) = save_manifest(&paths, &new_manifest) {
+        if let Err(e) = save_manifest(paths, &new_manifest) {
             ctx.fail(e);
         }
-        if let Err(e) = write_catalog(&paths, &tools) {
+        if let Err(e) = write_catalog(paths, &tools) {
             ctx.fail(e);
         }
     }
-    print_summary(&paths, &new_manifest, &ctx.report, created, dry_run);
-    0
+    Ok((new_manifest, ctx.report, created))
+}
+
+/// Point d'entrée de `agents setup [--tools a,b] [--dry-run]`.
+pub fn setup_agents(args: &[String]) -> i32 {
+    let Some(paths) = Paths::from_env() else {
+        eprintln!("Cannot find home directory");
+        return 1;
+    };
+    match setup_run(&paths, args) {
+        Ok((manifest, report, created)) => {
+            let dry_run = args.iter().any(|a| a == "--dry-run");
+            print_summary(&paths, &manifest, &report, created, dry_run);
+            0
+        }
+        Err(refused) => {
+            eprintln!("{}", refused.message);
+            refused.exit
+        }
+    }
+}
+
+/// `agents setup`, avec ce qu'il a fait : mêmes écritures que `setup_agents`.
+pub fn setup_now(args: &[String]) -> Result<WiringOutcome, WiringRefusal> {
+    let paths =
+        Paths::from_env().ok_or_else(|| refusal(1, "Cannot find home directory".to_string()))?;
+    let (manifest, report, created) = setup_run(&paths, args)?;
+    Ok(WiringOutcome {
+        dry_run: args.iter().any(|a| a == "--dry-run"),
+        created,
+        removed: Vec::new(),
+        tools: manifest.tools,
+        done: report.done,
+        skipped: report.skipped,
+        errors: report.errors,
+    })
 }
 
 fn print_summary(
@@ -2690,7 +2746,7 @@ pub fn still_pointing_at(old: &Path) -> Vec<String> {
     found
 }
 
-/// Un outil connu : branché par `agents setup`, ou seulement détecté sur la machine.
+/// Un outil connu : branché par `agents setup`, détecté sur la machine, ou ni l'un ni l'autre.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolState {
     pub id: &'static str,
@@ -2699,23 +2755,26 @@ pub struct ToolState {
     pub detected: bool,
 }
 
-/// Les outils branchés (lus dans le manifeste) et ceux détectés sans l'être. `None` tant
-/// qu'aucun manifeste n'existe ; un manifeste illisible est une erreur.
-pub fn tools_state() -> Result<Option<Vec<ToolState>>, String> {
+/// Tous les outils connus : branchés (lus dans le manifeste) ou non, détectés ou non, avec
+/// la détection de `agents setup`. Le booléen est faux tant qu'aucun manifeste n'existe ; un
+/// manifeste illisible est une erreur.
+pub fn tools_state() -> Result<(bool, Vec<ToolState>), String> {
     let paths = Paths::from_env().ok_or("Cannot find home directory")?;
-    let Some(manifest) = load_manifest(&paths)? else {
-        return Ok(None);
-    };
-    Ok(Some(
+    let manifest = load_manifest(&paths)?;
+    let wired = manifest
+        .as_ref()
+        .map(|manifest| manifest.tools.as_slice())
+        .unwrap_or_default();
+    Ok((
+        manifest.is_some(),
         TOOLS
             .iter()
             .map(|(id, name)| ToolState {
                 id,
                 name,
-                wired: manifest.tools.iter().any(|tool| tool == id),
+                wired: wired.iter().any(|tool| tool == id),
                 detected: detected(&paths, id),
             })
-            .filter(|tool| tool.wired || tool.detected)
             .collect(),
     ))
 }
@@ -2970,35 +3029,25 @@ pub fn recent_errors(max: usize) -> Vec<String> {
     errors
 }
 
-/// Point d'entrée de `agents uninstall [--tools a,b] [--dry-run]`.
-pub fn uninstall_agents(args: &[String]) -> i32 {
-    let Some(paths) = Paths::from_env() else {
-        eprintln!("Cannot find home directory");
-        return 1;
-    };
+/// Le débranchement de `agents uninstall` : retire ce que le manifeste liste pour les outils
+/// demandés (tous sans `--tools`). `None` quand il n'y a pas de manifeste : rien à retirer.
+fn uninstall_run(
+    paths: &Paths,
+    args: &[String],
+) -> Result<Option<(Vec<String>, Vec<String>, Report)>, WiringRefusal> {
     let dry_run = args.iter().any(|a| a == "--dry-run");
-    let manifest = match load_manifest(&paths) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            println!(
-                "Nothing to remove: no {}",
-                display(&paths, &paths.manifest())
-            );
-            return 0;
-        }
-        Err(e) => {
-            eprintln!("Unreadable manifest, not modifying anything: {}", e);
-            return 1;
-        }
+    let unreadable = |e: String| {
+        refusal(
+            1,
+            format!("Unreadable manifest, not modifying anything: {}", e),
+        )
     };
-    let removed = match parse_tools(args) {
-        Ok(Some(tools)) => tools,
-        Ok(None) => manifest.tools.clone(),
-        Err(e) => {
-            eprintln!("{}", e);
-            return 2;
-        }
+    let Some(manifest) = load_manifest(paths).map_err(unreadable)? else {
+        return Ok(None);
     };
+    let removed = parse_tools(args)
+        .map_err(|e| refusal(2, e))?
+        .unwrap_or_else(|| manifest.tools.clone());
     let remaining: Vec<String> = manifest
         .tools
         .iter()
@@ -3014,7 +3063,7 @@ pub fn uninstall_agents(args: &[String]) -> i32 {
         }
     };
     let mut ctx = Ctx {
-        paths: &paths,
+        paths,
         dry_run,
         report: Report::default(),
     };
@@ -3036,23 +3085,46 @@ pub fn uninstall_agents(args: &[String]) -> i32 {
     // réconcilier à la synchronisation suivante.
     let inputs = String::new();
     let updated = Manifest {
-        tools: remaining,
+        tools: remaining.clone(),
         inputs,
         entries,
         ..manifest
     };
     if !dry_run {
-        if let Err(e) = save_manifest(&paths, &updated) {
+        if let Err(e) = save_manifest(paths, &updated) {
             ctx.fail(e);
         }
     }
-    for line in &ctx.report.done {
+    Ok(Some((removed, remaining, ctx.report)))
+}
+
+/// Point d'entrée de `agents uninstall [--tools a,b] [--dry-run]`.
+pub fn uninstall_agents(args: &[String]) -> i32 {
+    let Some(paths) = Paths::from_env() else {
+        eprintln!("Cannot find home directory");
+        return 1;
+    };
+    let (removed, report) = match uninstall_run(&paths, args) {
+        Ok(Some((removed, _, report))) => (removed, report),
+        Ok(None) => {
+            println!(
+                "Nothing to remove: no {}",
+                display(&paths, &paths.manifest())
+            );
+            return 0;
+        }
+        Err(refused) => {
+            eprintln!("{}", refused.message);
+            return refused.exit;
+        }
+    };
+    for line in &report.done {
         println!("  ✓ {}", line);
     }
-    for line in &ctx.report.skipped {
+    for line in &report.skipped {
         println!("  - kept: {}", line);
     }
-    for line in &ctx.report.errors {
+    for line in &report.errors {
         println!("  ✗ {}", line);
     }
     let names: Vec<&str> = removed.iter().map(|t| tool_name(t)).collect();
@@ -3065,11 +3137,34 @@ pub fn uninstall_agents(args: &[String]) -> i32 {
         },
         display(&paths, &paths.agents)
     );
-    if ctx.report.errors.is_empty() {
+    if report.errors.is_empty() {
         0
     } else {
         1
     }
+}
+
+/// `agents uninstall`, avec ce qu'il a fait : mêmes écritures que `uninstall_agents`. Sans
+/// manifeste, rien n'est retiré et rien n'est branché.
+pub fn uninstall_now(args: &[String]) -> Result<WiringOutcome, WiringRefusal> {
+    let paths =
+        Paths::from_env().ok_or_else(|| refusal(1, "Cannot find home directory".to_string()))?;
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let Some((removed, tools, report)) = uninstall_run(&paths, args)? else {
+        return Ok(WiringOutcome {
+            dry_run,
+            ..WiringOutcome::default()
+        });
+    };
+    Ok(WiringOutcome {
+        dry_run,
+        created: false,
+        removed,
+        tools,
+        done: report.done,
+        skipped: report.skipped,
+        errors: report.errors,
+    })
 }
 
 #[cfg(test)]

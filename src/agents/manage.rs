@@ -335,14 +335,13 @@ fn third_party(agents: &Path, trusted: &[String]) -> Vec<Value> {
     out
 }
 
-/// L'état du dossier des agents : outils branchés, réglages et état des mises à jour
+/// L'état du dossier des agents : outils connus (branchés ou non, détectés ou non), réglages et état des mises à jour
 /// automatiques, dernier compte rendu, éléments de tiers, dernières erreurs de
 /// synchronisation. Ne fait que lire.
 pub fn status() -> Result<Value, String> {
     let agents = super::agents_dir().ok_or("Cannot find home directory")?;
     let (set_up, tools, manifest_error) = match sync::tools_state() {
-        Ok(Some(tools)) => (true, tools, None),
-        Ok(None) => (false, Vec::new(), None),
+        Ok((set_up, tools)) => (set_up, tools, None),
         Err(error) => (true, Vec::new(), Some(error)),
     };
     let updates = auto_update::status();
@@ -655,6 +654,60 @@ fn sync_json() -> Answer {
         );
     }
     (0, sync_value(&outcome))
+}
+
+/// Le document d'un branchement ou d'un débranchement.
+fn wiring_value(outcome: &sync::WiringOutcome) -> Value {
+    json!({
+        "ok": outcome.errors.is_empty(),
+        "dry_run": outcome.dry_run,
+        "tools": outcome.tools,
+        "done": outcome.done,
+        "skipped": outcome.skipped,
+        "errors": outcome.errors,
+    })
+}
+
+fn wiring_refusal(refused: sync::WiringRefusal) -> Answer {
+    // 2 : la ligne de commande elle-même est refusée (outil inconnu).
+    fail(
+        if refused.exit == 2 {
+            "invalid"
+        } else {
+            "failed"
+        },
+        refused.message,
+    )
+}
+
+/// `agents setup [--tools a,b] [--dry-run]` : crée le dossier s'il manque et branche les
+/// outils. Une erreur sur un outil n'arrête pas les autres : elle est dans `errors`.
+fn setup_json(args: &[String]) -> Answer {
+    match sync::setup_now(args) {
+        Ok(outcome) => {
+            let mut answer = wiring_value(&outcome);
+            answer["created"] = json!(outcome.created);
+            (0, answer)
+        }
+        Err(refused) => wiring_refusal(refused),
+    }
+}
+
+/// `agents uninstall [--tools a,b] [--dry-run]` : débranche, puis synchronise pour que les
+/// outils restants et le catalogue suivent aussitôt (`sync` est absent d'un essai à blanc et
+/// quand plus rien n'est branché nulle part).
+fn uninstall_json(args: &[String]) -> Answer {
+    match sync::uninstall_now(args) {
+        Ok(outcome) => {
+            let mut answer = wiring_value(&outcome);
+            answer["removed"] = json!(outcome.removed);
+            if !outcome.dry_run && sync::is_set_up() {
+                answer["sync"] = sync_value(&sync::sync_now());
+            }
+            (0, answer)
+        }
+        Err(refused) => wiring_refusal(refused),
+    }
 }
 
 fn agents_root() -> Result<PathBuf, Answer> {
@@ -1351,6 +1404,8 @@ pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
     let apply = args.iter().any(|arg| arg == "--apply");
     let (code, value) = match command {
         "sync" => sync_json(),
+        "setup" => setup_json(args),
+        "uninstall" => uninstall_json(args),
         "update-skills" | "update-plugins" => {
             let kind = if command == "update-skills" {
                 Kind::Skill

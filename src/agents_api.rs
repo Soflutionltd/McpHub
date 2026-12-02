@@ -14,7 +14,8 @@
 //!
 //! Ce module valide ce qui vient de la page avant de le passer à la commande. La ligne de
 //! commande accepte un chemin local ou une adresse SSH pour un dépôt ; la page, seulement
-//! `owner/repo`, `owner/repo@skill` ou une adresse https.
+//! `owner/repo`, `owner/repo@skill` ou une adresse https. Elle branche ou débranche plusieurs
+//! outils d'un coup ; la page, un seul outil connu à la fois.
 
 use mcp_hub::agents::enforced_codex::Setting;
 use mcp_hub::agents::{auto_update, enforced, layout, manage, sync};
@@ -478,6 +479,8 @@ pub enum Write {
     EnforcedDenyRemove,
     EnforcedCodexAdd,
     EnforcedCodexRemove,
+    ToolConnect,
+    ToolDisconnect,
 }
 
 impl Write {
@@ -496,6 +499,8 @@ impl Write {
             "/api/agents/enforced/deny/remove" => ("POST", Write::EnforcedDenyRemove),
             "/api/agents/enforced/codex" => ("POST", Write::EnforcedCodexAdd),
             "/api/agents/enforced/codex/remove" => ("POST", Write::EnforcedCodexRemove),
+            "/api/agents/tools/connect" => ("POST", Write::ToolConnect),
+            "/api/agents/tools/disconnect" => ("POST", Write::ToolDisconnect),
             "/api/agents/status" | "/api/agents/item" => {
                 return Err(Reply::error(405, "method", "Method not allowed"))
             }
@@ -522,6 +527,8 @@ impl Write {
             Write::EnforcedDenyRemove => "agents.enforced.deny.remove",
             Write::EnforcedCodexAdd => "agents.enforced.codex.add",
             Write::EnforcedCodexRemove => "agents.enforced.codex.remove",
+            Write::ToolConnect => "agents.tools.connect",
+            Write::ToolDisconnect => "agents.tools.disconnect",
         }
     }
 }
@@ -845,6 +852,33 @@ pub async fn write(write: Write, body: &str) -> Outcome {
             };
             outcome(write, Some(&args[2..].join(" ")), reply)
         }
+        Write::ToolConnect | Write::ToolDisconnect => {
+            // Un seul outil, et seulement un identifiant connu : il part en argument de
+            // `--tools`, où une virgule en nommerait plusieurs.
+            let tool = match required_field(&data, "tool") {
+                Ok(tool) if sync::known_tool(tool) => tool,
+                Ok(_) => {
+                    return outcome(
+                        write,
+                        None,
+                        Reply::invalid("tool must be the id of one tool McpHub can connect"),
+                    )
+                }
+                Err(reply) => return outcome(write, None, reply),
+            };
+            // Brancher crée le dossier des agents s'il manque : c'est le premier geste d'un
+            // nouvel utilisateur, qui n'a jamais lancé `McpHub agents setup`.
+            let (command, label) = if write == Write::ToolConnect {
+                ("setup", "connect a tool")
+            } else {
+                ("uninstall", "disconnect a tool")
+            };
+            let reply = match Running::begin(label) {
+                Ok(_running) => run(&[command, "--tools", tool], SYNC_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, Some(tool), reply)
+        }
     }
 }
 
@@ -991,6 +1025,14 @@ mod tests {
         assert_eq!(
             Write::route("PUT", "/api/agents/settings"),
             Ok(Write::Settings)
+        );
+        assert_eq!(
+            Write::route("POST", "/api/agents/tools/connect"),
+            Ok(Write::ToolConnect)
+        );
+        assert_eq!(
+            Write::route("POST", "/api/agents/tools/disconnect"),
+            Ok(Write::ToolDisconnect)
         );
         assert_eq!(
             Write::route("GET", "/api/agents/sync").unwrap_err().status,

@@ -287,7 +287,7 @@ fn print_usage() {
   The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
   only that one exists.
 
-  sync, add-skill, update-skills, update-plugins, auto-update, rollback-update, move and enforced take --json: one
+  setup, sync, uninstall, add-skill, update-skills, update-plugins, auto-update, rollback-update, move and enforced take --json: one
   JSON document on standard output instead of text (with --apply, update-skills and update-plugins then
   need a NAME)"
     );

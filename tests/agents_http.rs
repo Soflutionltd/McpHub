@@ -624,6 +624,16 @@ fn les_ecritures_sont_reservees_a_la_page() {
             "/api/agents/enforced/codex/remove",
             json!({"form": "server", "server": "example"}),
         ),
+        (
+            "POST",
+            "/api/agents/tools/connect",
+            json!({"tool": "codex"}),
+        ),
+        (
+            "POST",
+            "/api/agents/tools/disconnect",
+            json!({"tool": "claude"}),
+        ),
     ];
     for (method, path, body) in &writes {
         // Le jeton principal (celui des clients MCP) lit, mais n'écrit pas.
@@ -645,6 +655,17 @@ fn les_ecritures_sont_reservees_a_la_page() {
     assert!(!sandbox.agents("vendor/.backups").exists());
     assert!(!sandbox.agents("enforced.json").exists());
     assert!(!sandbox.p("home/.claude/settings.json").exists());
+    // Aucun outil n'a été branché ni débranché.
+    assert!(!sandbox.p("home/.codex").exists());
+    let (_, state) = sandbox.get("/api/agents/status");
+    let wired: Vec<&str> = state["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|tool| tool["wired"] == true)
+        .filter_map(|tool| tool["id"].as_str())
+        .collect();
+    assert_eq!(wired, ["claude"]);
     // Chaque refus est au journal d'audit.
     let audit = sandbox.read("hub/audit.jsonl");
     for action in [
@@ -659,6 +680,8 @@ fn les_ecritures_sont_reservees_a_la_page() {
         "agents.enforced.deny.remove",
         "agents.enforced.codex.add",
         "agents.enforced.codex.remove",
+        "agents.tools.connect",
+        "agents.tools.disconnect",
     ] {
         assert!(
             audit
@@ -1498,6 +1521,16 @@ exit 128
         ("POST", "/api/agents/updates/check", json!({})),
         ("POST", "/api/agents/rollback", json!({"name": "demo"})),
         ("PUT", "/api/agents/settings", json!({"delay_days": 2})),
+        (
+            "POST",
+            "/api/agents/tools/connect",
+            json!({"tool": "codex"}),
+        ),
+        (
+            "POST",
+            "/api/agents/tools/disconnect",
+            json!({"tool": "claude"}),
+        ),
     ] {
         let (status, busy) = sandbox.page(method, path, body);
         assert_eq!(status, 409, "{} {} -> {}", method, path, busy);
@@ -1505,6 +1538,7 @@ exit 128
         assert_eq!(busy["running"], "fetch a skill");
     }
     assert!(!sandbox.p("mp/config/agents-updates.json").exists());
+    assert!(!sandbox.p("home/.codex").exists());
     // Les lectures, elles, ne sont jamais bloquées.
     let (status, _) = sandbox.get("/api/agents/status");
     assert_eq!(status, 200);
@@ -1524,6 +1558,189 @@ exit 128
     // La place est rendue.
     let (status, done) = sandbox.page("PUT", "/api/agents/settings", json!({"delay_days": 2}));
     assert_eq!(status, 200, "{}", done);
+}
+
+/// Les outils de l'état, par identifiant : (branché, détecté).
+fn tool_states(state: &Value) -> Vec<(String, bool, bool)> {
+    state["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .map(|tool| {
+            (
+                tool["id"].as_str().expect("id").to_string(),
+                tool["wired"] == true,
+                tool["detected"] == true,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn la_page_branche_et_debranche_un_outil_sur_une_machine_vierge() {
+    // Un nouvel utilisateur : Codex installé, aucun dossier d'agents, `agents setup` jamais lancé.
+    let mut sandbox = Sandbox::new("tools");
+    sandbox.custom_agents = false;
+    std::fs::remove_dir_all(sandbox.p("home/.claude")).unwrap();
+    std::fs::create_dir_all(sandbox.p("home/.codex")).unwrap();
+    sandbox.write("home/.codex/AGENTS.md", "# Codex own\n");
+    sandbox.serve();
+
+    // L'état nomme tous les outils connus, branchés ou non, détectés ou non.
+    let (status, state) = sandbox.get("/api/agents/status");
+    assert_eq!(status, 200, "{}", state);
+    assert_eq!(state["set_up"], false);
+    assert_eq!(state["exists"], false);
+    let tools = tool_states(&state);
+    let ids: Vec<&str> = tools.iter().map(|(id, ..)| id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "claude", "cursor", "codex", "gemini", "copilot", "windsurf", "opencode", "cline",
+            "roo"
+        ]
+    );
+    for (id, wired, detected) in &tools {
+        assert!(!wired, "{} branché avant tout branchement", id);
+        assert_eq!(*detected, id == "codex", "{}", id);
+    }
+    let codex = &state["tools"][2];
+    assert_eq!(codex["name"], "Codex");
+
+    // Ce que la page n'a pas le droit de demander : rien, un autre type, un outil inconnu,
+    // plusieurs outils d'un coup, une option.
+    for body in [
+        json!({}),
+        json!({"tool": 3}),
+        json!({"tool": ""}),
+        json!({"tool": "notepad"}),
+        json!({"tool": "codex,claude"}),
+        json!({"tool": "--dry-run"}),
+        json!({"tool": "Codex"}),
+    ] {
+        for path in ["/api/agents/tools/connect", "/api/agents/tools/disconnect"] {
+            let (status, refused) = sandbox.page("POST", path, body.clone());
+            assert_eq!(status, 400, "{} {} -> {}", path, body, refused);
+            assert_eq!(refused["code"], "invalid");
+        }
+    }
+    assert!(!sandbox.p("hub/agents").exists(), "un refus ne crée rien");
+
+    // Débrancher quand rien n'est branché : rien à faire, rien de créé.
+    let (status, nothing) = sandbox.page(
+        "POST",
+        "/api/agents/tools/disconnect",
+        json!({"tool": "codex"}),
+    );
+    assert_eq!(status, 200, "{}", nothing);
+    assert_eq!(nothing["removed"], json!([]));
+    assert!(!sandbox.p("hub/agents").exists());
+
+    // Le premier branchement crée le dossier des agents, comme `agents setup`.
+    let (status, connected) = sandbox.page(
+        "POST",
+        "/api/agents/tools/connect",
+        json!({"tool": "codex"}),
+    );
+    assert_eq!(status, 200, "{}", connected);
+    assert_eq!(connected["ok"], true, "{}", connected);
+    assert_eq!(connected["created"], true);
+    assert_eq!(connected["tools"], json!(["codex"]));
+    assert!(sandbox.p("hub/agents/rules/AGENTS.md").is_file());
+    assert!(sandbox.p("hub/agents/skills").is_dir());
+    let codex_rules = sandbox.read("home/.codex/AGENTS.md");
+    assert!(codex_rules.starts_with("# Codex own\n"), "{}", codex_rules);
+    assert!(codex_rules.contains("MemoryPilot agents: begin"));
+    // Seul l'outil demandé est branché : rien n'est créé pour les autres.
+    assert!(!sandbox.p("home/.claude").exists());
+    assert!(!sandbox.p("home/.gemini").exists());
+
+    let (_, state) = sandbox.get("/api/agents/status");
+    assert_eq!(state["set_up"], true);
+    assert_eq!(state["exists"], true);
+    for (id, wired, _) in tool_states(&state) {
+        assert_eq!(wired, id == "codex", "{}", id);
+    }
+    let (_, catalog) = sandbox.get("/api/skills");
+    assert_eq!(catalog["available"], true, "{}", catalog);
+
+    // Un skill écrit ensuite, puis un outil que la machine n'a pas : il se branche quand même.
+    sandbox.write(
+        "hub/agents/skills/release/SKILL.md",
+        &skill_md("release", "Ship a release.", "Tag, then publish."),
+    );
+    let (status, connected) = sandbox.page(
+        "POST",
+        "/api/agents/tools/connect",
+        json!({"tool": "gemini"}),
+    );
+    assert_eq!(status, 200, "{}", connected);
+    assert_eq!(connected["created"], false);
+    assert_eq!(connected["tools"], json!(["codex", "gemini"]));
+    assert!(sandbox
+        .read("home/.gemini/GEMINI.md")
+        .contains("hub/agents/rules/AGENTS.md"));
+    let shared = sandbox.p("home/.agents/skills/release");
+    assert!(is_link_to(&shared, &sandbox.p("hub/agents/skills/release")));
+    // Rebrancher un outil branché ne change rien.
+    let (status, again) = sandbox.page(
+        "POST",
+        "/api/agents/tools/connect",
+        json!({"tool": "codex"}),
+    );
+    assert_eq!(status, 200, "{}", again);
+    assert_eq!(again["tools"], json!(["codex", "gemini"]));
+    assert_eq!(again["done"], json!([]));
+
+    // Débrancher Codex lui rend son fichier ; Gemini garde ses règles et le skill partagé.
+    let (status, removed) = sandbox.page(
+        "POST",
+        "/api/agents/tools/disconnect",
+        json!({"tool": "codex"}),
+    );
+    assert_eq!(status, 200, "{}", removed);
+    assert_eq!(removed["ok"], true, "{}", removed);
+    assert_eq!(removed["removed"], json!(["codex"]));
+    assert_eq!(removed["tools"], json!(["gemini"]));
+    assert_eq!(removed["sync"]["ok"], true, "{}", removed);
+    assert_eq!(sandbox.read("home/.codex/AGENTS.md"), "# Codex own\n");
+    assert!(sandbox.p("home/.gemini/GEMINI.md").is_file());
+    assert!(is_link_to(&shared, &sandbox.p("hub/agents/skills/release")));
+
+    // Le dernier outil parti, plus rien n'est lié ; le dossier et son contenu restent.
+    let (status, removed) = sandbox.page(
+        "POST",
+        "/api/agents/tools/disconnect",
+        json!({"tool": "gemini"}),
+    );
+    assert_eq!(status, 200, "{}", removed);
+    assert_eq!(removed["tools"], json!([]));
+    assert!(std::fs::symlink_metadata(&shared).is_err());
+    assert!(!sandbox.p("home/.gemini/GEMINI.md").exists());
+    assert!(sandbox.p("hub/agents/skills/release/SKILL.md").is_file());
+    let (_, state) = sandbox.get("/api/agents/status");
+    assert_eq!(state["set_up"], true);
+    assert!(tool_states(&state).iter().all(|(_, wired, _)| !wired));
+
+    // Chaque branchement est au journal d'audit, avec l'outil.
+    let audit = sandbox.read("hub/audit.jsonl");
+    for action in [
+        "agents.tools.connect:codex",
+        "agents.tools.connect:gemini",
+        "agents.tools.disconnect:codex",
+        "agents.tools.disconnect:gemini",
+    ] {
+        assert!(
+            audit
+                .lines()
+                .any(|line| line.contains(&format!("\"{}\"", action))),
+            "{} absent du journal d'audit :\n{}",
+            action,
+            audit
+        );
+    }
+    // Un refus ne note que l'action : jamais le texte reçu.
+    assert!(!audit.contains("notepad"), "{}", audit);
 }
 
 /// Vrai dès que `check` l'est, faux s'il ne l'est toujours pas au bout de `limit`.

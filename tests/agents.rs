@@ -1406,6 +1406,78 @@ fn les_commandes_json_rendent_un_seul_document() {
 const OLD: &str = ".MemoryPilot/agents";
 const NEW: &str = ".McpHub/agents";
 
+#[test]
+fn brancher_et_debrancher_rendent_un_document_json() {
+    let home = Home::new("json-wiring");
+    let json = |args: &[&str]| -> (i32, Value) {
+        let (code, out, err) = home.run_env(args, &[]);
+        let value = serde_json::from_str(out.trim())
+            .unwrap_or_else(|e| panic!("{:?}: {} in {:?} ({})", args, e, out, err));
+        (code, value)
+    };
+    home.mkdirs(&[".codex"]);
+
+    // Un outil inconnu est refusé avant toute écriture.
+    for command in ["setup", "uninstall"] {
+        let (code, refused) = json(&["agents", command, "--tools", "notepad", "--json"]);
+        if command == "setup" {
+            assert_eq!(code, 1, "{}", refused);
+            assert_eq!(refused["code"], "invalid");
+            assert!(refused["error"].as_str().unwrap().contains("notepad"));
+        } else {
+            // Sans manifeste il n'y a rien à retirer, quel que soit l'outil nommé.
+            assert_eq!(code, 0, "{}", refused);
+            assert_eq!(refused["removed"], serde_json::json!([]));
+        }
+    }
+    assert!(!home.p(".McpHub").exists());
+
+    // Un essai à blanc dit ce qui serait fait et n'écrit rien.
+    let (code, planned) = json(&["agents", "setup", "--tools", "codex", "--dry-run", "--json"]);
+    assert_eq!(code, 0, "{}", planned);
+    assert_eq!(planned["dry_run"], true);
+    assert_eq!(planned["created"], true);
+    assert!(!home.p(".McpHub").exists());
+
+    // Sur une machine vierge, le premier branchement crée le dossier des agents.
+    let (code, wired) = json(&["agents", "setup", "--tools", "codex", "--json"]);
+    assert_eq!(code, 0, "{}", wired);
+    assert_eq!(wired["ok"], true);
+    assert_eq!(wired["created"], true);
+    assert_eq!(wired["tools"], serde_json::json!(["codex"]));
+    assert!(
+        wired["done"].to_string().contains(".codex/AGENTS.md"),
+        "{}",
+        wired
+    );
+    assert_eq!(home.manifest()["tools"], serde_json::json!(["codex"]));
+    assert!(home.rules().is_file());
+
+    // Sans `--tools`, `setup` branche ce qui est détecté, en plus de ce qui l'est déjà.
+    home.mkdirs(&[".gemini"]);
+    let (_, wired) = json(&["agents", "setup", "--json"]);
+    assert_eq!(wired["created"], false);
+    assert_eq!(wired["tools"], serde_json::json!(["codex", "gemini"]));
+
+    let (code, refused) = json(&["agents", "uninstall", "--tools", "notepad", "--json"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("invalid")));
+
+    let (code, unwired) = json(&["agents", "uninstall", "--tools", "codex", "--json"]);
+    assert_eq!(code, 0, "{}", unwired);
+    assert_eq!(unwired["ok"], true);
+    assert_eq!(unwired["removed"], serde_json::json!(["codex"]));
+    assert_eq!(unwired["tools"], serde_json::json!(["gemini"]));
+    assert_eq!(unwired["sync"]["ok"], true, "{}", unwired);
+    assert!(!home.p(".codex/AGENTS.md").exists());
+    assert_eq!(home.manifest()["tools"], serde_json::json!(["gemini"]));
+
+    // Sans `--tools`, tout ce qui reste est débranché ; le dossier des agents demeure.
+    let (_, unwired) = json(&["agents", "uninstall", "--json"]);
+    assert_eq!(unwired["removed"], serde_json::json!(["gemini"]));
+    assert_eq!(unwired["tools"], serde_json::json!([]));
+    assert!(home.rules().is_file());
+}
+
 fn skill_md(name: &str) -> String {
     format!(
         "---\nname: {}\ndescription: test skill\n---\nDo it.\n",
