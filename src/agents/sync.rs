@@ -2457,6 +2457,9 @@ pub struct EnforcedState {
     pub deny: Vec<EnforcedRule>,
 }
 
+/// Détail d'une règle de la source qui attend la prochaine synchronisation.
+pub const NEXT_SYNC: &str = "Added at the next sync.";
+
 /// L'état des réglages imposés, lu dans le fichier source, le manifeste et le fichier de
 /// réglages de Claude Code. Ne fait que lire.
 pub fn enforced_state() -> Result<EnforcedState, String> {
@@ -2531,7 +2534,7 @@ pub fn enforced_state() -> Result<EnforcedState, String> {
                 ),
             )
         } else {
-            ("missing", Some("Added at the next sync.".to_string()))
+            ("missing", Some(NEXT_SYNC.to_string()))
         };
         seen.push(rule);
         state.deny.push(EnforcedRule {

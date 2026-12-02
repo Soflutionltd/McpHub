@@ -1132,8 +1132,17 @@ fn enforced_json(args: &[String]) -> Answer {
     let mut answer = json!({"ok": true, "rule": rule, "sync": sync_value(&outcome)});
     if command == "add-deny" {
         let found = state.deny.iter().find(|known| known.rule == rule);
-        answer["state"] = json!(found.map(|known| known.state).unwrap_or("missing"));
-        answer["detail"] = json!(found.and_then(|known| known.detail.clone()));
+        let mut kind = found.map(|known| known.state).unwrap_or("missing");
+        let mut detail = found.and_then(|known| known.detail.clone());
+        // Refusée par cette synchronisation même : la suivante ne la posera pas davantage.
+        if kind == "missing" && detail.as_deref() == Some(sync::NEXT_SYNC) {
+            if let Some(error) = outcome.errors.first() {
+                kind = "error";
+                detail = Some(error.clone());
+            }
+        }
+        answer["state"] = json!(kind);
+        answer["detail"] = json!(detail);
     } else {
         // Une règle adoptée, ou que McpHub n'a pas pu retirer, est encore chez le client.
         let left = enforced::read_settings(&state.path)
