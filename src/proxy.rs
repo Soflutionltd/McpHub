@@ -2901,13 +2901,33 @@ impl ProxyServer {
         let started = std::time::Instant::now();
         let tool_owned = tool.to_string();
         let args = arguments.clone();
-        let outcome = tokio::task::spawn_blocking(move || {
-            let root = mcp_hub::agents::layout::agents_dir()
-                .ok_or_else(|| "Cannot find home directory".to_string())?;
-            mcp_hub::agents::skills::call(&root, &tool_owned, &args)
+        // Un nom de skill qui n'existe pas : les noms proches sont proposés, aucun n'est lu à
+        // sa place (comme pour un serveur mal tapé).
+        let (outcome, close) = tokio::task::spawn_blocking(move || {
+            use mcp_hub::agents::skills;
+            let Some(root) = mcp_hub::agents::layout::agents_dir() else {
+                return (Err("Cannot find home directory".to_string()), Vec::new());
+            };
+            let outcome = skills::call(&root, &tool_owned, &args);
+            let asked = args
+                .get("name")
+                .and_then(|name| name.as_str())
+                .map(str::trim);
+            let close = match (&outcome, asked) {
+                (Err(_), Some(asked)) if tool_owned == skills::READ_TOOL => {
+                    let found = skills::list(&root);
+                    if skills::find(&found, asked).is_err() {
+                        close_skill_names(found.iter().map(|skill| skill.name.as_str()), asked)
+                    } else {
+                        Vec::new()
+                    }
+                }
+                _ => Vec::new(),
+            };
+            (outcome, close)
         })
         .await
-        .unwrap_or_else(|e| Err(format!("erreur interne : {}", e)));
+        .unwrap_or_else(|e| (Err(format!("erreur interne : {}", e)), Vec::new()));
         self.record_audit(AuditEntry {
             server: "mcphub".into(),
             tool: format!("skills/{}", tool),
@@ -2923,7 +2943,15 @@ impl ProxyServer {
         .await;
         let (payload, is_error) = match outcome {
             Ok(v) => (v, false),
-            Err(e) => (serde_json::json!({ "error": e }), true),
+            Err(e) if close.is_empty() => (serde_json::json!({ "error": e }), true),
+            Err(e) => (
+                serde_json::json!({
+                    "error": format!("{} Did you mean '{}'? Nothing was read.", e, close.join("' or '")),
+                    "did_you_mean": close,
+                    "hint": format!("Call {} again with the exact name.", mcp_hub::agents::skills::READ_TOOL),
+                }),
+                true,
+            ),
         };
         JsonRpcResponse::success(id, text_result(payload, is_error))
     }
@@ -4227,6 +4255,47 @@ fn merge_skill_hits(
     }
     merged.extend(skills.map(|(_, entry)| SearchHit::Skill(entry)));
     merged
+}
+
+/// Skills proposés par approximation, au plus.
+const CLOSE_SKILL_NAMES: usize = 3;
+
+/// Les noms de skills proches de `asked`, du plus proche au moins proche : à la casse près, à
+/// deux fautes de frappe près (la règle de `closest_name` pour un serveur), ou quand l'un
+/// contient l'autre. Un skill de plugin `<plugin>:<nom>` se compare aussi par son nom nu.
+fn close_skill_names<'a>(names: impl Iterator<Item = &'a str>, asked: &str) -> Vec<String> {
+    let bare = |name: &str| name.rsplit(':').next().unwrap_or(name).to_string();
+    let asked = asked.to_lowercase();
+    let asked_forms = [asked.clone(), bare(&asked)];
+    let typos = if asked.chars().count() < 4 { 0 } else { 2 };
+    let mut close: Vec<(usize, &str)> = names
+        .filter_map(|name| {
+            let lower = name.to_lowercase();
+            let forms = [lower.clone(), bare(&lower)];
+            let distance = asked_forms
+                .iter()
+                .flat_map(|asked| {
+                    forms
+                        .iter()
+                        .map(move |form| crate::child::edit_distance(asked, form))
+                })
+                .min()
+                .unwrap_or(usize::MAX);
+            let contained = asked_forms.iter().any(|asked| {
+                forms.iter().any(|form| {
+                    asked.chars().count().min(form.chars().count()) >= 4
+                        && (form.contains(asked.as_str()) || asked.contains(form.as_str()))
+                })
+            });
+            (distance <= typos || contained).then_some((distance, name))
+        })
+        .collect();
+    close.sort();
+    close
+        .into_iter()
+        .take(CLOSE_SKILL_NAMES)
+        .map(|(_, name)| name.to_string())
+        .collect()
 }
 
 fn cut_on_word(text: &str, limit: usize) -> &str {
@@ -5765,6 +5834,25 @@ done
             .collect();
         // À score égal, l'outil d'abord.
         assert_eq!(order, ["top", "first", "second", "tie", "last"]);
+    }
+
+    #[test]
+    fn les_noms_de_skills_proches_sont_bornes_et_du_plus_proche_au_moins_proche() {
+        let names = [
+            "deploy",
+            "deploy-site",
+            "demo:demo",
+            "kit:deploy",
+            "deployment-notes",
+            "audit",
+        ];
+        let close = |asked: &str| close_skill_names(names.into_iter(), asked);
+        assert_eq!(close("deplyo"), ["deploy", "kit:deploy"]);
+        assert_eq!(close("deploy-sit"), ["deploy-site", "deploy", "kit:deploy"]);
+        assert_eq!(close("DEMO"), ["demo:demo"]);
+        // Un nom court ne se corrige qu'à la casse près.
+        assert_eq!(close("dem"), Vec::<String>::new());
+        assert_eq!(close("unrelated"), Vec::<String>::new());
     }
 
     #[test]

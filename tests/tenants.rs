@@ -1805,6 +1805,67 @@ fn la_recherche_ne_rend_aucun_skill_a_qui_ne_peut_pas_ou_n_a_pas_a_les_lire() {
 }
 
 #[test]
+fn un_nom_de_skill_approximatif_est_corrige_dans_l_erreur_jamais_lu_a_la_place() {
+    let fx = Fixture::new("skills-close");
+    write_searchable_skills(&fx);
+    let mut hub = fx.start();
+    for (asked, expected) in [
+        ("deplyo", json!(["deploy"])),
+        ("Deploy", json!(["deploy"])),
+        ("deploy-site", json!(["deploy"])),
+        ("demo:dem", json!(["demo:demo"])),
+        ("demos", json!(["demo:demo"])),
+        ("kit:demo", json!(["demo:demo"])),
+    ] {
+        let (refused, is_error) = hub_tool_json(&hub_tool(
+            &mut hub,
+            "skill_read",
+            json!({ "name": asked }),
+            None,
+        ));
+        assert!(is_error, "{} : {}", asked, refused);
+        assert_eq!(refused["did_you_mean"], expected, "{} : {}", asked, refused);
+        let message = refused["error"].as_str().unwrap();
+        assert!(
+            message.starts_with(&format!("No agent skill named '{}'. Did you mean '", asked))
+                && message.ends_with("Nothing was read."),
+            "{}",
+            message
+        );
+        assert!(refused.get("content").is_none(), "{}", refused);
+    }
+    // Rien de proche : l'erreur d'avant, sans proposition.
+    let (refused, _) = hub_tool_json(&hub_tool(
+        &mut hub,
+        "skill_read",
+        json!({ "name": "missing" }),
+        None,
+    ));
+    assert_eq!(
+        refused,
+        json!({ "error": "No agent skill named 'missing'." })
+    );
+    // Le nom nu d'un skill de plugin qu'un seul plugin porte désigne ce skill, sans approximation :
+    // la réponse dit son nom complet.
+    let (read, is_error) = hub_tool_json(&hub_tool(
+        &mut hub,
+        "skill_read",
+        json!({ "name": "demo" }),
+        None,
+    ));
+    assert!(!is_error && read["name"] == "demo:demo", "{}", read);
+    // Un fichier absent d'un skill qui existe : pas de proposition de nom.
+    let (refused, _) = hub_tool_json(&hub_tool(
+        &mut hub,
+        "skill_read",
+        json!({ "name": "deploy", "file": "nope.md" }),
+        None,
+    ));
+    assert!(refused.get("did_you_mean").is_none(), "{}", refused);
+    hub.finish();
+}
+
+#[test]
 fn recherche_sans_diagnostic_par_defaut() {
     let fx = Fixture::new("search-lean");
     let mut hub = fx.start();
