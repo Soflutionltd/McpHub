@@ -12,7 +12,7 @@ import { CLIENT_INFO_META_KEY, McpServer } from '@modelcontextprotocol/server';
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { encode as encodeToon } from '@toon-format/toon';
 import { z } from 'zod';
-import { serveAgentSkills } from './skills.js';
+import { holdCatalogRequests, serveAgentSkills } from './skills.js';
 import { resultTokens } from './tokens.js';
 
 // Instance nommée (un McpHub par client) : mêmes règles que le moteur Rust.
@@ -43,6 +43,7 @@ const usagePath = join(hubDirectory, 'client-usage-stats.json');
 const usageLockPath = `${usagePath}.lock`;
 const schemaCachePath = join(hubDirectory, 'schema-cache.json');
 const authTokenPath = join(hubDirectory, 'auth-token');
+const hubConfigPath = join(hubDirectory, 'config.json');
 const hubBinaryPath = process.env.MCPHUB_BINARY ?? join(homedir(), '.local', 'bin', 'McpHub');
 const daemonBaseUrl =
   process.env.MCPHUB_DAEMON_URL ?? `http://127.0.0.1:${process.env.MCPHUB_PORT || 24680}`;
@@ -55,7 +56,6 @@ const sessionId = randomUUID();
 const daemonSseUrl = new URL('/sse', daemonBaseUrl);
 daemonSseUrl.searchParams.set('session', sessionId);
 const daemonApiUrl = new URL('/api/servers', daemonBaseUrl);
-const daemonSettingsUrl = new URL('/api/settings', daemonBaseUrl);
 
 // Cursor limite un appel d'outil à quelques minutes ; on laisse une marge large
 // mais bornée pour ne jamais laisser une requête pendre indéfiniment.
@@ -108,9 +108,10 @@ const hookInjectionMaxAgeMs = 10 * 60_000;
 
 // Dossier des skills, comme le démon le résout (src/agents/layout.rs).
 const agentsDirectory = process.env.MCPHUB_AGENTS_DIR || join(memoryPilotRoot, 'agents');
-// Le serveur MCP démarre sans les skills si leur lecture dure plus longtemps : un client qui
-// attend plus de 3 s un serveur stdio peut ne pas l'interroger.
-const skillsStartupBudgetMs = 1_000;
+// Le serveur MCP démarre sans attendre la lecture des skills (un client qui attend plus de 3 s
+// un serveur stdio peut ne pas l'interroger). Un skills/list arrivé avant la fin de cette
+// lecture l'attend, pas plus longtemps que ce délai : au-delà il reçoit ce qui est lu.
+const skillsFirstReadWaitMs = 10_000;
 
 // projects.json est relu dès qu'il change (date et taille) : une règle ajoutée ou
 // corrigée s'applique à l'appel suivant, sans relancer le client.
@@ -1643,25 +1644,37 @@ async function readDaemonStatus() {
 }
 
 // Réglage `agents.serveSkills` du hub (faux par défaut : une skill déjà liée sur le disque de
-// l'agent apparaîtrait deux fois). MCPHUB_SERVE_SKILLS=1 ou 0 le remplace, démon joignable ou non.
+// l'agent apparaîtrait deux fois), lu dans config.json sans passer par le démon : éteint, il
+// ne coûte rien au démarrage. MCPHUB_SERVE_SKILLS=1 ou 0 le remplace.
 async function readServeSkillsSetting() {
   const forced = process.env.MCPHUB_SERVE_SKILLS;
   if (forced === '1' || forced === '0') return forced === '1';
   if (forced) {
     throw new Error(`MCPHUB_SERVE_SKILLS="${forced}" is invalid: use 1 or 0.`);
   }
+  let text;
   try {
-    const token = await readAuthToken();
-    const response = await fetch(daemonSettingsUrl, {
-      headers: { Authorization: `Bearer ${token}` },
-      signal: AbortSignal.timeout(daemonProbeTimeoutMs)
-    });
-    if (!response.ok) return false;
-    const settings = await response.json();
-    return settings?.agents?.serveSkills === true;
-  } catch {
+    text = await readFile(hubConfigPath, 'utf8');
+  } catch (error) {
+    if (error.code !== 'ENOENT') {
+      logLine(`skills: not served, ${hubConfigPath} cannot be read: ${errorMessage(error)}`);
+    }
     return false;
   }
+  let serveSkills;
+  try {
+    serveSkills = JSON.parse(text)?.settings?.agents?.serveSkills;
+  } catch (error) {
+    logLine(`skills: not served, ${hubConfigPath} is not valid JSON: ${errorMessage(error)}`);
+    return false;
+  }
+  if (serveSkills !== undefined && typeof serveSkills !== 'boolean') {
+    logLine(
+      `skills: not served, settings.agents.serveSkills in ${hubConfigPath} must be true or false.`
+    );
+    return false;
+  }
+  return serveSkills === true;
 }
 
 // Journal du client : stderr, que l'application de l'agent range avec les traces du serveur.
@@ -1696,7 +1709,7 @@ function registerHubTool(name, config, handler) {
 
 // Une instance par connexion : le SDK en demande une seconde quand un client sonde la révision
 // 2026-07-28 puis revient à initialize.
-async function buildHubServer() {
+function buildHubServer() {
   const server = new McpServer(
     { name: 'McpHub', version: '1.4.0' },
     { instructions: hubInstructions }
@@ -1710,14 +1723,7 @@ async function buildHubServer() {
       return answerInTime(name, hubToolHandlers.get(name)(toolArguments, context));
     });
   }
-  const skills = await agentSkills?.catalogWithin(skillsStartupBudgetMs);
-  if (skills) {
-    skills.attach(server);
-  } else if (agentSkills) {
-    logLine(
-      `skills: not read after ${skillsStartupBudgetMs} ms, this connection starts without them.`
-    );
-  }
+  agentSkills?.catalog.attach(server);
   hubServer = server;
   return server;
 }
@@ -2310,10 +2316,17 @@ const hubCatalog = measureHubCatalog();
 // Les skills ne se servent qu'en révision 2026-07-28 chez Claude Code : serveStdio négocie la
 // révision et sert aussi les clients plus anciens. Sans le réglage, rien ne change sur le fil.
 const agentSkills = (await readServeSkillsSetting())
-  ? serveAgentSkills(agentsDirectory, logLine)
+  ? await serveAgentSkills(agentsDirectory, logLine)
   : undefined;
 if (agentSkills) {
-  serveStdio(buildHubServer, { onerror: (error) => logLine(errorMessage(error)) });
+  serveStdio(buildHubServer, {
+    transport: holdCatalogRequests(
+      new StdioServerTransport(),
+      agentSkills.firstRead,
+      skillsFirstReadWaitMs
+    ),
+    onerror: (error) => logLine(errorMessage(error))
+  });
 } else {
-  await (await buildHubServer()).connect(new StdioServerTransport());
+  await buildHubServer().connect(new StdioServerTransport());
 }

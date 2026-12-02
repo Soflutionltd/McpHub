@@ -1,11 +1,15 @@
 // Skills du dossier d'agents servies par le protocole MCP (extension
 // io.modelcontextprotocol/skills) : un client qui la connaît, comme Claude Code, les liste sous
-// mcphub:<skill> sans qu'elles soient liées sur son disque.
+// <serveur>:<skill> (McpHub:<skill> avec l'entrée de config habituelle) sans qu'elles soient
+// liées sur son disque.
 //
 // Mêmes sources et même ordre que le moteur Rust (src/agents/skills.rs) : skills/<nom> (perso)
 // puis vendor/<nom> (tiers), un tiers du nom d'un perso étant écarté. Les skills des plugins n'y
 // sont pas : un plugin s'installe dans l'application de l'agent, qui sert ses skills elle-même.
-// L'aide du SDK fait le reste (empreintes, front matter, lecture vérifiée, pagination).
+// Les noms acceptés, eux, sont ceux de la spécification Agent Skills, plus stricts que ceux du
+// moteur (qui admet `_` et les majuscules) : une skill rangée sous un tel nom n'est pas servie.
+// L'aide du SDK fait le reste (empreintes, front matter, lecture vérifiée, pagination,
+// notification des changements).
 import { watch } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
@@ -18,6 +22,20 @@ export const servedSkillLimit = 100;
 const skillNamePattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const skillNameMaxLength = 64;
 const skillFolders = ['skills', 'vendor'];
+// Au-delà, une skill est écartée : ce sont les seuils que le SDK ne fait que signaler.
+export const skillFileLimit = 512;
+export const skillByteLimit = 16 * 1024 * 1024;
+// Fichiers que le moteur range à la racine d'un dossier de skill sans qu'ils en fassent partie :
+// la provenance d'une skill de tiers (URL du dépôt amont, commit), jamais servie.
+const engineFiles = new Set(['skill.source.json']);
+// Méthodes qui lisent le catalogue : retenues tant que sa première lecture n'est pas finie.
+const catalogMethods = new Set([
+  'skills/list',
+  'skills/get',
+  'resources/list',
+  'resources/read',
+  'resources/directory/read'
+]);
 const skillUriPrefix = 'skill://';
 // Un enregistrement écrit plusieurs fichiers d'affilée : une seule relecture pour tous.
 const reloadDebounceMs = 300;
@@ -54,6 +72,61 @@ async function regularFileInside(root, path) {
   }
 }
 
+function isEngineFile(folder, path) {
+  return [...engineFiles].some((name) => path === join(folder.directory, name));
+}
+
+// Enfants servis d'un dossier d'une skill, chaque fichier avec sa taille lue par stat, sans
+// l'ouvrir. Un lien n'est suivi que vers un fichier ordinaire resté dans le dossier de sa skill.
+async function servedChildren(folder, target, label, warn) {
+  const children = [];
+  for (const entry of await readdir(target, { withFileTypes: true })) {
+    if (entry.name.startsWith('.')) continue;
+    const path = join(target, entry.name);
+    if (entry.isDirectory()) {
+      children.push({ name: entry.name, kind: 'directory' });
+      continue;
+    }
+    const file = entry.isFile()
+      ? path
+      : entry.isSymbolicLink()
+        ? await regularFileInside(folder.directory, path)
+        : undefined;
+    if (!file) {
+      warn(
+        `${label}/${entry.name}`,
+        'is a link out of the skill folder, a link to a folder or a special file (left out)'
+      );
+    } else if (!isEngineFile(folder, file)) {
+      children.push({ name: entry.name, kind: 'file', size: (await stat(file)).size });
+    }
+  }
+  return children;
+}
+
+// Pourquoi une skill dépasse les limites, sinon undefined. S'arrête au premier dépassement.
+async function overLimitReason(folder, warn) {
+  let fileCount = 0;
+  let byteCount = 0;
+  const pending = [{ target: folder.directory, label: folder.label }];
+  while (pending.length > 0) {
+    const { target, label } = pending.pop();
+    for (const child of await servedChildren(folder, target, label, warn)) {
+      if (child.kind === 'directory') {
+        pending.push({ target: join(target, child.name), label: `${label}/${child.name}` });
+        continue;
+      }
+      fileCount += 1;
+      byteCount += child.size;
+      if (fileCount > skillFileLimit) return `has more than ${skillFileLimit} files`;
+      if (byteCount > skillByteLimit) {
+        return `weighs more than ${skillByteLimit / (1024 * 1024)} MiB`;
+      }
+    }
+  }
+  return undefined;
+}
+
 // Dossiers de skill du dossier d'agents, perso d'abord puis tiers, chacun par ordre alphabétique.
 async function findSkillFolders(agentsDirectory, warn) {
   let agentsRoot;
@@ -87,14 +160,24 @@ async function findSkillFolders(agentsDirectory, warn) {
         );
         continue;
       }
-      found.set(name, { name, label, directory });
+      const skillFolder = { name, label, directory };
+      let refusal;
+      try {
+        refusal = await overLimitReason(skillFolder, warn);
+      } catch (error) {
+        refusal = `cannot be read: ${error instanceof Error ? error.message : String(error)}`;
+      }
+      if (refusal) {
+        warn(label, `${refusal} (skill skipped)`);
+        continue;
+      }
+      found.set(name, skillFolder);
     }
   }
   return [...found.values()];
 }
 
-// Les dossiers retenus, vus par l'aide du SDK comme un seul dossier de skills. Un lien n'est
-// suivi que vers un fichier ordinaire resté dans le dossier de sa skill.
+// Les dossiers retenus, vus par l'aide du SDK comme un seul dossier de skills.
 function skillFiles(selection, warn) {
   const locate = (path) => {
     const [name, ...rest] = path.split('/');
@@ -114,30 +197,20 @@ function skillFiles(selection, warn) {
         return [...selection.served.keys()].map((name) => ({ name, kind: 'directory' }));
       }
       const { folder, target, label } = locate(directory);
-      const children = [];
-      for (const entry of await readdir(target, { withFileTypes: true })) {
-        if (entry.name.startsWith('.')) continue;
-        if (entry.isDirectory()) {
-          children.push({ name: entry.name, kind: 'directory' });
-        } else if (
-          entry.isFile() ||
-          (entry.isSymbolicLink() &&
-            (await regularFileInside(folder.directory, join(target, entry.name))))
-        ) {
-          children.push({ name: entry.name, kind: 'file' });
-        } else {
-          warn(
-            `${label}/${entry.name}`,
-            'is a link out of the skill folder, a link to a folder or a special file (left out)'
-          );
-        }
-      }
-      return children;
+      const children = await servedChildren(folder, target, label, warn);
+      return children.map(({ name, kind }) => ({ name, kind }));
     },
     async read(path) {
       const { folder, target } = locate(path);
       const file = await regularFileInside(folder.directory, target);
-      if (!file) throw new Error(`${path} is not a regular file inside its skill folder`);
+      if (!file || isEngineFile(folder, file)) {
+        throw new Error(`${path} is not a served file of its skill folder`);
+      }
+      // La taille est contrôlée avant toute ouverture : le fichier a pu grossir depuis le tri.
+      const { size } = await stat(file);
+      if (size > skillByteLimit) {
+        throw new Error(`${path} weighs more than ${skillByteLimit / (1024 * 1024)} MiB`);
+      }
       return readFile(file);
     }
   };
@@ -195,12 +268,48 @@ async function folderFingerprint(agentsDirectory) {
 }
 
 /**
- * Lit les skills de `agentsDirectory` et les garde à jour quand le dossier change. `log` reçoit
- * une ligne par skill écartée et par dépassement de la limite.
+ * Retient les requêtes qui lisent le catalogue tant que `firstRead` n'est pas finie, `waitMs` au
+ * plus : passé ce délai elles sont servies avec ce qui est lu, et la suite arrive par
+ * resources/list_changed. Tout le reste (initialize, outils) passe sans attendre.
  */
-export function serveAgentSkills(agentsDirectory, log) {
+export function holdCatalogRequests(transport, firstRead, waitMs) {
+  let catalogRead = false;
+  void firstRead.then(() => {
+    catalogRead = true;
+  });
+  const held = {
+    start: () => transport.start(),
+    send: (message, options) => transport.send(message, options),
+    close: () => transport.close(),
+    setProtocolVersion: (version) => transport.setProtocolVersion?.(version)
+  };
+  transport.onmessage = (message, extra) => {
+    if (catalogRead || !catalogMethods.has(message.method)) {
+      held.onmessage?.(message, extra);
+      return;
+    }
+    let timer;
+    const late = new Promise((resolve) => {
+      timer = setTimeout(resolve, waitMs);
+    });
+    void Promise.race([firstRead, late]).then(() => {
+      clearTimeout(timer);
+      held.onmessage?.(message, extra);
+    });
+  };
+  transport.onclose = () => held.onclose?.();
+  transport.onerror = (error) => held.onerror?.(error);
+  return held;
+}
+
+/**
+ * Sert les skills de `agentsDirectory` et les garde à jour quand le dossier change. Rend tout de
+ * suite un catalogue vide à attacher au serveur MCP ; `firstRead` se termine quand les skills y
+ * sont. `log` reçoit une ligne par skill écartée et par dépassement d'une limite.
+ */
+export async function serveAgentSkills(agentsDirectory, log) {
   const selection = { served: new Map() };
-  let catalog;
+  let reading = false;
   // Un problème qui dure n'est signalé qu'une fois : les avertissements d'une lecture sont
   // comparés entre eux et à ceux de la lecture précédente.
   let lastWarnings = new Set();
@@ -214,10 +323,18 @@ export function serveAgentSkills(agentsDirectory, log) {
     }
     log(`skills: ${line}`);
   };
-  const onWarning = ({ path, message }) => warn(path, message);
+  // Le catalogue vide du départ n'a rien à signaler.
+  const onWarning = ({ path, message }) => {
+    if (reading) warn(path, message);
+  };
+  let catalog = await SkillsExtension.load(skillFiles(selection, warn), {
+    onWarning,
+    pageSize: servedSkillLimit
+  });
 
   // Lit les dossiers de `view`, ou relit `loaded`. Un fichier illisible fait échouer toute la
-  // lecture du SDK : sa skill est écartée et la lecture reprend sans elle.
+  // lecture du SDK : sa skill est écartée et la lecture reprend sans elle. Le SDK lit et hache
+  // un fichier à la fois, sans bloquer la boucle d'événements.
   async function readCatalog(view, loaded) {
     for (;;) {
       try {
@@ -243,6 +360,7 @@ export function serveAgentSkills(agentsDirectory, log) {
   }
 
   async function refresh() {
+    reading = true;
     currentWarnings = new Set();
     try {
       const folders = await findSkillFolders(agentsDirectory, warn);
@@ -314,20 +432,5 @@ export function serveAgentSkills(agentsDirectory, log) {
     }
   }
 
-  const firstLoad = queueRefresh().then(watchForChanges);
-
-  return {
-    /**
-     * Le catalogue à attacher au serveur MCP, ou undefined s'il n'est pas lu au bout de
-     * `budgetMs` : le démarrage du serveur n'attend pas davantage.
-     */
-    async catalogWithin(budgetMs) {
-      let timer;
-      const late = new Promise((resolve) => {
-        timer = setTimeout(resolve, budgetMs);
-      });
-      await Promise.race([firstLoad, late]).finally(() => clearTimeout(timer));
-      return catalog;
-    }
-  };
+  return { catalog, firstRead: queueRefresh().then(watchForChanges) };
 }

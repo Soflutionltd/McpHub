@@ -6,6 +6,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { createServer as createTcpServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -28,33 +29,32 @@ const clientEntry = process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js';
 const clientDirectory = new URL('.', import.meta.url).pathname;
 const token = 'mcphub_test_token';
 
-// The daemon's HTTP API, as far as the client reads it at startup and for mcphub_status.
-let serveSkillsSetting = true;
+// The daemon's HTTP API, as far as mcphub_status reads it. The skills setting itself is read
+// from config.json, never from the daemon.
 const daemon = createServer((req, res) => {
-  if (req.headers.authorization !== `Bearer ${token}`) {
-    res.writeHead(401).end();
+  if (req.headers.authorization !== `Bearer ${token}` || req.url !== '/api/servers') {
+    res.writeHead(req.url === '/api/servers' ? 401 : 404).end();
     return;
   }
-  const settings = { mode: 'discover', agents: { serveSkills: serveSkillsSetting } };
-  const body =
-    req.url === '/api/settings'
-      ? settings
-      : req.url === '/api/servers'
-        ? { servers: [], settings, totalTools: 0, cacheExists: false }
-        : undefined;
-  if (!body) {
-    res.writeHead(404).end();
-    return;
-  }
+  const body = { servers: [], settings: { mode: 'discover' }, totalTools: 0, cacheExists: false };
   res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
 });
 await new Promise((resolve) => daemon.listen(0, '127.0.0.1', resolve));
+// A daemon that accepts connections and never answers.
+const muteDaemon = createTcpServer(() => {});
+await new Promise((resolve) => muteDaemon.listen(0, '127.0.0.1', resolve));
 
 const sandbox = await mkdtemp(join(tmpdir(), 'mcphub-skills-'));
 const hubHome = join(sandbox, 'hub');
 await mkdir(hubHome);
 await writeFile(join(hubHome, 'auth-token'), token);
 await writeFile(join(hubHome, 'schema-cache.json'), JSON.stringify({ servers: {} }));
+const hubConfigPath = join(hubHome, 'config.json');
+
+function writeHubConfig(settings) {
+  return writeFile(hubConfigPath, JSON.stringify({ mcpServers: {}, settings }));
+}
+await writeHubConfig({ mode: 'discover', agents: { serveSkills: true } });
 
 function clientEnv(agentsDirectory, extra = {}) {
   const env = {
@@ -354,7 +354,7 @@ try {
   assert.deepEqual(modernTools.result.tools.map((tool) => tool.name).sort(), hubToolNames);
   const status = await modern.request('tools/call', { name: 'mcphub_status', arguments: {} });
   assert.equal(status.result.isError, undefined);
-  assert.deepEqual(JSON.parse(status.result.content[0].text).settings.agents, { serveSkills: true });
+  assert.equal(JSON.parse(status.result.content[0].text).settings.mode, 'discover');
   const savings = await modern.request('tools/call', { name: 'mcphub_savings', arguments: {} });
   assert.equal(JSON.parse(savings.result.content[0].text).client, 'claude-code');
 
@@ -432,7 +432,13 @@ try {
   assert.deepEqual(skillNames(legacyListed), ['git-workflow', 'linked', 'pdf-tools']);
   // The cache fields belong to revision 2026-07-28 only.
   assert.equal(legacyListed.result.ttlMs, undefined);
-  // On this revision a change is announced without a subscription.
+  // On this revision a change is announced without a subscription: first the end of the first
+  // read, then every change of the folder.
+  await eventually(
+    () => legacy.notifications.some((m) => m.method === 'notifications/resources/list_changed'),
+    'resources/list_changed after the first read'
+  );
+  legacy.notifications.length = 0;
   await writeSkill(agents, 'vendor', 'changelog', {
     'SKILL.md': skillMarkdown('changelog', 'Keep a changelog.')
   });
@@ -488,8 +494,16 @@ try {
   // -------------------------------------------------------------------------
   // Setting off (the default): no capability, no skills method, nothing new on the wire.
   // -------------------------------------------------------------------------
-  serveSkillsSetting = false;
-  for (const env of [clientEnv(agents), clientEnv(agents, { MCPHUB_SERVE_SKILLS: '0' })]) {
+  const offCases = [
+    { settings: { mode: 'discover' }, env: clientEnv(agents) },
+    { settings: { agents: { serveSkills: false } }, env: clientEnv(agents) },
+    { settings: { agents: { serveSkills: true } }, env: clientEnv(agents, { MCPHUB_SERVE_SKILLS: '0' }) },
+    // No config.json at all: a fresh installation.
+    { settings: undefined, env: clientEnv(agents) }
+  ];
+  for (const { settings, env } of offCases) {
+    if (settings) await writeHubConfig(settings);
+    else await rm(hubConfigPath);
     const off = open(RawConnection, env);
     const offInitialized = await off.request('initialize', {
       protocolVersion: '2025-11-25',
@@ -520,7 +534,7 @@ try {
   const offDiscover = await offModern.request('server/discover');
   assert.equal(offDiscover.error.code, -32601);
   offModern.close();
-  // The daemon's setting off, the environment variable on: served, with no daemon needed.
+  // The setting off, the environment variable on: served.
   const forced = open(ModernConnection, clientEnv(agents, { MCPHUB_SERVE_SKILLS: '1' }));
   assert.deepEqual(skillNames(await forced.request('skills/list')), [
     'git-workflow',
@@ -528,7 +542,189 @@ try {
     'pdf-tools'
   ]);
   forced.close();
-  serveSkillsSetting = true;
+  // A config that cannot be used is said on stderr, never taken for "off" in silence.
+  const brokenConfigs = [
+    ['{ "settings": ', /skills: not served, .*config\.json is not valid JSON/],
+    [
+      JSON.stringify({ settings: { agents: { serveSkills: 'yes' } } }),
+      /skills: not served, settings\.agents\.serveSkills in .*config\.json must be true or false/
+    ]
+  ];
+  for (const [text, reported] of brokenConfigs) {
+    await writeFile(hubConfigPath, text);
+    const broken = open(RawConnection, clientEnv(agents));
+    const brokenInitialized = await broken.request('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'older-client', version: '1.0.0' }
+    });
+    assert.deepEqual(brokenInitialized.result.capabilities, { tools: { listChanged: true } });
+    assert.match(broken.stderr, reported);
+    broken.close();
+  }
+
+  // -------------------------------------------------------------------------
+  // The setting costs nothing at startup: no request to the daemon, even one that never answers.
+  // -------------------------------------------------------------------------
+  const muteEnv = { MCPHUB_DAEMON_URL: `http://127.0.0.1:${muteDaemon.address().port}` };
+  for (const serveSkills of [false, true]) {
+    await writeHubConfig({ agents: { serveSkills } });
+    const quick = open(RawConnection, clientEnv(agents, muteEnv));
+    const quickInitialized = await quick.request('initialize', {
+      protocolVersion: '2025-11-25',
+      capabilities: {},
+      clientInfo: { name: 'older-client', version: '1.0.0' }
+    });
+    const initializeMs = performance.now() - quick.startedAt;
+    assert.equal(Boolean(quickInitialized.result.capabilities.extensions), serveSkills);
+    // Waiting for the mute daemon would take 1 500 ms, its probe timeout.
+    assert.ok(
+      initializeMs < 1_000,
+      `initialize answered in ${Math.round(initializeMs)} ms with serveSkills ${serveSkills}`
+    );
+    quick.close();
+  }
+  await writeHubConfig({ agents: { serveSkills: true } });
+
+  // -------------------------------------------------------------------------
+  // Hard limits: a skill over 512 files or 16 MiB is not served, and its files are not opened.
+  // -------------------------------------------------------------------------
+  const heavy = join(sandbox, 'agents-heavy');
+  await writeSkill(heavy, 'skills', 'light', { 'SKILL.md': skillMarkdown('light', 'Fits.') });
+  const manyFiles = (count) =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, index) => [`notes/${index}.md`, `note ${index}\n`])
+    );
+  await writeSkill(heavy, 'skills', 'at-the-limit', {
+    'SKILL.md': skillMarkdown('at-the-limit', 'Exactly 512 files.'),
+    ...manyFiles(511)
+  });
+  await writeSkill(heavy, 'skills', 'too-many', {
+    'SKILL.md': skillMarkdown('too-many', '513 files.'),
+    ...manyFiles(512)
+  });
+  await writeSkill(heavy, 'skills', 'too-heavy', {
+    'SKILL.md': skillMarkdown('too-heavy', 'Over 16 MiB.'),
+    'half-a.bin': Buffer.alloc(8 * 1024 * 1024),
+    'half-b.bin': Buffer.alloc(8 * 1024 * 1024)
+  });
+  // Unreadable and oversized: it is weighed by its size alone, so nothing tries to open it.
+  const huge = await writeSkill(heavy, 'vendor', 'huge-file', {
+    'SKILL.md': skillMarkdown('huge-file', 'One file over the limit.'),
+    'video.bin': Buffer.alloc(17 * 1024 * 1024)
+  });
+  await chmod(join(huge, 'video.bin'), 0o000);
+  const weighed = open(ModernConnection, clientEnv(heavy));
+  const weighedTools = weighed.request('tools/list');
+  const weighedList = weighed.request('skills/list');
+  assert.deepEqual((await weighedTools).result.tools.map((tool) => tool.name).sort(), hubToolNames);
+  assert.ok(performance.now() - weighed.startedAt < 1_000, 'tools/list does not wait for skills');
+  assert.deepEqual(skillNames(await weighedList), ['at-the-limit', 'light']);
+  assert.equal((await weighedList).result.skills[0].resources.length, 512);
+  for (const reported of [
+    /skills: skills\/too-many: has more than 512 files \(skill skipped\)/,
+    /skills: skills\/too-heavy: weighs more than 16 MiB \(skill skipped\)/,
+    /skills: vendor\/huge-file: weighs more than 16 MiB \(skill skipped\)/
+  ]) {
+    assert.match(weighed.stderr, reported);
+  }
+  assert.doesNotMatch(weighed.stderr, /cannot be read|EACCES/);
+  for (const uri of ['skill://too-heavy/half-a.bin', 'skill://huge-file/SKILL.md']) {
+    assert.equal((await weighed.request('resources/read', { uri })).error.code, -32602, uri);
+  }
+  // A skill that grows past the limit leaves the catalog; the tools answer meanwhile.
+  await writeFile(join(heavy, 'skills', 'light', 'grown.bin'), Buffer.alloc(17 * 1024 * 1024));
+  await eventually(
+    async () => !skillNames(await weighed.request('skills/list')).includes('light'),
+    'the skill grown past 16 MiB to leave the list'
+  );
+  const toolsSentAt = performance.now();
+  await weighed.request('tools/list');
+  assert.ok(performance.now() - toolsSentAt < 1_000);
+  weighed.close();
+
+  // -------------------------------------------------------------------------
+  // What the engine stores next to a third-party skill is not part of the skill.
+  // -------------------------------------------------------------------------
+  const tracked = join(sandbox, 'agents-tracked');
+  const trackedMd = skillMarkdown('tracked', 'Installed from a repository.');
+  const sourceJson = JSON.stringify({
+    repo: 'https://someone:ghp_notARealToken@github.com/example/skills.git',
+    commit: '0123456789abcdef',
+    path: 'skills/tracked'
+  });
+  const trackedDirectory = await writeSkill(tracked, 'vendor', 'tracked', {
+    'SKILL.md': trackedMd,
+    'skill.source.json': sourceJson,
+    // Only the engine's own file, at the root of the skill, is left out.
+    'examples/skill.source.json': '{"an":"example"}'
+  });
+  await symlink(join(trackedDirectory, 'skill.source.json'), join(trackedDirectory, 'alias.json'));
+  const provenance = open(ModernConnection, clientEnv(tracked));
+  const trackedList = await provenance.request('skills/list');
+  assert.deepEqual(trackedList.result.skills, [
+    {
+      uri: 'skill://tracked/SKILL.md',
+      frontmatter: { name: 'tracked', description: 'Installed from a repository.' },
+      resources: [
+        resourceEntry('skill://tracked/SKILL.md', trackedMd),
+        resourceEntry('skill://tracked/examples/skill.source.json', '{"an":"example"}')
+      ]
+    }
+  ]);
+  for (const uri of ['skill://tracked/skill.source.json', 'skill://tracked/alias.json']) {
+    assert.equal((await provenance.request('resources/read', { uri })).error.code, -32602, uri);
+  }
+  const trackedRoot = await provenance.request('resources/directory/read', { uri: 'skill://tracked' });
+  assert.deepEqual(trackedRoot.result.resources.map((resource) => resource.name).sort(), [
+    'SKILL.md',
+    'examples'
+  ]);
+  const trackedResources = await provenance.request('resources/list');
+  assert.doesNotMatch(
+    JSON.stringify([trackedList, trackedRoot, trackedResources]) + provenance.stderr,
+    /ghp_notARealToken|someone:|"skill:\/\/tracked\/skill\.source\.json"|alias\.json/
+  );
+  provenance.close();
+
+  // -------------------------------------------------------------------------
+  // A slow first read: the server starts at once, a skills/list sent before the end waits for
+  // it, and the change is announced. The disk is slowed down from outside the client.
+  // -------------------------------------------------------------------------
+  const slow = join(sandbox, 'agents-slow');
+  for (const name of ['slow-a', 'slow-b', 'slow-c', 'slow-d']) {
+    await writeSkill(slow, 'skills', name, {
+      'SKILL.md': skillMarkdown(name, `Skill ${name}.`),
+      'guide.md': `Guide of ${name}.\n`
+    });
+  }
+  const slowEnv = clientEnv(slow, {
+    NODE_OPTIONS: `--import=${new URL('test-fixtures/slow-skill-files.mjs', import.meta.url).href}`,
+    MCPHUB_TEST_SLOW_PATH: 'agents-slow',
+    MCPHUB_TEST_SLOW_MS: '300'
+  });
+  const patient = open(RawConnection, slowEnv);
+  const patientInitialized = await patient.request('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'older-client', version: '1.0.0' }
+  });
+  assert.ok(patientInitialized.result.capabilities.extensions[skillsExtension]);
+  patient.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  const patientList = patient.request('skills/list', {});
+  const patientListSentAt = performance.now();
+  const patientTools = await patient.request('tools/list');
+  // The tools answer while the skills are still being read: 8 files, 300 ms each.
+  assert.equal(patientTools.result.tools.length, hubToolNames.length);
+  assert.ok(performance.now() - patient.startedAt < 1_500, 'the server did not wait for the skills');
+  assert.deepEqual(skillNames(await patientList), ['slow-a', 'slow-b', 'slow-c', 'slow-d']);
+  assert.ok(performance.now() - patientListSentAt > 1_500, 'skills/list waited for the first read');
+  await eventually(
+    () => patient.notifications.some((m) => m.method === 'notifications/resources/list_changed'),
+    'resources/list_changed once the slow read is over'
+  );
+  assert.equal(patient.stderr, '');
+  patient.close();
 
   // -------------------------------------------------------------------------
   // The limit: 100 skills at most, yours before third-party ones, alphabetical order.
@@ -596,5 +792,6 @@ try {
 } finally {
   for (const connection of connections) connection.close();
   daemon.close();
+  muteDaemon.close();
   await rm(sandbox, { recursive: true, force: true });
 }
