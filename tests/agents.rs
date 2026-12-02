@@ -2,7 +2,8 @@
 //! dans un HOME jetable, avec un environnement vide (ni CLAUDE_CONFIG_DIR, ni CODEX_HOME, ...,
 //! ni le vrai PATH). Jamais les dossiers `~/.McpHub` et `~/.MemoryPilot` ni les outils de
 //! l'utilisateur. Un HOME neuf range le dossier des agents dans celui du hub
-//! (`~/.McpHub/agents`) ; l'ancien emplacement a son essai en fin de fichier.
+//! (`~/.McpHub/agents`) ; l'ancien emplacement et `agents move` ont leurs essais en fin de
+//! fichier.
 #![cfg(unix)]
 
 use serde_json::Value;
@@ -1400,7 +1401,7 @@ fn les_commandes_json_rendent_un_seul_document() {
     assert_eq!(plugins["items"], serde_json::json!([]));
 }
 
-// ─── Où est le dossier ───────────────────────────────────────────────────
+// ─── Où est le dossier, et son déménagement ──────────────────────────────
 
 const OLD: &str = ".MemoryPilot/agents";
 const NEW: &str = ".McpHub/agents";
@@ -1410,6 +1411,142 @@ fn skill_md(name: &str) -> String {
         "---\nname: {}\ndescription: test skill\n---\nDo it.\n",
         name
     )
+}
+
+/// Un `claude` d'essai qui note, comme le vrai, le dossier de la place de marché.
+fn fake_claude_with_marketplace_path(home: &Home) {
+    home.write(
+        "bin/claude",
+        r#"#!/bin/sh
+PATH=/bin:/usr/bin
+P="$HOME/.claude/plugins"
+mkdir -p "$P"
+echo "$*" >> "$HOME/claude-calls.log"
+case "$1 $2 $3" in
+  "plugin marketplace add") printf '{"memorypilot":{"source":{"source":"directory","path":"%s"},"installLocation":"%s"}}' "$4" "$4" > "$P/known_marketplaces.json" ;;
+  "plugin marketplace remove") echo '{}' > "$P/known_marketplaces.json" ;;
+esac
+case "$1 $2" in
+  "plugin install")
+    old=$(cat "$P/installed.list" 2>/dev/null)
+    printf '%s\n%s\n' "$old" "$3" | grep . > "$P/installed.list" ;;
+  "plugin uninstall")
+    grep -vx "$3" "$P/installed.list" > "$P/installed.tmp"; mv "$P/installed.tmp" "$P/installed.list" ;;
+esac
+{ printf '{"plugins":{'; sep=""; while read -r id; do printf '%s"%s":[{}]' "$sep" "$id"; sep=","; done < "$P/installed.list"; printf '}}'; } > "$P/installed_plugins.json" 2>/dev/null
+exit 0
+"#,
+    );
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(home.p("bin/claude"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// Tout ce que HOME contient, sans suivre les liens : chemin, puis cible d'un lien ou
+/// contenu d'un fichier.
+fn snapshot(home: &Home) -> Vec<(String, String)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            let rel = path.strip_prefix(base).unwrap().display().to_string();
+            let kind = entry.file_type().unwrap();
+            if kind.is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                out.push((rel, format!("-> {}", target.display())));
+            } else if kind.is_dir() {
+                out.push((format!("{}/", rel), String::new()));
+                walk(base, &path, out);
+            } else {
+                let content = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+                out.push((rel, content));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&home.0, &home.0, &mut out);
+    out.sort();
+    out
+}
+
+/// Une installation à l'ancien emplacement : tous les outils branchés, un skill personnel, un
+/// skill de tiers, deux plugins, l'état des mises à jour sous la racine de MemoryPilot, et un
+/// import des règles écrit à la main dans GEMINI.md.
+fn legacy_install(tag: &str) -> Home {
+    let home = Home::new(tag);
+    home.all_tools();
+    fake_claude_with_marketplace_path(&home);
+    home.write(&format!("{}/skills/mine/SKILL.md", OLD), &skill_md("mine"));
+    home.write(
+        &format!("{}/vendor/theirs/SKILL.md", OLD),
+        &skill_md("theirs"),
+    );
+    home.write(&format!("{}/rules/AGENTS.md", OLD), "Be brief.\n");
+    home.write(
+        &format!("{}/plugins/kit/.claude-plugin/plugin.json", OLD),
+        r#"{"name":"kit","version":"1.0.0"}"#,
+    );
+    home.write(
+        &format!("{}/plugins/kit/skills/audit/SKILL.md", OLD),
+        &skill_md("audit"),
+    );
+    home.write(
+        &format!("{}/plugins/kit/cursor/.cursor-plugin/plugin.json", OLD),
+        r#"{"name":"kit"}"#,
+    );
+    home.write(
+        &format!("{}/plugins/solo/.claude-plugin/plugin.json", OLD),
+        r#"{"name":"solo"}"#,
+    );
+    home.write(
+        &format!("{}/plugins/solo/skills/polish/SKILL.md", OLD),
+        &skill_md("polish"),
+    );
+    home.write(
+        ".gemini/GEMINI.md",
+        &format!(
+            "# Mine\n\n@{}\n",
+            home.p(OLD).join("rules/AGENTS.md").display()
+        ),
+    );
+    home.write(
+        ".config/opencode/opencode.json",
+        "{\n  \"theme\": \"x\"\n}\n",
+    );
+    home.run(&["agents", "setup"]);
+    home.write(
+        ".MemoryPilot/config/agents-updates.json",
+        r#"{"auto":false}"#,
+    );
+    home.write(
+        ".MemoryPilot/state/agents-updates.json",
+        r#"{"last_run":7}"#,
+    );
+    home.write(".MemoryPilot/state/memory.db", "not an agents file");
+    home.write(".MemoryPilot/logs/hooks.log", "not an agents file");
+    home.write(
+        ".MemoryPilot/logs/agents-sync.log",
+        "2026-11-30 09:00:00 sync: link ~/.claude/skills/mine\n",
+    );
+    assert!(
+        !home.p(".McpHub").exists(),
+        "everything is at the old place"
+    );
+    home
+}
+
+/// Les chemins (relatifs à HOME) de ce qui désigne encore l'ancien dossier, la souche
+/// laissée à l'ancien chemin et le journal des appels du faux `claude` mis à part.
+fn pointing_at_old(home: &Home) -> Vec<String> {
+    let old = home.p(OLD).display().to_string();
+    snapshot(home)
+        .into_iter()
+        .filter(|(path, _)| !path.starts_with(OLD) && path != "claude-calls.log")
+        .filter(|(path, content)| {
+            // Les journaux racontent le déménagement : ils nomment l'ancien dossier.
+            !path.ends_with(".log")
+                && (content.contains(&old) || content.contains("~/.MemoryPilot/agents"))
+        })
+        .map(|(path, _)| path)
+        .collect()
 }
 
 #[test]
@@ -1470,4 +1607,327 @@ fn le_dossier_est_celui_du_hub_sauf_si_seul_l_ancien_existe() {
     assert_eq!(code, 0, "{}{}", out, err);
     assert!(hub.join("agents/rules/AGENTS.md").is_file());
     assert!(!moved_hub.p(".McpHub").exists());
+}
+
+#[test]
+fn le_demenagement_emmene_le_dossier_son_etat_et_recable_les_outils() {
+    let home = legacy_install("move");
+    let (old, new) = (home.p(OLD), home.p(NEW));
+    assert!(is_link_to(
+        &home.p(".claude/skills/mine"),
+        &old.join("skills/mine")
+    ));
+    let calls_before = claude_calls(&home);
+    assert_eq!(
+        calls_before[0],
+        format!("plugin marketplace add {}", old.join("plugins").display())
+    );
+
+    let out = home.stdout(&["agents", "move"]);
+    assert!(out.contains("moved to ~/.McpHub/agents/"), "{}", out);
+    assert!(!out.contains('✗'), "{}", out);
+
+    // Le dossier est là-bas, avec son manifeste ; l'état des agents l'a suivi, et lui seul.
+    assert!(new.join("skills/mine/SKILL.md").is_file());
+    assert_eq!(home.manifest()["agents_dir"], new.display().to_string());
+    assert_eq!(
+        home.read(".McpHub/agents-state/config/agents-updates.json"),
+        r#"{"auto":false}"#
+    );
+    assert_eq!(
+        home.read(".McpHub/agents-state/state/agents-updates.json"),
+        r#"{"last_run":7}"#
+    );
+    assert!(home
+        .read(".McpHub/agents-state/logs/agents-sync.log")
+        .contains("move: repoint link ~/.claude/skills/mine"));
+    assert_eq!(
+        files_under(&home.p(".MemoryPilot")),
+        vec![
+            "agents/",
+            "agents/README.md",
+            "agents/plugins",
+            "agents/rules",
+            "agents/skills",
+            "agents/vendor",
+            "config/",
+            "logs/",
+            "logs/hooks.log",
+            "state/",
+            "state/memory.db",
+        ]
+    );
+
+    // La souche : un vrai dossier, quatre liens vers les nouveaux, une note, pas de manifeste.
+    assert!(!std::fs::symlink_metadata(&old)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    for name in ["skills", "vendor", "plugins", "rules"] {
+        assert!(is_link_to(&old.join(name), &new.join(name)), "{}", name);
+    }
+    assert!(home
+        .read(".MemoryPilot/agents/README.md")
+        .contains(&new.display().to_string()));
+    // Une session déjà ouverte lit encore ses règles et ses skills à l'ancien chemin.
+    assert_eq!(
+        std::fs::read_to_string(old.join("rules/AGENTS.md")).unwrap(),
+        "Be brief.\n"
+    );
+    assert!(old.join("skills/mine/SKILL.md").is_file());
+
+    // Plus rien ne désigne l'ancien dossier : ni lien, ni import, ni copie de règles, ni
+    // place de marché, ni manifeste.
+    assert_eq!(pointing_at_old(&home), Vec::<String>::new());
+    for (link, target) in [
+        (".claude/skills/mine", "skills/mine"),
+        (".claude/skills/theirs", "vendor/theirs"),
+        (".agents/skills/mine", "skills/mine"),
+        (".agents/skills/polish", "plugins/solo/skills/polish"),
+        (
+            "Documents/Cline/Rules/memorypilot-agents.md",
+            "rules/AGENTS.md",
+        ),
+        (".roo/rules/memorypilot-agents.md", "rules/AGENTS.md"),
+    ] {
+        assert!(is_link_to(&home.p(link), &new.join(target)), "{}", link);
+    }
+    let new_rules = new.join("rules/AGENTS.md").display().to_string();
+    // L'import noté au manifeste comme celui écrit à la main, chacun une seule fois.
+    assert_eq!(
+        home.read(".claude/CLAUDE.md")
+            .matches(&format!("@{}", new_rules))
+            .count(),
+        1
+    );
+    assert_eq!(
+        home.read(".gemini/GEMINI.md"),
+        format!("# Mine\n\n@{}\n", new_rules)
+    );
+    assert!(home
+        .read(".codex/AGENTS.md")
+        .contains("Generated from ~/.McpHub/agents/rules/AGENTS.md by MemoryPilot"));
+    assert!(home
+        .read(".cursor/rules/agents.mdc")
+        .contains("Personal rules from ~/.McpHub/agents/rules/AGENTS.md"));
+    let opencode: Value =
+        serde_json::from_str(&home.read(".config/opencode/opencode.json")).unwrap();
+    assert_eq!(opencode["instructions"], serde_json::json!([new_rules]));
+    assert_eq!(opencode["theme"], "x");
+
+    // La place de marché garde son nom et change d'adresse ; aucun plugin n'est désinstallé
+    // ni réinstallé (leur état, activé ou non, reste celui de Claude Code).
+    assert_eq!(
+        claude_calls(&home)[calls_before.len()..],
+        [format!(
+            "plugin marketplace add {}",
+            new.join("plugins").display()
+        )]
+    );
+    let known: Value =
+        serde_json::from_str(&home.read(".claude/plugins/known_marketplaces.json")).unwrap();
+    assert_eq!(
+        known["memorypilot"]["source"]["path"],
+        new.join("plugins").display().to_string()
+    );
+    assert!(home
+        .read(".claude/plugins/installed_plugins.json")
+        .contains("kit@memorypilot"));
+
+    // Tout est en accord : la synchronisation suivante n'a rien à faire.
+    let before = snapshot(&home);
+    let out = home.stdout(&["agents", "sync", "--json"]);
+    let answer: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(answer["done"], serde_json::json!([]), "{}", out);
+    assert_eq!(answer["skipped"], serde_json::json!([]), "{}", out);
+    assert_eq!(snapshot(&home), before);
+}
+
+#[test]
+fn un_demenagement_a_blanc_n_ecrit_rien() {
+    let home = legacy_install("move-dry");
+    let before = snapshot(&home);
+    let out = home.stdout(&["agents", "move", "--dry-run"]);
+    assert_eq!(snapshot(&home), before, "nothing written, nothing moved");
+    for expected in [
+        "Dry run: nothing written.",
+        "~/.MemoryPilot/agents/ would be moved to ~/.McpHub/agents/",
+        "state/agents-updates.json, config/agents-updates.json, logs/agents-sync.log",
+        "would repoint link ~/.claude/skills/mine",
+        "would repoint rules import in ~/.claude/CLAUDE.md",
+        "would repoint rules import in ~/.gemini/GEMINI.md",
+        "would repoint rules in ~/.config/opencode/opencode.json",
+        "would point Claude Code marketplace memorypilot at ~/.McpHub/agents/plugins",
+        "would regenerate ~/.codex/AGENTS.md",
+        "would regenerate ~/.cursor/rules/agents.mdc",
+    ] {
+        assert!(
+            out.contains(expected),
+            "missing {:?} in:\n{}",
+            expected,
+            out
+        );
+    }
+    let (code, out, _) = home.run_env(&["agents", "move", "--dry-run", "--json"], &[]);
+    let answer: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        (
+            answer["ok"].as_bool(),
+            answer["dry_run"].as_bool(),
+            answer["moved"].as_bool()
+        ),
+        (Some(true), Some(true), Some(true))
+    );
+    assert_eq!(answer["to"], home.p(NEW).display().to_string());
+    assert_eq!(snapshot(&home), before);
+}
+
+#[test]
+fn le_demenagement_refuse_sans_rien_modifier() {
+    let refused = |home: &Home, vars: &[(&str, &Path)], code_wanted: &str, said: &str| {
+        let before = snapshot(home);
+        let (code, out, err) = home.run_env(&["agents", "move"], vars);
+        assert_eq!(code, 1, "{}{}", out, err);
+        assert!(err.contains(said), "{:?} not in {:?}", said, err);
+        let (code, out, _) = home.run_env(&["agents", "move", "--json"], vars);
+        let answer: Value = serde_json::from_str(out.trim()).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(answer["code"], code_wanted, "{}", out);
+        assert!(answer["error"].as_str().unwrap().contains(said), "{}", out);
+        assert_eq!(snapshot(home), before, "a refusal changes nothing");
+    };
+
+    // Pas de source : rien à déménager, même avec un dossier déjà dans le hub.
+    let fresh = Home::new("move-nothing");
+    refused(&fresh, &[], "not_found", "does not exist");
+    fresh.run(&["agents", "setup"]);
+    refused(&fresh, &[], "not_found", "does not exist");
+
+    // Une destination qui contient déjà quelque chose.
+    let both = legacy_install("move-conflict");
+    both.write(
+        &format!("{}/skills/other/SKILL.md", NEW),
+        &skill_md("other"),
+    );
+    refused(&both, &[], "conflict", "already exists and is not empty");
+
+    // Une passe de mise à jour en cours : son verrou est tenu par un processus vivant.
+    let busy = legacy_install("move-busy");
+    use sha2::{Digest, Sha256};
+    let lock: String = Sha256::digest(b"agents-updates")
+        .iter()
+        .take(16)
+        .map(|byte| format!("{:02x}", byte))
+        .collect();
+    let lock = format!(".MemoryPilot/state/ingest-{}.lock", lock);
+    busy.write(&lock, &std::process::id().to_string());
+    refused(&busy, &[], "busy", "An update run is in progress");
+    let (code, out, err) = busy.run_env(&["agents", "move", "--dry-run"], &[]);
+    assert!(
+        code == 1 && err.contains("An update run is in progress"),
+        "{}{}",
+        out,
+        err
+    );
+    // Le verrou d'une passe morte n'arrête rien, une destination vide non plus.
+    busy.write(&lock, &u32::MAX.to_string());
+    busy.mkdirs(&[NEW]);
+    busy.run(&["agents", "move"]);
+    assert!(busy.p(NEW).join(".manifest.json").is_file());
+    assert!(!busy.p(&lock).exists(), "the lock is given back");
+
+    // MCPHUB_AGENTS_DIR : le dossier est là où la variable le dit.
+    let custom = legacy_install("move-custom");
+    let elsewhere = custom.p("elsewhere/agents");
+    refused(
+        &custom,
+        &[("MCPHUB_AGENTS_DIR", &elsewhere)],
+        "conflict",
+        "MCPHUB_AGENTS_DIR is set",
+    );
+}
+
+#[test]
+fn relancer_le_demenagement_ne_refait_que_le_recablage() {
+    let home = legacy_install("move-again");
+    let (old, new) = (home.p(OLD), home.p(NEW));
+    home.run(&["agents", "move"]);
+
+    // Sans rien à réparer : rien ne change, et aucun appel à Claude Code. Un fichier posé
+    // dans la souche (le Finder y laisse un .DS_Store) ne la fait pas prendre pour un dossier
+    // à déménager.
+    home.write(".MemoryPilot/agents/.DS_Store", "finder");
+    let done = snapshot(&home);
+    let calls = claude_calls(&home).len();
+    let out = home.stdout(&["agents", "move"]);
+    assert!(out.contains("already in place: rewiring only"), "{}", out);
+    assert_eq!(claude_calls(&home).len(), calls);
+    let without_logs = |snapshot: Vec<(String, String)>| -> Vec<(String, String)> {
+        snapshot
+            .into_iter()
+            .filter(|(path, _)| !path.ends_with(".log"))
+            .collect()
+    };
+    assert_eq!(without_logs(snapshot(&home)), without_logs(done.clone()));
+
+    // Un recâblage resté en route : un lien, un import et la place de marché à l'ancien chemin.
+    let link = home.p(".claude/skills/mine");
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(old.join("skills/mine"), &link).unwrap();
+    let new_import = format!("@{}", new.join("rules/AGENTS.md").display());
+    let old_import = format!("@{}", old.join("rules/AGENTS.md").display());
+    home.write(
+        ".gemini/GEMINI.md",
+        &home
+            .read(".gemini/GEMINI.md")
+            .replace(&new_import, &old_import),
+    );
+    home.write(
+        ".claude/plugins/known_marketplaces.json",
+        &home
+            .read(".claude/plugins/known_marketplaces.json")
+            .replace(&new.display().to_string(), &old.display().to_string()),
+    );
+    assert_eq!(
+        pointing_at_old(&home),
+        [
+            ".claude/plugins/known_marketplaces.json",
+            ".claude/skills/mine",
+            ".gemini/GEMINI.md"
+        ]
+    );
+    let out = home.stdout(&["agents", "move"]);
+    assert!(out.contains("already in place: rewiring only"), "{}", out);
+    assert_eq!(pointing_at_old(&home), Vec::<String>::new(), "{}", out);
+    assert_eq!(without_logs(snapshot(&home)), without_logs(done));
+}
+
+#[test]
+fn ce_qui_reste_a_l_ancien_chemin_est_dit() {
+    let home = legacy_install("move-leftover");
+    // Un lien fait à la main vers l'ancien dossier, hors du manifeste : pas à nous de le refaire.
+    std::os::unix::fs::symlink(
+        home.p(OLD).join("skills/mine"),
+        home.p(".cursor/skills-mine"),
+    )
+    .unwrap();
+    home.mkdirs(&[".cursor/skills"]);
+    std::os::unix::fs::symlink(
+        home.p(OLD).join("vendor/theirs"),
+        home.p(".cursor/skills/theirs"),
+    )
+    .unwrap();
+    let (code, out, err) = home.run_env(&["agents", "move"], &[]);
+    assert_eq!(code, 1, "{}{}", out, err);
+    assert!(
+        out.contains("still points to ~/.MemoryPilot/agents: link ~/.cursor/skills/theirs"),
+        "{}",
+        out
+    );
+    assert!(out.contains("run McpHub agents move again"), "{}", out);
+    assert!(
+        home.p(NEW).join(".manifest.json").is_file(),
+        "moved all the same"
+    );
 }

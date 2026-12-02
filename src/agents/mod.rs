@@ -3,8 +3,8 @@
 //! Repris de MemoryPilot. Tant que le dossier source est à son ancien emplacement
 //! (`~/.MemoryPilot/agents`), MemoryPilot tourne encore dessus : `.manifest.json`,
 //! `catalog.json`, les fichiers d'état et les journaux gardent son format et ses chemins. Même
-//! entrée, même sortie : sinon les deux outils se déferaient l'un l'autre. Ailleurs (dossier
-//! du hub, `MCPHUB_AGENTS_DIR`), McpHub s'en occupe seul.
+//! entrée, même sortie : sinon les deux outils se déferaient l'un l'autre. `agents move`
+//! l'emmène dans le dossier du hub, où McpHub s'en occupe seul.
 //!
 //! - [`sync`] : brancher le dossier dans les outils, le resynchroniser, le débrancher ;
 //! - [`skills`] : lire les skills du dossier (liste, contenu, fichiers) ;
@@ -14,6 +14,7 @@
 //! - [`auto_update`] : mises à jour sans relecture (délai, contrôle, liste de confiance),
 //!   état, compte rendu et retour arrière ;
 //! - [`layout`] : chemins du dossier, des fichiers d'état et des journaux ;
+//! - [`relocate`] : déménager le dossier de l'ancien emplacement vers celui du hub ;
 //! - [`manage`] : ce que le tableau de bord lit et demande (état, contenu, commandes `--json`).
 //!
 //! La ligne de commande `McpHub agents ...` ([`run_cli`]) n'est qu'un appelant de ces fonctions.
@@ -23,6 +24,7 @@ pub mod catalog;
 pub mod layout;
 pub mod manage;
 pub mod plugins;
+pub mod relocate;
 pub mod skills;
 pub mod sync;
 pub mod vendor;
@@ -157,7 +159,7 @@ struct UpdatesLock(PathBuf);
 
 impl UpdatesLock {
     /// Même nom que chez MemoryPilot : `ingest-<32 premiers chiffres du SHA-256 de la clé>.lock`.
-    fn path(key: &str) -> Option<PathBuf> {
+    fn file_name(key: &str) -> String {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(key.as_bytes());
         let name: String = digest
@@ -165,11 +167,32 @@ impl UpdatesLock {
             .take(16)
             .map(|byte| format!("{:02x}", byte))
             .collect();
-        let path = layout::path(layout::Area::State, &format!("ingest-{}.lock", name))?;
+        format!("ingest-{}.lock", name)
+    }
+
+    fn path(key: &str) -> Option<PathBuf> {
+        let path = layout::path(layout::Area::State, &Self::file_name(key))?;
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
         Some(path)
+    }
+
+    /// Le verrou des fichiers d'état rangés sous `root`, sans rien créer.
+    fn path_under(root: &Path, key: &str) -> PathBuf {
+        layout::path_in(root, layout::Area::State, &Self::file_name(key))
+    }
+
+    /// Une passe vivante tient-elle le verrou `path` ?
+    fn held(path: &Path) -> bool {
+        let owner = std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u32>().ok());
+        match owner {
+            Some(pid) => process_alive(pid),
+            // Créé, pid pas encore écrit : son propriétaire démarre.
+            None => age_secs(path).is_some_and(|age| age < LOCK_PID_GRACE_SECS),
+        }
     }
 
     /// Le verrou, ou `None` tout de suite quand une passe vivante le tient. Une passe qui
@@ -186,15 +209,7 @@ impl UpdatesLock {
                 let _ = write!(file, "{}", std::process::id());
                 return Some(UpdatesLock(path));
             }
-            let owner = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| raw.trim().parse::<u32>().ok());
-            let held = match owner {
-                Some(pid) => process_alive(pid),
-                // Créé, pid pas encore écrit : son propriétaire démarre.
-                None => age_secs(&path).is_some_and(|age| age < LOCK_PID_GRACE_SECS),
-            };
-            if held {
+            if Self::held(&path) {
                 return None;
             }
             let _ = std::fs::remove_file(&path);
@@ -246,12 +261,14 @@ fn print_usage() {
   update-plugins [NAME] [--apply]                 Show the upstream diff of vendor plugins; --apply installs the reviewed copy
   auto-update                                     Update the adopted third-party skills and plugins without review (delay, safety check)
   rollback-update NAME                            Put the previous copy of a vendor skill or plugin back
+  move [--dry-run]                                Move ~/.MemoryPilot/agents into the McpHub folder and rewire your tools to it
 
   The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
   only that one exists.
 
-  sync, add-skill, update-skills, update-plugins and rollback-update take --json: one JSON document on
-  standard output instead of text (with --apply, update-skills and update-plugins then need a NAME)"
+  sync, add-skill, update-skills, update-plugins, rollback-update and move take --json: one
+  JSON document on standard output instead of text (with --apply, update-skills and update-plugins then
+  need a NAME)"
     );
 }
 
@@ -284,6 +301,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         Some("update-plugins") => plugins::update_plugins(rest),
         Some("auto-update") => alone_on_updates(auto_update::run_once),
         Some("rollback-update") => alone_on_updates(|| auto_update::rollback_cli(rest)),
+        Some("move") => relocate::move_cli(rest),
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             0

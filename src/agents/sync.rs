@@ -19,7 +19,7 @@
 //!
 //! Le manifeste, les marqueurs écrits dans les fichiers des outils et le nom de la place de
 //! marché sont ceux de MemoryPilot, qui tourne encore sur le dossier tant qu'il est à son
-//! ancien emplacement.
+//! ancien emplacement. `retarget` suit un dossier déplacé (`agents move`).
 
 use super::{catalog, layout, plugins};
 use serde::{Deserialize, Serialize};
@@ -1746,6 +1746,302 @@ pub fn sync_now() -> SyncOutcome {
     outcome.skipped = ctx.report.skipped;
     outcome.errors.extend(ctx.report.errors);
     outcome
+}
+
+/// Un manifeste existe-t-il : `agents setup` a-t-il branché le dossier ?
+pub fn is_set_up() -> bool {
+    Paths::from_env().is_some_and(|paths| paths.manifest().is_file())
+}
+
+// ─── Dossier déplacé ─────────────────────────────────────────────────────
+
+/// Les formes sous lesquelles l'import des règles de `agents` s'écrit dans un fichier :
+/// chemin entier, et `~/...` quand le dossier est sous le dossier personnel.
+fn import_lines(paths: &Paths, agents: &Path) -> Vec<String> {
+    let rules = agents.join("rules").join("AGENTS.md");
+    let mut lines = vec![format!("@{}", rules.display())];
+    let shown = display(paths, &rules);
+    if shown.starts_with("~/") {
+        lines.push(format!("@{}", shown));
+    }
+    lines
+}
+
+impl Ctx<'_> {
+    /// Fait pointer le lien `path` vers `target`, sans instant où il manque.
+    fn repoint_link(&mut self, path: &Path, target: &Path) {
+        let what = format!("repoint link {}", display(self.paths, path));
+        if !self.dry_run {
+            let tmp = temp_sibling(path);
+            let _ = std::fs::remove_file(&tmp);
+            let moved = make_symlink(target, &tmp).and_then(|()| std::fs::rename(&tmp, path));
+            if let Err(e) = moved {
+                let _ = std::fs::remove_file(&tmp);
+                self.fail(format!("{}: {}", path.display(), e));
+                return;
+            }
+        }
+        self.did(what);
+    }
+
+    /// Réécrit les lignes d'import des règles de `old` (notées au manifeste ou écrites à la
+    /// main) pour qu'elles lisent celles de `new`. Un fichier lié est modifié là où il est
+    /// vraiment : le lien reste.
+    fn repoint_import(&mut self, file: &Path, old: &Path, new: &Path) {
+        let Ok(real) = file.canonicalize() else {
+            return;
+        };
+        let Ok(content) = std::fs::read_to_string(&real) else {
+            return;
+        };
+        let pairs: Vec<(String, String)> = import_lines(self.paths, old)
+            .into_iter()
+            .zip(import_lines(self.paths, new))
+            .collect();
+        let updated: String = content
+            .split_inclusive('\n')
+            .map(
+                |line| match pairs.iter().find(|(before, _)| line.trim() == before) {
+                    Some((before, after)) => line.replacen(before.as_str(), after, 1),
+                    None => line.to_string(),
+                },
+            )
+            .collect();
+        if updated != content {
+            let shown = display(self.paths, file);
+            self.write(
+                &real,
+                &updated,
+                format!("repoint rules import in {}", shown),
+            );
+        }
+    }
+}
+
+/// Le chemin correspondant sous `new`, pour un chemin sous `old` (ou déjà sous `new`).
+fn moved_path(path: &Path, old: &Path, new: &Path) -> Option<PathBuf> {
+    path.strip_prefix(old)
+        .or_else(|_| path.strip_prefix(new))
+        .ok()
+        .map(|rest| new.join(rest))
+}
+
+/// Recâble les outils après le déplacement du dossier de `old` vers `new` : ce que la
+/// synchronisation ne répare pas d'elle-même. Elle garde un lien dont la cible a changé (nom
+/// pris, ou encore valide à travers la souche laissée à l'ancien chemin), ajouterait un
+/// second import à côté de l'ancien, désinstallerait puis réinstallerait chaque plugin de
+/// Claude Code, et ne redit jamais à Claude Code où est la place de marché.
+///
+/// Les liens, la ligne d'import des règles (notée ou écrite à la main), la valeur ajoutée
+/// aux fichiers JSON et la place de marché sont donc repris ici, puis une synchronisation
+/// régénère les copies de règles. Relançable : ce qui pointe déjà vers `new` est laissé.
+/// Avec `dry_run`, le manifeste est lu là où il est et rien n'est écrit.
+pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
+    let mut outcome = SyncOutcome::default();
+    let Some(mut paths) = Paths::from_env() else {
+        outcome.errors.push("Cannot find home directory".into());
+        return outcome;
+    };
+    paths.agents = if new.join(MANIFEST_FILE).is_file() {
+        new.to_path_buf()
+    } else {
+        old.to_path_buf()
+    };
+    let mut manifest = match load_manifest(&paths) {
+        Ok(Some(manifest)) => manifest,
+        Ok(None) => return outcome,
+        Err(e) => {
+            outcome.set_up = true;
+            outcome.errors.push(e);
+            return outcome;
+        }
+    };
+    outcome.set_up = true;
+    paths.agents = new.to_path_buf();
+    let mut ctx = Ctx {
+        paths: &paths,
+        dry_run,
+        report: Report::default(),
+    };
+    let old_rules = old.join("rules").join("AGENTS.md");
+    let has = |id: &str| manifest.tools.iter().any(|tool| tool == id);
+    let mut import_files = Vec::new();
+    if has("claude") {
+        import_files.push(paths.claude.join("CLAUDE.md"));
+    }
+    if has("gemini") {
+        import_files.push(paths.gemini.join("GEMINI.md"));
+    }
+    let mut regenerated = Vec::new();
+    let mut has_plugins = false;
+    for entry in &mut manifest.entries {
+        match entry {
+            Entry::Link { path, target, .. } => {
+                let Some(new_target) = moved_path(target, old, new) else {
+                    continue;
+                };
+                let old_target = new_target
+                    .strip_prefix(new)
+                    .map(|rest| old.join(rest))
+                    .unwrap_or_default();
+                if std::fs::read_link(&*path).is_ok_and(|current| current == old_target) {
+                    ctx.repoint_link(path, &new_target);
+                }
+                *target = new_target;
+            }
+            Entry::Import { path, text, .. } => {
+                if *text == import_text(&old_rules) {
+                    *text = import_text(&paths.rules());
+                }
+                if !import_files.contains(path) {
+                    import_files.push(path.clone());
+                }
+            }
+            Entry::JsonArray {
+                path, key, value, ..
+            } => {
+                if *value != old_rules.display().to_string() {
+                    continue;
+                }
+                let wanted = paths.rules().display().to_string();
+                let updated = std::fs::read_to_string(&*path).ok().and_then(|text| {
+                    let without = json_array_remove(&text, key, value)?;
+                    json_array_add(&without, key, &wanted)
+                });
+                if let Some(updated) = updated {
+                    let shown = display(&paths, path);
+                    ctx.write(path, &updated, format!("repoint rules in {}", shown));
+                }
+                *value = wanted;
+            }
+            Entry::ClaudePlugin { path, .. } => {
+                has_plugins = true;
+                if let Some(new_path) = moved_path(path, old, new) {
+                    *path = new_path;
+                }
+            }
+            Entry::Block { path, .. } | Entry::File { path, .. } => regenerated.push(path.clone()),
+        }
+    }
+    for file in &import_files {
+        ctx.repoint_import(file, old, new);
+    }
+    let market_moved = plugins::marketplace_location(&paths.claude)
+        .is_some_and(|location| location.starts_with(old));
+    if has_plugins && market_moved {
+        let root = paths.plugins();
+        let what = format!(
+            "point Claude Code marketplace {} at {}",
+            plugins::MARKETPLACE,
+            display(&paths, &root)
+        );
+        // Ajoutée de nouveau sous le même nom, la place de marché change d'adresse : les
+        // plugins installés depuis elle et leur état (activé ou non) restent.
+        if dry_run {
+            ctx.did(what);
+        } else {
+            match plugins::claude_cli(
+                &paths.home,
+                &["plugin", "marketplace", "add", &root.to_string_lossy()],
+            ) {
+                Ok(()) => ctx.did(what),
+                Err(e) => ctx.fail(e),
+            }
+        }
+    }
+    if dry_run {
+        for path in &regenerated {
+            ctx.did(format!("regenerate {}", display(&paths, path)));
+        }
+    } else {
+        manifest.agents_dir = new.to_path_buf();
+        // Empreinte vide : la synchronisation qui suit refait le branchement en entier.
+        manifest.inputs = String::new();
+        if let Err(e) = save_manifest(&paths, &manifest) {
+            ctx.fail(e);
+        }
+    }
+    outcome.done = ctx.report.done;
+    outcome.skipped = ctx.report.skipped;
+    outcome.errors = ctx.report.errors;
+    if !dry_run {
+        for line in &outcome.done {
+            sync_log(&format!("move: {}", line));
+        }
+        for line in &outcome.errors {
+            sync_log(&format!("sync error: move: {}", line));
+        }
+        let synced = sync_now();
+        outcome.catalog_updated = synced.catalog_updated;
+        outcome.done.extend(synced.done);
+        outcome.skipped.extend(synced.skipped);
+        outcome.errors.extend(synced.errors);
+    }
+    outcome
+}
+
+/// Ce qui, dans les outils branchés, désigne encore le dossier `old` : liens, imports,
+/// copies de règles générées, place de marché. Vide après un déplacement réussi.
+pub fn still_pointing_at(old: &Path) -> Vec<String> {
+    let Some(paths) = Paths::from_env() else {
+        return Vec::new();
+    };
+    let home = &paths.home;
+    let mut found = Vec::new();
+    let link_dirs = [
+        paths.claude.join("skills"),
+        home.join(".agents/skills"),
+        home.join(".cursor/skills"),
+        home.join(".cursor/plugins/local"),
+        home.join("Documents/Cline/Rules"),
+        home.join(".roo/rules"),
+    ];
+    for dir in link_dirs {
+        let mut links: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| std::fs::read_link(path).is_ok_and(|target| target.starts_with(old)))
+            .collect();
+        links.sort();
+        found.extend(
+            links
+                .iter()
+                .map(|link| format!("link {}", display(&paths, link))),
+        );
+    }
+    let old_rules = old.join("rules").join("AGENTS.md");
+    let old_shown = display(&paths, &old_rules);
+    let imports = import_lines(&paths, old);
+    let generated = [
+        format!("Generated from {} by MemoryPilot", old_shown),
+        format!("Personal rules from {} (generated", old_shown),
+        serde_json::to_string(&old_rules.display().to_string()).unwrap_or_default(),
+    ];
+    let files = [
+        paths.claude.join("CLAUDE.md"),
+        paths.gemini.join("GEMINI.md"),
+        paths.codex.join("AGENTS.md"),
+        home.join(".copilot/copilot-instructions.md"),
+        home.join(".cursor/rules/agents.mdc"),
+        paths.opencode.join("opencode.json"),
+    ];
+    for file in files {
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let imported = content
+            .lines()
+            .any(|line| imports.iter().any(|import| line.trim() == import));
+        if imported || generated.iter().any(|text| content.contains(text.as_str())) {
+            found.push(format!("rules in {}", display(&paths, &file)));
+        }
+    }
+    if plugins::marketplace_location(&paths.claude).is_some_and(|at| at.starts_with(old)) {
+        found.push(format!("Claude Code marketplace {}", plugins::MARKETPLACE));
+    }
+    found
 }
 
 /// Un outil connu : branché par `agents setup`, ou seulement détecté sur la machine.

@@ -1055,6 +1055,7 @@ pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
         "add-skill" if apply => apply_skill_json(args),
         "add-skill" => stage_skill_json(args),
         "rollback-update" => rollback_json(args),
+        "move" => super::relocate::move_json(args),
         _ => return None,
     };
     println!("{}", value);

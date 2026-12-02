@@ -245,6 +245,16 @@ pub fn marketplace_known(claude_dir: &Path) -> bool {
         .is_some_and(|v| v.get(MARKETPLACE).is_some())
 }
 
+/// Le dossier où Claude Code lit la place de marché `memorypilot`, s'il l'a noté.
+pub fn marketplace_location(claude_dir: &Path) -> Option<PathBuf> {
+    let known = read_json(&claude_dir.join("plugins/known_marketplaces.json"))?;
+    let entry = known.get(MARKETPLACE)?;
+    entry["source"]["path"]
+        .as_str()
+        .or_else(|| entry["installLocation"].as_str())
+        .map(PathBuf::from)
+}
+
 /// `<name>@memorypilot` est-il installé dans Claude Code ?
 pub fn plugin_installed(claude_dir: &Path, name: &str) -> bool {
     read_json(&claude_dir.join("plugins/installed_plugins.json")).is_some_and(|v| {
