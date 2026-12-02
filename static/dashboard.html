@@ -2032,6 +2032,12 @@ function sNumber(path,title,text,min,max,unit,cls){
 }
 function sList(path,title,text,placeholder,cls){
   const value=settingValue(path);
+  // Une entrée objet (durée propre à un outil) ne s'écrit pas dans un champ à virgules.
+  const rich=Array.isArray(value)&&value.some(item=>typeof item!=='string');
+  if(rich){
+    const names=value.map(item=>typeof item==='string'?item:`${item.server}__${item.tool}`).join(', ');
+    return settingRow(title,text+' <b>Some entries have their own duration: edit this list in config.json.</b>',`<input class="inp long" value="${esc(names)}" disabled aria-label="${esc(title)}">`);
+  }
   return settingRow(title,text,`<input class="inp long" data-path="${path}" value="${esc(Array.isArray(value)?value.join(', '):'')}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false" aria-label="${esc(title)}" onchange="settingList('${path}',this)">`,cls);
 }
 function sConfirmation(c,title,text){
@@ -2072,8 +2078,8 @@ function renderSettings(){
     </div>
     <h2>Response cache</h2>
     <div class="group">
-      ${sNumber('responseCache.ttlSecs','Keep answers for','An identical read call within this time is answered from memory. 0 turns the cache off.',0,3600,'seconds')}
-      ${sList('responseCache.tools','Always cached','Tools served from the cache even when their name does not look like a read, written server__tool and separated by commas.','github__list_issues')}
+      ${sNumber('responseCache.ttlSecs','Keep answers for','An identical call to a tool listed below, within this time, is answered from memory. 0 turns the cache off.',0,3600,'seconds')}
+      ${sList('responseCache.tools','Cached tools','Only these tools are answered from the cache, written server__tool and separated by commas. List a tool only when its answer does not change from one call to the next. Nothing is cached while this list is empty.','docs__get-page')}
     </div>
     <h2 id="settings-confirmations" tabindex="-1">Confirmations</h2>
     <p class="group-note">${IC.lock}Only this page can change the settings from here down. No agent tool can, and the token of MCP clients is refused.</p>
