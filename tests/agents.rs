@@ -1286,3 +1286,101 @@ fn un_skill_de_tiers_s_ajoute_se_met_a_jour_et_s_annule_en_ligne_de_commande() {
         err
     );
 }
+
+#[test]
+fn les_commandes_json_rendent_un_seul_document() {
+    let home = Home::new("json-cli");
+    let json = |args: &[&str]| -> (i32, Value) {
+        let (code, out, err) = home.run_with_git(args);
+        let value = serde_json::from_str(out.trim())
+            .unwrap_or_else(|e| panic!("{:?}: {} in {:?} ({})", args, e, out, err));
+        (code, value)
+    };
+
+    // Avant `setup` : un refus lisible par une machine, pas un texte.
+    let (code, refused) = json(&["agents", "sync", "--json"]);
+    assert_eq!(code, 1, "{}", refused);
+    assert_eq!(refused["code"], "not_set_up");
+    let (code, refused) = json(&["agents", "update-skills", "--json"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("not_set_up")));
+
+    home.mkdirs(&[".claude", "upstream"]);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    home.add_skill("mine");
+    let (code, synced) = json(&["agents", "sync", "--json"]);
+    assert_eq!(code, 0, "{}", synced);
+    assert_eq!(synced["ok"], true);
+    assert!(synced["done"].to_string().contains("mine"), "{}", synced);
+    let (_, again) = json(&["agents", "sync", "--json"]);
+    assert_eq!(again["done"], serde_json::json!([]));
+
+    // La ligne de commande accepte un dépôt local (la page, elle, le refuse avant d'arriver ici).
+    let repo = home.p("upstream");
+    let skill = |body: &str| format!("---\nname: alpha\ndescription: First.\n---\n{}\n", body);
+    home.git(&repo, &["init", "--quiet", "--initial-branch", "main"]);
+    home.write("upstream/skills/alpha/SKILL.md", &skill("Alpha v1"));
+    home.write("upstream/skills/alpha/run.sh", "echo hi\n");
+    home.git(&repo, &["add", "-A"]);
+    home.git(&repo, &["commit", "--quiet", "-m", "v1"]);
+    let location = repo.display().to_string();
+    let stored = ".MemoryPilot/agents/vendor/alpha/SKILL.md";
+
+    let (code, staged) = json(&["agents", "add-skill", &location, "--json"]);
+    assert_eq!(code, 0, "{}", staged);
+    assert_eq!(staged["status"], "staged");
+    assert_eq!(staged["name"], "alpha");
+    assert_eq!(staged["repo"], location);
+    let files = staged["review"]["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2, "{}", staged);
+    assert_eq!(files[1]["path"], "run.sh");
+    assert_eq!(files[1]["text"], false, "un script est signalé");
+    assert!(!home.p(stored).exists(), "préparer n'installe rien");
+
+    let (code, refused) = json(&["agents", "add-skill", &location, "--apply", "--json"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("invalid")));
+    let (code, applied) = json(&[
+        "agents",
+        "add-skill",
+        &location,
+        "--skill",
+        "alpha",
+        "--apply",
+        "--json",
+    ]);
+    assert_eq!(code, 0, "{}", applied);
+    assert_eq!(applied["sync"]["ok"], true);
+    assert!(home.read(stored).contains("Alpha v1"));
+
+    home.write("upstream/skills/alpha/SKILL.md", &skill("Alpha v2"));
+    home.git(&repo, &["commit", "--quiet", "-am", "v2"]);
+    let (code, checked) = json(&["agents", "update-skills", "--json"]);
+    assert_eq!(code, 0, "{}", checked);
+    assert_eq!(checked["items"][0]["status"], "update");
+    assert!(
+        checked["items"][0]["review"]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+Alpha v2"),
+        "{}",
+        checked
+    );
+    let (code, refused) = json(&["agents", "update-skills", "--apply", "--json"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("invalid")));
+    let (code, updated) = json(&["agents", "update-skills", "alpha", "--apply", "--json"]);
+    assert_eq!(code, 0, "{}", updated);
+    assert!(home.read(stored).contains("Alpha v2"));
+
+    let (code, undone) = json(&["agents", "rollback-update", "alpha", "--json"]);
+    assert_eq!(code, 0, "{}", undone);
+    assert_eq!(undone["restored"], true);
+    assert!(home.read(stored).contains("Alpha v1"));
+    let (code, refused) = json(&["agents", "rollback-update", "alpha", "--json"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("no_backup")));
+    let (code, refused) = json(&["agents", "rollback-update", "absent", "--json"]);
+    assert_eq!((code, refused["code"].as_str()), (1, Some("not_found")));
+
+    // Pas de plugin de tiers : une liste vide, pas une erreur.
+    let (code, plugins) = json(&["agents", "update-plugins", "--json"]);
+    assert_eq!(code, 0, "{}", plugins);
+    assert_eq!(plugins["items"], serde_json::json!([]));
+}

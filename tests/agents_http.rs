@@ -1,0 +1,1088 @@
+//! Routes `/api/agents/*` de bout en bout : le vrai binaire (`McpHub serve`) sur un port libre,
+//! avec un HOME, un dossier McpHub et un dossier d'agents jetables. Jamais `~/.McpHub`,
+//! `~/.MemoryPilot` ni le réseau : le dépôt « amont » est un dépôt Git local, que le Git du
+//! HOME d'essai substitue à une adresse https (`url.<chemin>.insteadOf`), comme un miroir.
+#![cfg(unix)]
+
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+const BIN: &str = env!("CARGO_BIN_EXE_McpHub");
+const TOKEN: &str = "mcphub_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// L'adresse que la page donnerait ; Git la remplace par le dépôt local de l'essai.
+const UPSTREAM: &str = "https://skills.test.invalid/demo/upstream";
+
+/// Un HOME jetable et ce qui tourne dessus.
+struct Sandbox {
+    root: PathBuf,
+    child: Option<Child>,
+    port: u16,
+    session: String,
+}
+
+impl Sandbox {
+    fn new(tag: &str) -> Sandbox {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "mcphub-agents-http-{}-{}-{}",
+            tag,
+            std::process::id(),
+            nanos
+        ));
+        for dir in ["hub", "home/.claude", "bin", "mp/agents"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        // canonicalize : /var contre /private/var sous macOS.
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("hub/auth-token"), TOKEN).unwrap();
+        std::fs::write(
+            root.join("hub/config.json"),
+            r#"{"servers":{},"settings":{"preload":"none"}}"#,
+        )
+        .unwrap();
+        Sandbox {
+            root,
+            child: None,
+            port: 0,
+            session: String::new(),
+        }
+    }
+
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+
+    fn agents(&self, rel: &str) -> PathBuf {
+        self.root.join("mp/agents").join(rel)
+    }
+
+    fn write(&self, rel: &str, content: &str) {
+        let path = self.p(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn write_agents(&self, rel: &str, content: &str) {
+        self.write(&format!("mp/agents/{}", rel), content);
+    }
+
+    fn read(&self, rel: &str) -> String {
+        std::fs::read_to_string(self.p(rel)).unwrap_or_else(|e| panic!("{}: {}", rel, e))
+    }
+
+    fn executable(&self, rel: &str, script: &str) {
+        self.write(rel, script);
+        std::fs::set_permissions(self.p(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// L'environnement de tout ce qui est lancé : rien de l'utilisateur, tout dans `root`.
+    fn command(&self, program: &str) -> Command {
+        let mut command = Command::new(program);
+        command
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", self.p("bin").display()))
+            .env("HOME", self.p("home"))
+            .env("TMPDIR", std::env::temp_dir())
+            .env("MCPHUB_HOME", self.p("hub"))
+            .env("MCPHUB_AGENTS_DIR", self.p("mp/agents"))
+            .env("MCPHUB_VAULT_BACKEND", "file")
+            .env("MCPHUB_PROJECTS", self.p("hub/projects.json"))
+            .env("MCPHUB_AUTO_UPDATE", "0");
+        command
+    }
+
+    /// `McpHub agents ...` en ligne de commande, dans le même environnement que le serveur.
+    fn cli(&self, args: &[&str]) -> (i32, String, String) {
+        let out = self.command(BIN).arg("agents").args(args).output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) {
+        let out = self
+            .command("/usr/bin/git")
+            .args([
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Branche Claude Code sur le dossier d'agents (`agents setup`).
+    fn setup(&self) {
+        let (code, out, err) = self.cli(&["setup", "--tools", "claude"]);
+        assert_eq!(code, 0, "{}{}", out, err);
+    }
+
+    /// Un `claude` d'essai : il note ses appels et tient les fichiers que Claude Code tient.
+    fn fake_claude(&self) {
+        self.executable(
+            "bin/claude",
+            r#"#!/bin/sh
+PATH=/bin:/usr/bin
+P="$HOME/.claude/plugins"
+mkdir -p "$P"
+echo "$*" >> "$HOME/claude-calls.log"
+case "$1 $2 $3" in
+  "plugin marketplace add") echo '{"memorypilot":{}}' > "$P/known_marketplaces.json" ;;
+esac
+case "$1 $2" in
+  "plugin install") echo "$3" >> "$P/installed.list" ;;
+esac
+{ printf '{"plugins":{'; sep=""; while read -r id; do printf '%s"%s":[{}]' "$sep" "$id"; sep=","; done < "$P/installed.list"; printf '}}'; } > "$P/installed_plugins.json" 2>/dev/null
+exit 0
+"#,
+        );
+    }
+
+    /// Un dépôt Git local qui tient lieu d'amont, et la règle Git qui le substitue à `UPSTREAM`.
+    fn upstream(&self, body: &str) -> PathBuf {
+        let repo = self.p("upstream");
+        std::fs::create_dir_all(&repo).unwrap();
+        self.git(&repo, &["init", "--quiet", "--initial-branch", "main"]);
+        self.upstream_commit(body);
+        self.write(
+            "home/.gitconfig",
+            &format!(
+                "[url \"file://{}\"]\n\tinsteadOf = {}\n",
+                repo.display(),
+                UPSTREAM
+            ),
+        );
+        repo
+    }
+
+    fn upstream_commit(&self, body: &str) {
+        self.write(
+            "upstream/skills/alpha/SKILL.md",
+            &format!("---\nname: alpha\ndescription: First.\n---\n{}\n", body),
+        );
+        let repo = self.p("upstream");
+        self.git(&repo, &["add", "-A"]);
+        self.git(&repo, &["commit", "--quiet", "-m", body]);
+    }
+
+    /// Démarre `McpHub serve` et ouvre une session de page.
+    fn serve(&mut self) {
+        // Un port libre au moment du choix peut être repris aussitôt : on attend une vraie
+        // réponse HTTP, et on relance sur un autre port si le serveur s'est arrêté.
+        for _ in 0..5 {
+            let port = TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let mut child = self
+                .command(BIN)
+                .arg("serve")
+                .env("MCPHUB_INSTANCE", "agents-http-test")
+                .env("MCPHUB_PORT", port.to_string())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(if std::env::var("MCPHUB_TEST_STDERR").is_ok() {
+                    Stdio::inherit()
+                } else {
+                    Stdio::null()
+                })
+                .spawn()
+                .expect("McpHub serve");
+            if answers_http(&mut child, port) {
+                self.child = Some(child);
+                self.port = port;
+                self.session = self.open_session();
+                return;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        panic!("McpHub serve did not start on any of 5 ports");
+    }
+
+    /// Secret de session du tableau de bord, par le lien à usage unique (comme `McpHub dashboard`).
+    fn open_session(&self) -> String {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(self.p("hub/dashboard-login"), format!("nonce-test {}", now)).unwrap();
+        let page = self.raw(&format!(
+            "GET /login?nonce=nonce-test HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            self.port
+        ));
+        let start = page.find("'dash_").expect(&page) + 1;
+        let end = start + page[start..].find('\'').unwrap();
+        page[start..end].to_string()
+    }
+
+    fn raw(&self, request: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut out = Vec::new();
+        let _ = stream.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
+    /// Une requête : le code HTTP et le corps JSON de la réponse.
+    fn request(
+        &self,
+        method: &str,
+        path: &str,
+        auth: Option<&str>,
+        body: Option<&Value>,
+    ) -> (u16, Value) {
+        request(self.port, method, path, auth, body)
+    }
+
+    /// Lecture avec le jeton principal.
+    fn get(&self, path: &str) -> (u16, Value) {
+        self.request("GET", path, Some(TOKEN), None)
+    }
+
+    /// Écriture depuis la page (session).
+    fn page(&self, method: &str, path: &str, body: Value) -> (u16, Value) {
+        self.request(method, path, Some(&self.session), Some(&body))
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+fn request(
+    port: u16,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let body = body.map(Value::to_string).unwrap_or_default();
+    let auth = auth
+        .map(|token| format!("Authorization: Bearer {}\r\n", token))
+        .unwrap_or_default();
+    let request = format!(
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        method,
+        path,
+        port,
+        auth,
+        body.len(),
+        body
+    );
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut out = Vec::new();
+    let _ = stream.read_to_end(&mut out);
+    let response = String::from_utf8_lossy(&out).into_owned();
+    let status: u16 = response
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status in {:?}", response));
+    let text = response
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .unwrap_or("");
+    (status, serde_json::from_str(text).unwrap_or(Value::Null))
+}
+
+/// Vrai dès que le serveur répond en HTTP, faux s'il s'est arrêté (port déjà pris).
+fn answers_http(child: &mut Child, port: u16) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return false;
+        }
+        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let probe = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", port);
+            let mut head = [0u8; 5];
+            if stream.write_all(probe.as_bytes()).is_ok()
+                && stream.read_exact(&mut head).is_ok()
+                && &head == b"HTTP/"
+            {
+                return true;
+            }
+        }
+        assert!(Instant::now() < deadline, "McpHub serve did not answer");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn is_link_to(link: &Path, target: &Path) -> bool {
+    match (link.canonicalize(), target.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn skill_md(name: &str, description: &str, body: &str) -> String {
+    format!(
+        "---\nname: {}\ndescription: {}\n---\n{}\n",
+        name, description, body
+    )
+}
+
+/// Deux skills personnels, un skill de tiers suivi, un plugin de tiers et des règles.
+fn fixture(tag: &str) -> Sandbox {
+    let sandbox = Sandbox::new(tag);
+    sandbox.fake_claude();
+    sandbox.setup();
+    sandbox.write_agents("rules/AGENTS.md", "# Rules\n\nAlways answer in French.\n");
+    sandbox.write_agents(
+        "skills/release/SKILL.md",
+        &skill_md("release", "Ship a release.", "Tag, then publish."),
+    );
+    sandbox.write_agents("skills/release/references/guide.md", "The long guide.\n");
+    sandbox.write_agents(
+        "skills/review/SKILL.md",
+        &skill_md("review", "Review a diff.", "Read every line."),
+    );
+    sandbox.write_agents(
+        "vendor/demo/SKILL.md",
+        &skill_md("demo", "A third-party skill.", "Demo v1"),
+    );
+    sandbox.write_agents(
+        "vendor/demo/skill.source.json",
+        r#"{"repo":"https://skills.test.invalid/demo/other","commit":"1111111aaaaaaa","path":"."}"#,
+    );
+    sandbox.write_agents(
+        "plugins/kit/.claude-plugin/plugin.json",
+        r#"{"name":"kit","version":"1.2.0","description":"A kit of skills."}"#,
+    );
+    sandbox.write_agents(
+        "plugins/kit/skills/audit/SKILL.md",
+        &skill_md("audit", "Audit a page.", "Look at it."),
+    );
+    sandbox.write_agents(
+        "plugins/kit/plugin.source.json",
+        r#"{"repo":"https://skills.test.invalid/demo/kit","commit":"2222222bbbbbbb","claude":"."}"#,
+    );
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    sandbox
+}
+
+#[test]
+fn l_etat_et_le_contenu_se_lisent_avec_le_jeton_ou_la_session() {
+    let mut sandbox = fixture("read");
+    // Ce que les passes automatiques ont laissé : une version en attente, une retenue, une
+    // annulée, un compte rendu pas encore dit, une erreur au journal de synchronisation.
+    sandbox.write(
+        "mp/state/agents-updates.json",
+        &json!({
+            "last_run": 1_795_000_000u64,
+            "items": {
+                "skill:demo": {"checked": "c1", "candidate": "f1", "first_seen": 1_795_000_000u64},
+                "plugin:kit": {"checked": "c2", "candidate": "f2", "first_seen": 1_794_000_000u64,
+                    "held": "adds scripts/run.sh"},
+                "skill:old": {"checked": "c3", "rejected": "f3"}
+            }
+        })
+        .to_string(),
+    );
+    sandbox.write(
+        "mp/state/agents-updates-report.json",
+        r#"{"updated":["demo"],"held":[{"name":"kit","reason":"adds scripts/run.sh"}]}"#,
+    );
+    sandbox.write(
+        "mp/logs/agents-sync.log",
+        "2026-12-01 10:00:00 sync: linked release\n2026-12-01 10:00:01 sync error: claude plugin install kit: boom\n",
+    );
+    sandbox.serve();
+
+    let (status, _) = sandbox.request("GET", "/api/agents/status", None, None);
+    assert_eq!(status, 401, "sans jeton");
+    let (status, with_session) =
+        sandbox.request("GET", "/api/agents/status", Some(&sandbox.session), None);
+    assert_eq!(status, 200, "{}", with_session);
+    let (status, state) = sandbox.get("/api/agents/status");
+    assert_eq!(status, 200, "{}", state);
+    assert_eq!(state, with_session, "même réponse avec le jeton principal");
+
+    assert_eq!(
+        state["agents_dir"],
+        sandbox.p("mp/agents").display().to_string()
+    );
+    assert_eq!(state["set_up"], true);
+    let claude = state["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["id"] == "claude")
+        .expect("Claude Code");
+    assert_eq!(claude["name"], "Claude Code");
+    assert_eq!(claude["wired"], true);
+    assert_eq!(
+        state["auto_update"],
+        json!({"auto": false, "auto_forced": false, "delay_days": 3, "max_delay_days": 30,
+            "trusted": [], "last_run": 1_795_000_000u64})
+    );
+    assert_eq!(state["updates"]["waiting"][0]["name"], "demo");
+    assert_eq!(
+        state["updates"]["waiting"][0]["installs_after"],
+        1_795_000_000u64 + 3 * 86_400
+    );
+    assert_eq!(state["updates"]["held"][0]["name"], "kit");
+    assert_eq!(state["updates"]["held"][0]["reason"], "adds scripts/run.sh");
+    assert_eq!(state["updates"]["rejected"][0]["name"], "old");
+    assert_eq!(
+        state["last_report"],
+        json!({"updated": ["demo"], "held": [{"name": "kit", "reason": "adds scripts/run.sh"}]})
+    );
+    assert_eq!(
+        state["sync_errors"],
+        json!(["2026-12-01 10:00:01 sync error: claude plugin install kit: boom"])
+    );
+    let third: Vec<(&str, &str)> = state["third_party"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["kind"].as_str().unwrap(),
+                item["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(third, vec![("skill", "demo"), ("plugin", "kit")]);
+    assert_eq!(
+        state["third_party"][0]["repo"],
+        "https://skills.test.invalid/demo/other"
+    );
+    assert_eq!(state["third_party"][0]["update_ready"], false);
+    assert_eq!(state["third_party"][0]["has_backup"], false);
+    // Lire l'état ne consomme pas le compte rendu.
+    assert!(sandbox.p("mp/state/agents-updates-report.json").is_file());
+
+    // Un skill : son SKILL.md et la liste de ses autres fichiers, puis un de ces fichiers.
+    let (status, skill) = sandbox.get("/api/agents/item?type=skill&name=release");
+    assert_eq!(status, 200, "{}", skill);
+    assert!(skill["content"]
+        .as_str()
+        .unwrap()
+        .contains("Tag, then publish."));
+    assert_eq!(skill["files"], json!(["references/guide.md"]));
+    assert_eq!(skill["origin"], "perso");
+    let (status, file) =
+        sandbox.get("/api/agents/item?type=skill&name=release&file=references%2Fguide.md");
+    assert_eq!(status, 200, "{}", file);
+    assert_eq!(file["content"], "The long guide.\n");
+    let (status, vendor) = sandbox.get("/api/agents/item?type=skill&name=demo");
+    assert_eq!(status, 200, "{}", vendor);
+    assert_eq!(vendor["source"]["commit"], "1111111aaaaaaa");
+    assert_eq!(vendor["update"], Value::Null);
+
+    let (status, rule) = sandbox.get("/api/agents/item?type=rule&name=AGENTS.md");
+    assert_eq!(status, 200, "{}", rule);
+    assert!(rule["content"]
+        .as_str()
+        .unwrap()
+        .contains("Always answer in French."));
+
+    let (status, plugin) = sandbox.get("/api/agents/item?type=plugin&name=kit");
+    assert_eq!(status, 200, "{}", plugin);
+    assert!(plugin["manifest"]
+        .as_str()
+        .unwrap()
+        .contains("\"version\":\"1.2.0\""));
+    assert_eq!(plugin["version"], "1.2.0");
+    assert_eq!(
+        plugin["source"]["repo"],
+        "https://skills.test.invalid/demo/kit"
+    );
+    assert_eq!(plugin["skills"][0]["name"], "kit:audit");
+
+    // Noms et chemins invalides : refusés avant toute lecture.
+    std::os::unix::fs::symlink("/etc/hosts", sandbox.agents("skills/release/hosts.md")).unwrap();
+    sandbox.write_agents("skills/release/big.md", &"x".repeat(256 * 1024 + 1));
+    for (query, expected) in [
+        ("type=skill", 400),
+        ("name=release", 400),
+        ("type=bogus&name=release", 400),
+        ("type=skill&name=..%2Frelease", 400),
+        ("type=skill&name=%2Fetc%2Fpasswd", 400),
+        ("type=skill&name=.hidden", 400),
+        ("type=plugin&name=..", 400),
+        (
+            "type=skill&name=release&file=..%2F..%2Frules%2FAGENTS.md",
+            400,
+        ),
+        ("type=skill&name=release&file=%2Fetc%2Fhosts", 400),
+        (
+            "type=skill&name=release&file=references%2F..%2F..%2Freview%2FSKILL.md",
+            400,
+        ),
+        ("type=skill&name=release&file=hosts.md", 400),
+        ("type=rule&name=AGENTS.md&file=x.md", 400),
+        ("type=skill&name=release&file=big.md", 413),
+        ("type=skill&name=release&file=absent.md", 404),
+        ("type=skill&name=absent", 404),
+        ("type=rule&name=OTHER.md", 404),
+        ("type=plugin&name=absent", 404),
+    ] {
+        let (status, body) = sandbox.get(&format!("/api/agents/item?{}", query));
+        assert_eq!(status, expected, "{} -> {}", query, body);
+        assert!(body["error"].is_string(), "{} -> {}", query, body);
+        assert!(
+            !body.to_string().contains("localhost"),
+            "le contenu de /etc/hosts ne sort pas : {}",
+            body
+        );
+    }
+}
+
+#[test]
+fn les_ecritures_sont_reservees_a_la_page() {
+    let mut sandbox = fixture("forbidden");
+    sandbox.serve();
+    let writes = [
+        ("POST", "/api/agents/sync", json!({})),
+        ("POST", "/api/agents/updates/check", json!({})),
+        (
+            "POST",
+            "/api/agents/updates/apply",
+            json!({"kind": "skill", "name": "demo"}),
+        ),
+        (
+            "POST",
+            "/api/agents/skills/stage",
+            json!({"repo": "owner/repo"}),
+        ),
+        (
+            "POST",
+            "/api/agents/skills/apply",
+            json!({"name": "alpha", "repo": "owner/repo"}),
+        ),
+        ("POST", "/api/agents/rollback", json!({"name": "demo"})),
+        ("PUT", "/api/agents/settings", json!({"auto": true})),
+    ];
+    for (method, path, body) in &writes {
+        // Le jeton principal (celui des clients MCP) lit, mais n'écrit pas.
+        let (status, answer) = sandbox.request(method, path, Some(TOKEN), Some(body));
+        assert_eq!(status, 403, "{} {} -> {}", method, path, answer);
+        assert_eq!(answer["code"], "forbidden");
+        let (status, _) = sandbox.request(method, path, None, Some(body));
+        assert_eq!(status, 401, "{} {} sans jeton", method, path);
+        // La mauvaise méthode n'est pas une écriture, même depuis la page.
+        let other = if *method == "POST" { "PUT" } else { "POST" };
+        let (status, _) = sandbox.request(other, path, Some(&sandbox.session), Some(body));
+        assert_eq!(status, 405, "{} {}", other, path);
+    }
+    let (status, _) = sandbox.page("POST", "/api/agents/unknown", json!({}));
+    assert_eq!(status, 404);
+    // Rien n'a été écrit ni préparé.
+    assert!(!sandbox.p("mp/config/agents-updates.json").exists());
+    assert!(!sandbox.agents("vendor/.updates").exists());
+    assert!(!sandbox.agents("vendor/.backups").exists());
+    // Chaque refus est au journal d'audit.
+    let audit = sandbox.read("hub/audit.jsonl");
+    for action in [
+        "agents.sync",
+        "agents.updates.check",
+        "agents.updates.apply",
+        "agents.skills.stage",
+        "agents.skills.apply",
+        "agents.rollback",
+        "agents.settings",
+    ] {
+        assert!(
+            audit
+                .lines()
+                .any(|line| line.contains(&format!("\"{}\"", action)) && line.contains("\"error\"")),
+            "{} absent du journal d'audit :\n{}",
+            action,
+            audit
+        );
+    }
+}
+
+#[test]
+fn la_page_synchronise_et_change_les_reglages() {
+    let mut sandbox = fixture("sync");
+    sandbox.serve();
+
+    // Un nouveau skill personnel : la synchronisation le branche et dit ce qu'elle a fait.
+    sandbox.write_agents(
+        "skills/fresh/SKILL.md",
+        &skill_md("fresh", "A new skill.", "Do it."),
+    );
+    let (status, done) = sandbox.page("POST", "/api/agents/sync", json!({}));
+    assert_eq!(status, 200, "{}", done);
+    assert_eq!(done["ok"], true, "{}", done);
+    assert!(
+        done["done"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| line.as_str().unwrap().contains("fresh")),
+        "{}",
+        done
+    );
+    assert!(is_link_to(
+        &sandbox.p("home/.claude/skills/fresh"),
+        &sandbox.agents("skills/fresh")
+    ));
+    // Le corps peut être vide : rien à faire la deuxième fois.
+    let (status, again) = sandbox.request("POST", "/api/agents/sync", Some(&sandbox.session), None);
+    assert_eq!(status, 200, "{}", again);
+    assert_eq!(again["done"], json!([]));
+    assert_eq!(again["errors"], json!([]));
+
+    // Réglages : validés, écrits en gardant les clés que McpHub ne connaît pas.
+    sandbox.write("mp/config/agents-updates.json", r#"{"kept": "as is"}"#);
+    let (status, saved) = sandbox.page(
+        "PUT",
+        "/api/agents/settings",
+        json!({"auto": true, "delay_days": 5, "trusted": ["demo"]}),
+    );
+    assert_eq!(status, 200, "{}", saved);
+    assert_eq!(saved["auto_update"]["auto"], true);
+    assert_eq!(saved["auto_update"]["delay_days"], 5);
+    assert_eq!(saved["auto_update"]["trusted"], json!(["demo"]));
+    let file: Value = serde_json::from_str(&sandbox.read("mp/config/agents-updates.json")).unwrap();
+    assert_eq!(
+        file,
+        json!({"kept": "as is", "auto": true, "delay_days": 5, "trusted": ["demo"]})
+    );
+    let (status, one) = sandbox.page("PUT", "/api/agents/settings", json!({"delay_days": 0}));
+    assert_eq!(status, 200, "{}", one);
+    assert_eq!(
+        one["auto_update"]["auto"], true,
+        "les autres réglages restent"
+    );
+    let (_, state) = sandbox.get("/api/agents/status");
+    assert_eq!(state["auto_update"]["delay_days"], 0);
+    assert_eq!(state["third_party"][0]["trusted"], true);
+
+    for body in [
+        json!({}),
+        json!({"auto": 1}),
+        json!({"delay_days": 31}),
+        json!({"delay_days": -2}),
+        json!({"delay_days": 1.5}),
+        json!({"trusted": ["absent"]}),
+        json!({"trusted": ["release"]}),
+        json!({"trusted": ["../demo"]}),
+        json!({"trusted": "demo"}),
+        json!({"surprise": true}),
+        json!([1, 2]),
+    ] {
+        let (status, refused) = sandbox.page("PUT", "/api/agents/settings", body.clone());
+        assert_eq!(status, 400, "{} -> {}", body, refused);
+        assert!(refused["error"].is_string(), "{}", refused);
+    }
+    let (status, _) = request(
+        sandbox.port,
+        "PUT",
+        "/api/agents/settings",
+        Some(&sandbox.session),
+        Some(&Value::String("not an object".into())),
+    );
+    assert_eq!(status, 400);
+    let file: Value = serde_json::from_str(&sandbox.read("mp/config/agents-updates.json")).unwrap();
+    assert_eq!(file["delay_days"], 0, "un refus n'écrit rien");
+    assert_eq!(file["trusted"], json!(["demo"]));
+
+    let audit = sandbox.read("hub/audit.jsonl");
+    assert!(
+        audit
+            .lines()
+            .any(|line| line.contains("\"agents.sync\"") && line.contains("\"ok\"")),
+        "{}",
+        audit
+    );
+    assert!(
+        audit.contains("agents.settings:auto,delay_days,trusted"),
+        "{}",
+        audit
+    );
+}
+
+#[test]
+fn un_skill_de_tiers_s_ajoute_se_met_a_jour_et_s_annule_depuis_la_page() {
+    let mut sandbox = Sandbox::new("vendor");
+    sandbox.setup();
+    sandbox.upstream("Alpha v1");
+    sandbox.serve();
+    let stored = sandbox.agents("vendor/alpha/SKILL.md");
+
+    // Ce que la page ne peut pas demander : tout ce qui n'est pas owner/repo ou https.
+    let local = sandbox.p("upstream").display().to_string();
+    for repo in [
+        local.as_str(),
+        "file:///tmp/repo",
+        "ssh://git@github.com/owner/repo",
+        "git@github.com:owner/repo.git",
+        "http://github.com/owner/repo",
+        "--upload-pack=touch /tmp/x",
+        "-x/y",
+        "../upstream",
+        "https://user:secret@github.com/owner/repo",
+    ] {
+        let (status, refused) =
+            sandbox.page("POST", "/api/agents/skills/stage", json!({"repo": repo}));
+        assert_eq!(status, 400, "{} -> {}", repo, refused);
+    }
+    for body in [
+        json!({}),
+        json!({"repo": 3}),
+        json!({"repo": UPSTREAM, "skill": "../alpha"}),
+        json!({"repo": UPSTREAM, "path": "../outside"}),
+        json!({"repo": UPSTREAM, "path": "/abs"}),
+        json!({"repo": UPSTREAM, "branch": "--upload-pack=x"}),
+    ] {
+        let (status, refused) = sandbox.page("POST", "/api/agents/skills/stage", body.clone());
+        assert_eq!(status, 400, "{} -> {}", body, refused);
+    }
+    assert!(
+        !sandbox.agents("vendor/.updates").exists(),
+        "un refus ne prépare rien"
+    );
+
+    // Préparer : le skill est décrit, rien n'est installé.
+    let (status, staged) = sandbox.page(
+        "POST",
+        "/api/agents/skills/stage",
+        json!({"repo": UPSTREAM}),
+    );
+    assert_eq!(status, 200, "{}", staged);
+    assert_eq!(staged["status"], "staged");
+    assert_eq!(staged["name"], "alpha");
+    assert_eq!(staged["repo"], UPSTREAM);
+    assert_eq!(staged["path"], "skills/alpha");
+    assert_eq!(staged["commit"].as_str().unwrap().len(), 40);
+    assert_eq!(staged["installed"], false);
+    assert_eq!(staged["review"]["new"], true);
+    assert_eq!(
+        staged["review"]["files"],
+        json!([{"path": "SKILL.md", "change": "added", "size": 49, "text": true}])
+    );
+    assert!(
+        staged["review"]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+Alpha v1"),
+        "{}",
+        staged
+    );
+    assert_eq!(staged["review"]["diff_truncated"], false);
+    assert!(!stored.exists(), "rien n'est installé avant Install");
+
+    // Installer : d'abord ce qui est refusé, puis la copie relue.
+    for body in [
+        json!({"name": "alpha"}),
+        json!({"repo": UPSTREAM}),
+        json!({"name": "../alpha", "repo": UPSTREAM}),
+        json!({"name": "alpha", "repo": local}),
+    ] {
+        let (status, refused) = sandbox.page("POST", "/api/agents/skills/apply", body.clone());
+        assert_eq!(status, 400, "{} -> {}", body, refused);
+    }
+    let (status, refused) = sandbox.page(
+        "POST",
+        "/api/agents/skills/apply",
+        json!({"name": "absent", "repo": UPSTREAM}),
+    );
+    assert_eq!(status, 409, "{}", refused);
+    assert_eq!(refused["code"], "nothing_staged");
+    let (status, refused) = sandbox.page(
+        "POST",
+        "/api/agents/skills/apply",
+        json!({"name": "alpha", "repo": "https://skills.test.invalid/demo/elsewhere"}),
+    );
+    assert_eq!(status, 409, "préparé depuis un autre dépôt : {}", refused);
+    assert_eq!(refused["code"], "conflict");
+    assert!(!stored.exists());
+
+    let (status, installed) = sandbox.page(
+        "POST",
+        "/api/agents/skills/apply",
+        json!({"name": "alpha", "repo": UPSTREAM}),
+    );
+    assert_eq!(status, 200, "{}", installed);
+    assert_eq!(installed["name"], "alpha");
+    assert_eq!(installed["sync"]["ok"], true, "{}", installed);
+    assert!(std::fs::read_to_string(&stored)
+        .unwrap()
+        .contains("Alpha v1"));
+    assert!(
+        is_link_to(
+            &sandbox.p("home/.claude/skills/alpha"),
+            &sandbox.agents("vendor/alpha")
+        ),
+        "installer synchronise les outils"
+    );
+
+    // Rien de neuf en amont.
+    let (status, checked) = sandbox.page("POST", "/api/agents/updates/check", json!({}));
+    assert_eq!(status, 200, "{}", checked);
+    assert_eq!(checked["updates"], 0, "{}", checked);
+    assert_eq!(checked["up_to_date"], 1);
+    assert_eq!(checked["items"][0]["status"], "up_to_date");
+
+    // L'amont avance : la vérification prépare et montre le diff, sans rien appliquer.
+    sandbox.upstream_commit("Alpha v2");
+    let (status, checked) = sandbox.page("POST", "/api/agents/updates/check", json!({}));
+    assert_eq!(status, 200, "{}", checked);
+    assert_eq!(checked["updates"], 1, "{}", checked);
+    assert_eq!(checked["diff_limit_bytes"], 65_536);
+    let item = &checked["items"][0];
+    assert_eq!(item["kind"], "skill");
+    assert_eq!(item["name"], "alpha");
+    assert_eq!(item["status"], "update");
+    assert_eq!(item["review"]["files"][0]["change"], "modified");
+    let diff = item["review"]["diff"].as_str().unwrap();
+    assert!(
+        diff.contains("-Alpha v1") && diff.contains("+Alpha v2"),
+        "{}",
+        diff
+    );
+    assert!(std::fs::read_to_string(&stored)
+        .unwrap()
+        .contains("Alpha v1"));
+    let (_, state) = sandbox.get("/api/agents/status");
+    assert_eq!(state["third_party"][0]["update_ready"], true, "{}", state);
+    let (_, read) = sandbox.get("/api/agents/item?type=skill&name=alpha");
+    assert_eq!(read["update"]["to_commit"], item["review"]["to_commit"]);
+
+    // Appliquer une mise à jour : une seule, nommée.
+    for body in [
+        json!({"name": "alpha"}),
+        json!({"kind": "rule", "name": "alpha"}),
+        json!({"kind": "skill", "name": "../alpha"}),
+        json!({"kind": "skill"}),
+    ] {
+        let (status, refused) = sandbox.page("POST", "/api/agents/updates/apply", body.clone());
+        assert_eq!(status, 400, "{} -> {}", body, refused);
+    }
+    let (status, refused) = sandbox.page(
+        "POST",
+        "/api/agents/updates/apply",
+        json!({"kind": "skill", "name": "absent"}),
+    );
+    assert_eq!(status, 404, "{}", refused);
+    let (status, refused) = sandbox.page(
+        "POST",
+        "/api/agents/updates/apply",
+        json!({"kind": "plugin", "name": "alpha"}),
+    );
+    assert_eq!(status, 404, "{}", refused);
+    let (status, applied) = sandbox.page(
+        "POST",
+        "/api/agents/updates/apply",
+        json!({"kind": "skill", "name": "alpha"}),
+    );
+    assert_eq!(status, 200, "{}", applied);
+    assert!(applied["backup"]
+        .as_str()
+        .unwrap()
+        .contains(".backups/alpha/"));
+    assert!(std::fs::read_to_string(&stored)
+        .unwrap()
+        .contains("Alpha v2"));
+    let (status, refused) = sandbox.page(
+        "POST",
+        "/api/agents/updates/apply",
+        json!({"kind": "skill", "name": "alpha"}),
+    );
+    assert_eq!(status, 409, "déjà appliquée : {}", refused);
+    assert_eq!(refused["code"], "nothing_staged");
+    let (_, state) = sandbox.get("/api/agents/status");
+    assert_eq!(state["third_party"][0]["update_ready"], false);
+    assert_eq!(state["third_party"][0]["has_backup"], true);
+
+    // Annuler : la copie précédente revient, et cette version n'est plus proposée d'office.
+    for body in [json!({}), json!({"name": "../alpha"}), json!({"name": 4})] {
+        let (status, refused) = sandbox.page("POST", "/api/agents/rollback", body.clone());
+        assert_eq!(status, 400, "{} -> {}", body, refused);
+    }
+    let (status, refused) = sandbox.page("POST", "/api/agents/rollback", json!({"name": "absent"}));
+    assert_eq!(status, 404, "{}", refused);
+    let (status, undone) = sandbox.page("POST", "/api/agents/rollback", json!({"name": "alpha"}));
+    assert_eq!(status, 200, "{}", undone);
+    assert_eq!(undone["restored"], true);
+    assert!(std::fs::read_to_string(&stored)
+        .unwrap()
+        .contains("Alpha v1"));
+    let (_, state) = sandbox.get("/api/agents/status");
+    assert_eq!(
+        state["updates"]["rejected"][0]["name"], "alpha",
+        "{}",
+        state
+    );
+    assert_eq!(state["third_party"][0]["has_backup"], false);
+    let (status, refused) = sandbox.page("POST", "/api/agents/rollback", json!({"name": "alpha"}));
+    assert_eq!(status, 409, "plus rien à annuler : {}", refused);
+    assert_eq!(refused["code"], "no_backup");
+
+    let audit = sandbox.read("hub/audit.jsonl");
+    for action in [
+        format!("agents.skills.stage:{}", UPSTREAM),
+        "agents.skills.apply:alpha".to_string(),
+        "agents.updates.check".to_string(),
+        "agents.updates.apply:skill/alpha".to_string(),
+        "agents.rollback:alpha".to_string(),
+    ] {
+        assert!(
+            audit
+                .lines()
+                .any(|line| line.contains(&action) && line.contains("\"ok\"")),
+            "{} absent du journal d'audit :\n{}",
+            action,
+            audit
+        );
+    }
+}
+
+#[test]
+fn un_depot_a_plusieurs_skills_demande_lequel() {
+    let mut sandbox = Sandbox::new("choose");
+    sandbox.setup();
+    sandbox.upstream("Alpha v1");
+    sandbox.write(
+        "upstream/skills/beta/SKILL.md",
+        &skill_md("beta", "Second.", "Beta v1"),
+    );
+    let repo = sandbox.p("upstream");
+    sandbox.git(&repo, &["add", "-A"]);
+    sandbox.git(&repo, &["commit", "--quiet", "-m", "beta"]);
+    sandbox.serve();
+
+    let (status, choice) = sandbox.page(
+        "POST",
+        "/api/agents/skills/stage",
+        json!({"repo": UPSTREAM}),
+    );
+    assert_eq!(status, 200, "{}", choice);
+    assert_eq!(choice["status"], "choose");
+    assert_eq!(choice["choose"], json!(["alpha", "beta"]));
+    assert!(
+        !sandbox.agents("vendor/.updates/alpha").exists(),
+        "rien n'est préparé"
+    );
+    let (status, staged) = sandbox.page(
+        "POST",
+        "/api/agents/skills/stage",
+        json!({"repo": UPSTREAM, "skill": "beta", "branch": "main"}),
+    );
+    assert_eq!(status, 200, "{}", staged);
+    assert_eq!(staged["name"], "beta");
+    assert_eq!(staged["branch"], "main");
+    let (status, missing) = sandbox.page(
+        "POST",
+        "/api/agents/skills/stage",
+        json!({"repo": UPSTREAM, "skill": "gamma"}),
+    );
+    assert_eq!(status, 502, "{}", missing);
+    assert_eq!(missing["code"], "fetch_failed");
+}
+
+#[test]
+fn une_seule_operation_a_la_fois() {
+    let mut sandbox = Sandbox::new("busy");
+    sandbox.setup();
+    // Un `git` qui dit qu'il a démarré puis attend qu'on le libère : l'opération reste en
+    // cours aussi longtemps que l'essai le veut.
+    sandbox.executable(
+        "bin/git",
+        r#"#!/bin/sh
+PATH=/bin:/usr/bin
+touch "$HOME/git-started"
+n=0
+while [ ! -f "$HOME/git-release" ] && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n+1)); done
+echo "fatal: unable to access the test repository" >&2
+exit 128
+"#,
+    );
+    sandbox.serve();
+
+    let port = sandbox.port;
+    let session = sandbox.session.clone();
+    let first = std::thread::spawn(move || {
+        request(
+            port,
+            "POST",
+            "/api/agents/skills/stage",
+            Some(&session),
+            Some(&json!({"repo": "owner/repo"})),
+        )
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !sandbox.p("home/git-started").exists() {
+        assert!(
+            Instant::now() < deadline,
+            "la première opération n'a pas démarré"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    for (method, path, body) in [
+        ("POST", "/api/agents/sync", json!({})),
+        ("POST", "/api/agents/updates/check", json!({})),
+        ("POST", "/api/agents/rollback", json!({"name": "demo"})),
+        ("PUT", "/api/agents/settings", json!({"delay_days": 2})),
+    ] {
+        let (status, busy) = sandbox.page(method, path, body);
+        assert_eq!(status, 409, "{} {} -> {}", method, path, busy);
+        assert_eq!(busy["code"], "busy");
+        assert_eq!(busy["running"], "fetch a skill");
+    }
+    assert!(!sandbox.p("mp/config/agents-updates.json").exists());
+    // Les lectures, elles, ne sont jamais bloquées.
+    let (status, _) = sandbox.get("/api/agents/status");
+    assert_eq!(status, 200);
+
+    sandbox.write("home/git-release", "");
+    let (status, failed) = first.join().unwrap();
+    assert_eq!(status, 502, "{}", failed);
+    assert_eq!(failed["code"], "fetch_failed");
+    assert!(
+        failed["error"]
+            .as_str()
+            .unwrap()
+            .contains("unable to access the test repository"),
+        "{}",
+        failed
+    );
+    // La place est rendue.
+    let (status, done) = sandbox.page("PUT", "/api/agents/settings", json!({"delay_days": 2}));
+    assert_eq!(status, 200, "{}", done);
+}
