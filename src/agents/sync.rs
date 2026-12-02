@@ -3029,12 +3029,17 @@ pub fn recent_errors(max: usize) -> Vec<String> {
     errors
 }
 
+/// Ce qu'un débranchement a retiré : les outils retirés, ceux qui restent branchés, et le
+/// compte rendu.
+struct Unwired {
+    removed: Vec<String>,
+    remaining: Vec<String>,
+    report: Report,
+}
+
 /// Le débranchement de `agents uninstall` : retire ce que le manifeste liste pour les outils
 /// demandés (tous sans `--tools`). `None` quand il n'y a pas de manifeste : rien à retirer.
-fn uninstall_run(
-    paths: &Paths,
-    args: &[String],
-) -> Result<Option<(Vec<String>, Vec<String>, Report)>, WiringRefusal> {
+fn uninstall_run(paths: &Paths, args: &[String]) -> Result<Option<Unwired>, WiringRefusal> {
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let unreadable = |e: String| {
         refusal(
@@ -3095,7 +3100,11 @@ fn uninstall_run(
             ctx.fail(e);
         }
     }
-    Ok(Some((removed, remaining, ctx.report)))
+    Ok(Some(Unwired {
+        removed,
+        remaining,
+        report: ctx.report,
+    }))
 }
 
 /// Point d'entrée de `agents uninstall [--tools a,b] [--dry-run]`.
@@ -3105,7 +3114,7 @@ pub fn uninstall_agents(args: &[String]) -> i32 {
         return 1;
     };
     let (removed, report) = match uninstall_run(&paths, args) {
-        Ok(Some((removed, _, report))) => (removed, report),
+        Ok(Some(unwired)) => (unwired.removed, unwired.report),
         Ok(None) => {
             println!(
                 "Nothing to remove: no {}",
@@ -3150,7 +3159,7 @@ pub fn uninstall_now(args: &[String]) -> Result<WiringOutcome, WiringRefusal> {
     let paths =
         Paths::from_env().ok_or_else(|| refusal(1, "Cannot find home directory".to_string()))?;
     let dry_run = args.iter().any(|a| a == "--dry-run");
-    let Some((removed, tools, report)) = uninstall_run(&paths, args)? else {
+    let Some(unwired) = uninstall_run(&paths, args)? else {
         return Ok(WiringOutcome {
             dry_run,
             ..WiringOutcome::default()
@@ -3159,11 +3168,11 @@ pub fn uninstall_now(args: &[String]) -> Result<WiringOutcome, WiringRefusal> {
     Ok(WiringOutcome {
         dry_run,
         created: false,
-        removed,
-        tools,
-        done: report.done,
-        skipped: report.skipped,
-        errors: report.errors,
+        removed: unwired.removed,
+        tools: unwired.remaining,
+        done: unwired.report.done,
+        skipped: unwired.report.skipped,
+        errors: unwired.report.errors,
     })
 }
 

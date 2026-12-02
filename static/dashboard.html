@@ -1410,8 +1410,8 @@ function agentTools(status){return (Array.isArray(status.tools)?status.tools:[])
 function agentToolPill(t){
   const name=esc(t.name),running=toolBusy===t.id,off=toolBusy?' disabled':'';
   const button=toolPending===t.id?''
-    :t.wired?`<button type="button" class="btn${running?' busy':''}" aria-label="Disconnect ${name}"${off} onclick="toolDisconnectAsk(this)">${running?'Disconnecting':'Disconnect'}</button>`
-    :`<button type="button" class="btn${t.detected?' btn-tint':''}${running?' busy':''}" aria-label="Connect ${name}"${off} onclick="toolConnect(this)">${running?'Connecting':'Connect'}</button>`;
+    :t.wired?`<button type="button" class="btn${running?' busy':''}" aria-label="${running?'Disconnecting':'Disconnect'} ${name}"${off} onclick="toolDisconnectAsk(this)">${running?'Disconnecting':'Disconnect'}</button>`
+    :`<button type="button" class="btn${t.detected?' btn-tint':''}${running?' busy':''}" aria-label="${running?'Connecting':'Connect'} ${name}"${off} onclick="toolConnect(this)">${running?'Connecting':'Connect'}</button>`;
   return `<span class="svc" data-tool="${esc(t.id)}" data-name="${name}"><i class="dot${t.wired?'':' off'}" aria-hidden="true"></i>${name}${button}</span>`;
 }
 function agentsToolsHtml(status){
@@ -1422,7 +1422,7 @@ function agentsToolsHtml(status){
     +wired.map(agentToolPill).join('')
     +(found.length?'<span class="muted">Found on this machine</span>'+found.map(agentToolPill).join(''):'')
     +`<span class="by">Folder <span class="mono">${esc(status.agents_dir)}</span></span>`
-    +(asked?`<div class="confirm" role="alert" data-tool="${esc(asked.id)}" data-name="${esc(asked.name)}"><span>Disconnect <b>${esc(asked.name)}</b>? McpHub removes what it added there: your rules, the links to your skills, the plugins it installed and the enforced settings it wrote. Your agents folder keeps everything, and what ${esc(asked.name)} had before McpHub stays as it was.</span><button type="button" class="btn" onclick="toolDisconnectCancel(this)">Keep connected</button><button type="button" class="btn btn-danger solid" onclick="toolDisconnect(this)">Disconnect</button></div>`:'')
+    +(asked?`<div class="confirm" role="alert" data-tool="${esc(asked.id)}" data-name="${esc(asked.name)}"><span>Disconnect <b>${esc(asked.name)}</b>? McpHub removes what it added there: your rules, the links to your skills, the plugins it installed and the enforced settings it wrote. Your agents folder keeps everything, and McpHub leaves alone what it did not write in ${esc(asked.name)}.</span><button type="button" class="btn" onclick="toolDisconnectCancel(this)">Keep connected</button><button type="button" class="btn btn-danger solid" onclick="toolDisconnect(this)">Disconnect</button></div>`:'')
     +(others.length?`<details${toolsOpen?' open':''} ontoggle="toolsOpen=this.open"><summary>${plural(others.length,'other tool')} McpHub can connect</summary><p>Not found on this machine. You can connect one anyway: McpHub writes your rules and skills where that tool reads them, ready for the day you install it.</p><div class="connect">${others.map(agentToolPill).join('')}</div></details>`:'')
     +toolProblem;
 }
@@ -1443,7 +1443,12 @@ async function toolWrite(t,connect){
     if(errors.length)toolProblem=agentsPanel('bad',`${connect?'Connecting':'Disconnecting'} ${t.name} finished with ${plural(errors.length,'error')}`,'Sync now tries again.',errors);
     else notify(t.name+(connect?' connected':' disconnected'));
   }catch(e){toolProblem=agentsPanel('bad',`${t.name} was not ${connect?'connected':'disconnected'}`,e.message)}
-  toolBusy=null;await fetchSkills();toolFocus(t.id);
+  toolBusy=null;await fetchSkills();
+  // Un outil que la machine n'a pas retourne dans la liste repliée : elle s'ouvre, pour que
+  // le focus y retrouve son bouton.
+  const now=agentTools(agentStatus||{}).find(x=>x.id===t.id);
+  if(now&&!now.wired&&!now.detected&&!toolsOpen){toolsOpen=true;renderSkills()}
+  toolFocus(t.id);
 }
 function toolConnect(button){return toolWrite(toolOf(button),true)}
 function toolDisconnect(button){return toolWrite(toolOf(button),false)}
