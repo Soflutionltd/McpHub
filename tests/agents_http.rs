@@ -23,6 +23,10 @@ struct Sandbox {
     child: Option<Child>,
     port: u16,
     session: String,
+    /// Faux : `MCPHUB_AGENTS_DIR` n'est pas fixé, le dossier est résolu comme chez un utilisateur.
+    custom_agents: bool,
+    /// Période de la synchronisation de fond, en secondes (sinon celle du démon).
+    sync_every: Option<u64>,
 }
 
 impl Sandbox {
@@ -53,6 +57,8 @@ impl Sandbox {
             child: None,
             port: 0,
             session: String::new(),
+            custom_agents: true,
+            sync_every: None,
         }
     }
 
@@ -92,10 +98,15 @@ impl Sandbox {
             .env("HOME", self.p("home"))
             .env("TMPDIR", std::env::temp_dir())
             .env("MCPHUB_HOME", self.p("hub"))
-            .env("MCPHUB_AGENTS_DIR", self.p("mp/agents"))
             .env("MCPHUB_VAULT_BACKEND", "file")
             .env("MCPHUB_PROJECTS", self.p("hub/projects.json"))
             .env("MCPHUB_AUTO_UPDATE", "0");
+        if self.custom_agents {
+            command.env("MCPHUB_AGENTS_DIR", self.p("mp/agents"));
+        }
+        if let Some(secs) = self.sync_every {
+            command.env("MCPHUB_AGENTS_SYNC_EVERY", secs.to_string());
+        }
         command
     }
 
@@ -1085,4 +1096,107 @@ exit 128
     // La place est rendue.
     let (status, done) = sandbox.page("PUT", "/api/agents/settings", json!({"delay_days": 2}));
     assert_eq!(status, 200, "{}", done);
+}
+
+/// Vrai dès que `check` l'est, faux s'il ne l'est toujours pas au bout de `limit`.
+fn eventually(limit: Duration, check: impl Fn() -> bool) -> bool {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if check() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    check()
+}
+
+#[test]
+fn le_demon_synchronise_le_dossier_du_hub_et_jamais_l_ancien_emplacement() {
+    let skill = |name: &str| skill_md(name, "A skill.", "Do it.");
+
+    // Le dossier est celui du hub : le démon le garde branché, sans session ni requête.
+    let mut hub = Sandbox::new("auto-sync-hub");
+    hub.custom_agents = false;
+    hub.sync_every = Some(1);
+    hub.write("hub/agents/skills/first/SKILL.md", &skill("first"));
+    hub.write(
+        "hub/agents-state/config/agents-updates.json",
+        r#"{"auto":true}"#,
+    );
+    hub.setup();
+    hub.serve();
+    let (_, status) = hub.get("/api/agents/status");
+    assert_eq!(
+        status["agents_dir"],
+        hub.p("hub/agents").display().to_string()
+    );
+    hub.write("hub/agents/skills/late/SKILL.md", &skill("late"));
+    let link = hub.p("home/.claude/skills/late");
+    assert!(
+        eventually(Duration::from_secs(20), || is_link_to(
+            &link,
+            &hub.p("hub/agents/skills/late")
+        )),
+        "the background sync wires a new skill"
+    );
+    // Les mises à jour automatiques sont allumées et n'ont jamais tourné : la passe est due.
+    let state = hub.p("hub/agents-state/state/agents-updates.json");
+    assert!(
+        eventually(Duration::from_secs(20), || {
+            std::fs::read_to_string(&state)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .is_some_and(|state| state["last_run"].as_u64().unwrap_or(0) > 0)
+        }),
+        "the background pass runs the automatic update when it is due"
+    );
+    // Éteint dans les réglages : plus rien, sans redémarrer.
+    hub.write(
+        "hub/config.json",
+        r#"{"servers":{},"settings":{"preload":"none","agents":{"autoSync":false}}}"#,
+    );
+    std::thread::sleep(Duration::from_millis(2500));
+    hub.write("hub/agents/skills/off/SKILL.md", &skill("off"));
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(
+        std::fs::symlink_metadata(hub.p("home/.claude/skills/off")).is_err(),
+        "agents.autoSync off: no background sync"
+    );
+
+    // À l'ancien emplacement, MemoryPilot synchronise encore : le démon n'y touche pas.
+    let mut legacy = Sandbox::new("auto-sync-legacy");
+    legacy.custom_agents = false;
+    legacy.sync_every = Some(1);
+    legacy.write(
+        "home/.MemoryPilot/agents/skills/first/SKILL.md",
+        &skill("first"),
+    );
+    legacy.setup();
+    assert!(is_link_to(
+        &legacy.p("home/.claude/skills/first"),
+        &legacy.p("home/.MemoryPilot/agents/skills/first")
+    ));
+    legacy.serve();
+    let (_, status) = legacy.get("/api/agents/status");
+    assert_eq!(
+        status["agents_dir"],
+        legacy.p("home/.MemoryPilot/agents").display().to_string()
+    );
+    legacy.write(
+        "home/.MemoryPilot/agents/skills/late/SKILL.md",
+        &skill("late"),
+    );
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(
+        std::fs::symlink_metadata(legacy.p("home/.claude/skills/late")).is_err(),
+        "no background sync at the former location"
+    );
+    assert!(!legacy.p("hub/agents").exists() && !legacy.p("hub/agents-state").exists());
+    // La synchronisation demandée, elle, marche toujours là-bas.
+    let (status, done) = legacy.page("POST", "/api/agents/sync", json!({}));
+    assert_eq!(status, 200, "{}", done);
+    assert!(is_link_to(
+        &legacy.p("home/.claude/skills/late"),
+        &legacy.p("home/.MemoryPilot/agents/skills/late")
+    ));
 }

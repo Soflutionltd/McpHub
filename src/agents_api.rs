@@ -7,11 +7,15 @@
 //! même binaire (`McpHub agents <commande> --json`), limité en durée, dont la sortie JSON est
 //! rendue telle quelle. Une seule à la fois : une deuxième reçoit 409.
 //!
+//! La synchronisation de fond (`auto_sync_loop`) passe par le même processus enfant et prend
+//! la même place : elle remplace celle que MemoryPilot lançait à chaque début de session, et
+//! ne tourne que sur le dossier du hub.
+//!
 //! Ce module valide ce qui vient de la page avant de le passer à la commande. La ligne de
 //! commande accepte un chemin local ou une adresse SSH pour un dépôt ; la page, seulement
 //! `owner/repo`, `owner/repo@skill` ou une adresse https.
 
-use mcp_hub::agents::{auto_update, manage};
+use mcp_hub::agents::{auto_update, layout, manage, sync};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -360,6 +364,81 @@ async fn run(args: &[&str], limit: Duration) -> Reply {
     }
 }
 
+// ─── Synchronisation de fond ─────────────────────────────────────────────
+
+/// Une synchronisation qui n'a rien à faire coûte environ 0,1 s de processeur (mesuré sur un
+/// dossier de 87 skills et 3 plugins, 21 Mo, binaire de release, lancement du processus
+/// compris) : toutes les deux minutes, c'est moins de 0,1 % d'un cœur, et un skill ajouté à
+/// la main est branché en deux minutes au plus.
+const AUTO_SYNC_EVERY: Duration = Duration::from_secs(120);
+/// Première passe peu après le démarrage, une fois les serveurs lancés.
+const AUTO_SYNC_FIRST: Duration = Duration::from_secs(30);
+/// Remplace les deux délais, en secondes (essais).
+const AUTO_SYNC_EVERY_VARIABLE: &str = "MCPHUB_AGENTS_SYNC_EVERY";
+
+/// Le réglage `agents.autoSync` de `config.json`, vrai tant qu'il n'y est pas écrit `false`.
+/// Relu à chaque passe : l'interrupteur de la page agit sans redémarrer.
+fn auto_sync_setting() -> bool {
+    let config = std::fs::read_to_string(crate::instance::hub_dir().join("config.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+    config.and_then(|config| config.pointer("/settings/agents/autoSync").cloned())
+        != Some(json!(false))
+}
+
+/// Faut-il synchroniser en fond ? Seulement le dossier du hub, une fois branché : à l'ancien
+/// emplacement, MemoryPilot le fait à chaque début de session, et les deux se marcheraient
+/// dessus.
+fn auto_sync_wanted(enabled: bool, location: layout::Location, set_up: bool) -> bool {
+    enabled && location == layout::Location::Hub && set_up
+}
+
+/// Une passe de fond : la synchronisation (qui n'écrit rien quand rien n'a changé), puis la
+/// mise à jour automatique quand elle est due. Sautée quand une écriture est en cours.
+async fn auto_sync_pass() {
+    if !auto_sync_wanted(auto_sync_setting(), layout::location(), sync::is_set_up()) {
+        return;
+    }
+    let Ok(_running) = Running::begin("background sync") else {
+        return;
+    };
+    if let Err(reply) = run_child(&["sync"], SYNC_LIMIT).await {
+        eprintln!(
+            "[McpHub][WARN] agents: background sync: {}",
+            reply.failure().unwrap_or_default()
+        );
+        return;
+    }
+    if !auto_update::due() {
+        return;
+    }
+    match run_child(&["auto-update"], CHECK_LIMIT).await {
+        Ok((0, _)) => {}
+        Ok((_, value)) => eprintln!(
+            "[McpHub][WARN] agents: background update: {}",
+            value["error"].as_str().unwrap_or("failed")
+        ),
+        Err(reply) => eprintln!(
+            "[McpHub][WARN] agents: background update: {}",
+            reply.failure().unwrap_or_default()
+        ),
+    }
+}
+
+/// Boucle du démon : garde les outils branchés sur le dossier des agents.
+pub async fn auto_sync_loop() {
+    let forced = std::env::var(AUTO_SYNC_EVERY_VARIABLE)
+        .ok()
+        .and_then(|secs| secs.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs);
+    tokio::time::sleep(forced.unwrap_or(AUTO_SYNC_FIRST)).await;
+    loop {
+        auto_sync_pass().await;
+        tokio::time::sleep(forced.unwrap_or(AUTO_SYNC_EVERY)).await;
+    }
+}
+
 // ─── Écritures ───────────────────────────────────────────────────────────
 
 /// Une route d'écriture de `/api/agents/`.
@@ -678,6 +757,18 @@ pub async fn write(write: Write, body: &str) -> Outcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn la_synchronisation_de_fond_ne_tourne_que_sur_le_dossier_du_hub() {
+        use layout::Location;
+        assert!(auto_sync_wanted(true, Location::Hub, true));
+        // À l'ancien emplacement, MemoryPilot synchronise encore.
+        assert!(!auto_sync_wanted(true, Location::Legacy, true));
+        assert!(!auto_sync_wanted(true, Location::Custom, true));
+        // Pas encore branché, ou éteint dans les réglages.
+        assert!(!auto_sync_wanted(true, Location::Hub, false));
+        assert!(!auto_sync_wanted(false, Location::Hub, true));
+    }
 
     #[test]
     fn un_depot_est_un_nom_github_ou_une_adresse_https() {

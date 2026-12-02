@@ -1931,3 +1931,19 @@ fn ce_qui_reste_a_l_ancien_chemin_est_dit() {
         "moved all the same"
     );
 }
+
+#[test]
+fn une_passe_de_mise_a_jour_rend_un_document_json() {
+    let home = Home::new("auto-update-json");
+    home.mkdirs(&[".claude"]);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    let out = home.stdout(&["agents", "auto-update", "--json"]);
+    let answer: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(
+        answer,
+        serde_json::json!({"ok": true, "updated": [], "held": [], "waiting": 0})
+    );
+    let state: Value =
+        serde_json::from_str(&home.read(".McpHub/agents-state/state/agents-updates.json")).unwrap();
+    assert!(state["last_run"].as_u64().unwrap() > 0);
+}

@@ -1744,6 +1744,7 @@ function renderSettings(){
       ${sChoice('mediaProfile','Media in results','Which image formats a tool result may carry inline. safe allows PNG, JPEG and GIF, cursor-rich adds WebP, raw passes any media through untouched.',[['safe','safe'],['cursor-rich','cursor-rich'],['raw','raw']])}
       ${sNumber('requestTimeoutSecs','Request timeout','A tool call with no answer after this long is abandoned.',1,3600,'seconds')}
       ${sSwitch('agents.serveSkills','Serve skills over MCP','Agents that read skills from an MCP server (Claude Code 2.1.331 or later) get the skills of your agents folder straight from McpHub, named McpHub:<skill> after the server entry in its config. Takes effect when the agent restarts its McpHub server. Off: skills reach your tools only as files. With both, a tool that reads both lists each skill twice.')}
+      ${sSwitch('agents.autoSync','Keep tools in sync','McpHub checks your agents folder every two minutes and wires new skills, rule changes and plugins into your tools; when automatic updates are on, it also runs them once a day. Only when the folder lives in the McpHub folder (after McpHub agents move): at ~/.MemoryPilot/agents, MemoryPilot still does it at each session start. Off: use Sync on the Skills page, or McpHub agents sync.')}
       ${sNumber('deferAfterSecs','Answer "still running" after','A longer call gives the agent a job number and keeps running, the agent reads the result later. 0: never, the agent waits for the end.',0,3600,'seconds')}
     </div>
     <h2>Starting and stopping servers</h2>

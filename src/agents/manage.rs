@@ -1032,6 +1032,34 @@ fn rollback_json(args: &[String]) -> Answer {
     }
 }
 
+/// `agents auto-update --json` : une passe de mise à jour automatique, seule.
+fn auto_update_json() -> Answer {
+    let mut answer = fail(
+        "busy",
+        "An update run is in progress: try again in a moment.",
+    );
+    super::try_alone_on_updates(|| {
+        answer = match auto_update::run_pass() {
+            Ok(pass) => (
+                0,
+                json!({
+                    "ok": true,
+                    "updated": pass.updated,
+                    "held": pass
+                        .held
+                        .iter()
+                        .map(|(name, reason)| json!({"name": name, "reason": reason}))
+                        .collect::<Vec<_>>(),
+                    "waiting": pass.waiting,
+                }),
+            ),
+            Err(error) => fail("not_set_up", error),
+        };
+        0
+    });
+    answer
+}
+
 /// Une commande `McpHub agents <commande> ... --json` : écrit un seul document JSON sur la
 /// sortie standard et rend le code de sortie. `None` pour une commande qui n'a pas de
 /// variante `--json`.
@@ -1055,6 +1083,7 @@ pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
         "add-skill" if apply => apply_skill_json(args),
         "add-skill" => stage_skill_json(args),
         "rollback-update" => rollback_json(args),
+        "auto-update" => auto_update_json(),
         "move" => super::relocate::move_json(args),
         _ => return None,
     };

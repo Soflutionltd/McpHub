@@ -2722,6 +2722,7 @@ fn open_login_page() {
 /// Start full server: dashboard + SSE transport. For `McpHub serve` and default mode.
 pub async fn start_server(proxy: Arc<ProxyServer>) {
     tokio::spawn(crate::token_watch::run_loop());
+    tokio::spawn(crate::agents_api::auto_sync_loop());
     start_http(Some(proxy), Some(Arc::new(SseManager::new())), false).await;
 }
 

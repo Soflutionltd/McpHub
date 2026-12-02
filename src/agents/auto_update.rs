@@ -1168,17 +1168,19 @@ fn agents_dir() -> Result<PathBuf, String> {
     Ok(agents)
 }
 
-/// Point d'entrée de `agents auto-update`, à appeler avec le verrou des passes
-/// (`alone_on_updates`) : une passe maintenant, quel que soit le réglage (le réglage décide
-/// seulement si `due()` en demande une).
-pub fn run_once() -> i32 {
-    let agents = match agents_dir() {
-        Ok(agents) => agents,
-        Err(error) => {
-            eprintln!("{}", error);
-            return 1;
-        }
-    };
+/// Ce qu'une passe a fait : les éléments mis à jour, ceux retenus (nom, raison) et le nombre
+/// de ceux qui attendent la fin du délai.
+#[derive(Debug, Default, PartialEq)]
+pub struct Pass {
+    pub updated: Vec<String>,
+    pub held: Vec<(String, String)>,
+    pub waiting: usize,
+}
+
+/// Une passe maintenant, quel que soit le réglage (le réglage décide seulement si `due()` en
+/// demande une). À appeler avec le verrou des passes (`alone_on_updates`).
+pub fn run_pass() -> Result<Pass, String> {
+    let agents = agents_dir()?;
     // Personne n'est là pour taper un mot de passe : Git doit échouer, pas attendre.
     std::env::set_var("GIT_TERMINAL_PROMPT", "0");
     let now = now_secs();
@@ -1213,17 +1215,37 @@ pub fn run_once() -> i32 {
         .values()
         .filter(|item| item.candidate.is_some() && item.held.is_none())
         .count();
+    Ok(Pass {
+        updated: out.updated,
+        held: out
+            .held
+            .into_iter()
+            .map(|held| (held.name, held.reason))
+            .collect(),
+        waiting,
+    })
+}
+
+/// Point d'entrée de `agents auto-update`, à appeler avec le verrou des passes.
+pub fn run_once() -> i32 {
+    let pass = match run_pass() {
+        Ok(pass) => pass,
+        Err(error) => {
+            eprintln!("{}", error);
+            return 1;
+        }
+    };
     println!(
         "{} updated, {} held back, {} waiting for the delay",
-        out.updated.len(),
-        out.held.len(),
-        waiting
+        pass.updated.len(),
+        pass.held.len(),
+        pass.waiting
     );
-    for name in &out.updated {
+    for name in &pass.updated {
         println!("  updated: {}", name);
     }
-    for held in &out.held {
-        println!("  held back: {} ({})", held.name, held.reason);
+    for (name, reason) in &pass.held {
+        println!("  held back: {} ({})", name, reason);
     }
     0
 }
