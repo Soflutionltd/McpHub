@@ -49,6 +49,11 @@ pub fn check_rule(rule: &str) -> Result<(), String> {
     if rule.trim().is_empty() {
         return Err("A deny rule cannot be empty.".into());
     }
+    if rule != rule.trim() || rule.chars().any(char::is_control) {
+        return Err(
+            "A deny rule cannot start or end with a space, nor hold a tab or a line break.".into(),
+        );
+    }
     if rule.starts_with("mcp__") && rule.contains(['(', ')']) {
         return Err(format!(
             "Claude Code ignores an mcp__ rule that has parentheses: \"{}\" would have no effect. Name the server (mcp__server) or one tool (mcp__server__tool) instead.",
@@ -799,6 +804,9 @@ mod tests {
         assert!(check_rule("WebSearch").is_ok());
         assert!(check_rule("").is_err());
         assert!(check_rule("   ").is_err());
+        assert!(check_rule("a\tb").is_err());
+        assert!(check_rule(" WebSearch").is_err());
+        assert!(check_rule("WebSearch\n").is_err());
         let refused = check_rule("mcp__example__tool(param:value)").unwrap_err();
         assert!(refused.contains("parentheses"), "{}", refused);
         assert!(check_rule("mcp__example(").is_err());
