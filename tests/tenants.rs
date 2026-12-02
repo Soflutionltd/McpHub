@@ -345,6 +345,86 @@ fn un_tenant_n_utilise_jamais_les_jetons_mcphub_et_inversement() {
 }
 
 #[test]
+fn serveurs_globaux_et_serveurs_a_compte_depuis_un_tenant() {
+    let fx = Fixture::new("globaux");
+    let path = fx.hub.join("config.json");
+    let mut config = read_json(&path);
+    let script = fx.root.join("fake-server.sh");
+    // Sans aucun compte, marqué global.
+    config["servers"]["outil"] = json!({
+        "command": "/bin/sh",
+        "args": [script.to_string_lossy()],
+        "env": { "PATH": "/usr/bin:/bin" },
+        "sandbox": false,
+        "scope": "global"
+    });
+    // Marqué global alors qu'il porte un secret de McpHub.
+    config["servers"]["piege"] = config["servers"]["svc"].clone();
+    config["servers"]["piege"]["scope"] = json!("global");
+    // Marqué global alors qu'une de ses variables en dur porte un nom de secret.
+    config["servers"]["faux"] = config["servers"]["outil"].clone();
+    config["servers"]["faux"]["env"]["API_TOKEN"] = json!("en-dur");
+    std::fs::write(&path, serde_json::to_string_pretty(&config).unwrap()).unwrap();
+    let mut hub = fx.start();
+
+    // Le garde-fou ferme le serveur aux tenants et dit pourquoi, sans citer la valeur.
+    let err = hub.call("faux", Some(&fx.acme), None).unwrap_err();
+    assert!(err.contains("refuse comme tel"), "{}", err);
+    assert!(
+        err.contains("API_TOKEN") && !err.contains("en-dur"),
+        "{}",
+        err
+    );
+    assert!(
+        hub.call("faux", None, None).is_ok(),
+        "hors tenant, inchange"
+    );
+
+    // Global : répond depuis le dossier du tenant, sans rien déclarer chez lui, par l'instance
+    // McpHub (qui ne porte aucun jeton).
+    let out = hub.call("outil", Some(&fx.acme), None).unwrap();
+    assert!(out.starts_with("token= home="), "{}", out);
+    assert!(
+        !out.contains(&fx.homes.join("acme").display().to_string()),
+        "{}",
+        out
+    );
+
+    // Le garde-fou : marqué global avec un secret McpHub, il ne répond jamais avec ce secret.
+    let err = hub.call("piege", Some(&fx.acme), None).unwrap_err();
+    assert!(!err.contains("hub-secret"), "{}", err);
+    assert!(err.contains("tenant acme"), "{}", err);
+    let out = hub.call("piege", None, None).unwrap();
+    assert!(
+        out.contains("token=hub-secret"),
+        "hors tenant, inchange : {}",
+        out
+    );
+
+    // Serveur à compte non déclaré par le tenant : refusé tant que son coffre n'a pas le secret,
+    // puis sa propre instance avec ce secret. Jamais celui de McpHub.
+    let err = hub.call("other", Some(&fx.acme), None).unwrap_err();
+    assert!(err.contains("vault set --tenant acme TOKEN"), "{}", err);
+    std::fs::write(
+        fx.hub.join("tenants").join("acme").join("secrets.env"),
+        "ACME_TOKEN=acme-secret\nTOKEN=acme-other\n",
+    )
+    .unwrap();
+    let out = hub.call("other", Some(&fx.acme), None).unwrap();
+    assert!(out.contains("token=acme-other"), "{}", out);
+    assert!(!out.contains("hub-secret"), "{}", out);
+    assert!(
+        out.contains(&format!(
+            "home={}",
+            fx.homes.join("acme").join("home").display()
+        )),
+        "{}",
+        out
+    );
+    hub.finish();
+}
+
+#[test]
 fn une_confirmation_ne_vaut_que_pour_son_perimetre() {
     let fx = Fixture::new("confirmation");
     let path = fx.hub.join("config.json");

@@ -857,6 +857,43 @@ try {
   assert.equal(outside.isError, true);
   assert.match(text(outside), /not allowed for project "beta"/);
   assert.equal(received.filter((call) => call.tool === 'list_issues').length, 0);
+  // config.json opens two kinds of servers in every client folder: marked "scope": "global",
+  // and those expecting a token (the daemon answers with the client's own vault, or refuses).
+  // A server with neither stays closed, and so does a disabled one.
+  const openConfig = join(home, 'config.json');
+  await writeFile(
+    openConfig,
+    JSON.stringify({
+      servers: {
+        simulator: { command: 'sim', scope: 'global' },
+        mailer: { command: 'mailer', env: { MAILER_KEY: '${MAILER_KEY}' } },
+        shell: { command: 'sh' },
+        retired: { command: 'old', scope: 'global', disabled: true }
+      }
+    })
+  );
+  for (const server of ['simulator', 'mailer']) {
+    const opened = await client.callTool({
+      name: 'mcphub_call',
+      arguments: { server, tool: `open_${server}`, arguments: {}, working_dir: beta }
+    });
+    assert.equal(text(opened), `done open_${server}`);
+  }
+  for (const server of ['shell', 'retired']) {
+    const closed = await client.callTool({
+      name: 'mcphub_call',
+      arguments: { server, tool: `open_${server}`, arguments: {}, working_dir: beta }
+    });
+    assert.equal(closed.isError, true);
+    assert.match(text(closed), /not allowed for project "beta"/);
+  }
+  // Read again when it changes: without the file, nothing is open beyond the client's own list.
+  await rm(openConfig);
+  const closedAgain = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'simulator', tool: 'open_simulator', arguments: {}, working_dir: beta }
+  });
+  assert.match(text(closedAgain), /not allowed for project "beta"/);
   const shared = await client.callTool({
     name: 'mcphub_call',
     arguments: { server: 'context7', tool: 'resolve', arguments: {}, working_dir: beta }

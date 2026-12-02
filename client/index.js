@@ -155,6 +155,11 @@ let serverOwners = new Map();
 /** @type {WeakMap<object, Map<string, { server: string, pins: object[] }>>} */
 let projectPins = new WeakMap();
 let projectsFingerprint;
+// Serveurs de config.json que le démon ouvre dans le dossier de tout client : marqués
+// "scope": "global", ou à compte (leur config attend un ${SECRET}, que le coffre du client
+// fournit). Simple pré-filtre : le démon applique le garde-fou et reste l'autorité.
+let tenantOpenServers = new Set();
+let hubConfigFingerprint;
 await refreshProjects();
 
 /** @type {{ client: Client, transport: 'daemon' | 'stdio' } | undefined} */
@@ -263,7 +268,34 @@ async function readProjectsFingerprint() {
 
 // Un fichier devenu invalide fait échouer chaque appel jusqu'à sa correction :
 // garder l'ancienne politique masquerait l'erreur.
+async function refreshTenantOpenServers() {
+  let fingerprint;
+  try {
+    const { mtimeMs, size } = await stat(hubConfigPath);
+    fingerprint = `${mtimeMs}:${size}`;
+  } catch {
+    fingerprint = 'absent';
+  }
+  if (fingerprint === hubConfigFingerprint) return;
+  // Fichier absent ou illisible : rien n'est ouvert aux clients au-delà de leurs déclarations.
+  const config = fingerprint === 'absent' ? {} : await readJson(hubConfigPath, {});
+  const servers = config?.mcpServers ?? config?.servers ?? config ?? {};
+  tenantOpenServers = new Set(
+    Object.entries(servers)
+      .filter(
+        ([, entry]) =>
+          entry &&
+          typeof entry === 'object' &&
+          entry.disabled !== true &&
+          (entry.scope === 'global' || JSON.stringify(entry).includes('${'))
+      )
+      .map(([name]) => name)
+  );
+  hubConfigFingerprint = fingerprint;
+}
+
 async function refreshProjects() {
+  await refreshTenantOpenServers();
   const fingerprint = await readProjectsFingerprint();
   if (fingerprint === projectsFingerprint) return;
   const config = await readProjects(projectsPath);
@@ -1273,12 +1305,13 @@ function projectAllows(projectConfig, server) {
 }
 
 function allowedServersOf(projectConfig) {
-  // Tenant : ses serveurs et les serveurs partagés, rien d'autre (le démon applique
-  // la même règle et reste l'autorité).
+  // Tenant : ses serveurs, les serveurs partagés et ceux que config.json ouvre à tous les
+  // clients, rien d'autre (le démon applique la règle complète et reste l'autorité).
   if (projectConfig.tenant) {
     return new Set([
       ...Object.keys(projectConfig.credentials ?? {}),
       ...(projectConfig.sharedServers ?? []),
+      ...tenantOpenServers,
       ...(projectConfig.ownedServers ?? [])
     ]);
   }
@@ -2079,7 +2112,7 @@ registerHubTool(
                   tenantServers: Object.keys(projectConfig.credentials ?? {}),
                   sharedServers: projectConfig.sharedServers ?? [],
                   tenantNote:
-                    'Client accounts: only tenantServers (with the client tokens) and sharedServers answer from this folder. Always pass working_dir.'
+                    'Client accounts: from this folder, tenantServers answer with the client tokens, sharedServers and servers marked "scope": "global" answer as usual, and any other server that needs a token only answers once that token is stored in the client vault. Always pass working_dir.'
                 }
               : { allowedServers: projectConfig.allowedServers }),
             ...(projectConfig.ownedServers?.length ? { ownedServers: projectConfig.ownedServers } : {})

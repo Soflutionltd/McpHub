@@ -323,6 +323,13 @@ fn check_url(raw: &str, vars: &mut Vec<String>) -> Result<(), String> {
 fn build_entry(args: &Value, settings: Option<&Value>) -> Result<(Value, Vec<String>), String> {
     let command = args.get("command").and_then(|v| v.as_str());
     let url = args.get("url").and_then(|v| v.as_str());
+    // Ouvrir un serveur aux comptes clients est le choix de l'utilisateur, jamais d'un agent.
+    if args.get("scope").is_some() {
+        return Err(
+            "scope cannot be set here: opening a server to every client account is done by the user, in config.json"
+                .into(),
+        );
+    }
     let mut vars = Vec::new();
     let mut entry = Map::new();
     match (command, url) {
@@ -772,6 +779,8 @@ mod tests {
             json!({"name": "x"}),
             json!({"name": "x", "url": "http://evil.example.com/mcp"}),
             json!({"name": "x", "url": "https://${HOST}/mcp"}),
+            // Ouvrir un serveur à tous les comptes clients n'est pas à la main d'un agent.
+            json!({"name": "x", "command": "npx", "scope": "global"}),
             json!({"name": "x", "command": "npx", "sandbox": false}),
             json!({"name": "x", "command": "npx", "sandbox": "off"}),
             json!({"name": "x", "command": "npx", "sandbox": "OFF"}),

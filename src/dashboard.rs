@@ -1336,6 +1336,7 @@ fn tenants_snapshot() -> Result<Value, String> {
             json!({ "name": name, "oauth": is_oauth_server(raw), "required": required, "optional": optional })
         })
         .collect();
+    let open = crate::tenant::open_servers(&configured, &tenants);
     let cf_path = cf_orchestrator_path();
     let mut out = Vec::new();
     for t in &tenants.tenants {
@@ -1391,6 +1392,22 @@ fn tenants_snapshot() -> Result<Value, String> {
             "workspaces": t.workspaces,
             "servers": servers,
             "shared_servers": t.shared_servers,
+            // Partagés qui répondent avec un compte de McpHub (permis, mais à connaître).
+            "shared_warnings": crate::tenant::shared_warnings(t, &configured)
+                .into_iter()
+                .map(|(server, reason)| json!({ "server": server, "reason": reason }))
+                .collect::<Vec<_>>(),
+            // Serveurs à compte non déclarés dont le coffre du client a déjà les secrets.
+            "account_ready": open
+                .account
+                .iter()
+                .filter(|(server, vars)| {
+                    !t.owns(server)
+                        && !t.shared_servers.contains(*server)
+                        && vars.iter().all(|v| stored.contains(v))
+                })
+                .map(|(server, _)| server)
+                .collect::<Vec<_>>(),
             "cf": cf,
             "browser": tenant_browser_profile(&t.id).as_ref().map(profile_json),
         }));
@@ -1400,6 +1417,9 @@ fn tenants_snapshot() -> Result<Value, String> {
         "projects_path": path,
         "tenants": out,
         "available": available,
+        "global_servers": open.global,
+        "global_refused": open.refused,
+        "account_refused": open.account_refused,
         "config_error": config_error,
     }))
 }

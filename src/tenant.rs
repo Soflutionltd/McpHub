@@ -526,8 +526,9 @@ impl Route {
     }
 }
 
-/// Routage d'un serveur (nom canonique de la config) selon le contexte.
-pub fn route(ctx: &Context, server: &str) -> Result<Route, String> {
+/// Routage d'un serveur (nom canonique de la config) selon le contexte. `open` : ce que
+/// `config.json` ouvre dans le dossier de tout tenant (ignoré hors d'un tenant).
+pub fn route(ctx: &Context, server: &str, open: &OpenServers) -> Result<Route, String> {
     if is_instance_name(server) {
         return Err(format!(
             "serveur \"{}\" refuse : une instance de tenant ne s'appelle jamais par son nom, elle se deduit du dossier de travail",
@@ -543,33 +544,304 @@ pub fn route(ctx: &Context, server: &str) -> Result<Route, String> {
             server
         ));
     }
-    match ctx {
-        Context::Hub => Ok(Route::Hub(server.to_string())),
-        Context::Tenant(t) if t.owns(server) => Ok(Route::Tenant {
-            server: server.to_string(),
-            tenant: t.id.clone(),
-            instance: instance_name(server, &t.id),
-        }),
-        Context::Tenant(t) if t.shared_servers.contains(server) => Ok(Route::Hub(server.to_string())),
-        Context::Tenant(t) => Err(format!(
-            "serveur \"{}\" refuse dans le dossier du tenant {} : seuls ses serveurs ({}) et les serveurs partages ({}) y repondent",
-            server,
-            t.id,
-            join_or_none(t.credentials.keys()),
-            join_or_none(t.shared_servers.iter()),
-        )),
+    let t = match ctx {
+        Context::Hub => return Ok(Route::Hub(server.to_string())),
+        Context::Tenant(t) => t,
+    };
+    let own_instance = || Route::Tenant {
+        server: server.to_string(),
+        tenant: t.id.clone(),
+        instance: instance_name(server, &t.id),
+    };
+    if t.owns(server) {
+        return Ok(own_instance());
     }
+    if t.shared_servers.contains(server) || open.global.contains(server) {
+        return Ok(Route::Hub(server.to_string()));
+    }
+    // Serveur à compte non déclaré par le tenant : sa propre instance, avec les secrets de son
+    // coffre (un secret absent bloque le démarrage, jamais de repli sur ceux de McpHub).
+    if open.account.contains_key(server) {
+        return Ok(own_instance());
+    }
+    let marked = open
+        .refused
+        .get(server)
+        .map(|reason| {
+            format!(
+                " Marque \"scope\": \"global\" mais refuse comme tel : {}.",
+                reason
+            )
+        })
+        .or_else(|| {
+            open.account_refused.get(server).map(|reason| {
+                format!(
+                    " Ferme aux tenants qui ne le declarent pas dans \"credentials\" : {}.",
+                    reason
+                )
+            })
+        })
+        .unwrap_or_default();
+    Err(format!(
+        "serveur \"{}\" refuse dans le dossier du tenant {} : seuls ses serveurs ({}), les serveurs partages ({}), les serveurs globaux ({}) et les serveurs a compte avec les secrets du tenant y repondent.{}",
+        server,
+        t.id,
+        join_or_none(t.credentials.keys()),
+        join_or_none(t.shared_servers.iter()),
+        join_or_none(open.global.iter()),
+        marked,
+    ))
 }
 
-/// Serveur visible dans la recherche depuis ce contexte.
-pub fn visible(ctx: &Context, server: &str) -> bool {
+/// Serveur visible dans la recherche depuis ce contexte. `stored` : noms des secrets présents
+/// dans le coffre du tenant (un serveur à compte non déclaré n'apparaît qu'une fois ses secrets
+/// déposés).
+pub fn visible(ctx: &Context, server: &str, open: &OpenServers, stored: &BTreeSet<String>) -> bool {
     match ctx {
         Context::Hub => !is_instance_name(server),
-        Context::Tenant(t) => t.owns(server) || t.shared_servers.contains(server),
+        Context::Tenant(t) => {
+            t.owns(server)
+                || t.shared_servers.contains(server)
+                || open.global.contains(server)
+                || open
+                    .account
+                    .get(server)
+                    .is_some_and(|vars| vars.iter().all(|v| stored.contains(v)))
+        }
     }
 }
 
-fn join_or_none<'a>(items: impl Iterator<Item = &'a String>) -> String {
+// ---------------------------------------------------------------------------
+// Serveurs ouverts à tous les tenants (config.json)
+// ---------------------------------------------------------------------------
+
+/// Valeur de `"scope"` qui ouvre un serveur sans compte dans le dossier de tous les tenants.
+pub const SCOPE_GLOBAL: &str = "global";
+
+/// Ce que `config.json` ouvre dans le dossier de tout tenant, sans déclaration par projet.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OpenServers {
+    /// Serveurs `"scope": "global"` sans identifiant : l'instance McpHub répond.
+    pub global: BTreeSet<String>,
+    /// Marqués global mais refusés comme tels : serveur → raison (noms seulement).
+    pub refused: BTreeMap<String, String>,
+    /// Serveurs à compte : variables que le coffre du tenant doit fournir à `serveur@tenant`.
+    pub account: BTreeMap<String, BTreeSet<String>>,
+    /// Serveurs à compte fermés aux tenants qui ne les déclarent pas : un identifiant de McpHub
+    /// y est écrit en dur (serveur → raison, noms seulement).
+    pub account_refused: BTreeMap<String, String>,
+}
+
+/// Ce qui, dans la config d'un serveur, porte un compte de McpHub : raison (noms seulement,
+/// jamais de valeur), ou `None` si rien n'est déclaré. Un compte enregistré sur le disque du
+/// serveur (login d'une CLI) ne se voit pas ici : `"scope": "global"` reste un choix explicite.
+pub fn account_marks(raw: &Value) -> Option<String> {
+    let mut vars = referenced_vars(raw);
+    vars.extend(server_variables(raw).0);
+    if !vars.is_empty() {
+        return Some(format!(
+            "sa config attend des secrets ({})",
+            join_or_none(vars.iter())
+        ));
+    }
+    if raw
+        .get("inheritEnv")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+    {
+        return Some("\"inheritEnv\" lui transmet des variables de McpHub".into());
+    }
+    if let Some(env) = raw.get("env").and_then(|e| e.as_object()) {
+        let secret: Vec<&String> = env
+            .iter()
+            .filter(|(key, value)| {
+                crate::redaction::is_sensitive_key(key)
+                    || value
+                        .as_str()
+                        .is_some_and(crate::redaction::looks_like_secret_value)
+            })
+            .map(|(key, _)| key)
+            .collect();
+        if !secret.is_empty() {
+            return Some(format!(
+                "variables d'environnement de type secret ({})",
+                join_or_none(secret.into_iter())
+            ));
+        }
+    }
+    if let Some(reason) = literal_marks(raw) {
+        return Some(reason);
+    }
+    if let Some(url) = raw.get("url").and_then(|u| u.as_str()) {
+        // Un serveur sans compte n'a rien à passer dans son adresse : ni requête ni identifiants.
+        if url.contains(['?', '#']) || url_authority(url).contains('@') {
+            return Some("son URL porte une requete ou des identifiants".into());
+        }
+        if let Some(headers) = raw
+            .get("headers")
+            .and_then(|h| h.as_object())
+            .filter(|h| !h.is_empty())
+        {
+            return Some(format!("en-tetes HTTP ({})", join_or_none(headers.keys())));
+        }
+        let no_account = raw
+            .get("auth")
+            .and_then(|v| v.as_str())
+            .is_some_and(|a| a.eq_ignore_ascii_case("none"));
+        if !no_account {
+            return Some(
+                "serveur distant avec connexion OAuth (\"auth\": \"none\" s'il n'a aucun compte)"
+                    .into(),
+            );
+        }
+    }
+    None
+}
+
+/// Hôte (et identifiants éventuels) d'une URL : entre `://` et le premier `/`, `?` ou `#`.
+fn url_authority(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    rest.split(['/', '?', '#']).next().unwrap_or_default()
+}
+
+/// Valeur écrite en dur, sans `${VAR}` : elle vient de McpHub, pas du coffre d'un tenant.
+fn is_literal(value: &str) -> bool {
+    !value.is_empty() && !value.contains("${")
+}
+
+/// Identifiant écrit en dur hors de `env` (arguments, URL, en-têtes) : raison, noms seulement.
+/// `env` passe par la liste blanche des instances de tenant ; ces trois-là sont repris tels
+/// quels, donc un jeton de McpHub en dur y suivrait le serveur chez un tenant.
+fn literal_marks(raw: &Value) -> Option<String> {
+    use crate::redaction::{is_sensitive_flag, is_sensitive_key, looks_like_secret_value};
+    let args: Vec<&str> = raw
+        .get("args")
+        .and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    for (i, arg) in args.iter().enumerate() {
+        if is_literal(arg) && looks_like_secret_value(arg) {
+            return Some("un de ses arguments ressemble a un secret".into());
+        }
+        if !arg.starts_with('-') {
+            continue;
+        }
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (*arg, args.get(i + 1).copied()),
+        };
+        if is_sensitive_flag(flag) && value.is_some_and(is_literal) {
+            return Some(format!("l'argument {} recoit une valeur en dur", flag));
+        }
+    }
+    if let Some(headers) = raw.get("headers").and_then(|h| h.as_object()) {
+        for (name, value) in headers {
+            let Some(value) = value.as_str() else {
+                continue;
+            };
+            if is_literal(value) && (is_sensitive_key(name) || looks_like_secret_value(value)) {
+                return Some(format!("l'en-tete {} porte une valeur en dur", name));
+            }
+        }
+    }
+    let url = raw.get("url").and_then(|u| u.as_str())?;
+    if url_authority(url)
+        .rsplit_once('@')
+        .is_some_and(|(userinfo, _)| is_literal(userinfo))
+    {
+        return Some("son URL contient des identifiants en dur".into());
+    }
+    let (path, query) = match url.split_once('?') {
+        Some((path, query)) => (path, query.split('#').next().unwrap_or_default()),
+        None => (url, ""),
+    };
+    for pair in query.split('&') {
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if is_literal(value) && (is_sensitive_key(name) || looks_like_secret_value(value)) {
+            return Some(format!(
+                "le parametre {} de son URL porte une valeur en dur",
+                name
+            ));
+        }
+    }
+    let after_scheme = path.split_once("://").map_or(path, |(_, rest)| rest);
+    if after_scheme
+        .split('/')
+        .skip(1)
+        .any(|segment| is_literal(segment) && looks_like_secret_value(segment))
+    {
+        return Some("un segment de son URL ressemble a un secret".into());
+    }
+    None
+}
+
+/// Raison pour laquelle un serveur marqué `"scope": "global"` n'est pas traité comme tel : un
+/// jeton de McpHub ne doit jamais servir dans le dossier d'un tenant par ce marqueur.
+pub fn global_refusal(server: &str, raw: &Value, tenants: &Tenants) -> Option<String> {
+    let owners: Vec<&String> = tenants
+        .tenants
+        .iter()
+        .filter(|t| t.owns(server))
+        .map(|t| &t.id)
+        .collect();
+    if !owners.is_empty() {
+        return Some(format!(
+            "des identifiants lui sont declares par tenant ({})",
+            join_or_none(owners.into_iter())
+        ));
+    }
+    account_marks(raw)
+}
+
+/// Ce que les serveurs de `config.json` ouvrent aux tenants. Refus fermé : un serveur marqué
+/// global que le garde-fou écarte reste fermé, les autres ne sont pas touchés.
+pub fn open_servers(servers: &BTreeMap<String, Value>, tenants: &Tenants) -> OpenServers {
+    let mut open = OpenServers::default();
+    for (name, raw) in servers {
+        match raw.get("scope") {
+            None => {}
+            Some(scope) if scope.as_str() == Some(SCOPE_GLOBAL) => {
+                match global_refusal(name, raw, tenants) {
+                    None => {
+                        open.global.insert(name.clone());
+                    }
+                    Some(reason) => {
+                        open.refused.insert(name.clone(), reason);
+                    }
+                }
+            }
+            Some(_) => {
+                open.refused.insert(
+                    name.clone(),
+                    "valeur de \"scope\" inconnue (seule \"global\" existe)".into(),
+                );
+            }
+        }
+        let required = implicit_variables(raw);
+        if !required.is_empty() {
+            match literal_marks(raw) {
+                None => {
+                    open.account.insert(name.clone(), required);
+                }
+                Some(reason) => {
+                    open.account_refused.insert(name.clone(), reason);
+                }
+            }
+        }
+    }
+    open
+}
+
+/// Variables qu'un tenant fournit à un serveur à compte qu'il n'a pas déclaré : celles que la
+/// config attend, chacune lue dans le secret du même nom de son coffre.
+fn implicit_variables(raw: &Value) -> BTreeSet<String> {
+    let (mut required, _) = server_variables(raw);
+    required.retain(|var| !var.starts_with(crate::oauth::VAULT_PREFIX));
+    required
+}
+
+fn join_or_none<'a>(items: impl IntoIterator<Item = &'a String>) -> String {
+    let items = items.into_iter();
     let v: Vec<&str> = items.map(|s| s.as_str()).collect();
     if v.is_empty() {
         "aucun".into()
@@ -594,10 +866,32 @@ pub fn derive_config(
     settings: Option<&Value>,
     lookup: &SecretLookup,
 ) -> Result<ServerConfig, String> {
-    let vars = tenant
-        .credentials
-        .get(server)
-        .ok_or_else(|| format!("{} n'est pas un serveur du tenant {}", server, tenant.id))?;
+    // Serveur déclaré par le tenant, sinon serveur à compte : chaque variable attendue par la
+    // config vient du secret du même nom.
+    let implicit: BTreeMap<String, String>;
+    let vars = match tenant.credentials.get(server) {
+        Some(vars) => vars,
+        None => {
+            implicit = implicit_variables(raw_server)
+                .into_iter()
+                .map(|var| (var.clone(), var))
+                .collect();
+            if implicit.is_empty() {
+                return Err(format!(
+                    "{} n'est pas un serveur du tenant {}",
+                    server, tenant.id
+                ));
+            }
+            // Même contrôle que le routage : la config a pu changer depuis.
+            if let Some(reason) = literal_marks(raw_server) {
+                return Err(format!(
+                    "{} ferme au tenant {} sans declaration dans \"credentials\" : {}",
+                    server, tenant.id, reason
+                ));
+            }
+            &implicit
+        }
+    };
     let mut secrets: HashMap<String, String> = HashMap::new();
     for (var, secret) in vars {
         let value = lookup(secret)?.ok_or_else(|| {
@@ -753,6 +1047,13 @@ fn orphan_tenants(projects: &Path, tenants_root: &Path) -> Option<String> {
 
 type Stamp = Option<(SystemTime, u64)>;
 type CachedTenants = Option<(Stamp, Arc<Result<Tenants, String>>)>;
+type CachedOpen = Option<((Stamp, Stamp), Arc<OpenServers>)>;
+
+fn file_stamp(path: &Path) -> Stamp {
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()))
+}
 
 /// `projects.json` relu à chaque modification, et date de dérivation de chaque instance.
 pub struct Registry {
@@ -760,6 +1061,7 @@ pub struct Registry {
     /// Dossier des tenants (`<hub>/tenants`) : s'il en contient, projects.json doit exister.
     tenants_root: PathBuf,
     cached: Mutex<CachedTenants>,
+    open: Mutex<CachedOpen>,
     derived_at: Mutex<HashMap<String, Instant>>,
 }
 
@@ -769,14 +1071,13 @@ impl Registry {
             path,
             tenants_root: crate::instance::hub_dir().join("tenants"),
             cached: Mutex::new(None),
+            open: Mutex::new(None),
             derived_at: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn tenants(&self) -> Arc<Result<Tenants, String>> {
-        let stamp: Stamp = std::fs::metadata(&self.path)
-            .ok()
-            .map(|m| (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len()));
+        let stamp = file_stamp(&self.path);
         let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((s, t)) = cached.as_ref() {
             if *s == stamp {
@@ -789,6 +1090,37 @@ impl Registry {
         }
         *cached = Some((stamp, loaded.clone()));
         loaded
+    }
+
+    /// Ce que `config.json` ouvre à tous les tenants, relu dès que `config.json` ou
+    /// `projects.json` change. Fichier illisible : rien n'est ouvert.
+    pub fn open_servers(&self) -> Arc<OpenServers> {
+        let stamps = (
+            file_stamp(&crate::config::dedicated_config_path()),
+            file_stamp(&self.path),
+        );
+        if let Some((s, open)) = self.open.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if *s == stamps {
+                return open.clone();
+            }
+        }
+        let tenants = self.tenants();
+        let open = Arc::new(match (configured_servers(), tenants.as_ref()) {
+            (Ok(servers), Ok(tenants)) => open_servers(&servers, tenants),
+            (Err(e), _) => {
+                eprintln!("[McpHub][ERROR] serveurs ouverts aux tenants : {}", e);
+                OpenServers::default()
+            }
+            (_, Err(_)) => OpenServers::default(),
+        });
+        for (server, reason) in &open.refused {
+            eprintln!(
+                "[McpHub][WARN] {} : \"scope\": \"global\" ignore, {}",
+                server, reason
+            );
+        }
+        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamps, open.clone()));
+        open
     }
 
     /// Contexte d'un appel. Sans dossier transmis : McpHub. `projects.json` invalide avec un
@@ -1392,8 +1724,31 @@ pub fn run_cli(args: &[String]) -> i32 {
                 if tenants.tenants.is_empty() {
                     println!("Aucun tenant dans {}.", path.display());
                 }
+                let servers = configured_servers().unwrap_or_else(|e| {
+                    eprintln!("Avertissement : {}", e);
+                    BTreeMap::new()
+                });
+                let open = open_servers(&servers, &tenants);
                 for t in &tenants.tenants {
-                    print_tenant(t);
+                    print_tenant(t, &servers, &open);
+                }
+                if !open.global.is_empty() {
+                    println!(
+                        "Serveurs globaux (ouverts a tous les tenants) : {}",
+                        join_or_none(open.global.iter())
+                    );
+                }
+                for (server, reason) in &open.refused {
+                    println!(
+                        "Marque \"scope\": \"global\" mais ferme aux tenants : {} ({})",
+                        server, reason
+                    );
+                }
+                for (server, reason) in &open.account_refused {
+                    println!(
+                        "Ferme aux tenants qui ne le declarent pas : {} ({})",
+                        server, reason
+                    );
                 }
                 0
             }
@@ -1461,7 +1816,7 @@ Secrets : McpHub vault set --tenant ID NOM     OAuth : McpHub oauth login --tena
     }
 }
 
-fn print_tenant(t: &TenantDef) {
+fn print_tenant(t: &TenantDef, servers: &BTreeMap<String, Value>, open: &OpenServers) {
     let scope = Scope::Tenant(t.id.clone());
     let stored: BTreeSet<String> = crate::vault::list_names_in(&scope).into_iter().collect();
     println!("{} (projet {})", t.id, t.project);
@@ -1496,15 +1851,43 @@ fn print_tenant(t: &TenantDef) {
         );
     }
     if !t.shared_servers.is_empty() {
+        println!("  partages  {}", join_or_none(t.shared_servers.iter()));
+    }
+    for (server, reason) in shared_warnings(t, servers) {
         println!(
-            "  partages  {}",
-            t.shared_servers
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>()
-                .join(", ")
+            "  attention {:24} partage avec le compte de McpHub : {}",
+            server, reason
         );
     }
+    let redundant: Vec<&String> = t.shared_servers.intersection(&open.global).collect();
+    if !redundant.is_empty() {
+        println!(
+            "  deja globaux (a retirer de sharedServers) : {}",
+            join_or_none(redundant)
+        );
+    }
+    // Serveurs à compte non déclarés : utilisables dès que le coffre du tenant a leurs secrets.
+    for (server, vars) in &open.account {
+        if t.owns(server) || t.shared_servers.contains(server) {
+            continue;
+        }
+        let missing: Vec<&String> = vars.iter().filter(|v| !stored.contains(*v)).collect();
+        if missing.is_empty() {
+            println!("  a compte  {:24} pret (secrets du tenant)", server);
+        }
+    }
+}
+
+/// Serveurs de `sharedServers` qui répondent avec un compte de McpHub : serveur → raison.
+/// Un choix permis (le partage est déclaré tenant par tenant), mais à connaître.
+pub fn shared_warnings(t: &TenantDef, servers: &BTreeMap<String, Value>) -> Vec<(String, String)> {
+    t.shared_servers
+        .iter()
+        .filter_map(|server| {
+            let reason = account_marks(servers.get(server)?)?;
+            Some((server.clone(), reason))
+        })
+        .collect()
 }
 
 fn confirm_removal(id: &str) -> bool {
@@ -1755,48 +2138,78 @@ mod tests {
     fn tenant_ne_joint_jamais_les_serveurs_mcphub() {
         let acme = ctx(Some("/w/Clients/Acme"), None).unwrap();
         // Serveur du tenant : son instance.
-        let r = route(&acme, "cloudflare-api").unwrap();
+        let r = route(&acme, "cloudflare-api", &OpenServers::default()).unwrap();
         assert_eq!(r.key(), "cloudflare-api@acme");
         assert!(matches!(&r, Route::Tenant { tenant, .. } if tenant == "acme"));
         assert_eq!(r.server(), "cloudflare-api");
         // Serveur partagé : instance normale.
         assert_eq!(
-            route(&acme, "context7").unwrap(),
+            route(&acme, "context7", &OpenServers::default()).unwrap(),
             Route::Hub("context7".into())
         );
         // Tout autre serveur : refusé, même s'il existe côté McpHub.
-        assert!(route(&acme, "github").is_err());
-        assert!(route(&acme, "app-store-connect").is_err());
+        assert!(route(&acme, "github", &OpenServers::default()).is_err());
+        assert!(route(&acme, "app-store-connect", &OpenServers::default()).is_err());
     }
 
     #[test]
     fn mcphub_ne_joint_jamais_un_tenant() {
         let hub = ctx(Some("/w/App/Sofapp"), None).unwrap();
         assert_eq!(
-            route(&hub, "cloudflare-api").unwrap(),
+            route(&hub, "cloudflare-api", &OpenServers::default()).unwrap(),
             Route::Hub("cloudflare-api".into())
         );
-        assert!(route(&hub, "cloudflare-api@acme").is_err());
+        assert!(route(&hub, "cloudflare-api@acme", &OpenServers::default()).is_err());
         // Sans aucun dossier connu non plus.
         assert_eq!(
-            route(&Context::Hub, "supabase").unwrap(),
+            route(&Context::Hub, "supabase", &OpenServers::default()).unwrap(),
             Route::Hub("supabase".into())
         );
-        assert!(route(&Context::Hub, "supabase@acme").is_err());
-        assert!(route(&Context::Hub, "filesystem#3f2a01bc").is_err());
+        assert!(route(&Context::Hub, "supabase@acme", &OpenServers::default()).is_err());
+        assert!(route(
+            &Context::Hub,
+            "filesystem#3f2a01bc",
+            &OpenServers::default()
+        )
+        .is_err());
         // Ni depuis un tenant par le nom de l'instance.
         let acme = ctx(Some("/w/Clients/Acme"), None).unwrap();
-        assert!(route(&acme, "supabase@acme").is_err());
+        assert!(route(&acme, "supabase@acme", &OpenServers::default()).is_err());
     }
 
     #[test]
     fn recherche_limitee_au_perimetre() {
         let acme = ctx(Some("/w/Clients/Acme"), None).unwrap();
-        assert!(visible(&acme, "supabase"));
-        assert!(visible(&acme, "context7"));
-        assert!(!visible(&acme, "github"));
-        assert!(visible(&Context::Hub, "github"));
-        assert!(!visible(&Context::Hub, "github@acme"));
+        assert!(visible(
+            &acme,
+            "supabase",
+            &OpenServers::default(),
+            &BTreeSet::new()
+        ));
+        assert!(visible(
+            &acme,
+            "context7",
+            &OpenServers::default(),
+            &BTreeSet::new()
+        ));
+        assert!(!visible(
+            &acme,
+            "github",
+            &OpenServers::default(),
+            &BTreeSet::new()
+        ));
+        assert!(visible(
+            &Context::Hub,
+            "github",
+            &OpenServers::default(),
+            &BTreeSet::new()
+        ));
+        assert!(!visible(
+            &Context::Hub,
+            "github@acme",
+            &OpenServers::default(),
+            &BTreeSet::new()
+        ));
     }
 
     fn vault(name: &str) -> Result<Option<String>, String> {
@@ -1871,8 +2284,288 @@ mod tests {
         let raw = json!({ "url": "https://x/mcp", "headers": { "Authorization": "Bearer ${CLOUDFLARE_MCP_TOKEN}" } });
         let err = derive_config(&acme, "cloudflare-api", &raw, None, &|_| Ok(None)).unwrap_err();
         assert!(err.contains("vault set --tenant acme CF_TOKEN"), "{}", err);
-        // Serveur hors du tenant.
-        assert!(derive_config(&acme, "github", &raw, None, &vault).is_err());
+        // Serveur sans compte que le tenant n'a pas déclaré : aucune instance à lui.
+        let neutral = json!({ "command": "kilnshell", "env": { "PATH": "/usr/bin" } });
+        let err = derive_config(&acme, "kilnshell", &neutral, None, &vault).unwrap_err();
+        assert!(err.contains("n'est pas un serveur du tenant"), "{}", err);
+    }
+
+    fn open_for(servers: Value) -> OpenServers {
+        let servers: BTreeMap<String, Value> = servers
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(name, raw)| (name.clone(), raw.clone()))
+            .collect();
+        open_servers(&servers, &tenants())
+    }
+
+    #[test]
+    fn serveur_global_ouvert_dans_le_dossier_de_tout_tenant() {
+        let open = open_for(json!({
+            "phonesimulator": { "command": "phonesimulator", "env": { "PATH": "/usr/bin" }, "scope": "global" },
+            "docs": { "url": "https://docs.example.com/mcp", "auth": "none", "scope": "global" },
+            "kilnshell": { "command": "kilnshell" }
+        }));
+        assert_eq!(
+            open.global,
+            BTreeSet::from(["docs".to_string(), "phonesimulator".to_string()])
+        );
+        assert!(open.refused.is_empty() && open.account.is_empty());
+        let acme = ctx(Some("/w/Clients/Acme"), None).unwrap();
+        let none = BTreeSet::new();
+        // L'instance McpHub répond, comme pour un serveur partagé.
+        assert_eq!(
+            route(&acme, "phonesimulator", &open).unwrap(),
+            Route::Hub("phonesimulator".into())
+        );
+        assert!(visible(&acme, "phonesimulator", &open, &none));
+        // Sans marqueur, un serveur sans compte reste fermé : le marqueur est un choix explicite.
+        let err = route(&acme, "kilnshell", &open).unwrap_err();
+        assert!(
+            err.contains("serveurs globaux (docs, phonesimulator)"),
+            "{}",
+            err
+        );
+        assert!(!visible(&acme, "kilnshell", &open, &none));
+        // Le serveur du tenant garde sa propre instance.
+        assert!(matches!(
+            route(&acme, "supabase", &open).unwrap(),
+            Route::Tenant { .. }
+        ));
+    }
+
+    #[test]
+    fn un_global_qui_porte_un_compte_reste_ferme() {
+        let cases = [
+            // Identifiants déclarés par un tenant.
+            (
+                "supabase",
+                json!({ "command": "npx", "scope": "global" }),
+                "par tenant (acme)",
+            ),
+            // Secret du coffre de McpHub.
+            (
+                "exa",
+                json!({ "command": "npx", "env": { "EXA_API_KEY": "${EXA_API_KEY}" }, "scope": "global" }),
+                "EXA_API_KEY",
+            ),
+            (
+                "argv",
+                json!({ "command": "npx", "args": ["--key", "${ARG_KEY}"], "scope": "global" }),
+                "ARG_KEY",
+            ),
+            (
+                "herite",
+                json!({ "command": "npx", "inheritEnv": ["GITHUB_TOKEN"], "scope": "global" }),
+                "inheritEnv",
+            ),
+            // Valeur en dur sous un nom de secret, ou valeur qui ressemble à un jeton.
+            (
+                "endur",
+                json!({ "command": "npx", "env": { "API_TOKEN": "abc" }, "scope": "global" }),
+                "API_TOKEN",
+            ),
+            (
+                "jeton",
+                json!({ "command": "npx", "env": { "REGION": "sk_live_0123456789abcdef" }, "scope": "global" }),
+                "REGION",
+            ),
+            (
+                "argument",
+                json!({ "command": "npx", "args": ["ghp_0123456789abcdefghij0123"], "scope": "global" }),
+                "argument",
+            ),
+            // Serveur distant : en-têtes, ou connexion OAuth (compte).
+            (
+                "entetes",
+                json!({ "url": "https://x/mcp", "auth": "none", "headers": { "X-Compte": "42" }, "scope": "global" }),
+                "X-Compte",
+            ),
+            (
+                "oauth",
+                json!({ "url": "https://x/mcp", "scope": "global" }),
+                "OAuth",
+            ),
+            // Jeton dans l'adresse, ou court derrière un argument au nom de secret.
+            (
+                "requete",
+                json!({ "url": "https://x/mcp?api_key=abc", "auth": "none", "scope": "global" }),
+                "URL",
+            ),
+            (
+                "identifiants",
+                json!({ "url": "https://moi:abc@x/mcp", "auth": "none", "scope": "global" }),
+                "URL",
+            ),
+            (
+                "chemin",
+                json!({ "url": "https://x/sk_live_0123456789abcdef/mcp", "auth": "none", "scope": "global" }),
+                "URL",
+            ),
+            (
+                "drapeau",
+                json!({ "command": "npx", "args": ["srv", "--token", "abc123"], "scope": "global" }),
+                "--token",
+            ),
+            (
+                "egal",
+                json!({ "command": "npx", "args": ["--api-key=abc123"], "scope": "global" }),
+                "--api-key",
+            ),
+            // Valeur inconnue : jamais interprétée comme une ouverture.
+            (
+                "faute",
+                json!({ "command": "npx", "scope": "all" }),
+                "inconnue",
+            ),
+            (
+                "booleen",
+                json!({ "command": "npx", "scope": true }),
+                "inconnue",
+            ),
+        ];
+        let acme = ctx(Some("/w/Clients/Acme"), None).unwrap();
+        for (name, raw, expected) in cases {
+            let open = open_for(json!({ name: raw }));
+            assert!(open.global.is_empty(), "{} ouvert", name);
+            let reason = &open.refused[name];
+            assert!(reason.contains(expected), "{} : {}", name, reason);
+            // Jamais l'instance McpHub depuis le dossier du tenant.
+            assert!(
+                !matches!(route(&acme, name, &open), Ok(Route::Hub(_))),
+                "{} repond avec le compte McpHub",
+                name
+            );
+        }
+        // La raison ne cite que des noms, jamais une valeur.
+        let open = open_for(json!({
+            "jeton": { "command": "npx", "env": { "REGION": "sk_live_0123456789abcdef" }, "scope": "global" }
+        }));
+        assert!(!open.refused["jeton"].contains("sk_live"));
+        let err = route(&acme, "jeton", &open).unwrap_err();
+        assert!(err.contains("refuse comme tel"), "{}", err);
+    }
+
+    #[test]
+    fn serveur_a_compte_non_declare_avec_les_secrets_du_tenant() {
+        let raw = json!({
+            "command": "npx",
+            "args": ["resend-mcp"],
+            "env": {
+                "PATH": "/usr/bin",
+                "RESEND_API_KEY": "${RESEND_API_KEY}",
+                "SENDER_EMAIL_ADDRESS": "moi@example.com"
+            }
+        });
+        let open = open_for(json!({ "resend": raw.clone() }));
+        assert_eq!(
+            open.account["resend"],
+            BTreeSet::from(["RESEND_API_KEY".to_string()])
+        );
+        let acme_ctx = ctx(Some("/w/Clients/Acme"), None).unwrap();
+        // Sa propre instance, jamais celle de McpHub.
+        assert_eq!(
+            route(&acme_ctx, "resend", &open).unwrap(),
+            Route::Tenant {
+                server: "resend".into(),
+                tenant: "acme".into(),
+                instance: "resend@acme".into()
+            }
+        );
+        // Dans la recherche seulement une fois le secret déposé dans le coffre du tenant.
+        assert!(!visible(&acme_ctx, "resend", &open, &BTreeSet::new()));
+        assert!(visible(
+            &acme_ctx,
+            "resend",
+            &open,
+            &BTreeSet::from(["RESEND_API_KEY".to_string()])
+        ));
+        let acme = tenants().get("acme").unwrap().clone();
+        let cfg = derive_config(&acme, "resend", &raw, None, &|name| {
+            Ok((name == "RESEND_API_KEY").then(|| "re-acme".to_string()))
+        })
+        .unwrap();
+        assert_eq!(cfg.env["RESEND_API_KEY"], "re-acme");
+        assert_eq!(cfg.tenant.as_deref(), Some("acme"));
+        // Réglage littéral de McpHub (son adresse d'envoi) : jamais transmis.
+        assert!(!cfg.env.contains_key("SENDER_EMAIL_ADDRESS"));
+        // Secret absent : refus qui nomme l'étape manuelle, aucun repli.
+        let err = derive_config(&acme, "resend", &raw, None, &|_| Ok(None)).unwrap_err();
+        assert!(
+            err.contains("vault set --tenant acme RESEND_API_KEY"),
+            "{}",
+            err
+        );
+        // Un serveur partagé par le tenant garde l'instance McpHub, même s'il porte un compte.
+        let open = open_for(json!({ "context7": raw }));
+        assert_eq!(
+            route(&acme_ctx, "context7", &open).unwrap(),
+            Route::Hub("context7".into())
+        );
+    }
+
+    #[test]
+    fn serveur_a_compte_avec_un_identifiant_en_dur_reste_ferme() {
+        let acme_ctx = ctx(Some("/w/Clients/Acme"), None).unwrap();
+        let acme = tenants().get("acme").unwrap().clone();
+        let cases = [
+            (
+                json!({ "command": "npx", "args": ["srv", "--token", "tok-hub", "--org", "${ORG}"] }),
+                "--token",
+            ),
+            (
+                json!({ "command": "npx", "args": ["--password=hub", "${ORG}"] }),
+                "--password",
+            ),
+            (
+                json!({ "url": "https://x/mcp", "headers": { "Authorization": "Bearer hub", "X-Org": "${ORG}" } }),
+                "Authorization",
+            ),
+            (
+                json!({ "url": "https://x/mcp?api_key=hub&org=${ORG}" }),
+                "api_key",
+            ),
+            (
+                json!({ "url": "https://moi:hub@x/mcp?org=${ORG}" }),
+                "identifiants",
+            ),
+        ];
+        for (raw, expected) in cases {
+            let open = open_for(json!({ "srv": raw.clone() }));
+            assert!(open.account.is_empty(), "{} ouvert", raw);
+            assert!(open.account_refused["srv"].contains(expected), "{:?}", open);
+            let err = route(&acme_ctx, "srv", &open).unwrap_err();
+            assert!(err.contains("Ferme aux tenants"), "{}", err);
+            assert!(!err.contains("hub"), "valeur citee : {}", err);
+            // Même refus à la dérivation, secret du tenant présent ou non.
+            let err = derive_config(&acme, "srv", &raw, None, &|_| Ok(Some("org-acme".into())))
+                .unwrap_err();
+            assert!(err.contains("ferme au tenant acme"), "{}", err);
+        }
+        // Tout vient du coffre du tenant : ouvert.
+        let open = open_for(json!({
+            "srv": { "url": "https://x/mcp?org=${ORG}", "headers": { "Authorization": "Bearer ${TOKEN}" }, "auth": "none" }
+        }));
+        assert!(open.account_refused.is_empty(), "{:?}", open);
+        assert!(matches!(
+            route(&acme_ctx, "srv", &open).unwrap(),
+            Route::Tenant { .. }
+        ));
+    }
+
+    #[test]
+    fn partage_qui_repond_avec_le_compte_mcphub() {
+        let acme = tenants().get("acme").unwrap().clone();
+        let servers = BTreeMap::from([(
+            "context7".to_string(),
+            json!({ "command": "npx", "env": { "CONTEXT7_API_KEY": "${CONTEXT7_API_KEY}" } }),
+        )]);
+        let warnings = shared_warnings(&acme, &servers);
+        assert_eq!(warnings.len(), 1);
+        assert!(warnings[0].1.contains("CONTEXT7_API_KEY"), "{:?}", warnings);
+        let neutral = BTreeMap::from([("context7".to_string(), json!({ "command": "npx" }))]);
+        assert!(shared_warnings(&acme, &neutral).is_empty());
     }
 
     #[test]

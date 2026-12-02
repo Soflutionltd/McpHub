@@ -2667,6 +2667,13 @@ function clientCfBlock(t){
   if(missing.length)html+=`<p class="note is-fair">cf-orchestrator needs ${missing.map(esc).join(' and ')} from this client's tokens: add cf-orchestrator under Servers, otherwise these deploys are refused.</p>`;
   return html;
 }
+function clientGlobalBlock(t){
+  const chips=(clients.global_servers||[]).map(s=>`<span class="chip">${esc(s)}</span>`).join('')||'<span class="note">none: mark a server without any account with "scope": "global" in config.json</span>';
+  const ready=(t.account_ready||[]).map(s=>`<span class="chip">${esc(s)} <span class="muted">client tokens</span></span>`).join('');
+  const refused=Object.entries(clients.global_refused||{}).map(([s,r])=>`<p class="note is-bad">${esc(s)} is marked global but stays closed to clients: ${esc(r)}.</p>`).join('');
+  const closed=Object.entries(clients.account_refused||{}).map(([s,r])=>`<p class="note is-fair">${esc(s)} only answers for a client that declares it under Servers: ${esc(r)}.</p>`).join('');
+  return chips+ready+refused+closed;
+}
 function clientCard(t,ti){
   const rows=t.servers.map((s,si)=>clientServerRow(t,ti,s,si)).join('');
   const table=t.servers.length?`<div class="tbl-wrap"><table style="min-width:680px"><thead><tr><th scope="col">Server</th><th scope="col">Instance</th><th scope="col">Secrets</th><th scope="col">OAuth</th><th scope="col">Check</th></tr></thead><tbody>${rows}</tbody></table></div>`:'<p class="note" style="margin-top:12px">No server with this client\'s own tokens yet: choose them under Servers.</p>';
@@ -2677,6 +2684,8 @@ function clientCard(t,ti){
     <div class="folders">${t.workspaces.map(esc).join('<br>')}</div>
     ${table}
     <div class="label">Shared servers</div>${shared}
+    ${(t.shared_warnings||[]).map(w=>`<p class="note is-fair">${esc(w.server)} answers here with your own account: ${esc(w.reason)}.</p>`).join('')}
+    <div class="label">Open to every client</div>${clientGlobalBlock(t)}
     ${clientCfBlock(t)}
   </section>`;
 }
