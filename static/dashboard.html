@@ -265,6 +265,8 @@
   .receives dd .tag { margin: 0 6px 0 0; }
   .receives dd p { max-width: 72ch; margin-top: 2px; color: var(--ink-soft); }
   .receives dd p.todo { color: var(--ink); font-weight: 500; }
+  .layers { margin-top: 12px; max-width: 68ch; font-size: 0.875rem; color: var(--ink-soft); }
+  .layers .link { display: inline; min-height: 0; margin: 0; padding: 0; font-size: inherit; text-align: left; }
   .rows .first-tools { padding: 8px 8px 28px; }
   .rows .first-tools .connect { margin-top: 0; }
 
@@ -630,6 +632,7 @@
   <section id="view-skills" class="hidden">
     <h1 id="agents-title">Skills</h1>
     <p class="lede" id="agents-lede"></p>
+    <p class="layers hidden" id="agents-layers">These settings decide what an agent <b>sees</b> in Claude Code and Codex. What it <b>can do</b> through McpHub (<code>mcphub_call</code>, <code>mcphub_batch</code>, <code>mcphub_run</code>) is decided by McpHub's own permissions, checked on every call, including each call of a batch or a script: the rules of <code>settings.permissions</code> in <code>config.json</code>, and their defaults in <button type="button" class="link" onclick="settingsOpenAt('settings-confirmations')">Settings, under Confirmations</button>.</p>
     <div id="agents-body" class="hidden">
       <div class="toolbar">
         <div class="search" role="search" id="skill-search-box">
@@ -1526,6 +1529,7 @@ function renderSkills(){
   const text=AGENT_TEXT[skillKind];
   document.getElementById('agents-title').textContent=text.title;
   document.getElementById('agents-lede').textContent=text.lede;
+  document.getElementById('agents-layers').classList.toggle('hidden',skillKind!=='enforced');
   const list=document.getElementById('skill-list'),body=document.getElementById('agents-body'),autoBox=document.getElementById('agents-auto');
   const c=skillCatalog,s=agentStatus;
   if(!c||!s){
@@ -2002,7 +2006,9 @@ async function skillAddInstall(button){
 
 // ─── Settings ───
 // Valeurs effectives lues par le démon (défauts compris). Chaque contrôle enregistre son réglage.
-let settingsView=null;
+let settingsView=null,settingsFocus=null;
+// Ouvre les réglages sur un titre donné, une fois qu'ils sont affichés.
+function settingsOpenAt(id){settingsFocus=id;switchView('settings')}
 async function fetchSettings(){
   const box=document.getElementById('settings-body');
   if(!settingsView)box.innerHTML='<ul class="rows">'+skeleton(5)+'</ul>';
@@ -2069,7 +2075,7 @@ function renderSettings(){
       ${sNumber('responseCache.ttlSecs','Keep answers for','An identical read call within this time is answered from memory. 0 turns the cache off.',0,3600,'seconds')}
       ${sList('responseCache.tools','Always cached','Tools served from the cache even when their name does not look like a read, written server__tool and separated by commas.','github__list_issues')}
     </div>
-    <h2>Confirmations</h2>
+    <h2 id="settings-confirmations" tabindex="-1">Confirmations</h2>
     <p class="group-note">${IC.lock}Only this page can change the settings from here down. No agent tool can, and the token of MCP clients is refused.</p>
     <div class="group">
       ${sConfirmation(ask.server_add,'Ask me before an agent adds a server','Adding a server runs a command on this machine. Off: an agent can add one and start it without you seeing it.')}
@@ -2094,6 +2100,7 @@ function renderSettings(){
       ${sSwitch('audit.enabled','Audit log','Every call and every decision is written to the audit log. Off: no trace of what agents did.')}
       ${v.audit.enabled?sSwitch('audit.logArguments','Log call arguments','Off: the log keeps which tool was called, not with what.','sub')+sNumber('audit.maxSizeMb','Size of one log file','A new file starts when this size is reached.',1,1024,'MB','sub')+sNumber('audit.keepFiles','Files kept','Older log files are deleted.',1,50,'files','sub'):''}
     </div>`;
+  if(settingsFocus){const at=document.getElementById(settingsFocus);settingsFocus=null;if(at){at.scrollIntoView();at.focus()}}
 }
 function settingPatch(path,value){return path.split('.').reverse().reduce((inner,key)=>({[key]:inner}),value)}
 function settingFocus(path,value){
