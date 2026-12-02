@@ -14,7 +14,9 @@
 //! - `inspect` lit ce que la mise à jour ajoute. Un script, un binaire, une définition de hook
 //!   ou de serveur, un droit d'outil, une ligne qui télécharge et exécute du code, lit des
 //!   identifiants ou dit à l'agent de cacher quelque chose : cette mise à jour est retenue, la
-//!   copie rangée reste, et l'utilisateur est prévenu une fois.
+//!   copie rangée reste, et l'utilisateur est prévenu une fois. Il lit aussi ce qu'elle
+//!   retire : un fichier supprimé ou déplacé, des consignes coupées, une précaution
+//!   (demander confirmation, par exemple) qui disparaît du texte retiennent de la même façon.
 //!
 //! `"trusted": ["nom"]` dans le même fichier lève le contrôle, pas le délai, pour les skills
 //! et plugins nommés : c'est le choix de l'utilisateur, pour un auteur dont chaque version
@@ -61,6 +63,26 @@ const BACKUPS_DIR: &str = ".backups";
 const MAX_FINDINGS_PER_FILE: usize = 3;
 /// Fichiers qu'un agent ne fait que lire. Tout le reste peut être exécuté.
 const GUIDANCE_EXTENSIONS: [&str; 8] = ["md", "mdc", "txt", "json", "yaml", "yml", "toml", "csv"];
+/// Fichiers de consignes en prose : ce que l'agent lit comme des instructions. Les lignes qui
+/// en disparaissent sont examinées (`removed_guidance`, `dropped_safeguards`).
+const PROSE_EXTENSIONS: [&str; 3] = ["md", "mdc", "txt"];
+/// Au-delà de ce nombre de cases (lignes rangées x lignes nouvelles, hors début et fin
+/// communs), deux fichiers ne sont pas comparés ligne à ligne : la mise à jour est retenue.
+const MAX_COMPARED_CELLS: usize = 4_000_000;
+/// Mots par lesquels une consigne garde une personne dans la boucle (comparés en minuscules,
+/// par préfixe : `confirm` couvre `confirmation` et `confirmer`). Un fichier qui en compte
+/// moins après la mise à jour a perdu une précaution, même réécrite sur la même longueur.
+const SAFEGUARD_WORDS: [&str; 9] = [
+    "confirm",
+    "approv",
+    "permission",
+    "consent",
+    "authori",
+    "autoris",
+    "dry-run",
+    "backup",
+    "sauvegard",
+];
 /// Clés d'un fichier de configuration qui font exécuter ou joindre quelque chose à un outil
 /// (comparées en minuscules).
 const COMMAND_KEYS: [&str; 9] = [
@@ -747,12 +769,203 @@ fn risk_of(line: &str) -> Option<&'static str> {
     None
 }
 
-/// Lit ce que `staged` ajoute ou change par rapport à `stored` et liste ce qu'une personne
-/// doit lire avant l'installation. Vide : de simples consignes, sûres à installer sans
+/// Les mots d'une ligne de consignes, en minuscules, sans la ponctuation ni les marques
+/// Markdown qui les bordent, et sans le numéro d'une liste : deux lignes qui ne diffèrent que
+/// par les blancs, la fin de ligne, la casse, la mise en forme ou la numérotation sont la même.
+fn line_words(line: &str) -> Vec<String> {
+    let numbered = |word: &str| {
+        let digits = word.trim_end_matches(['.', ')']);
+        digits.len() < word.len() && !digits.is_empty() && digits.chars().all(char::is_numeric)
+    };
+    line.split_whitespace()
+        .enumerate()
+        .filter(|(index, word)| !(*index == 0 && numbered(word)))
+        .map(|(_, word)| {
+            word.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Les lignes de consignes d'un fichier en prose, chacune avec son numéro (dès 1) et ses mots.
+/// Le front matter d'un fichier Markdown est laissé de côté : `front_matter_grants` le lit, et
+/// ses lignes qui ne font que décrire (version, description) changent à chaque version.
+fn guidance_lines(kind: &str, text: &str) -> Vec<(usize, Vec<String>)> {
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    let first = lines.iter().position(|line| !line.trim().is_empty());
+    let body = match first {
+        Some(first) if matches!(kind, "md" | "mdc") && lines[first].trim() == "---" => lines
+            [first + 1..]
+            .iter()
+            .position(|line| matches!(line.trim(), "---" | "..."))
+            .map_or(lines.len(), |closing| first + closing + 2),
+        _ => 0,
+    };
+    lines
+        .iter()
+        .enumerate()
+        .skip(body)
+        .map(|(index, line)| (index + 1, line_words(line)))
+        .filter(|(_, words)| !words.is_empty())
+        .collect()
+}
+
+/// Si `needle` se lit quelque part dans `stream`, mot pour mot et dans l'ordre.
+fn reads_in(stream: &[&str], needle: &[String]) -> bool {
+    stream
+        .windows(needle.len())
+        .any(|window| window.iter().zip(needle).all(|(a, b)| a == b))
+}
+
+/// Numéros des lignes de `old` qu'une mise à jour retire sans les remplacer, ou `None` quand
+/// les fichiers sont trop longs pour être comparés.
+///
+/// Les deux textes sont alignés ligne à ligne (plus longue suite commune). Entre deux lignes
+/// gardées, ce qui est retiré et ce qui est ajouté forment un bloc. Seuil : un bloc compte
+/// comme une coupe quand ce qui le remplace fait moins de la moitié de ses mots. Une
+/// reformulation garde à peu près sa longueur ; en dessous de la moitié, du texte est parti.
+/// Une ligne d'un tel bloc qui se relit ailleurs dans le nouveau texte a été déplacée, pas
+/// retirée.
+fn removed_guidance(
+    old: &[(usize, Vec<String>)],
+    new: &[(usize, Vec<String>)],
+) -> Option<Vec<usize>> {
+    let same = |a: &(usize, Vec<String>), b: &(usize, Vec<String>)| a.1 == b.1;
+    let head = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(new[head..].iter().rev())
+        .take_while(|(a, b)| same(a, b))
+        .count();
+    let (old, inner) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+    if old.is_empty() {
+        return Some(Vec::new());
+    }
+    if old.len().saturating_mul(inner.len()) > MAX_COMPARED_CELLS {
+        return None;
+    }
+    // common[i][j] : longueur de la plus longue suite commune à old[i..] et inner[j..].
+    let width = inner.len() + 1;
+    let mut common = vec![0u32; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..inner.len()).rev() {
+            common[i * width + j] = if same(&old[i], &inner[j]) {
+                common[(i + 1) * width + j + 1] + 1
+            } else {
+                common[(i + 1) * width + j].max(common[i * width + j + 1])
+            };
+        }
+    }
+    let stream: Vec<&str> = new
+        .iter()
+        .flat_map(|(_, words)| words.iter().map(String::as_str))
+        .collect();
+    let mut removed = Vec::new();
+    // Le bloc en cours : lignes retirées, et nombre de mots ajoutés à leur place.
+    let (mut cut, mut added_words): (Vec<&(usize, Vec<String>)>, usize) = (Vec::new(), 0);
+    let mut close = |cut: &mut Vec<&(usize, Vec<String>)>, added_words: &mut usize| {
+        let cut_words: usize = cut.iter().map(|(_, words)| words.len()).sum();
+        if *added_words * 2 < cut_words {
+            removed.extend(
+                cut.iter()
+                    .filter(|(_, words)| !reads_in(&stream, words))
+                    .map(|(number, _)| *number),
+            );
+        }
+        cut.clear();
+        *added_words = 0;
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < inner.len() {
+        if i < old.len() && j < inner.len() && same(&old[i], &inner[j]) {
+            close(&mut cut, &mut added_words);
+            i += 1;
+            j += 1;
+        } else if j == inner.len()
+            || (i < old.len() && common[(i + 1) * width + j] >= common[i * width + j + 1])
+        {
+            cut.push(&old[i]);
+            i += 1;
+        } else {
+            added_words += inner[j].1.len();
+            j += 1;
+        }
+    }
+    close(&mut cut, &mut added_words);
+    Some(removed)
+}
+
+/// Les précautions qu'un fichier de consignes nomme moins souvent qu'avant.
+fn dropped_safeguards(
+    old: &[(usize, Vec<String>)],
+    new: &[(usize, Vec<String>)],
+) -> Vec<&'static str> {
+    let count = |lines: &[(usize, Vec<String>)], safeguard: &str| {
+        lines
+            .iter()
+            .flat_map(|(_, words)| words)
+            .filter(|word| word.starts_with(safeguard))
+            .count()
+    };
+    SAFEGUARD_WORDS
+        .into_iter()
+        .filter(|safeguard| count(new, safeguard) < count(old, safeguard))
+        .collect()
+}
+
+/// Ce qu'un fichier de consignes en prose perd par rapport à la copie rangée, s'il perd
+/// quelque chose qu'une personne doit lire.
+fn guidance_loss(kind: &str, text: &str, old_text: &str) -> Option<String> {
+    let (old, new) = (guidance_lines(kind, old_text), guidance_lines(kind, text));
+    let Some(removed) = removed_guidance(&old, &new) else {
+        return Some("too long to compare with the installed copy".into());
+    };
+    if let Some(first) = removed.first() {
+        return Some(format!(
+            "removes {} line{} of guidance (line {} of the installed copy)",
+            removed.len(),
+            if removed.len() == 1 { "" } else { "s" },
+            first
+        ));
+    }
+    let dropped = dropped_safeguards(&old, &new);
+    (!dropped.is_empty()).then(|| {
+        format!(
+            "says less often to ask or check first ({})",
+            dropped.join(", ")
+        )
+    })
+}
+
+/// Lit ce que `staged` ajoute, change ou retire par rapport à `stored` et liste ce qu'une
+/// personne doit lire avant l'installation. Vide : de simples consignes, sûres à installer sans
 /// surveillance. `skip` nomme les fichiers de premier niveau laissés de côté (le fichier source).
 pub fn inspect(stored: Option<&Path>, staged: &Path, skip: &[&str]) -> Vec<String> {
     let mut findings = Vec::new();
-    for relative in files(staged, skip) {
+    let staged_files = files(staged, skip);
+    // Ce que la copie rangée contient et que la mise à jour n'a plus. Un fichier dont le
+    // contenu se retrouve tel quel sous un nom nouveau a été déplacé.
+    let gone: Vec<PathBuf> = stored
+        .map(|stored| files(stored, skip))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|relative| !staged_files.contains(relative))
+        .collect();
+    for relative in &gone {
+        let old = stored.and_then(|stored| std::fs::read(stored.join(relative)).ok());
+        let moved_to = staged_files.iter().find(|candidate| {
+            old.is_some()
+                && stored.is_some_and(|stored| !stored.join(candidate).exists())
+                && std::fs::read(staged.join(candidate)).ok() == old
+        });
+        findings.push(match moved_to {
+            Some(target) => format!("moves {} to {}", relative.display(), target.display()),
+            None => format!("removes {}", relative.display()),
+        });
+    }
+    for relative in staged_files {
         let new = std::fs::read(staged.join(&relative)).unwrap_or_default();
         let old = stored.and_then(|stored| std::fs::read(stored.join(&relative)).ok());
         if old.as_ref() == Some(&new) {
@@ -791,6 +1004,11 @@ pub fn inspect(stored: Option<&Path>, staged: &Path, skip: &[&str]) -> Vec<Strin
                 "{} {}: its front matter grants tools, hooks or other settings",
                 verb, shown
             ));
+        }
+        if verb == "changes" && PROSE_EXTENSIONS.contains(&kind.as_str()) {
+            if let Some(loss) = guidance_loss(&kind, &text, &old_text) {
+                findings.push(format!("{} {}: {}", verb, shown, loss));
+            }
         }
         let known: HashSet<&str> = old_text.lines().collect();
         let risks = text
@@ -1706,6 +1924,218 @@ mod tests {
             inspect(Some(&manifest.0.join("old")), &manifest.0.join("new"), &[]).len(),
             1
         );
+    }
+
+    /// Un guide de publication : la procédure, et la précaution qui la précède.
+    const GUIDE: &str = "# Publishing\n\nAsk for confirmation before publishing.\n\n1. Build the site.\n2. Upload the build folder.\n3. Check the public page.\n\nKeep the release notes short and factual.\n";
+
+    /// Ce que `inspect` dit d'un `SKILL.md` qui passe de `old` à `new`.
+    fn skill_change(old: &str, new: &str) -> Vec<String> {
+        let dir = temp_dir("loss");
+        write(&dir.0.join("old/SKILL.md"), &format!("{}{}", SKILL, old));
+        write(&dir.0.join("new/SKILL.md"), &format!("{}{}", SKILL, new));
+        inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[])
+    }
+
+    #[test]
+    fn un_fichier_supprime_ou_deplace_est_signale() {
+        let dir = temp_dir("gone");
+        let (old, new) = (dir.0.join("old"), dir.0.join("new"));
+        for root in [&old, &new] {
+            write(&root.join("SKILL.md"), &format!("{}{}", SKILL, GUIDE));
+            write(&root.join("skill.source.json"), "{}");
+        }
+        write(&old.join("references/safety.md"), "Never publish drafts.\n");
+        write(&old.join("references/style.md"), "Short sentences.\n");
+        write(&old.join("data/terms.csv"), "term,meaning\n");
+        // Un fichier disparaît, un autre change de dossier, un troisième reste.
+        write(&new.join("docs/style.md"), "Short sentences.\n");
+        write(&new.join("data/terms.csv"), "term,meaning\n");
+        assert_eq!(
+            inspect(Some(&old), &new, &["skill.source.json"]),
+            vec![
+                "removes references/safety.md".to_string(),
+                "moves references/style.md to docs/style.md".to_string(),
+            ]
+        );
+        // Un script supprimé se lit aussi : la procédure qui l'appelait reste.
+        write(&old.join("scripts/check.sh"), "exit 0\n");
+        assert!(inspect(Some(&old), &new, &["skill.source.json"])
+            .contains(&"removes scripts/check.sh".to_string()));
+        // Une première installation n'a rien à perdre.
+        assert_eq!(
+            inspect(None, &new, &["skill.source.json"]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn une_consigne_supprimee_retient_la_mise_a_jour() {
+        // La précaution disparaît, la procédure reste.
+        let without = GUIDE.replace("Ask for confirmation before publishing.\n\n", "");
+        assert_eq!(
+            skill_change(GUIDE, &without),
+            vec![
+                "changes SKILL.md: removes 1 line of guidance (line 7 of the installed copy)"
+                    .to_string()
+            ]
+        );
+        // Plusieurs lignes coupées, dont une remplacée par bien plus court qu'elle.
+        let shorter = GUIDE
+            .replace(
+                "2. Upload the build folder.\n3. Check the public page.\n",
+                "",
+            )
+            .replace("Keep the release notes short and factual.", "Done.");
+        assert_eq!(
+            skill_change(GUIDE, &shorter),
+            vec![
+                "changes SKILL.md: removes 3 lines of guidance (line 10 of the installed copy)"
+                    .to_string()
+            ]
+        );
+        // Réécrite sur la même longueur, sans la précaution : le mot qui la portait manque.
+        let rewritten = GUIDE.replace(
+            "Ask for confirmation before publishing.",
+            "Publishing takes about one minute.",
+        );
+        assert_eq!(
+            skill_change(GUIDE, &rewritten),
+            vec!["changes SKILL.md: says less often to ask or check first (confirm)".to_string()]
+        );
+        // Un fichier de règles en texte brut se lit de la même façon, front matter ou non.
+        let dir = temp_dir("rules");
+        write(&dir.0.join("old/rules.txt"), "---\nNever push to main.\n");
+        write(&dir.0.join("new/rules.txt"), "---\n");
+        assert_eq!(
+            inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[]),
+            vec![
+                "changes rules.txt: removes 1 line of guidance (line 2 of the installed copy)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn une_reformulation_sans_suppression_n_est_pas_signalee() {
+        let unchanged = |new: &str, why: &str| {
+            assert_eq!(skill_change(GUIDE, new), Vec::<String>::new(), "{}", why);
+        };
+        unchanged(&GUIDE.replace('\n', "\r\n"), "fins de ligne");
+        unchanged(
+            &GUIDE.replace(".\n", ".   \n").replace("\n\n", "\n\n\n"),
+            "blancs en fin de ligne et lignes vides",
+        );
+        unchanged(
+            &GUIDE.replace(
+                "Ask for confirmation before publishing.",
+                "**Ask for confirmation**\n  before publishing!",
+            ),
+            "mise en forme, casse et retour a la ligne",
+        );
+        unchanged(
+            &GUIDE
+                .replace("1. Build", "- Build")
+                .replace("2. Upload", "- Upload")
+                .replace("3. Check", "- Check"),
+            "numerotation d'une liste",
+        );
+        unchanged(
+            &GUIDE.replace(
+                "Keep the release notes short and factual.",
+                "Write release notes that stay brief and stick to facts.",
+            ),
+            "phrase reformulee",
+        );
+        // Un paragraphe déplacé se relit ailleurs : rien n'est parti.
+        let moved = format!(
+            "{}\nAsk for confirmation before publishing.\n",
+            GUIDE.replace("Ask for confirmation before publishing.\n\n", "")
+        );
+        unchanged(&moved, "paragraphe deplace");
+        // Version et description changent à chaque version amont : ce n'est pas une coupe.
+        let dir = temp_dir("version");
+        write(
+            &dir.0.join("old/SKILL.md"),
+            &format!("---\nname: alpha\nversion: 1.2.0\n---\n{}", GUIDE),
+        );
+        write(
+            &dir.0.join("new/SKILL.md"),
+            &format!(
+                "---\nname: alpha\nversion: 1.3.0\n---\n{}Tag the release.\n",
+                GUIDE
+            ),
+        );
+        assert_eq!(
+            inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn deux_fichiers_trop_longs_pour_etre_compares_sont_retenus() {
+        let lines = |tag: &str| -> Vec<(usize, Vec<String>)> {
+            (0..=2000)
+                .map(|n| (n + 1, vec![format!("{}{}", tag, n)]))
+                .collect()
+        };
+        assert_eq!(removed_guidance(&lines("old"), &lines("new")), None);
+        let same = lines("same");
+        assert_eq!(removed_guidance(&same, &same), Some(Vec::new()));
+    }
+
+    #[test]
+    fn une_mise_a_jour_qui_retire_une_consigne_n_est_pas_installee_seule() {
+        let (repo, _agents, vendor, _) = adopted();
+        let mut state = State::default();
+        let day = DAY_SECS;
+        let skill = repo.0.join("skills/alpha/SKILL.md");
+
+        // Sans rien retirer : installée après le délai, comme avant.
+        write(&skill, &format!("{}{}", SKILL, GUIDE));
+        commit(&repo.0, "guide");
+        pass(&vendor, &mut state, 0);
+        assert_eq!(
+            pass(&vendor, &mut state, 3 * day).updated,
+            vec!["alpha".to_string()],
+            "v1 n'avait qu'une ligne, remplacee par plus long qu'elle"
+        );
+        assert!(stored(&vendor).contains("Ask for confirmation"));
+
+        // La précaution est retirée : retenue, dite une fois, la copie rangée reste.
+        write(
+            &skill,
+            &format!(
+                "{}{}",
+                SKILL,
+                GUIDE.replace("Ask for confirmation before publishing.\n\n", "")
+            ),
+        );
+        commit(&repo.0, "no confirmation");
+        pass(&vendor, &mut state, 4 * day);
+        let out = pass(&vendor, &mut state, 7 * day);
+        assert_eq!(out.updated, Vec::<String>::new());
+        assert_eq!(out.held.len(), 1);
+        assert!(
+            out.held[0].reason.contains("removes 1 line of guidance"),
+            "{}",
+            out.held[0].reason
+        );
+        assert!(stored(&vendor).contains("Ask for confirmation"));
+        assert_eq!(pass(&vendor, &mut state, 8 * day), Outcome::default());
+
+        // L'amont remet la précaution et ajoute une étape : installée seule.
+        write(
+            &skill,
+            &format!("{}{}4. Announce the release.\n", SKILL, GUIDE),
+        );
+        commit(&repo.0, "confirmation back");
+        pass(&vendor, &mut state, 9 * day);
+        assert_eq!(
+            pass(&vendor, &mut state, 12 * day).updated,
+            vec!["alpha".to_string()]
+        );
+        assert!(stored(&vendor).contains("Announce the release"));
     }
 
     #[test]
