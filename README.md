@@ -942,7 +942,7 @@ Off by default. Declare your families in `profiles.json`, in the agents folder (
 ```
 
 - **`core`**: skills that stay fully listed everywhere.
-- **`families`**: each family lists its skills and what activates it in a project: built-in `signs` (table below) and `files`, relative paths where `*` stands for any characters in one name and a final `/` asks for a folder. A project can activate several families; a skill in several families stays fully listed as soon as one of them is active.
+- **`families`**: each family lists its skills and what activates it in a project: built-in `signs` (table below) and `files`, paths relative to the root of the project where `*` stands for any characters in one name and a final `/` asks for a folder. A project can activate several families; a skill in several families stays fully listed as soon as one of them is active.
 - **`projects`** (optional): per folder, families to `force` or `exclude`, or `"off": true` to leave that project alone. A folder named here is handled even when it is not one of your McpHub projects.
 - A skill that is in no family and not in the core **always stays fully listed**. Without `profiles.json`, nothing is written.
 
@@ -959,7 +959,11 @@ Off by default. Declare your families in `profiles.json`, in the agents folder (
 | `gradle` | `build.gradle*` at the root or under `android/` |
 | `hyperframes` | `hyperframes.json` |
 
-McpHub only checks that these files exist, at the root of the project and in the folder you declared: it runs nothing from the project and reads none of its files. The projects are the `workspaces` of `projects.json`, plus the folders named under `projects` in `profiles.json`. The root of a project is the root of its git repository when it has one (never your home folder): in the trial below, Claude Code applied a `settings.local.json` found there in a subfolder too, and in a git worktree of that repository.
+McpHub only checks that these files exist: it runs nothing from the project and reads none of its files. A sign is looked for at the root of the project and in the folder you declared, then in the subfolders, up to three levels below the root, because the application of a repository often lives in `apps/web`, `mobile` or `site`. The search never enters a hidden folder (a name starting with `.`), `node_modules`, `target`, `build`, `dist`, `vendor` or `Pods`, and never follows a symbolic link. The nearest match wins, and the dashboard and `agents profiles` name it: `web (because of apps/web/svelte.config.js)`. The search reads at most 1,000 folders per project; past that it keeps what it found and the project says the search stopped. The `files` of a family are only looked for at the root and in the folder you declared. When the detection gets a project wrong, `force` or `exclude` the family there: that always wins.
+
+The `node` sign is present in almost every repository, including Flutter, Rust or documentation projects that keep a `package.json` for their tooling: do not make it the only thing that activates a family, or that family is active nearly everywhere and reduces nothing. Prefer a sign that tells the kind of project (`sveltekit`, `cloudflare`), or a file of your own.
+
+The projects are the `workspaces` of `projects.json`, plus the folders named under `projects` in `profiles.json`. The root of a project is the root of its git repository when it has one (never your home folder): in the trial below, Claude Code applied a `settings.local.json` found there in a subfolder too, and in a git worktree of that repository.
 
 ```bash
 McpHub agents profiles                       # families, projects, what each one keeps, estimated listing before and after
