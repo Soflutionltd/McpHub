@@ -12,7 +12,12 @@ import { CLIENT_INFO_META_KEY, McpServer } from '@modelcontextprotocol/server';
 import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/stdio';
 import { encode as encodeToon } from '@toon-format/toon';
 import { z } from 'zod';
-import { holdCatalogRequests, resolveAgentsDirectory, serveAgentSkills } from './skills.js';
+import {
+  holdCatalogRequests,
+  resolveAgentsDirectory,
+  serveAgentSkills,
+  skillsNotice
+} from './skills.js';
 import { resultTokens } from './tokens.js';
 
 // Instance nommée (un McpHub par client) : mêmes règles que le moteur Rust.
@@ -1913,6 +1918,48 @@ function callerName() {
   return String((callerInfo ?? hubServer?.server.getClientVersion())?.name ?? '');
 }
 
+/**
+ * Ajoute l'annonce des skills aux instructions rendues à l'initialisation (ou à server/discover
+ * en révision 2026-07-28), selon l'application qui se présente : les instructions du serveur
+ * sont fixées avant de la connaître. Lue dans les fichiers : l'initialisation n'attend pas le
+ * démon.
+ */
+function announceSkills(transport) {
+  // Requêtes d'initialisation en attente de leur réponse : identifiant → nom de l'application.
+  const asking = new Map();
+  const announced = {
+    start: () => transport.start(),
+    send: async (message, options) => {
+      if (message.method === undefined && asking.has(message.id)) {
+        const client = asking.get(message.id);
+        asking.delete(message.id);
+        const notice =
+          typeof message.result?.instructions === 'string'
+            ? await skillsNotice(agentsDirectory, client)
+            : undefined;
+        if (notice) {
+          const instructions = `${message.result.instructions} ${notice}`;
+          return transport.send({ ...message, result: { ...message.result, instructions } }, options);
+        }
+      }
+      return transport.send(message, options);
+    },
+    close: () => transport.close(),
+    setProtocolVersion: (version) => transport.setProtocolVersion?.(version)
+  };
+  transport.onmessage = (message, extra) => {
+    if (message.method === 'initialize' && message.id !== undefined) {
+      asking.set(message.id, String(message.params?.clientInfo?.name ?? ''));
+    } else if (message.method === 'server/discover' && message.id !== undefined) {
+      asking.set(message.id, String(message.params?._meta?.[CLIENT_INFO_META_KEY]?.name ?? ''));
+    }
+    announced.onmessage?.(message, extra);
+  };
+  transport.onclose = () => announced.onclose?.();
+  transport.onerror = (error) => announced.onerror?.(error);
+  return announced;
+}
+
 // Les 7 outils réellement enregistrés, pour mesurer ce que McpHub coûte
 // dans le catalogue du client (mcphub_savings).
 const hubTools = new Map();
@@ -2054,13 +2101,15 @@ registerHubTool(
     }
     usage.bootstrapCalls += 1;
     markUsageDirty();
-    const [context, securityAlerts] = await Promise.all([
+    const [context, securityAlerts, skills] = await Promise.all([
       bootstrapMemory(projectName, workspace, hints),
       readDaemonStatus()
         .then((s) => s.securityAlerts)
-        .catch(() => [])
+        .catch(() => []),
+      skillsNotice(agentsDirectory, callerName())
     ]);
     return textResult({
+      ...(skills ? { skills } : {}),
       ...(securityAlerts.length
         ? {
             securityAlerts,
@@ -2535,12 +2584,12 @@ const agentSkills = (await readServeSkillsSetting())
 if (agentSkills) {
   serveStdio(buildHubServer, {
     transport: holdCatalogRequests(
-      new StdioServerTransport(),
+      announceSkills(new StdioServerTransport()),
       agentSkills.firstRead,
       skillsFirstReadWaitMs
     ),
     onerror: (error) => logLine(errorMessage(error))
   });
 } else {
-  await buildHubServer().connect(new StdioServerTransport());
+  await buildHubServer().connect(announceSkills(new StdioServerTransport()));
 }

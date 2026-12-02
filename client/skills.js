@@ -70,6 +70,83 @@ export function resolveAgentsDirectory({ env, hubDirectory, homeDirectory }) {
   return !isDirectory(hubAgents) && isDirectory(legacyAgents) ? legacyAgents : hubAgents;
 }
 
+// L'outil du manifeste derrière une application, d'après le nom qu'elle donne à l'initialisation
+// (clientInfo.name) : même table que `tool_of_client` de src/agents/coverage.rs.
+const clientTools = [
+  ['claude-code', 'claude'],
+  ['cursor', 'cursor'],
+  ['codex', 'codex'],
+  ['gemini', 'gemini'],
+  ['visual studio code', 'copilot'],
+  ['vscode', 'copilot'],
+  ['copilot', 'copilot'],
+  ['windsurf', 'windsurf'],
+  ['devin', 'windsurf'],
+  ['opencode', 'opencode'],
+  ['cline', 'cline'],
+  ['roo', 'roo']
+];
+
+// Outils branchés par `agents setup`, lus dans le manifeste du dossier d'agents. Aucun quand il
+// est absent ou illisible.
+async function wiredTools(agentsDirectory) {
+  try {
+    const tools = JSON.parse(await readFile(join(agentsDirectory, '.manifest.json'), 'utf8')).tools;
+    return Array.isArray(tools) ? tools : [];
+  } catch {
+    return [];
+  }
+}
+
+async function hasSkillFile(directory) {
+  try {
+    return (await stat(join(directory, 'SKILL.md'))).isFile();
+  } catch {
+    return false;
+  }
+}
+
+// Nombre de skills que le démon liste (`list` de src/agents/skills.rs) : perso, tiers sans ceux
+// du nom d'un perso, et skills de chaque plugin.
+async function countSkills(agentsDirectory) {
+  const visible = async (directory) =>
+    (await sortedEntries(directory)).filter((entry) => !entry.name.startsWith('.'));
+  const names = new Set();
+  for (const folder of skillFolders) {
+    for (const entry of await visible(join(agentsDirectory, folder))) {
+      if (await hasSkillFile(join(agentsDirectory, folder, entry.name))) names.add(entry.name);
+    }
+  }
+  let count = names.size;
+  const plugins = join(agentsDirectory, 'plugins');
+  for (const plugin of await visible(plugins)) {
+    for (const entry of await visible(join(plugins, plugin.name, 'skills'))) {
+      if (await hasSkillFile(join(plugins, plugin.name, 'skills', entry.name))) count += 1;
+    }
+  }
+  return count;
+}
+
+/**
+ * La ligne qui annonce les skills à une application qui ne les lit pas sur son disque
+ * (l'application Claude) : leur nombre et comment les demander au hub, jamais leur liste. Rien
+ * pour un outil branché (Claude Code, Cursor...), qui les reçoit sur disque, ni sans skill. Lue
+ * dans les fichiers, sans le démon : même règle et même texte que lui (`notice` de
+ * src/agents/skills.rs, `client_reads_skills_on_disk` de src/agents/sync.rs).
+ */
+export async function skillsNotice(agentsDirectory, client) {
+  try {
+    const name = String(client ?? '').trim().toLowerCase();
+    const tool = clientTools.find(([word]) => name.includes(word))?.[1];
+    if (tool && (await wiredTools(agentsDirectory)).includes(tool)) return undefined;
+    const count = await countSkills(agentsDirectory);
+    if (count === 0) return undefined;
+    return `The user has ${count} agent skill${count === 1 ? '' : 's'} (playbooks) this app does not load by itself. List them: mcphub_call server "mcphub", tool "skills_list". Before a task one of them covers, read it: tool "skill_read", arguments {"name":"<skill>"}.`;
+  } catch {
+    return undefined;
+  }
+}
+
 function isInside(root, path) {
   return path === root || path.startsWith(`${root}${sep}`);
 }

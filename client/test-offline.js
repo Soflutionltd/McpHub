@@ -12,6 +12,8 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import { z } from 'zod';
 
+import { skillsNotice } from './skills.js';
+
 const token = 'mcphub_test_token';
 const received = [];
 const runs = [];
@@ -23,6 +25,10 @@ let declareTenantContext = true;
 let declareRefusedArgs = true;
 // Servers the hub does not have: 'result' answers like a tool error, 'throw' like a protocol error.
 const unknownServers = new Map();
+// What an app that does not read the skills on disk is told, word for word what the daemon
+// tells a client connected to it directly (notice in src/agents/skills.rs).
+const skillsNoticeLine =
+  'The user has 3 agent skills (playbooks) this app does not load by itself. List them: mcphub_call server "mcphub", tool "skills_list". Before a task one of them covers, read it: tool "skill_read", arguments {"name":"<skill>"}.';
 
 function fakeHub() {
   const hub = new McpServer({ name: 'fake-hub', version: '1.0.0' });
@@ -40,6 +46,10 @@ function fakeHub() {
     },
     async (args) => {
       received.push(args);
+      if (args.server === 'mcphub' && args.tool === 'skill_read') {
+        const content = `# Deploy\n${'step '.repeat(600)}`;
+        return { content: [{ type: 'text', text: JSON.stringify({ name: args.arguments.name, origin: 'perso', content, files: [] }) }] };
+      }
       if (unknownServers.get(args.server) === 'throw') throw new Error(`Unknown server: ${args.server}`);
       if (unknownServers.has(args.server)) {
         return { content: [{ type: 'text', text: `Unknown server: ${args.server}` }], isError: true };
@@ -199,6 +209,14 @@ await writeFile(
     }
   })
 );
+// An agents folder with a personal skill, a vendored one (and one shadowed by the personal skill
+// of the same name) and a plugin skill; Claude Code is the only connected tool.
+for (const skill of ['skills/deploy', 'vendor/deploy', 'vendor/audit', 'plugins/kit/skills/polish']) {
+  await mkdir(join(home, 'agents', skill), { recursive: true });
+  await writeFile(join(home, 'agents', skill, 'SKILL.md'), '---\nname: x\ndescription: y\n---\n');
+}
+await mkdir(join(home, 'agents', 'skills', 'draft'));
+await writeFile(join(home, 'agents', '.manifest.json'), JSON.stringify({ tools: ['claude'] }));
 await writeFile(
   join(home, 'schema-cache.json'),
   JSON.stringify({ servers: { db: [{ name: 'read_row', description: 'Read one row.' }] } })
@@ -418,6 +436,36 @@ try {
 
   // The advice reaches every client at startup.
   assert.match(client.getInstructions() ?? '', /pass fields .* and max_rows/);
+
+  // An app that does not read the skills on disk (here an unknown one, like the Claude desktop
+  // app) is told once, after the advice, how many there are and how to ask for them.
+  assert.ok(client.getInstructions().endsWith(` ${skillsNoticeLine}`), client.getInstructions());
+  assert.ok(client.getInstructions().length < 4096);
+  // Only a connected tool is left out: the Claude desktop app and a tool that is not connected
+  // are told; with Cursor connected too, Cursor is not.
+  const agentsFolder = join(home, 'agents');
+  assert.equal(await skillsNotice(agentsFolder, 'claude-ai'), skillsNoticeLine);
+  assert.equal(await skillsNotice(agentsFolder, 'cursor-vscode'), skillsNoticeLine);
+  assert.equal(await skillsNotice(agentsFolder, 'claude-code'), undefined);
+  await writeFile(join(agentsFolder, '.manifest.json'), JSON.stringify({ tools: ['claude', 'cursor'] }));
+  assert.equal(await skillsNotice(agentsFolder, 'cursor-vscode'), undefined);
+  assert.equal(await skillsNotice(agentsFolder, 'claude-ai'), skillsNoticeLine);
+  assert.equal(await skillsNotice(join(home, 'no-agents'), 'claude-ai'), undefined);
+
+  // A skill read through the hub is cut like any long result, and read on with its handle.
+  const skill = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'mcphub', tool: 'skill_read', arguments: { name: 'deploy' }, max_chars: 1000 }
+  });
+  assert.equal(text(skill).length, 1000);
+  assert.match(text(skill), /^\{"name":"deploy","origin":"perso","content":"# Deploy\\nstep /);
+  const skillHandle = skill.content[1].text.match(/"handle":"(r\w+)"/)?.[1];
+  assert.ok(skillHandle, skill.content[1].text);
+  const skillRest = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { server: 'mcphub', tool: 'read_result', arguments: { handle: skillHandle, offset: 1000 } }
+  });
+  assert.match(text(skillRest), /step step /);
 
   // format toon writes the rows once under one header line.
   const toon = await client.callTool(call('list_rows', { format: 'toon', fields: ['id', 'name'] }));
@@ -920,6 +968,14 @@ try {
     })
   );
   try {
+    // Claude Code reads the skills on its disk: no announcement at startup nor in bootstrap,
+    // where the other app gets it.
+    assert.doesNotMatch(claudeCode.getInstructions(), /agent skills/);
+    assert.match(claudeCode.getInstructions(), /pass fields .* and max_rows/);
+    assert.equal(JSON.parse(text(await claudeCode.callTool(bootstrap()))).skills, undefined);
+    assert.equal(JSON.parse(text(await client.callTool(bootstrap()))).skills, skillsNoticeLine);
+    received.length = 0;
+
     await claudeCode.callTool(bootstrap('deploy'));
     assert.deepEqual(recalls(), [1, 0], 'no trace: full recall');
 
