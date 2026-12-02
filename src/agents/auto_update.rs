@@ -262,17 +262,27 @@ fn parse_settings(file: Option<&str>, variable: Option<&str>) -> Settings {
         "0" | "false" => Some(false),
         _ => None,
     });
+    // Des origines illisibles (fichier retouché à la main) ne font pas retomber la confiance
+    // sur le nom seul : plus rien n'est de confiance tant qu'elle n'est pas redonnée.
+    let origins = match &file["trusted_origins"] {
+        serde_json::Value::Null => Some(BTreeMap::new()),
+        written => serde_json::from_value(written.clone()).ok(),
+    };
+    let trusted_names = if origins.is_some() {
+        file["trusted"].as_array()
+    } else {
+        None
+    };
+    let trusted_origins: BTreeMap<String, Origin> = origins.unwrap_or_default();
     Settings {
         auto: from_variable.unwrap_or_else(|| file["auto"].as_bool().unwrap_or(false)),
         delay_days: file["delay_days"].as_u64().unwrap_or(DEFAULT_DELAY_DAYS),
-        trusted: file["trusted"]
-            .as_array()
+        trusted: trusted_names
             .into_iter()
             .flatten()
             .filter_map(|name| name.as_str().map(String::from))
             .collect(),
-        trusted_origins: serde_json::from_value(file["trusted_origins"].clone())
-            .unwrap_or_default(),
+        trusted_origins,
     }
 }
 
@@ -911,7 +921,8 @@ fn guidance_lines(kind: &str, text: &str) -> Vec<(usize, Vec<String>)> {
             [first + 1..]
             .iter()
             .position(|line| matches!(line.trim(), "---" | "..."))
-            .map_or(lines.len(), |closing| first + closing + 2),
+            // Jamais refermé : rien ne dit où il finit, tout le fichier est lu comme des consignes.
+            .map_or(0, |closing| first + closing + 2),
         _ => 0,
     };
     lines
@@ -923,11 +934,20 @@ fn guidance_lines(kind: &str, text: &str) -> Vec<(usize, Vec<String>)> {
         .collect()
 }
 
-/// Si `needle` se lit quelque part dans `stream`, mot pour mot et dans l'ordre.
-fn reads_in(stream: &[&str], needle: &[String]) -> bool {
+/// Combien de fois `needle` se lit dans `stream`, mot pour mot et dans l'ordre.
+fn times_read(stream: &[&str], needle: &[String]) -> usize {
     stream
         .windows(needle.len())
-        .any(|window| window.iter().zip(needle).all(|(a, b)| a == b))
+        .filter(|window| window.iter().zip(needle).all(|(a, b)| a == b))
+        .count()
+}
+
+/// Tous les mots de `lines`, à la suite.
+fn word_stream(lines: &[(usize, Vec<String>)]) -> Vec<&str> {
+    lines
+        .iter()
+        .flat_map(|(_, words)| words.iter().map(String::as_str))
+        .collect()
 }
 
 /// Numéros des lignes de `old` qu'une mise à jour retire sans les remplacer, ou `None` quand
@@ -937,13 +957,14 @@ fn reads_in(stream: &[&str], needle: &[String]) -> bool {
 /// gardées, ce qui est retiré et ce qui est ajouté forment un bloc. Seuil : un bloc compte
 /// comme une coupe quand ce qui le remplace fait moins de la moitié de ses mots. Une
 /// reformulation garde à peu près sa longueur ; en dessous de la moitié, du texte est parti.
-/// Une ligne d'un tel bloc qui se relit ailleurs dans le nouveau texte a été déplacée, pas
-/// retirée.
+/// Une ligne d'un tel bloc qui se relit dans le nouveau texte autant de fois que dans l'ancien
+/// a été déplacée, pas retirée (une consigne écrite deux fois et gardée une seule est retirée).
 fn removed_guidance(
     old: &[(usize, Vec<String>)],
     new: &[(usize, Vec<String>)],
 ) -> Option<Vec<usize>> {
     let same = |a: &(usize, Vec<String>), b: &(usize, Vec<String>)| a.1 == b.1;
+    let (before, after) = (word_stream(old), word_stream(new));
     let head = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
     let tail = old[head..]
         .iter()
@@ -970,10 +991,6 @@ fn removed_guidance(
             };
         }
     }
-    let stream: Vec<&str> = new
-        .iter()
-        .flat_map(|(_, words)| words.iter().map(String::as_str))
-        .collect();
     let mut removed = Vec::new();
     // Le bloc en cours : lignes retirées, et nombre de mots ajoutés à leur place.
     let (mut cut, mut added_words): (Vec<&(usize, Vec<String>)>, usize) = (Vec::new(), 0);
@@ -982,7 +999,7 @@ fn removed_guidance(
         if *added_words * 2 < cut_words {
             removed.extend(
                 cut.iter()
-                    .filter(|(_, words)| !reads_in(&stream, words))
+                    .filter(|(_, words)| times_read(&after, words) < times_read(&before, words))
                     .map(|(number, _)| *number),
             );
         }
@@ -1896,6 +1913,13 @@ mod tests {
         });
         assert_eq!(parse_settings(Some(&written.to_string()), None), settings);
 
+        // Des origines illisibles ne rendent pas la confiance au nom seul.
+        let broken = parse_settings(
+            Some(r#"{"trusted": ["kit"], "trusted_origins": {"plugin:kit": "x"}}"#),
+            None,
+        );
+        assert!(broken.trusted.is_empty() && !broken.trusts("plugin:kit", plugin().as_ref()));
+
         // Un skill du même nom rangé plus tard n'hérite pas de la confiance du plugin.
         let skill_dir = agents.0.join("vendor/kit");
         write(
@@ -2223,6 +2247,20 @@ mod tests {
         let dir = temp_dir("rules");
         write(&dir.0.join("old/rules.txt"), "---\nNever push to main.\n");
         write(&dir.0.join("new/rules.txt"), "---\n");
+        // Un front matter jamais refermé ne cache pas les consignes qui le suivent.
+        write(
+            &dir.0.join("old/open.md"),
+            "---\nNever push to main.\nKeep it.\n",
+        );
+        write(&dir.0.join("new/open.md"), "---\nKeep it.\n");
+        assert!(
+            inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[]).contains(
+                &"changes open.md: removes 1 line of guidance (line 2 of the installed copy)"
+                    .to_string()
+            )
+        );
+        std::fs::remove_file(dir.0.join("old/open.md")).unwrap();
+        std::fs::remove_file(dir.0.join("new/open.md")).unwrap();
         assert_eq!(
             inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[]),
             vec![
@@ -2263,6 +2301,9 @@ mod tests {
             ),
             "phrase reformulee",
         );
+        // Une consigne écrite deux fois : en retirer une copie est une coupe, la déplacer non.
+        let twice = format!("{}\nAsk for confirmation before publishing.\n", GUIDE);
+        assert_eq!(skill_change(&twice, GUIDE).len(), 1, "copie retiree");
         // Un paragraphe déplacé se relit ailleurs : rien n'est parti.
         let moved = format!(
             "{}\nAsk for confirmation before publishing.\n",
