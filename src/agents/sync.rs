@@ -634,6 +634,7 @@ fn write_catalog(paths: &Paths, tools: &[String]) -> Result<bool, String> {
         agents: &paths.agents,
         claude: &paths.claude,
         tools,
+        beside_memorypilot: previous_wiring(),
     };
     write_if_changed(&paths.agents.join("catalog.json"), &ctx.render())
 }
