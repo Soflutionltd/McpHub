@@ -840,7 +840,8 @@ You do not need a terminal for that: the Skills, Rules, Plugins and Enforced set
 
 Notes on this table:
 
-- "Not delivered" for plugins: McpHub installs plugins in Claude Code and Cursor only. Elsewhere, the skills of a plugin that has no Cursor variant are linked as skills, and the rest of the plugin is not delivered.
+- "Not delivered" for plugins: McpHub installs plugins in Claude Code and Cursor only. Elsewhere, the skills of each plugin are linked as skills in `~/.agents/skills`, whether or not the plugin has a Cursor variant, and the rest of the plugin is not delivered. Cursor reads `~/.agents/skills` too: when another tool needs those links and Cursor already has the plugin (from Claude Code, or as its `cursor/` variant), Cursor may list the plugin's skills twice, and its state says so. With Cursor alone, or Cursor and Claude Code, nothing is listed twice.
+- **While the folder is at `~/.MemoryPilot/agents`**, MemoryPilot syncs it too, with its own wiring. McpHub keeps that wiring there (an `@import` for Gemini CLI, no rules for Devin, no skill link for a plugin that has a Cursor variant) so the two do not undo each other, and the state of those tools says so. `McpHub agents move` brings the wiring of this table.
 - Skills are links to folders. Claude Code, Codex and Roo Code document that they follow such links; the other tools document the folder, not the links.
 - **Windows:** McpHub creates symbolic links on macOS and Linux only. On Windows, nothing that travels by link is delivered: no skill for any tool, no rules for Cline and Roo Code, no plugin for Cursor. Rules written as an import, a block or a config value still arrive.
 - A session that is already open keeps the rules it loaded when it started: restart it after a change. Claude Code and Codex say they notice new or edited skills on their own; restart the other tools to be sure.

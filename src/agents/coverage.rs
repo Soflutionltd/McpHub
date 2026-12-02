@@ -281,7 +281,7 @@ pub fn plugins(tool: &str, with_claude: bool) -> Reading {
         _ => Reading {
             state: State::Unsupported,
             detail: Some(
-                "McpHub delivers plugins to Claude Code and Cursor only. Here, the skills of a plugin that has no Cursor variant are linked as skills; the rest of the plugin is not delivered."
+                "McpHub delivers plugins to Claude Code and Cursor only. Here, the skills of each plugin are linked as skills; the rest of the plugin is not delivered."
                     .to_string(),
             ),
             action: None,

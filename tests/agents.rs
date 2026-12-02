@@ -1477,6 +1477,123 @@ fn lines(answer: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// Deux plugins dans `agents` : `kit` (skill `audit`) a une variante Cursor, `solo` (skill
+/// `polish`) n'en a pas.
+fn two_plugins(home: &Home, agents: &str) {
+    home.write(
+        &format!("{}/plugins/kit/.claude-plugin/plugin.json", agents),
+        r#"{"name":"kit","version":"1.0.0"}"#,
+    );
+    home.write(
+        &format!("{}/plugins/kit/skills/audit/SKILL.md", agents),
+        &skill_md("audit"),
+    );
+    home.write(
+        &format!("{}/plugins/kit/cursor/.cursor-plugin/plugin.json", agents),
+        r#"{"name":"kit"}"#,
+    );
+    home.write(
+        &format!("{}/plugins/solo/.claude-plugin/plugin.json", agents),
+        r#"{"name":"solo"}"#,
+    );
+    home.write(
+        &format!("{}/plugins/solo/skills/polish/SKILL.md", agents),
+        &skill_md("polish"),
+    );
+}
+
+#[test]
+fn chaque_outil_recoit_les_skills_des_plugins_quelle_que_soit_la_variante_cursor() {
+    const TWICE: &str = "it may list those skills twice";
+    // (outils, audit lié, polish lié, variante de Cursor liée, plugins dont Cursor liste
+    // les skills deux fois)
+    let cases: [(&str, bool, bool, bool, Option<u8>); 6] = [
+        // Claude Code seul : ses plugins lui suffisent, rien dans ~/.agents/skills.
+        ("claude", false, false, false, None),
+        // Cursor seul : la variante de `kit`, et les skills de `solo` qui n'en a pas.
+        ("cursor", false, true, true, None),
+        // Codex seul : les skills des deux plugins, variante Cursor ou non.
+        ("codex", true, true, false, None),
+        // Claude Code et Cursor : Cursor importe les plugins de Claude Code, rien de plus.
+        ("claude,cursor", false, false, false, None),
+        // Cursor et Codex : Codex reçoit tout ; Cursor a déjà `audit` par sa variante.
+        ("cursor,codex", true, true, true, Some(1)),
+        // Les trois : Codex reçoit tout ; Cursor a déjà les deux par Claude Code.
+        ("claude,cursor,codex", true, true, false, Some(2)),
+    ];
+    for (tools, audit, polish, variant, twice) in cases {
+        let home = Home::new("plugin-skills");
+        home.mkdirs(&[".claude", ".cursor", ".codex"]);
+        fake_claude(&home);
+        two_plugins(&home, ".McpHub/agents");
+        home.run(&["agents", "setup", "--tools", tools]);
+        let plugins = home.p(".McpHub/agents/plugins");
+        for (link, target, wanted) in [
+            (".agents/skills/audit", "kit/skills/audit", audit),
+            (".agents/skills/polish", "solo/skills/polish", polish),
+            (".cursor/plugins/local/kit", "kit/cursor", variant),
+        ] {
+            assert_eq!(
+                is_link_to(&home.p(link), &plugins.join(target)),
+                wanted,
+                "{} with {}",
+                link,
+                tools
+            );
+            assert_eq!(
+                std::fs::symlink_metadata(home.p(link)).is_ok(),
+                wanted,
+                "{} with {}",
+                link,
+                tools
+            );
+        }
+        let installs = claude_calls(&home)
+            .iter()
+            .filter(|call| call.starts_with("plugin install"))
+            .count();
+        assert_eq!(
+            installs,
+            if tools.contains("claude") { 2 } else { 0 },
+            "{}",
+            tools
+        );
+        // Le doublon chez Cursor, quand il ne peut pas être évité, est dit dans son état.
+        let listed = home.stdout(&["agents", "list-tools"]);
+        let said = listed
+            .lines()
+            .find(|line| line.starts_with("# Cursor, plugins:") && line.contains(TWICE));
+        match twice {
+            Some(count) => assert!(
+                said.is_some_and(|line| line.contains(&format!(
+                    "the skills of {} of your plugins are linked for your other tools",
+                    count
+                ))),
+                "{}:\n{}",
+                tools,
+                listed
+            ),
+            None => assert!(!listed.contains(TWICE), "{}:\n{}", tools, listed),
+        }
+        // Rien à refaire à la passe suivante.
+        assert_eq!(lines(&sync_json(&home), "done"), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn retirer_la_variante_cursor_ne_change_rien_pour_codex() {
+    let home = Home::new("plugin-variant");
+    home.mkdirs(&[".codex"]);
+    two_plugins(&home, ".McpHub/agents");
+    home.run(&["agents", "setup", "--tools", "codex"]);
+    let audit = home.p(".agents/skills/audit");
+    let target = home.p(".McpHub/agents/plugins/kit/skills/audit");
+    assert!(is_link_to(&audit, &target));
+    std::fs::remove_dir_all(home.p(".McpHub/agents/plugins/kit/cursor")).unwrap();
+    assert_eq!(lines(&sync_json(&home), "done"), Vec::<String>::new());
+    assert!(is_link_to(&audit, &target));
+}
+
 #[test]
 fn un_lien_adopte_reste_quand_son_outil_est_debranche() {
     let home = Home::new("adopted-unwire");
@@ -2232,6 +2349,106 @@ fn le_dossier_est_celui_du_hub_sauf_si_seul_l_ancien_existe() {
 }
 
 #[test]
+fn a_l_ancien_emplacement_le_branchement_de_memorypilot_est_garde() {
+    // MemoryPilot synchronise encore ce dossier avec son branchement : McpHub garde le même,
+    // sans quoi les deux se déferaient l'un l'autre à chaque session.
+    let home = Home::new("wiring-legacy");
+    home.mkdirs(&[".gemini", ".config/devin", ".codex"]);
+    home.write(&format!("{}/rules/AGENTS.md", OLD), "Be brief.\n");
+    home.write(".gemini/GEMINI.md", "Gemini own.\n");
+    two_plugins(&home, OLD);
+    let out = home.stdout(&["agents", "setup", "--tools", "gemini,windsurf,codex"]);
+    let import = format!(
+        "<!-- MemoryPilot agents: your rules, imported from MemoryPilot -->\n@{}\n",
+        home.p(OLD).join("rules/AGENTS.md").display()
+    );
+    assert_eq!(
+        home.read(".gemini/GEMINI.md"),
+        format!("Gemini own.\n\n{}", import),
+        "the import MemoryPilot writes, no block"
+    );
+    assert!(
+        !home.p(".config/devin/AGENTS.md").exists(),
+        "no Devin block"
+    );
+    assert!(
+        std::fs::symlink_metadata(home.p(".agents/skills/audit")).is_err(),
+        "a plugin with a Cursor variant: no skill link, as MemoryPilot does"
+    );
+    assert!(is_link_to(
+        &home.p(".agents/skills/polish"),
+        &home.p(OLD).join("plugins/solo/skills/polish")
+    ));
+    let manifest: Value =
+        serde_json::from_str(&home.read(&format!("{}/.manifest.json", OLD))).unwrap();
+    let kinds: Vec<(&str, &str)> = manifest["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|entry| entry["tool"] != "shared")
+        .map(|entry| {
+            (
+                entry["tool"].as_str().unwrap(),
+                entry["kind"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(kinds, [("codex", "block"), ("gemini", "import")]);
+
+    // L'état de chaque outil dit pourquoi, avec le geste à faire.
+    for listed in [out, home.stdout(&["agents", "list-tools"])] {
+        for expected in [
+            "Gemini CLI, rules: not written. Your agents folder is still at ~/.MemoryPilot/agents, which MemoryPilot also syncs with its own wiring: McpHub keeps the import line there, which Gemini CLI refuses because it leaves ~/.gemini.",
+            "Windsurf / Devin, rules: not written. Your agents folder is still at ~/.MemoryPilot/agents, which MemoryPilot also syncs with its own wiring: McpHub writes no rules for Devin there.",
+            "Codex, plugins: not written.",
+        ] {
+            let line = listed
+                .lines()
+                .find(|line| line.contains(expected))
+                .unwrap_or_else(|| panic!("{:?} in:\n{}", expected, listed));
+            assert!(line.ends_with("Run McpHub agents move."), "{}", line);
+        }
+    }
+
+    // Une synchronisation n'y change rien, ni un changement de règles.
+    let watched = [
+        home.p(&format!("{}/.manifest.json", OLD)),
+        home.p(".gemini/GEMINI.md"),
+    ];
+    let before = mtimes(&watched);
+    std::thread::sleep(Duration::from_millis(30));
+    home.run(&["agents", "sync"]);
+    assert_eq!(mtimes(&watched), before, "a no-op sync wrote something");
+    home.write(&format!("{}/rules/AGENTS.md", OLD), "Be precise.\n");
+    home.run(&["agents", "sync"]);
+    assert_eq!(
+        home.read(".gemini/GEMINI.md"),
+        format!("Gemini own.\n\n{}", import)
+    );
+    assert!(!home.p(".config/devin/AGENTS.md").exists());
+    assert!(home.read(".codex/AGENTS.md").contains("Be precise."));
+
+    // Une fois le dossier dans celui du hub, le branchement d'aujourd'hui s'applique.
+    home.run(&["agents", "move"]);
+    let gemini = home.read(".gemini/GEMINI.md");
+    assert!(
+        gemini.starts_with("Gemini own.\n\n<!-- MemoryPilot agents: begin -->")
+            && gemini.contains("Be precise.")
+            && !gemini.contains("\n@"),
+        "{}",
+        gemini
+    );
+    assert!(home.read(".config/devin/AGENTS.md").contains("Be precise."));
+    assert!(is_link_to(
+        &home.p(".agents/skills/audit"),
+        &home.p(NEW).join("plugins/kit/skills/audit")
+    ));
+    let listed = home.stdout(&["agents", "list-tools"]);
+    assert!(!listed.contains("agents move"), "{}", listed);
+    assert_eq!(lines(&sync_json(&home), "done"), Vec::<String>::new());
+}
+
+#[test]
 fn le_demenagement_emmene_le_dossier_son_etat_et_recable_les_outils() {
     let home = legacy_install("move");
     let (old, new) = (home.p(OLD), home.p(NEW));
@@ -2394,7 +2611,8 @@ fn un_demenagement_a_blanc_n_ecrit_rien() {
         "would repoint rules in ~/.config/opencode/opencode.json",
         "would point Claude Code marketplace memorypilot at ~/.McpHub/agents/plugins",
         "would regenerate ~/.codex/AGENTS.md",
-        "would regenerate ~/.gemini/GEMINI.md",
+        "would write rules block in ~/.gemini/GEMINI.md",
+        "would write rules block in ~/.config/devin/AGENTS.md",
         "would regenerate ~/.cursor/rules/agents.mdc",
     ] {
         assert!(

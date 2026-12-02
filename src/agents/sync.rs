@@ -4,7 +4,7 @@
 //! Skills), `vendor/<nom>/SKILL.md` (skills importés, liés comme les siens) et
 //! `plugins/<nom>/` (plugins entiers, voir `plugins.rs`) : Claude Code les installe comme
 //! plugins de la place de marché générée `memorypilot`, Cursor lie leur variante `cursor/`
-//! dans `~/.cursor/plugins/local/`, et sans variante les autres outils reçoivent leurs skills.
+//! dans `~/.cursor/plugins/local/`, et les autres outils reçoivent leurs skills.
 //! McpHub n'en fournit aucun : il crée seulement le dossier vide et le branche dans les outils
 //! choisis.
 //! `enforced.json`, s'il existe, liste les réglages imposés aux clients (voir `enforced.rs`) :
@@ -38,7 +38,9 @@ const MANIFEST_VERSION: u32 = 1;
 /// refaire le branchement des installations existantes à leur synchronisation suivante.
 /// 2 : Gemini CLI reçoit les règles en bloc et plus par import.
 /// 3 : Windsurf / Devin reçoit les règles, qu'il n'avait pas.
-const WIRING_REVISION: u32 = 3;
+/// 4 : les skills d'un plugin sont liés dans `~/.agents/skills` pour les outils qui ne lisent
+/// que ce dossier, que le plugin ait ou non une variante Cursor.
+const WIRING_REVISION: u32 = 4;
 /// Que Cursor lise `~/.cursor/rules/agents.mdc` n'est pas documenté. Interrupteur unique :
 /// à false, la synchronisation suivante retire la règle générée.
 const CURSOR_RULE_FROM_AGENTS_MD: bool = true;
@@ -379,10 +381,16 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
         .unwrap_or_default();
     let mut cursor_skills = cursor_skills;
     cursor_skills.sort();
+    // À l'ancien emplacement, l'empreinte reste celle que MemoryPilot calcule : sans révision.
+    let wiring = if previous_wiring() {
+        String::new()
+    } else {
+        format!("wiring={}|", WIRING_REVISION)
+    };
     let text = format!(
-        "v{}|wiring={}|{}|cursor_rule={}|{}|{}|{}|cursor_skills={}|{}|{}|{}|{}|{}",
+        "v{}|{}{}|cursor_rule={}|{}|{}|{}|cursor_skills={}|{}|{}|{}|{}|{}",
         MANIFEST_VERSION,
-        WIRING_REVISION,
+        wiring,
         tools.join(","),
         CURSOR_RULE_FROM_AGENTS_MD,
         rules,
@@ -416,6 +424,16 @@ fn claude_settings(paths: &Paths) -> PathBuf {
 /// emplacement, MemoryPilot relit le manifeste et n'y connaît pas ces entrées.
 fn enforced_available() -> bool {
     layout::location() != layout::Location::Legacy
+}
+
+/// Le branchement d'avant `WIRING_REVISION` (règles de Gemini CLI par import, rien pour
+/// Devin, skills d'un plugin à variante Cursor non liés) est gardé tant que le dossier est à
+/// l'ancien emplacement : MemoryPilot (4.19 et avant) y resynchronise le même manifeste avec ce
+/// branchement-là, et les deux se déferaient l'un l'autre à chaque session. Même règle que pour
+/// les réglages imposés : le nouveau branchement ne vaut que dans un dossier que McpHub tient
+/// seul, après `agents move`.
+fn previous_wiring() -> bool {
+    !enforced_available()
 }
 
 /// Les règles `deny` du fichier source qui valent pour Claude Code : celles qu'il branche,
@@ -716,9 +734,42 @@ fn shared_skills_needed(tools: &[String]) -> bool {
         .any(|t| t != "claude" && !(has_claude && t == "cursor"))
 }
 
+/// Les skills d'un plugin sont-ils liés dans `~/.agents/skills` ? Chaque lecteur de ce dossier
+/// est compté pour lui-même :
+/// - un outil autre que Claude Code et Cursor ne lit que ce dossier : il les reçoit toujours,
+///   que le plugin ait ou non une variante Cursor (`has_variant`) ;
+/// - Cursor seul les y reçoit quand le plugin n'a pas de variante. Avec une variante, ou avec
+///   Claude Code dont il importe le plugin, il a déjà ces skills : rien n'est lié pour lui.
+///
+/// Cursor lit aussi ce dossier : dès qu'un autre outil y reçoit les skills d'un plugin que
+/// Cursor a déjà, Cursor les liste deux fois (voir `plugin_skills_twice`). Un doublon se voit,
+/// une absence non : la livraison passe avant.
+///
+/// `legacy` : le branchement d'avant, où la variante Cursor d'un plugin privait tous les
+/// outils de ses skills (voir `previous_wiring`).
+fn plugin_skills_shared(tools: &[String], has_variant: bool, legacy: bool) -> bool {
+    let has = |id: &str| tools.iter().any(|t| t == id);
+    let others = tools.iter().any(|t| t != "claude" && t != "cursor");
+    let cursor_alone = has("cursor") && !has("claude");
+    if legacy {
+        return !has_variant && (others || cursor_alone);
+    }
+    others || (cursor_alone && !has_variant)
+}
+
+/// Cursor liste-t-il deux fois les skills d'un plugin : liés dans `~/.agents/skills` pour un
+/// autre outil, alors qu'il les a déjà par le plugin de Claude Code ou par sa variante ?
+fn plugin_skills_twice(tools: &[String], has_variant: bool, legacy: bool) -> bool {
+    let has = |id: &str| tools.iter().any(|t| t == id);
+    has("cursor")
+        && (has("claude") || has_variant)
+        && plugin_skills_shared(tools, has_variant, legacy)
+}
+
 /// Ce que doit être le branchement des outils donnés.
 fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
     let has = |id: &str| tools.iter().any(|t| t == id);
+    let legacy = previous_wiring();
     let rules_path = paths.rules();
     let rules_shown = display(paths, &rules_path);
     let rules = std::fs::read_to_string(&rules_path).ok();
@@ -775,29 +826,30 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
                 name: plugin.name.clone(),
             });
         }
-        match &plugin.cursor_dir {
-            // Sans Claude Code, Cursor reçoit le plugin dans son propre format ; ses skills ne
-            // sont pas liés une seconde fois dans ~/.agents/skills, que Cursor lit aussi. Avec
-            // lui, Cursor importe le plugin de Claude Code.
-            Some(cursor_dir) if has("cursor") && !has("claude") => out.push(Entry::Link {
+        // Cursor : avec Claude Code, il importe le plugin de Claude Code ; sans lui, il reçoit
+        // la variante `cursor/` du plugin dans son propre format.
+        if let Some(cursor_dir) = plugin
+            .cursor_dir
+            .as_ref()
+            .filter(|_| has("cursor") && !has("claude"))
+        {
+            out.push(Entry::Link {
                 tool: "cursor".into(),
                 path: paths.home.join(".cursor/plugins/local").join(&plugin.name),
                 target: cursor_dir.clone(),
                 adopted: false,
-            }),
-            Some(_) => {}
-            None if shared_skills_needed(tools) => {
-                for dir in list_plugin_skills(&plugin.dir) {
-                    let name = dir.file_name().unwrap_or_default().to_os_string();
-                    out.push(Entry::Link {
-                        tool: SHARED_SKILLS.into(),
-                        path: paths.home.join(".agents/skills").join(name),
-                        target: dir,
-                        adopted: false,
-                    });
-                }
+            });
+        }
+        if plugin_skills_shared(tools, plugin.cursor_dir.is_some(), legacy) {
+            for dir in list_plugin_skills(&plugin.dir) {
+                let name = dir.file_name().unwrap_or_default().to_os_string();
+                out.push(Entry::Link {
+                    tool: SHARED_SKILLS.into(),
+                    path: paths.home.join(".agents/skills").join(name),
+                    target: dir,
+                    adopted: false,
+                });
             }
-            None => {}
         }
     }
     let Some(rules) = rules else {
@@ -819,7 +871,14 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
             created_file: false,
         });
     }
-    if has("gemini") {
+    if has("gemini") && legacy {
+        out.push(Entry::Import {
+            tool: "gemini".into(),
+            path: paths.gemini.join("GEMINI.md"),
+            text: import_text(&rules_path),
+            created_file: false,
+        });
+    } else if has("gemini") {
         // En bloc, pas par import : Gemini CLI refuse un `@chemin` qui sort de la racine du
         // fichier qui importe (`~/.gemini` pour ce GEMINI.md, liens résolus), et le dossier
         // des agents est ailleurs. Source : `validateImportPath` dans
@@ -840,7 +899,7 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
             created_file: false,
         });
     }
-    if has("windsurf") {
+    if has("windsurf") && !legacy {
         // Règles globales de Devin : « placing an AGENTS.md file in your user config
         // directory », `~/.config/devin/AGENTS.md` sous macOS et Linux.
         // Source : docs.devin.ai/cli/extensibility/rules, « Global Rules ».
@@ -2818,6 +2877,18 @@ pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
         for path in &regenerated {
             ctx.did(format!("regenerate {}", display(&paths, path)));
         }
+        // Le branchement gardé à l'ancien emplacement (`previous_wiring`) laisse la place à
+        // celui d'aujourd'hui dès que le dossier est dans celui du hub.
+        if previous_wiring() && old_rules.is_file() {
+            for (tool, file) in [
+                ("gemini", paths.gemini.join("GEMINI.md")),
+                ("windsurf", devin_config(&paths).join("AGENTS.md")),
+            ] {
+                if manifest.tools.iter().any(|wired| wired == tool) {
+                    ctx.did(format!("write rules block in {}", display(&paths, &file)));
+                }
+            }
+        }
     } else {
         manifest.agents_dir = new.to_path_buf();
         // Empreinte vide : la synchronisation qui suit refait le branchement en entier.
@@ -3017,6 +3088,22 @@ fn rules_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
             None,
         );
     }
+    if previous_wiring() && matches!(tool, "gemini" | "windsurf") {
+        let kept = if tool == "gemini" {
+            "McpHub keeps the import line there, which Gemini CLI refuses because it leaves ~/.gemini"
+        } else {
+            "McpHub writes no rules for Devin there"
+        };
+        return content(
+            State::NotWritten,
+            Some(format!(
+                "Your agents folder is still at {}, which MemoryPilot also syncs with its own wiring: {}. Once the folder is in the McpHub folder, your rules are written as a block this tool reads.",
+                display(paths, &paths.agents),
+                kept
+            )),
+            Some("Run McpHub agents move."),
+        );
+    }
     if let Some(entry) = rules_entry(&manifest.entries, tool) {
         if matches!(entry, Entry::Import { .. }) && tool != "claude" {
             return content(
@@ -3198,7 +3285,21 @@ fn plugins_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Option<Con
     };
     // Avec Claude Code branché, Cursor ne reçoit rien à lui : il importe ses plugins.
     let from_claude = tool == "claude" || (tool == "cursor" && with_claude);
-    Some(match tool {
+    let legacy = previous_wiring();
+    let with_skills = |plugin: &&plugins::Plugin| !list_plugin_skills(&plugin.dir).is_empty();
+    // Les plugins dont Cursor liste les skills deux fois : livrés aussi à un autre outil.
+    let twice = known
+        .iter()
+        .filter(with_skills)
+        .filter(|plugin| plugin_skills_twice(&manifest.tools, plugin.cursor_dir.is_some(), legacy))
+        .count();
+    // À l'ancien emplacement, les skills d'un plugin à variante Cursor ne sont liés nulle part.
+    let withheld = legacy
+        && known
+            .iter()
+            .filter(with_skills)
+            .any(|plugin| plugin.cursor_dir.is_some());
+    let mut found = match tool {
         _ if from_claude => {
             let location = Some(format!(
                 "Claude Code marketplace {}",
@@ -3239,8 +3340,28 @@ fn plugins_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Option<Con
             reading.detail,
             reading.action,
         ),
+        _ if withheld => content(
+            State::NotWritten,
+            None,
+            Some(format!(
+                "McpHub delivers plugins to Claude Code and Cursor only, and links their skills here as skills. Your agents folder is still at {}, which MemoryPilot also syncs with its own wiring: there, the skills of a plugin that has a Cursor variant are not linked.",
+                display(paths, &paths.agents)
+            )),
+            Some("Run McpHub agents move."),
+        ),
         _ => content(reading.state, None, reading.detail, reading.action),
-    })
+    };
+    if tool == "cursor" && twice > 0 {
+        let note = format!(
+            "Cursor also reads ~/.agents/skills, where the skills of {} of your plugins are linked for your other tools: it may list those skills twice.",
+            twice
+        );
+        found.detail = Some(match found.detail.take() {
+            Some(detail) => format!("{} {}", detail, note),
+            None => note,
+        });
+    }
+    Some(found)
 }
 
 /// Les réglages imposés chez Claude Code ou Codex. `None` pour un autre outil, et quand le
