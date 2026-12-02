@@ -19,6 +19,7 @@
 //! - [`enforced_codex`] : ceux de Codex, serveurs MCP, outils et plugins coupés dans son
 //!   `config.toml` ;
 //! - [`layout`] : chemins du dossier, des fichiers d'état et des journaux ;
+//! - `link` : poser et retirer un lien, symbolique ou jonction de dossier sous Windows ;
 //! - [`relocate`] : déménager le dossier de l'ancien emplacement vers celui du hub ;
 //! - [`manage`] : ce que le tableau de bord lit et demande (état, contenu, commandes `--json`).
 //!
@@ -31,6 +32,7 @@ pub mod coverage;
 pub mod enforced;
 pub mod enforced_codex;
 pub mod layout;
+mod link;
 pub mod manage;
 pub mod plugins;
 pub mod relocate;
@@ -108,7 +110,7 @@ fn local_fields(secs: i64) -> Fields {
     )
 }
 
-/// Hors Unix, rien n'est branché (pas de liens symboliques) : les dates sont en temps universel.
+/// Hors Unix, les dates sont en temps universel.
 #[cfg(not(unix))]
 fn local_fields(secs: i64) -> Fields {
     utc_fields(secs)
