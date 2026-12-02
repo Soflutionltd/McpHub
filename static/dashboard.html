@@ -1565,7 +1565,7 @@ function enforcedNoticesHtml(status){
   if(x.error)html+=agentsPanel('bad','The config of Codex cannot be changed','McpHub writes nothing to this file until it is fixed.',[x.error]);
   if(e.available===false)html+=agentsPanel('quiet','Not applied yet','Your agents folder is still at ~/.MemoryPilot/agents. Run McpHub agents move in a terminal: enforced settings are applied from the McpHub folder only.');
   else{
-    if(!c.wired)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: run McpHub agents setup --tools claude in a terminal.');
+    if(!c.wired&&enforcedRules(status).length)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: run McpHub agents setup --tools claude in a terminal.');
     if(!x.wired&&settings.length)html+=agentsPanel('quiet','Codex is not connected','Its settings are kept in the list and written to Codex once it is connected: run McpHub agents setup --tools codex in a terminal.');
   }
   return html;
