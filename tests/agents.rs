@@ -4232,3 +4232,270 @@ fn a_l_ancien_emplacement_rien_n_est_impose_a_codex() {
         listed
     );
 }
+
+/// Un skill d'essai : son nom, la suite de son front matter et son corps.
+fn cost_skill(dir: &Path, name: &str, front_matter: &str, body: &str) {
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {}\n{}---\n{}", name, front_matter, body),
+    )
+    .unwrap();
+}
+
+#[test]
+fn le_cout_au_demarrage_se_lit_en_texte_et_en_json() {
+    let home = Home::new("cost");
+    let agents = home.p("agents");
+    let skills = agents.join("skills");
+    cost_skill(
+        &skills.join("short"),
+        "short",
+        "description: Ships a release.\n",
+        "Tag it.\n",
+    );
+    cost_skill(
+        &skills.join("exact"),
+        "exact",
+        &format!("description: {}\n", "e".repeat(1536)),
+        "",
+    );
+    cost_skill(
+        &skills.join("longer"),
+        "longer",
+        &format!("description: {}\n", "l".repeat(1600)),
+        "Body.\n",
+    );
+    cost_skill(&skills.join("bare"), "bare", "", "\n# Notes\nMore.\n");
+    cost_skill(
+        &skills.join("when"),
+        "when",
+        "description: Reviews a diff.\nwhen_to_use: When a pull request is open.\n",
+        "",
+    );
+    cost_skill(
+        &skills.join("accents"),
+        "accents",
+        &format!("description: {}\n", "é".repeat(10)),
+        "",
+    );
+    cost_skill(
+        &agents.join("plugins/kit/skills/short"),
+        "short",
+        "description: Audits a page.\n",
+        "",
+    );
+    std::fs::create_dir_all(agents.join("rules")).unwrap();
+    std::fs::write(agents.join("rules/AGENTS.md"), "Réponds en français.\n").unwrap();
+    // Un skill d'un autre outil, sous le HOME, et un chemin hors du HOME que rien ne lit.
+    cost_skill(
+        &home.p(".claude/skills/other"),
+        "other",
+        "description: Installed by another tool.\n",
+        "",
+    );
+    // Un skill que seul Cursor a : compté, mais pas dans la liste de Claude Code.
+    cost_skill(
+        &home.p(".cursor/skills/cursor-only"),
+        "cursor-only",
+        "description: Lives in Cursor.\n",
+        "",
+    );
+    let outside = home.0.with_extension("outside");
+    cost_skill(
+        &outside,
+        "outside",
+        "description: Not under the home folder.\n",
+        "",
+    );
+    std::fs::write(
+        agents.join("catalog.json"),
+        serde_json::json!({"items": [
+            {"type": "skill", "name": "other", "origin": "external",
+                "path": home.p(".claude/skills/other")},
+            {"type": "skill", "name": "cursor-only", "origin": "external",
+                "path": home.p(".cursor/skills/cursor-only"),
+                "targets": {"claude_code": false, "cursor": true}},
+            {"type": "skill", "name": "outside", "origin": "external", "path": outside},
+            {"type": "skill", "name": "climbing", "origin": "external",
+                "path": home.p(".claude/skills/other/../other")},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
+    let vars: [(&str, &Path); 1] = [("MCPHUB_AGENTS_DIR", &agents)];
+    let (code, out, err) = home.run_env(&["agents", "cost", "--json"], &vars);
+    assert_eq!(code, 0, "{}{}", out, err);
+    let cost: Value = serde_json::from_str(&out).expect(&out);
+    assert_eq!(cost["estimated"], true);
+    assert!(cost["method"].as_str().unwrap().contains("estimates"));
+    assert!(cost["real_cost"].as_str().unwrap().contains("/context"));
+
+    // Les règles : 21 caractères, 23 octets (deux « ç » et « é »), 6 jetons estimés.
+    assert_eq!(cost["rules"]["exists"], true);
+    assert_eq!(cost["rules"]["chars"], 21);
+    assert_eq!(cost["rules"]["bytes"], 23);
+    assert_eq!(cost["rules"]["tokens_estimated"], 6);
+    assert_eq!(cost["rules"]["codex_limit_bytes"], 32 * 1024);
+    assert_eq!(cost["rules"]["over_codex_limit"], false);
+    assert_eq!(
+        cost["rules"]["loaded"],
+        "in full at the start of every conversation"
+    );
+
+    // Les skills, du plus cher au démarrage au moins cher.
+    let items = cost["skills"]["items"].as_array().unwrap();
+    let names: Vec<&str> = items
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "longer",
+            "exact",
+            "when",
+            "other",
+            "accents",
+            "cursor-only",
+            "kit:short",
+            "short",
+            "bare"
+        ]
+    );
+    let item = |name: &str| items.iter().find(|item| item["name"] == name).unwrap();
+    assert_eq!(item("short")["startup_chars"], 5 + 16);
+    assert_eq!(item("short")["startup_tokens_estimated"], 6);
+    assert_eq!(item("short")["body_chars"], 8);
+    assert_eq!(item("exact")["truncated_chars"], 0);
+    assert_eq!(item("exact")["claude_code_chars"], 5 + 1536);
+    assert_eq!(item("longer")["truncated_chars"], 64);
+    assert_eq!(item("longer")["startup_chars"], 6 + 1600);
+    assert_eq!(item("longer")["claude_code_chars"], 6 + 1536);
+    assert_eq!(item("bare")["description_source"], "first_line");
+    assert_eq!(item("bare")["description_chars"], 7);
+    assert_eq!(item("when")["when_to_use_chars"], 28);
+    assert_eq!(item("when")["description_chars"], 15 + 1 + 28);
+    assert_eq!(item("accents")["startup_chars"], 7 + 10);
+    assert_eq!(item("accents")["startup_tokens_estimated"], 7, "27 octets");
+    assert_eq!(item("other")["origin"], "external");
+    assert_eq!(item("other")["listed_in_claude_code"], true);
+    assert_eq!(item("cursor-only")["listed_in_claude_code"], false);
+    assert_eq!(item("cursor-only")["claude_code_chars"], 0);
+    assert_eq!(item("kit:short")["origin"], "plugin:kit");
+
+    // Les totaux sont la somme des lignes ; les jetons, ceux de la somme des octets.
+    let sum = |key: &str| -> u64 { items.iter().map(|item| item[key].as_u64().unwrap()).sum() };
+    assert_eq!(cost["skills"]["count"], 9);
+    assert_eq!(cost["skills"]["startup_chars"], sum("startup_chars"));
+    assert_eq!(cost["skills"]["startup_chars"], 3325);
+    assert_eq!(
+        cost["skills"]["startup_tokens_estimated"], 834,
+        "3 335 octets"
+    );
+    assert_eq!(cost["skills"]["truncated_chars"], 64);
+    assert_eq!(cost["skills"]["body_chars"], sum("body_chars"));
+    assert_eq!(cost["startup_tokens_estimated"], 840, "3 335 + 23 octets");
+    let origins: Vec<(&str, u64)> = cost["skills"]["by_origin"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|origin| {
+            (
+                origin["origin"].as_str().unwrap(),
+                origin["count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(origins, [("perso", 6), ("external", 2), ("plugin", 1)]);
+
+    // Les budgets documentés, et rien d'inventé pour les autres outils.
+    let budgets = cost["budgets"].as_array().unwrap();
+    assert_eq!(budgets[0]["tool"], "claude_code");
+    assert_eq!(budgets[0]["percent_of_context"], 1);
+    assert_eq!(
+        budgets[0]["listing_chars"],
+        3325 - 27 - 64,
+        "descriptions coupées, sans le skill que seul Cursor a"
+    );
+    assert_eq!(
+        budgets[0]["windows"][0],
+        serde_json::json!({"context_tokens": 200_000, "budget_tokens": 2000,
+            "used_percent": 40, "over": false})
+    );
+    assert_eq!(budgets[1]["tool"], "codex");
+    assert_eq!(budgets[1]["windows"][0]["budget_tokens"], 4000);
+    assert_eq!(budgets[1]["unknown_window_budget_chars"], 8000);
+    assert_eq!(budgets[1]["over_unknown_window_budget"], false);
+    assert_eq!(
+        budgets[2],
+        serde_json::json!({"tool": "other", "name": "Other tools", "documented": false,
+            "note": "no documented budget"})
+    );
+
+    let found: Vec<(&str, String)> = cost["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|finding| {
+            (
+                finding["kind"].as_str().unwrap(),
+                finding["skills"].to_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("truncated", r#"["longer"]"#.to_string()),
+            ("long_description", r#"["exact"]"#.to_string()),
+            ("no_description", r#"["bare"]"#.to_string()),
+            ("duplicate_name", r#"["kit:short","short"]"#.to_string()),
+        ]
+    );
+
+    let (code, text, err) = home.run_env(&["agents", "cost"], &vars);
+    assert_eq!(code, 0, "{}{}", text, err);
+    for said in [
+        "Token figures are estimates, never measurements",
+        "run /context in Claude Code",
+        "Rules (rules/AGENTS.md), loaded in full at the start of every conversation",
+        "21 characters, about 6 tokens (estimated)",
+        "Skills: 9, name and description loaded at the start of every conversation",
+        "3,325 characters, about 834 tokens (estimated)",
+        "Claude Code: about 811 tokens (estimated), budget 1% of the context window",
+        "200,000 token window: budget 2,000 tokens, 40% used",
+        "Other tools: no documented budget",
+        "Findings: 4",
+        "longer: Claude Code cuts the last 64 characters of its description",
+    ] {
+        assert!(text.contains(said), "{:?} absent de :\n{}", said, text);
+    }
+    let rows: Vec<&str> = text
+        .lines()
+        .skip_while(|line| !line.contains("NAME"))
+        .skip(1)
+        .map(|line| line.split_whitespace().last().unwrap())
+        .collect();
+    assert_eq!(rows, names, "même ordre que le JSON, coût décroissant");
+    let _ = std::fs::remove_dir_all(&outside);
+}
+
+#[test]
+fn le_cout_d_un_dossier_vide_ne_compte_rien() {
+    let home = Home::new("cost-empty");
+    let agents = home.p("agents");
+    let vars: [(&str, &Path); 1] = [("MCPHUB_AGENTS_DIR", &agents)];
+    let (code, out, err) = home.run_env(&["agents", "cost", "--json"], &vars);
+    assert_eq!(code, 0, "{}{}", out, err);
+    let cost: Value = serde_json::from_str(&out).expect(&out);
+    assert_eq!(cost["skills"]["count"], 0);
+    assert_eq!(cost["rules"]["exists"], false);
+    assert_eq!(cost["startup_tokens_estimated"], 0);
+    assert_eq!(cost["findings"], serde_json::json!([]));
+    let (_, text, _) = home.run_env(&["agents", "cost"], &vars);
+    assert!(text.contains("Rules: no rules/AGENTS.md"), "{}", text);
+    assert!(text.contains("Findings: none"), "{}", text);
+    assert!(!home.p("agents").exists(), "la lecture ne crée rien");
+}

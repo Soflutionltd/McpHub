@@ -11,13 +11,18 @@
 //! - [`vendor`] : skills de tiers (`vendor/`), ajout et mise à jour après relecture ;
 //! - [`plugins`] : plugins entiers (`plugins/`), place de marché Claude Code, mise à jour ;
 //! - [`catalog`] : `catalog.json`, tout ce que le dossier fournit et où c'est déployé ;
+//! - [`cost`] : ce que règles et skills coûtent au début de chaque conversation (estimation) ;
 //! - [`auto_update`] : mises à jour sans relecture (délai, contrôle, liste de confiance),
 //!   état, compte rendu et retour arrière ;
 //! - [`enforced`] : réglages imposés aux clients (`enforced.json`), dont les outils refusés à
 //!   Claude Code ;
 //! - [`enforced_codex`] : ceux de Codex, serveurs MCP, outils et plugins coupés dans son
 //!   `config.toml` ;
+//! - [`profiles`] : « project skills », les skills réduits à leur nom dans les projets où ils
+//!   ne servent pas (`profiles.json`), et [`skill_overrides`], la clé `skillOverrides` du
+//!   fichier de réglages local d'un projet ;
 //! - [`layout`] : chemins du dossier, des fichiers d'état et des journaux ;
+//! - `link` : poser et retirer un lien, symbolique ou jonction de dossier sous Windows ;
 //! - [`relocate`] : déménager le dossier de l'ancien emplacement vers celui du hub ;
 //! - [`manage`] : ce que le tableau de bord lit et demande (état, contenu, commandes `--json`).
 //!
@@ -25,13 +30,17 @@
 
 pub mod auto_update;
 pub mod catalog;
+pub mod cost;
 pub mod coverage;
 pub mod enforced;
 pub mod enforced_codex;
 pub mod layout;
+mod link;
 pub mod manage;
 pub mod plugins;
+pub mod profiles;
 pub mod relocate;
+pub mod skill_overrides;
 pub mod skills;
 pub mod sync;
 pub mod vendor;
@@ -106,7 +115,7 @@ fn local_fields(secs: i64) -> Fields {
     )
 }
 
-/// Hors Unix, rien n'est branché (pas de liens symboliques) : les dates sont en temps universel.
+/// Hors Unix, les dates sont en temps universel.
 #[cfg(not(unix))]
 fn local_fields(secs: i64) -> Fields {
     utc_fields(secs)
@@ -269,6 +278,7 @@ fn print_usage() {
   setup [--tools claude,cursor,...] [--dry-run]   Create the agents folder (your rules and skills) and wire it into your tools
   list-tools                                      List the tools detected on this machine
   sync                                            Wire new skills, regenerate rule copies (no write when nothing changed, never fails)
+  cost                                            Estimate what your rules and skills cost at the start of every conversation
   uninstall [--tools ...] [--dry-run]             Unwire what setup added; your rules and skills stay
   add-skill <owner/repo[@skill]> [--skill NAME] [--path DIR] [--branch B] [--apply]
                                                   Fetch a third-party skill into agents/vendor for review; --apply installs the copy just reviewed
@@ -284,11 +294,15 @@ fn print_usage() {
   enforced add-codex tool <server> <tool>         Disable one tool of an MCP server in Codex (mcp_servers.<server>.disabled_tools)
   enforced add-codex plugin <name@marketplace>    Disable a plugin in Codex (plugins.\"<name@marketplace>\".enabled = false)
   enforced remove-codex server|tool|plugin ...    Stop enforcing it; McpHub puts back what was there if it changed it
+  profiles [list]                                 List your skill families (profiles.json), the known projects and what each one keeps fully listed
+  profiles show <folder>                          Show the families a folder activates, and the skills reduced to their name there
+  profiles apply [<folder>] [--dry-run]           Write skillOverrides \"name-only\" entries in .claude/settings.local.json of every known project, or of one folder
+  profiles clear [<folder>]                       Remove the entries McpHub wrote, everywhere or in one folder
 
   The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
   only that one exists.
 
-  setup, sync, uninstall, add-skill, update-skills, update-plugins, auto-update, rollback-update, move and enforced take --json: one
+  setup, sync, cost, uninstall, add-skill, update-skills, update-plugins, auto-update, rollback-update, move, enforced and profiles take --json: one
   JSON document on standard output instead of text (with --apply, update-skills and update-plugins then
   need a NAME)"
     );
@@ -318,6 +332,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             0
         }
         Some("uninstall") => sync::uninstall_agents(rest),
+        Some("cost") => cost::cost_cli(false),
         Some("add-skill") => vendor::add_skill(rest),
         Some("update-skills") => vendor::update_skills(rest),
         Some("update-plugins") => plugins::update_plugins(rest),
@@ -325,6 +340,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         Some("rollback-update") => alone_on_updates(|| auto_update::rollback_cli(rest)),
         Some("move") => relocate::move_cli(rest),
         Some("enforced") => manage::enforced_cli(rest),
+        Some("profiles") => profiles::profiles_cli(rest, false),
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             0

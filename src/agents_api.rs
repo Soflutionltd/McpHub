@@ -1,7 +1,8 @@
 //! Routes `/api/agents/*` du tableau de bord : skills, règles et plugins des agents, et
 //! réglages imposés aux clients.
 //!
-//! Les lectures (`status`, `item`) ne font que lire des fichiers et tournent dans le démon.
+//! Les lectures (`status`, `item`, `profiles`) ne font que lire des fichiers et tournent dans
+//! le démon.
 //!
 //! Les écritures lancent `git` et `claude`, et une passe de mise à jour modifie son
 //! environnement : aucune ne tourne dans un fil du démon. Chacune est un processus enfant du
@@ -10,7 +11,8 @@
 //!
 //! La synchronisation de fond (`auto_sync_loop`) passe par le même processus enfant et prend
 //! la même place : elle remplace celle que MemoryPilot lançait à chaque début de session, et
-//! ne tourne que sur le dossier du hub.
+//! ne tourne que sur le dossier du hub. La même passe applique les « project skills »
+//! (`agents.projectSkills`) aux projets connus.
 //!
 //! Ce module valide ce qui vient de la page avant de le passer à la commande. La ligne de
 //! commande accepte un chemin local ou une adresse SSH pour un dépôt ; la page, seulement
@@ -18,7 +20,7 @@
 //! outils d'un coup ; la page, un seul outil connu à la fois.
 
 use mcp_hub::agents::enforced_codex::Setting;
-use mcp_hub::agents::{auto_update, enforced, layout, manage, sync};
+use mcp_hub::agents::{auto_update, enforced, layout, manage, profiles, sync};
 use serde_json::{json, Value};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -110,6 +112,14 @@ pub fn item(kind: Option<String>, name: Option<String>, file: Option<String>) ->
             };
             Reply::error(refusal.status, code, refusal.message)
         }
+    }
+}
+
+/// `GET /api/agents/profiles` : les familles de skills, les projets et ce que chacun garde.
+pub fn profiles() -> Reply {
+    match profiles::view() {
+        Ok(view) => Reply::ok(view),
+        Err(error) => Reply::error(500, "failed", error),
     }
 }
 
@@ -352,7 +362,9 @@ fn reply_of((exit, value): (i32, Value)) -> Reply {
     let status = match value["code"].as_str() {
         Some("invalid") => 400,
         Some("not_found") => 404,
-        Some("busy" | "not_set_up" | "conflict" | "nothing_staged" | "no_backup") => 409,
+        Some("busy" | "not_set_up" | "conflict" | "nothing_staged" | "no_backup" | "disabled") => {
+            409
+        }
         Some("fetch_failed") => 502,
         _ => 500,
     };
@@ -402,18 +414,28 @@ fn auto_sync_wanted(enabled: bool, location: layout::Location, set_up: bool) -> 
 }
 
 /// Une passe de fond : la synchronisation (qui n'écrit rien quand rien n'a changé), puis la
-/// mise à jour automatique quand elle est due. Sautée quand une écriture, une passe de mise
-/// à jour ou un déménagement du dossier est en cours. Faux quand la synchronisation a rendu
-/// des erreurs.
+/// mise à jour automatique quand elle est due, puis les « project skills ». Sautée quand une
+/// écriture, une passe de mise à jour ou un déménagement du dossier est en cours. Faux quand
+/// la synchronisation a rendu des erreurs.
 async fn auto_sync_pass() -> bool {
-    if !auto_sync_wanted(auto_sync_setting(), layout::location(), sync::is_set_up())
-        || mcp_hub::agents::updates_locked()
-    {
+    let sync_wanted = auto_sync_wanted(auto_sync_setting(), layout::location(), sync::is_set_up());
+    let project_skills = profiles::background_command();
+    if (!sync_wanted && project_skills.is_none()) || mcp_hub::agents::updates_locked() {
         return true;
     }
     let Ok(_running) = Running::begin("background sync") else {
         return true;
     };
+    let synced = !sync_wanted || sync_and_update().await;
+    if let Some(command) = project_skills {
+        project_skills_pass(command).await;
+    }
+    synced
+}
+
+/// La synchronisation, puis la mise à jour automatique quand elle est due. Faux quand la
+/// synchronisation a rendu des erreurs.
+async fn sync_and_update() -> bool {
     match run_child(&["sync"], SYNC_LIMIT).await {
         Ok((_, value)) => {
             if value["errors"].as_array().is_some_and(|e| !e.is_empty()) {
@@ -443,6 +465,25 @@ async fn auto_sync_pass() -> bool {
         ),
     }
     true
+}
+
+/// Les « project skills » de la passe de fond : `apply` quand le réglage est allumé, `clear`
+/// quand il vient d'être éteint. Une passe à vide coûte environ 20 ms de processeur et n'écrit
+/// rien (mesuré sur 30 projets et 111 skills, binaire de release, lancement du processus
+/// compris, médiane de 30 passes) : toutes les deux minutes, c'est négligeable. Un refus (fichier suivi par git, JSON invalide) n'est pas une erreur de la
+/// passe : il est noté dans l'état du projet, que la page montre.
+async fn project_skills_pass(command: &str) {
+    match run_child(&["profiles", command], SYNC_LIMIT).await {
+        Ok((0, _)) => {}
+        Ok((_, value)) => eprintln!(
+            "[McpHub][WARN] agents: project skills: {}",
+            value["error"].as_str().unwrap_or("failed")
+        ),
+        Err(reply) => eprintln!(
+            "[McpHub][WARN] agents: project skills: {}",
+            reply.failure().unwrap_or_default()
+        ),
+    }
 }
 
 /// Boucle du démon : garde les outils branchés sur le dossier des agents.
@@ -481,6 +522,10 @@ pub enum Write {
     EnforcedCodexRemove,
     ToolConnect,
     ToolDisconnect,
+    ProfilesEdit,
+    ProfilesPreview,
+    ProfilesApply,
+    ProfilesClear,
 }
 
 impl Write {
@@ -501,6 +546,10 @@ impl Write {
             "/api/agents/enforced/codex/remove" => ("POST", Write::EnforcedCodexRemove),
             "/api/agents/tools/connect" => ("POST", Write::ToolConnect),
             "/api/agents/tools/disconnect" => ("POST", Write::ToolDisconnect),
+            "/api/agents/profiles" => ("PUT", Write::ProfilesEdit),
+            "/api/agents/profiles/preview" => ("POST", Write::ProfilesPreview),
+            "/api/agents/profiles/apply" => ("POST", Write::ProfilesApply),
+            "/api/agents/profiles/clear" => ("POST", Write::ProfilesClear),
             "/api/agents/status" | "/api/agents/item" => {
                 return Err(Reply::error(405, "method", "Method not allowed"))
             }
@@ -529,6 +578,10 @@ impl Write {
             Write::EnforcedCodexRemove => "agents.enforced.codex.remove",
             Write::ToolConnect => "agents.tools.connect",
             Write::ToolDisconnect => "agents.tools.disconnect",
+            Write::ProfilesEdit => "agents.profiles.edit",
+            Write::ProfilesPreview => "agents.profiles.preview",
+            Write::ProfilesApply => "agents.profiles.apply",
+            Write::ProfilesClear => "agents.profiles.clear",
         }
     }
 }
@@ -879,6 +932,165 @@ pub async fn write(write: Write, body: &str) -> Outcome {
             };
             outcome(write, Some(tool), reply)
         }
+        Write::ProfilesEdit => {
+            let request = match profiles_edit_request(&data) {
+                Ok(request) => request,
+                Err(reply) => return outcome(write, None, reply),
+            };
+            let _running = match Running::begin("edit skill families") {
+                Ok(running) => running,
+                Err(busy) => return outcome(write, None, busy),
+            };
+            let Some(agents) = crate::skills::agents_dir() else {
+                let reply = Reply::error(500, "failed", "Cannot find home directory");
+                return outcome(write, None, reply);
+            };
+            let subject = match profiles::edit(&agents, &request) {
+                Ok(subject) => subject,
+                Err((code, message)) => {
+                    let reply = reply_of((1, json!({"error": message, "code": code})));
+                    return outcome(write, None, reply);
+                }
+            };
+            // Allumée, la fonction suit aussitôt le fichier source : la page n'attend pas la
+            // passe de fond pour montrer ce qui est écrit.
+            let mut answer = json!({"ok": true});
+            if profiles::enabled() {
+                answer["applied"] = match run_child(&["profiles", "apply"], SYNC_LIMIT).await {
+                    Ok((_, value)) => value,
+                    Err(reply) => reply.body,
+                };
+            }
+            outcome(write, Some(&subject), Reply::ok(answer))
+        }
+        Write::ProfilesPreview | Write::ProfilesApply | Write::ProfilesClear => {
+            let folder = match profiles_folder(&data) {
+                Ok(folder) => folder,
+                Err(reply) => return outcome(write, None, reply),
+            };
+            let (label, command, dry_run) = match write {
+                Write::ProfilesPreview => ("preview project skills", "apply", true),
+                Write::ProfilesApply => ("apply project skills", "apply", false),
+                _ => ("clear project skills", "clear", false),
+            };
+            let mut args = vec!["profiles", command];
+            args.extend(folder);
+            if dry_run {
+                args.push("--dry-run");
+            }
+            let reply = match Running::begin(label) {
+                Ok(_running) => run(&args, SYNC_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, folder, reply)
+        }
+    }
+}
+
+/// Le dossier que nomme le corps d'une requête sur les « project skills », s'il en nomme
+/// un : un chemin absolu d'une ligne. Il part en argument d'une commande, où un chemin absolu
+/// n'est jamais pris pour une option.
+fn profiles_folder(data: &Value) -> Result<Option<&str>, Reply> {
+    let Some(folder) = text_field(data, "folder")? else {
+        return Ok(None);
+    };
+    if folder.chars().count() > profiles::MAX_FOLDER_CHARS
+        || folder.chars().any(char::is_control)
+        || !std::path::Path::new(folder).is_absolute()
+    {
+        return Err(Reply::invalid(
+            "folder must be the absolute path of one folder",
+        ));
+    }
+    Ok(Some(folder))
+}
+
+/// Une modification des familles demandée par la page, réduite aux champs que son action
+/// attend et validée : rien d'autre n'atteint le fichier source ni le journal d'audit.
+fn profiles_edit_request(data: &Value) -> Result<Value, Reply> {
+    const MAX_LISTED: usize = 20;
+    let action = required_field(data, "action")?;
+    let skill = || -> Result<&str, Reply> {
+        let skill = required_field(data, "skill")?;
+        if manage::valid_item_name(skill) {
+            Ok(skill)
+        } else {
+            Err(Reply::invalid("skill must be the name of one skill"))
+        }
+    };
+    let family = || -> Result<&str, Reply> {
+        let family = required_field(data, "family")?;
+        if profiles::valid_family_name(family) {
+            Ok(family)
+        } else {
+            Err(Reply::invalid(
+                "family must be one name: letters, digits, - and _",
+            ))
+        }
+    };
+    let listed = |key: &str, check: fn(&str) -> bool, what: &str| -> Result<Value, Reply> {
+        match data.get(key) {
+            None | Some(Value::Null) => Ok(Value::Null),
+            Some(Value::Array(items))
+                if items.len() <= MAX_LISTED
+                    && items.iter().all(|item| item.as_str().is_some_and(check)) =>
+            {
+                Ok(json!(items))
+            }
+            Some(_) => Err(Reply::invalid(format!(
+                "{} must list at most {} {}",
+                key, MAX_LISTED, what
+            ))),
+        }
+    };
+    const FAMILIES: &str = "family names";
+    let pattern = |text: &str| profiles::check_pattern(text).is_ok();
+    match action {
+        "core_add" | "core_remove" => Ok(json!({"action": action, "skill": skill()?})),
+        "family_add" | "family_remove" => {
+            Ok(json!({"action": action, "family": family()?, "skill": skill()?}))
+        }
+        "family_delete" => Ok(json!({"action": action, "family": family()?})),
+        "family_save" => Ok(json!({
+            "action": action,
+            "family": family()?,
+            "signs": listed("signs", profiles::valid_family_name, "built-in signs")?,
+            "files": listed(
+                "files",
+                pattern,
+                "file patterns: a relative path, * for any characters in a name, a final / for a folder",
+            )?,
+        })),
+        // Un dossier disparu se retire par le nom sous lequel le fichier source le porte,
+        // `~/...` compris : une ligne, jamais passée à une commande.
+        "project_forget" => {
+            let folder = required_field(data, "folder")?;
+            if folder.chars().count() > profiles::MAX_FOLDER_CHARS
+                || folder.chars().any(char::is_control)
+            {
+                return Err(Reply::invalid("folder must be the path of one folder"));
+            }
+            Ok(json!({"action": action, "folder": folder}))
+        }
+        "project_set" => {
+            let folder = profiles_folder(data)?
+                .ok_or_else(|| Reply::invalid("folder is required"))?;
+            let off = match data.get("off") {
+                None | Some(Value::Null) => Value::Null,
+                Some(Value::Bool(off)) => json!(off),
+                Some(_) => return Err(Reply::invalid("off must be true or false")),
+            };
+            Ok(json!({
+                "action": action,
+                "folder": folder,
+                "force": listed("force", profiles::valid_family_name, FAMILIES)?,
+                "exclude": listed("exclude", profiles::valid_family_name, FAMILIES)?,
+                "off": off,
+            }))
+        }
+        _ => Err(Reply::invalid(
+            "action must be core_add, core_remove, family_save, family_delete, family_add, family_remove, project_set or project_forget",
+        )),
     }
 }
 

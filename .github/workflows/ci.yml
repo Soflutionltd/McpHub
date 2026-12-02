@@ -30,6 +30,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build
         run: cargo build --locked
+      # Les jonctions de dossiers (agents/link.rs) ne s'exécutent que sous Windows.
+      - name: Test agents
+        run: cargo test --locked --lib -- agents::link agents::sync agents::coverage
 
   client:
     runs-on: ubuntu-latest

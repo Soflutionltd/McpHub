@@ -12,7 +12,7 @@
 
 use super::enforced_codex::Setting;
 use super::plugins::{self, files, UNDONE_PREFIX};
-use super::{auto_update, catalog, coverage, enforced, enforced_codex, skills, sync, vendor};
+use super::{auto_update, catalog, cost, coverage, enforced, enforced_codex, skills, sync, vendor};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -429,6 +429,7 @@ pub fn status() -> Result<Value, String> {
         "third_party": third_party(&agents, &auto_update::settings()),
         "sync_errors": sync::recent_errors(SYNC_ERRORS_SHOWN),
         "enforced": enforced_value()?,
+        "cost": cost::value(&agents, dirs::home_dir().as_deref()),
     }))
 }
 
@@ -1433,6 +1434,7 @@ pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
         "sync" => sync_json(),
         "setup" => setup_json(args),
         "uninstall" => uninstall_json(args),
+        "cost" => return Some(cost::cost_cli(true)),
         "update-skills" | "update-plugins" => {
             let kind = if command == "update-skills" {
                 Kind::Skill
@@ -1452,6 +1454,7 @@ pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
         "auto-update" => auto_update_json(),
         "move" => super::relocate::move_json(args),
         "enforced" => enforced_json(args),
+        "profiles" => return Some(super::profiles::profiles_cli(args, true)),
         _ => return None,
     };
     println!("{}", value);

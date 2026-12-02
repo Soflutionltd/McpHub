@@ -16,6 +16,7 @@
 //! fichiers d'état, la souche et le recâblage sont refaits.
 
 use super::layout::{self, Area};
+use super::link;
 use super::sync;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -66,12 +67,6 @@ impl Moved {
     }
 }
 
-fn is_symlink(path: &Path) -> bool {
-    std::fs::symlink_metadata(path)
-        .map(|meta| meta.file_type().is_symlink())
-        .unwrap_or(false)
-}
-
 fn entries(dir: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
@@ -89,7 +84,7 @@ fn is_stub(dir: &Path) -> bool {
     !dir.join(MANIFEST_FILE).exists()
         && !STUB_LINKS.iter().any(|name| {
             let path = dir.join(name);
-            path.exists() && !is_symlink(&path)
+            path.exists() && !link::is_link(&path)
         })
 }
 
@@ -112,18 +107,6 @@ fn same_volume(_from: &Path, _to: &Path) -> bool {
     true
 }
 
-#[cfg(unix)]
-fn make_symlink(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(not(unix))]
-fn make_symlink(_target: &Path, _link: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::other(
-        "symbolic links are only created on macOS and Linux",
-    ))
-}
-
 fn stub_note(to: &Path) -> String {
     format!(
         "# Moved\n\nThis folder moved to {} (McpHub agents move).\n\nYour rules, skills and plugins live there now, and McpHub keeps them wired into your tools.\nWhat is left here are links for the agent sessions that were already open: delete this\nfolder once they are closed. Do not run `MemoryPilot --setup-agents` on it.\n",
@@ -139,7 +122,7 @@ fn state_files(legacy_root: &Path) -> Vec<(PathBuf, String)> {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if name.starts_with(STATE_PREFIX) && !is_symlink(&path) && path.is_file() {
+            if name.starts_with(STATE_PREFIX) && !link::is_link(&path) && path.is_file() {
                 found.push((path.clone(), format!("{}/{}", area.folder(), name)));
             }
         }
@@ -206,7 +189,7 @@ fn leave_stub(from: &Path, to: &Path, moved: &mut Moved) {
             moved
                 .skipped
                 .push(format!("{} (name already taken)", link.display()));
-        } else if let Err(e) = make_symlink(&target, &link) {
+        } else if let Err(e) = link::create(&target, &link) {
             moved.errors.push(format!("{}: {}", link.display(), e));
         } else {
             moved.stub.push(name.to_string());
@@ -237,7 +220,7 @@ pub fn run(dry_run: bool) -> Result<Moved, Refusal> {
     };
     let to = places.hub_agents();
     let state_dir = places.hub_root();
-    if is_symlink(&from) {
+    if link::is_link(&from) {
         return Err(refuse(
             "conflict",
             format!(
@@ -246,7 +229,7 @@ pub fn run(dry_run: bool) -> Result<Moved, Refusal> {
             ),
         ));
     }
-    if std::fs::symlink_metadata(&to).is_ok() && (is_symlink(&to) || !to.is_dir()) {
+    if std::fs::symlink_metadata(&to).is_ok() && (link::is_link(&to) || !to.is_dir()) {
         return Err(refuse(
             "conflict",
             format!("{} exists and is not a folder.", to.display()),
