@@ -62,13 +62,14 @@ pub fn frontmatter_field(text: &str, key: &str) -> Option<String> {
     let prefix = format!("{}:", key);
     let start = body.iter().position(|l| l.starts_with(&prefix))?;
     let rest = body[start][prefix.len()..].trim();
-    if rest.starts_with('>') || rest.starts_with('|') {
+    // Une valeur vide suivie de lignes indentées est un scalaire replié, comme `>`.
+    if rest.is_empty() || rest.starts_with('>') || rest.starts_with('|') {
         let block: Vec<&str> = body[start + 1..]
             .iter()
             .take_while(|l| l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t'))
             .map(|l| l.trim())
             .collect();
-        let joiner = if rest.starts_with('>') { " " } else { "\n" };
+        let joiner = if rest.starts_with('|') { "\n" } else { " " };
         let text = block.join(joiner).trim().to_string();
         return (!text.is_empty()).then_some(text);
     }
@@ -386,6 +387,19 @@ mod tests {
         assert_eq!(skills[1].description, "Stripe, it's here");
         assert_eq!(skills[2].description, "Audits a page in depth.");
         assert_eq!(skills[4].description, "line one\nline two");
+        assert_eq!(
+            frontmatter_field(
+                "---\ndescription:\n  Ships it,\n  twice.\nname: x\n---\n",
+                "description"
+            )
+            .as_deref(),
+            Some("Ships it, twice."),
+            "valeur sur les lignes suivantes, sans `>`"
+        );
+        assert_eq!(
+            frontmatter_field("---\ndescription:\nname: x\n---\n", "description"),
+            None
+        );
     }
 
     #[test]
