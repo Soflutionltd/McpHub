@@ -1,10 +1,11 @@
-//! Skills et règles rangés par MemoryPilot, montrés en lecture seule par le tableau de bord.
+//! Le catalogue des skills, règles et plugins du dossier `agents`, tel que le tableau de bord
+//! le liste.
 //!
-//! McpHub n'est ici que l'écran : rien n'est écrit, déplacé, installé ni supprimé. La source est
-//! `catalog.json`, que MemoryPilot (`MemoryPilot --sync-agents`) et `McpHub agents sync`
-//! régénèrent à l'identique dans le dossier `agents`. Le catalogue est rendu tel quel, avec
-//! pour chaque skill la description lue dans le front matter de son `SKILL.md`. C'est le démon
-//! qui lit, jamais un serveur enfant.
+//! Ce module ne fait que lire. La source est `catalog.json`, que `McpHub agents sync` (et
+//! MemoryPilot, sur le même dossier) régénère dans le dossier `agents`. Le catalogue est rendu
+//! tel quel, avec pour chaque skill la description lue dans le front matter de son `SKILL.md`.
+//! C'est le démon qui lit, jamais un serveur enfant. Les actions (synchroniser, mettre à jour,
+//! ajouter) sont dans `agents_api.rs`.
 
 use std::path::{Component, Path, PathBuf};
 
@@ -85,7 +86,20 @@ fn skill_description(dir: &Path) -> Option<String> {
     front_matter_description(&String::from_utf8_lossy(&head))
 }
 
-/// Catalogue de MemoryPilot tel quel, plus `available: true` et la description de chaque skill.
+/// Dossier d'un skill que le catalogue dit `external` (installé par un autre outil, hors du
+/// dossier `agents`), s'il est permis de le lire : sous le dossier personnel, liens résolus.
+pub fn external_skill_dir(agents: &Path, home: Option<&Path>, name: &str) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(agents.join("catalog.json")).ok()?;
+    let catalog: Value = serde_json::from_str(&text).ok()?;
+    let item = catalog.get("items")?.as_array()?.iter().find(|item| {
+        item.get("type").and_then(Value::as_str) == Some("skill")
+            && item.get("origin").and_then(Value::as_str) == Some("external")
+            && item.get("name").and_then(Value::as_str) == Some(name)
+    })?;
+    item_dir(item, agents, home)
+}
+
+/// Catalogue du dossier `agents` tel quel, plus `available: true` et la description de chaque skill.
 /// Fichier absent : `{"available": false}`. Fichier illisible ou JSON invalide : erreur.
 pub fn catalog(agents: &Path, home: Option<&Path>) -> Result<Value, String> {
     let file = agents.join("catalog.json");

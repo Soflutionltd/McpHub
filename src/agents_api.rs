@@ -1,0 +1,831 @@
+//! Routes `/api/agents/*` du tableau de bord : skills, règles et plugins des agents.
+//!
+//! Les lectures (`status`, `item`) ne font que lire des fichiers et tournent dans le démon.
+//!
+//! Les écritures lancent `git` et `claude`, et une passe de mise à jour modifie son
+//! environnement : aucune ne tourne dans un fil du démon. Chacune est un processus enfant du
+//! même binaire (`McpHub agents <commande> --json`), limité en durée, dont la sortie JSON est
+//! rendue telle quelle. Une seule à la fois : une deuxième reçoit 409.
+//!
+//! Ce module valide ce qui vient de la page avant de le passer à la commande. La ligne de
+//! commande accepte un chemin local ou une adresse SSH pour un dépôt ; la page, seulement
+//! `owner/repo`, `owner/repo@skill` ou une adresse https.
+
+use mcp_hub::agents::{auto_update, manage};
+use serde_json::{json, Value};
+use std::sync::Mutex;
+use std::time::Duration;
+
+const SYNC_LIMIT: Duration = Duration::from_secs(180);
+/// Une vérification clone chaque dépôt suivi, l'un après l'autre.
+const CHECK_LIMIT: Duration = Duration::from_secs(600);
+const STAGE_LIMIT: Duration = Duration::from_secs(330);
+const APPLY_LIMIT: Duration = Duration::from_secs(180);
+const MAX_REPO_CHARS: usize = 300;
+const MAX_REPO_PATH_CHARS: usize = 200;
+const MAX_BRANCH_CHARS: usize = 100;
+/// Fin de la sortie d'erreur d'une commande, jointe à une réponse quand elle n'a rien rendu
+/// de lisible.
+const STDERR_SHOWN_CHARS: usize = 600;
+
+/// Une réponse HTTP : son code et son corps JSON.
+#[derive(Debug, PartialEq)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl Reply {
+    fn ok(body: Value) -> Reply {
+        Reply { status: 200, body }
+    }
+
+    fn error(status: u16, code: &str, message: impl Into<String>) -> Reply {
+        Reply {
+            status,
+            body: json!({"error": message.into(), "code": code}),
+        }
+    }
+
+    fn invalid(message: impl Into<String>) -> Reply {
+        Reply::error(400, "invalid", message)
+    }
+
+    /// Le message d'erreur d'un refus, pour le journal d'audit.
+    pub fn failure(&self) -> Option<String> {
+        (self.status >= 400).then(|| {
+            self.body["error"]
+                .as_str()
+                .map(String::from)
+                .unwrap_or_else(|| format!("HTTP {}", self.status))
+        })
+    }
+}
+
+// ─── Lectures ────────────────────────────────────────────────────────────
+
+/// `GET /api/agents/status`.
+pub fn status() -> Reply {
+    match manage::status() {
+        Ok(status) => Reply::ok(status),
+        Err(error) => Reply::error(500, "failed", error),
+    }
+}
+
+/// `GET /api/agents/item?type=skill|rule|plugin&name=...[&file=...]`.
+pub fn item(kind: Option<String>, name: Option<String>, file: Option<String>) -> Reply {
+    let (Some(kind), Some(name)) = (kind, name) else {
+        return Reply::invalid("type and name are required");
+    };
+    let found = match manage::item(&kind, &name, file.as_deref()) {
+        // Un skill installé par un autre outil n'est pas dans le dossier des agents : le
+        // catalogue dit où il est, et il se lit avec les mêmes gardes.
+        Err(refusal) if refusal.status == 404 && kind == "skill" => {
+            let external = crate::skills::agents_dir().and_then(|agents| {
+                crate::skills::external_skill_dir(&agents, dirs::home_dir().as_deref(), &name)
+            });
+            match external {
+                Some(dir) => manage::skill_at(&dir, &name, "external", file.as_deref()),
+                None => Err(refusal),
+            }
+        }
+        other => other,
+    };
+    match found {
+        Ok(item) => Reply::ok(item),
+        Err(refusal) => {
+            let code = match refusal.status {
+                404 => "not_found",
+                400 => "invalid",
+                _ => "unreadable",
+            };
+            Reply::error(refusal.status, code, refusal.message)
+        }
+    }
+}
+
+// ─── Ce qui vient de la page ─────────────────────────────────────────────
+
+fn name_chars(text: &str, extra: &[char]) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_alphanumeric() || extra.contains(&c))
+}
+
+/// Un nom de skill : un seul nom de dossier, lettres, chiffres, `-` et `_`.
+fn valid_skill_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.starts_with('-') && name_chars(name, &['-', '_'])
+}
+
+/// Un dépôt que la page peut demander : `owner/repo`, `owner/repo@skill` ou une adresse
+/// https sans identifiants. Tout le reste est refusé : chemin local, `file:`, `ssh:`,
+/// `git@hôte:`, et tout ce qui commence par `-` (une option de `git`).
+pub fn valid_repo(repo: &str) -> Result<(), String> {
+    const FORMS: &str = "repo must be owner/repo, owner/repo@skill or an https:// Git address";
+    if repo.is_empty() || repo.chars().count() > MAX_REPO_CHARS {
+        return Err(FORMS.into());
+    }
+    if repo.starts_with('-') || repo.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(FORMS.into());
+    }
+    if let Some(rest) = repo.strip_prefix("https://") {
+        let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let host_ok =
+            !host.is_empty() && !host.starts_with(['-', '.']) && name_chars(host, &['.', '-', ':']);
+        let path_ok = !path.is_empty()
+            && !path
+                .split('/')
+                .any(|part| part == ".." || part.starts_with('-'))
+            && name_chars(path, &['.', '-', '_', '~', '/', '%', '+']);
+        return if host_ok && path_ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} (an https address holds a host and a path, no user name, password or query)",
+                FORMS
+            ))
+        };
+    }
+    if repo.contains(':') {
+        return Err(FORMS.into());
+    }
+    let (location, skill) = match repo.split_once('@') {
+        Some((location, skill)) => (location, Some(skill)),
+        None => (repo, None),
+    };
+    let part = |text: &str| {
+        !text.is_empty() && !text.starts_with(['.', '-']) && name_chars(text, &['-', '_', '.'])
+    };
+    let location_ok = location
+        .split_once('/')
+        .is_some_and(|(owner, name)| part(owner) && part(name));
+    if location_ok && skill.is_none_or(valid_skill_name) {
+        Ok(())
+    } else {
+        Err(FORMS.into())
+    }
+}
+
+/// Un dossier dans un dépôt : relatif, sans `..`, et jamais une option.
+fn valid_repo_path(path: &str) -> bool {
+    path.len() <= MAX_REPO_PATH_CHARS
+        && manage::valid_relative_file(path)
+        && !path.split('/').any(|part| part.starts_with('-'))
+}
+
+/// Un nom de branche Git, sans rien qui se lise comme une option ou sorte des références.
+fn valid_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch.len() <= MAX_BRANCH_CHARS
+        && !branch.starts_with(['-', '/', '.'])
+        && !branch.ends_with(['/', '.'])
+        && !branch.contains("..")
+        && !branch.contains("//")
+        && name_chars(branch, &['.', '-', '_', '/'])
+}
+
+/// Le champ `key` du corps : une chaîne non vide, ou absent. Un autre type est refusé.
+fn text_field<'a>(data: &'a Value, key: &str) -> Result<Option<&'a str>, Reply> {
+    match data.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if !text.is_empty() => Ok(Some(text)),
+        Some(_) => Err(Reply::invalid(format!(
+            "{} must be a non-empty string",
+            key
+        ))),
+    }
+}
+
+fn required_field<'a>(data: &'a Value, key: &str) -> Result<&'a str, Reply> {
+    text_field(data, key)?.ok_or_else(|| Reply::invalid(format!("{} is required", key)))
+}
+
+fn parse_body(body: &str) -> Result<Value, Reply> {
+    if body.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    match serde_json::from_str::<Value>(body) {
+        Ok(data) if data.is_object() => Ok(data),
+        Ok(_) => Err(Reply::invalid("The request body must be a JSON object")),
+        Err(_) => Err(Reply::invalid("The request body is not valid JSON")),
+    }
+}
+
+// ─── Une écriture à la fois ──────────────────────────────────────────────
+
+static RUNNING: Mutex<Option<&'static str>> = Mutex::new(None);
+
+/// L'écriture en cours. Libérée quand la valeur est abandonnée, y compris si la requête
+/// l'est en route.
+#[derive(Debug)]
+struct Running;
+
+impl Running {
+    fn begin(operation: &'static str) -> Result<Running, Reply> {
+        let mut running = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = *running {
+            return Err(Reply {
+                status: 409,
+                body: json!({
+                    "error": format!(
+                        "Another operation on your skills and plugins is running ({}). Try again when it has finished.",
+                        current
+                    ),
+                    "code": "busy",
+                    "running": current,
+                }),
+            });
+        }
+        *running = Some(operation);
+        Ok(Running)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Lance `McpHub agents <args> --json` et rend son code de sortie et le document JSON de sa
+/// sortie standard. Le processus et ses descendants (`git`, `claude`) sont arrêtés au bout
+/// de `limit`.
+async fn run_child(args: &[&str], limit: Duration) -> Result<(i32, Value), Reply> {
+    let label = format!(
+        "McpHub agents {}",
+        args.first().copied().unwrap_or_default()
+    );
+    let exe = std::env::current_exe().map_err(|e| {
+        Reply::error(
+            500,
+            "failed",
+            format!("Cannot find the McpHub binary to run {}: {}", label, e),
+        )
+    })?;
+    let mut command = tokio::process::Command::new(exe);
+    command
+        .arg("agents")
+        .args(args)
+        .arg("--json")
+        // Personne n'est là pour taper un mot de passe : Git doit échouer, pas attendre.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    // Son propre groupe : l'arrêter arrête aussi le `git` ou le `claude` qu'il a lancé.
+    #[cfg(unix)]
+    command.process_group(0);
+    let child = command
+        .spawn()
+        .map_err(|e| Reply::error(500, "failed", format!("Cannot start {}: {}", label, e)))?;
+    let group = child.id();
+    let output = child.wait_with_output();
+    tokio::pin!(output);
+    let output = match tokio::time::timeout(limit, &mut output).await {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            return Err(Reply::error(
+                500,
+                "failed",
+                format!("{} could not be followed: {}", label, e),
+            ))
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            if let Some(group) = group.and_then(|id| libc::pid_t::try_from(id).ok()) {
+                // SAFETY : `killpg` n'agit que sur le groupe du processus enfant, encore à
+                // nous tant que sa sortie n'a pas été récoltée.
+                unsafe {
+                    libc::killpg(group, libc::SIGKILL);
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = group;
+            return Err(Reply::error(
+                504,
+                "timeout",
+                format!(
+                    "{} did not finish within {} s and was stopped.",
+                    label,
+                    limit.as_secs()
+                ),
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    match serde_json::from_str::<Value>(stdout.trim()) {
+        Ok(value) if value.is_object() => Ok((output.status.code().unwrap_or(-1), value)),
+        _ => {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let tail: String = {
+                let chars: Vec<char> = stderr.trim().chars().collect();
+                let start = chars.len().saturating_sub(STDERR_SHOWN_CHARS);
+                chars[start..].iter().collect()
+            };
+            Err(Reply {
+                status: 500,
+                body: json!({
+                    "error": format!("{} ended without a readable result ({}).", label, output.status),
+                    "code": "failed",
+                    "detail": tail,
+                }),
+            })
+        }
+    }
+}
+
+/// La réponse HTTP d'une commande : son document tel quel, avec le code qui correspond à
+/// son champ `code` quand elle a refusé.
+fn reply_of((exit, value): (i32, Value)) -> Reply {
+    if exit == 0 {
+        return Reply::ok(value);
+    }
+    let status = match value["code"].as_str() {
+        Some("invalid") => 400,
+        Some("not_found") => 404,
+        Some("busy" | "not_set_up" | "conflict" | "nothing_staged" | "no_backup") => 409,
+        Some("fetch_failed") => 502,
+        _ => 500,
+    };
+    Reply {
+        status,
+        body: value,
+    }
+}
+
+async fn run(args: &[&str], limit: Duration) -> Reply {
+    match run_child(args, limit).await {
+        Ok(answer) => reply_of(answer),
+        Err(reply) => reply,
+    }
+}
+
+// ─── Écritures ───────────────────────────────────────────────────────────
+
+/// Une route d'écriture de `/api/agents/`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Write {
+    Sync,
+    Check,
+    ApplyUpdate,
+    StageSkill,
+    ApplySkill,
+    Rollback,
+    Settings,
+}
+
+impl Write {
+    /// La route `method path`, ou le refus à rendre : 404 pour un chemin inconnu, 405 pour
+    /// une méthode que le chemin n'accepte pas.
+    pub fn route(method: &str, path: &str) -> Result<Write, Reply> {
+        let (expected, write) = match path {
+            "/api/agents/sync" => ("POST", Write::Sync),
+            "/api/agents/updates/check" => ("POST", Write::Check),
+            "/api/agents/updates/apply" => ("POST", Write::ApplyUpdate),
+            "/api/agents/skills/stage" => ("POST", Write::StageSkill),
+            "/api/agents/skills/apply" => ("POST", Write::ApplySkill),
+            "/api/agents/rollback" => ("POST", Write::Rollback),
+            "/api/agents/settings" => ("PUT", Write::Settings),
+            "/api/agents/status" | "/api/agents/item" => {
+                return Err(Reply::error(405, "method", "Method not allowed"))
+            }
+            _ => return Err(Reply::error(404, "not_found", "Not found")),
+        };
+        if method == expected {
+            Ok(write)
+        } else {
+            Err(Reply::error(405, "method", "Method not allowed"))
+        }
+    }
+
+    /// Nom de l'action au journal d'audit.
+    pub fn action(self) -> &'static str {
+        match self {
+            Write::Sync => "agents.sync",
+            Write::Check => "agents.updates.check",
+            Write::ApplyUpdate => "agents.updates.apply",
+            Write::StageSkill => "agents.skills.stage",
+            Write::ApplySkill => "agents.skills.apply",
+            Write::Rollback => "agents.rollback",
+            Write::Settings => "agents.settings",
+        }
+    }
+}
+
+/// Ce qu'une écriture a rendu, et ce que le journal d'audit en retient : l'action et ce sur
+/// quoi elle a porté, une fois validé (jamais un texte reçu tel quel).
+pub struct Outcome {
+    pub reply: Reply,
+    pub action: String,
+}
+
+fn outcome(write: Write, subject: Option<&str>, reply: Reply) -> Outcome {
+    Outcome {
+        reply,
+        action: match subject {
+            Some(subject) => format!("{}:{}", write.action(), subject),
+            None => write.action().to_string(),
+        },
+    }
+}
+
+/// `POST /api/agents/updates/check` : prépare les mises à jour des skills puis des plugins
+/// de tiers, sans rien appliquer.
+async fn check() -> Reply {
+    let mut items = Vec::new();
+    for command in ["update-skills", "update-plugins"] {
+        match run_child(&[command], CHECK_LIMIT).await {
+            Ok((0, value)) => items.extend(value["items"].as_array().cloned().unwrap_or_default()),
+            Ok(answer) => return reply_of(answer),
+            Err(reply) => return reply,
+        }
+    }
+    let count = |status: &str| items.iter().filter(|item| item["status"] == status).count();
+    Reply::ok(json!({
+        "updates": count("update"),
+        "up_to_date": count("up_to_date"),
+        "errors": count("error"),
+        "diff_limit_bytes": manage::DIFF_LIMIT_BYTES,
+        "items": items,
+    }))
+}
+
+/// `PUT /api/agents/settings` : `{auto?, delay_days?, trusted?}`.
+fn settings(data: &Value) -> (Option<String>, Reply) {
+    let Some(fields) = data.as_object().filter(|fields| !fields.is_empty()) else {
+        return (
+            None,
+            Reply::invalid("Pass at least one of auto, delay_days and trusted"),
+        );
+    };
+    if let Some(unknown) = fields
+        .keys()
+        .find(|key| !matches!(key.as_str(), "auto" | "delay_days" | "trusted"))
+    {
+        return (
+            None,
+            Reply::invalid(format!(
+                "Unknown setting '{}': only auto, delay_days and trusted exist",
+                unknown.chars().take(40).collect::<String>()
+            )),
+        );
+    }
+    let keys = fields.keys().cloned().collect::<Vec<_>>().join(",");
+    let refuse = |reply: Reply| (Some(keys.clone()), reply);
+    let mut change = auto_update::SettingsChange::default();
+    match fields.get("auto") {
+        None => {}
+        Some(Value::Bool(auto)) => change.auto = Some(*auto),
+        Some(_) => return refuse(Reply::invalid("auto must be true or false")),
+    }
+    match fields.get("delay_days") {
+        None => {}
+        Some(days) => match days.as_u64().filter(|d| *d <= auto_update::MAX_DELAY_DAYS) {
+            Some(days) => change.delay_days = Some(days),
+            None => {
+                return refuse(Reply::invalid(format!(
+                    "delay_days must be a whole number of days from 0 to {}",
+                    auto_update::MAX_DELAY_DAYS
+                )))
+            }
+        },
+    }
+    if let Some(trusted) = fields.get("trusted") {
+        let names: Option<Vec<String>> = trusted.as_array().and_then(|names| {
+            names
+                .iter()
+                .map(|name| name.as_str().map(String::from))
+                .collect()
+        });
+        let Some(names) = names.filter(|names| names.iter().all(|n| manage::valid_item_name(n)))
+        else {
+            return refuse(Reply::invalid(
+                "trusted must be a list of skill and plugin folder names",
+            ));
+        };
+        let Some(agents) = crate::skills::agents_dir() else {
+            return refuse(Reply::error(500, "failed", "Cannot find home directory"));
+        };
+        let followed = auto_update::followed_names(&agents);
+        if let Some(unknown) = names.iter().find(|name| !followed.contains(name)) {
+            return refuse(Reply::invalid(format!(
+                "'{}' is not a third-party skill or plugin followed for updates",
+                unknown
+            )));
+        }
+        change.trusted = Some(names);
+    }
+    if change.auto.is_some() && auto_update::auto_forced() {
+        return refuse(Reply::error(
+            409,
+            "forced",
+            "Automatic updates are set by an environment variable (MCPHUB_AGENTS_AUTO_UPDATE): remove it to change this here.",
+        ));
+    }
+    match auto_update::save_settings(&change) {
+        Ok(saved) => refuse(Reply::ok(json!({
+            "ok": true,
+            "auto_update": {
+                "auto": saved.auto,
+                "auto_forced": auto_update::auto_forced(),
+                "delay_days": saved.delay_days,
+                "max_delay_days": auto_update::MAX_DELAY_DAYS,
+                "trusted": saved.trusted,
+            },
+        }))),
+        Err(error) => refuse(Reply::error(500, "failed", error)),
+    }
+}
+
+/// Exécute une écriture demandée par la page. `body` est le corps de la requête.
+pub async fn write(write: Write, body: &str) -> Outcome {
+    let data = match parse_body(body) {
+        Ok(data) => data,
+        Err(reply) => return outcome(write, None, reply),
+    };
+    // Tout est validé avant de prendre la place : une requête refusée n'en bloque aucune.
+    match write {
+        Write::Sync => {
+            let reply = match Running::begin("sync") {
+                Ok(_running) => run(&["sync"], SYNC_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, None, reply)
+        }
+        Write::Check => {
+            let reply = match Running::begin("check for updates") {
+                Ok(_running) => check().await,
+                Err(busy) => busy,
+            };
+            outcome(write, None, reply)
+        }
+        Write::ApplyUpdate => {
+            let fields = required_field(&data, "kind").and_then(|kind| {
+                let name = required_field(&data, "name")?;
+                let kind = manage::Kind::parse(kind)
+                    .ok_or_else(|| Reply::invalid("kind must be skill or plugin"))?;
+                if !manage::valid_item_name(name) {
+                    return Err(Reply::invalid("name must be the folder name of one item"));
+                }
+                Ok((kind, name))
+            });
+            let (kind, name) = match fields {
+                Ok(fields) => fields,
+                Err(reply) => return outcome(write, None, reply),
+            };
+            let command = match kind {
+                manage::Kind::Skill => "update-skills",
+                manage::Kind::Plugin => "update-plugins",
+            };
+            let reply = match Running::begin("apply an update") {
+                Ok(_running) => run(&[command, name, "--apply"], APPLY_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, Some(&format!("{}/{}", kind.label(), name)), reply)
+        }
+        Write::StageSkill => {
+            let fields = required_field(&data, "repo").and_then(|repo| {
+                valid_repo(repo).map_err(Reply::invalid)?;
+                let skill = text_field(&data, "skill")?;
+                let path = text_field(&data, "path")?;
+                let branch = text_field(&data, "branch")?;
+                if skill.is_some_and(|skill| !valid_skill_name(skill)) {
+                    return Err(Reply::invalid(
+                        "skill must be one name: letters, digits, - and _",
+                    ));
+                }
+                if path.is_some_and(|path| !valid_repo_path(path)) {
+                    return Err(Reply::invalid(
+                        "path must be a folder inside the repository, without '..'",
+                    ));
+                }
+                if branch.is_some_and(|branch| !valid_branch(branch)) {
+                    return Err(Reply::invalid("branch is not a Git branch name"));
+                }
+                Ok((repo, skill, path, branch))
+            });
+            let (repo, skill, path, branch) = match fields {
+                Ok(fields) => fields,
+                Err(reply) => return outcome(write, None, reply),
+            };
+            let mut args = vec!["add-skill", repo];
+            for (flag, value) in [("--skill", skill), ("--path", path), ("--branch", branch)] {
+                if let Some(value) = value {
+                    args.extend([flag, value]);
+                }
+            }
+            let reply = match Running::begin("fetch a skill") {
+                Ok(_running) => run(&args, STAGE_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, Some(repo), reply)
+        }
+        Write::ApplySkill => {
+            let fields = required_field(&data, "name").and_then(|name| {
+                let repo = required_field(&data, "repo")?;
+                valid_repo(repo).map_err(Reply::invalid)?;
+                if !valid_skill_name(name) {
+                    return Err(Reply::invalid(
+                        "name must be one skill name: letters, digits, - and _",
+                    ));
+                }
+                Ok((name, repo))
+            });
+            let (name, repo) = match fields {
+                Ok(fields) => fields,
+                Err(reply) => return outcome(write, None, reply),
+            };
+            let reply = match Running::begin("install a skill") {
+                Ok(_running) => {
+                    run(
+                        &["add-skill", repo, "--skill", name, "--apply"],
+                        APPLY_LIMIT,
+                    )
+                    .await
+                }
+                Err(busy) => busy,
+            };
+            outcome(write, Some(name), reply)
+        }
+        Write::Rollback => {
+            let name = match required_field(&data, "name") {
+                Ok(name) if manage::valid_item_name(name) => name,
+                Ok(_) => {
+                    return outcome(
+                        write,
+                        None,
+                        Reply::invalid("name must be the folder name of one item"),
+                    )
+                }
+                Err(reply) => return outcome(write, None, reply),
+            };
+            let reply = match Running::begin("undo an update") {
+                Ok(_running) => run(&["rollback-update", name], APPLY_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, Some(name), reply)
+        }
+        Write::Settings => {
+            let (keys, reply) = match Running::begin("save settings") {
+                Ok(_running) => settings(&data),
+                Err(busy) => (None, busy),
+            };
+            outcome(write, keys.as_deref(), reply)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn un_depot_est_un_nom_github_ou_une_adresse_https() {
+        for repo in [
+            "owner/repo",
+            "owner/repo@skill",
+            "Owner-1/repo_name.js",
+            "https://github.com/owner/repo",
+            "https://github.com/owner/repo.git",
+            "https://gitlab.example.com:8443/group/sub/repo.git",
+        ] {
+            assert_eq!(valid_repo(repo), Ok(()), "{}", repo);
+        }
+        for repo in [
+            "",
+            "repo",
+            "/tmp/repo",
+            "./repo",
+            "../repo",
+            "~/repo",
+            "file:///tmp/repo",
+            "ssh://git@github.com/owner/repo",
+            "git@github.com:owner/repo.git",
+            "http://github.com/owner/repo",
+            "git://github.com/owner/repo",
+            "ext::sh -c touch% /tmp/x",
+            "--upload-pack=touch /tmp/x",
+            "-o/repo",
+            "owner/-repo",
+            "owner/repo/extra",
+            "owner/repo@../x",
+            "owner/repo@a@b",
+            "owner/repo with space",
+            "owner/repo\n",
+            "https://",
+            "https://github.com",
+            "https://github.com/",
+            "https://user:pass@github.com/owner/repo",
+            "https://token@github.com/owner/repo",
+            "https://github.com/owner/repo?x=1",
+            "https://github.com/owner/../../etc",
+            "https://github.com/--upload-pack=x/repo",
+            "https://-host/owner/repo",
+            "HTTPS://github.com/owner/repo",
+            "C:\\repo",
+        ] {
+            assert!(valid_repo(repo).is_err(), "{:?} should be refused", repo);
+        }
+        assert!(valid_repo(&format!("owner/{}", "r".repeat(MAX_REPO_CHARS))).is_err());
+    }
+
+    #[test]
+    fn les_champs_d_un_ajout_ne_sont_jamais_des_options() {
+        assert!(valid_skill_name("release-notes_2"));
+        for name in ["", "-x", "a/b", "a.b", "a b", "--apply"] {
+            assert!(!valid_skill_name(name), "{:?}", name);
+        }
+        assert!(valid_repo_path("skills/release"));
+        for path in ["", "/abs", "../x", "a/../b", "-x", "a/--json", "a\\b"] {
+            assert!(!valid_repo_path(path), "{:?}", path);
+        }
+        for branch in ["main", "release/1.2", "feat_x-1"] {
+            assert!(valid_branch(branch), "{}", branch);
+        }
+        for branch in [
+            "",
+            "-b",
+            "--upload-pack=x",
+            "a..b",
+            "/a",
+            "a/",
+            "a b",
+            "a//b",
+            ".a",
+        ] {
+            assert!(!valid_branch(branch), "{:?}", branch);
+        }
+    }
+
+    #[test]
+    fn chaque_route_a_sa_methode() {
+        assert_eq!(Write::route("POST", "/api/agents/sync"), Ok(Write::Sync));
+        assert_eq!(
+            Write::route("PUT", "/api/agents/settings"),
+            Ok(Write::Settings)
+        );
+        assert_eq!(
+            Write::route("GET", "/api/agents/sync").unwrap_err().status,
+            405
+        );
+        assert_eq!(
+            Write::route("POST", "/api/agents/settings")
+                .unwrap_err()
+                .status,
+            405
+        );
+        assert_eq!(
+            Write::route("POST", "/api/agents/status")
+                .unwrap_err()
+                .status,
+            405
+        );
+        assert_eq!(
+            Write::route("POST", "/api/agents/nothing")
+                .unwrap_err()
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn le_code_d_une_commande_donne_le_code_http() {
+        let status = |code: &str| reply_of((1, json!({"error": "x", "code": code}))).status;
+        assert_eq!(status("invalid"), 400);
+        assert_eq!(status("not_found"), 404);
+        assert_eq!(status("busy"), 409);
+        assert_eq!(status("nothing_staged"), 409);
+        assert_eq!(status("fetch_failed"), 502);
+        assert_eq!(status("failed"), 500);
+        assert_eq!(reply_of((0, json!({"ok": true}))).status, 200);
+    }
+
+    #[test]
+    fn les_reglages_sont_valides_avant_d_etre_ecrits() {
+        let refused = |body: Value| {
+            let (_, reply) = settings(&body);
+            assert_eq!(reply.status, 400, "{} -> {}", body, reply.body);
+        };
+        refused(json!({}));
+        refused(json!({"auto": "yes"}));
+        refused(json!({"delay_days": -1}));
+        refused(json!({"delay_days": 31}));
+        refused(json!({"delay_days": 2.5}));
+        refused(json!({"delay_days": "3"}));
+        refused(json!({"trusted": "demo"}));
+        refused(json!({"trusted": ["../x"]}));
+        refused(json!({"trusted": [3]}));
+        refused(json!({"other": true}));
+    }
+
+    #[test]
+    fn une_seule_ecriture_a_la_fois() {
+        let first = Running::begin("sync").expect("libre");
+        let refused = Running::begin("check for updates").expect_err("déjà une en cours");
+        assert_eq!(refused.status, 409);
+        assert_eq!(refused.body["code"], "busy");
+        assert_eq!(refused.body["running"], "sync");
+        drop(first);
+        drop(Running::begin("check for updates").expect("libérée"));
+    }
+}

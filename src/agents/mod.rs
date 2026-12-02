@@ -12,13 +12,15 @@
 //! - [`catalog`] : `catalog.json`, tout ce que le dossier fournit et où c'est déployé ;
 //! - [`auto_update`] : mises à jour sans relecture (délai, contrôle, liste de confiance),
 //!   état, compte rendu et retour arrière ;
-//! - [`layout`] : chemins du dossier, des fichiers d'état et des journaux.
+//! - [`layout`] : chemins du dossier, des fichiers d'état et des journaux ;
+//! - [`manage`] : ce que le tableau de bord lit et demande (état, contenu, commandes `--json`).
 //!
 //! La ligne de commande `McpHub agents ...` ([`run_cli`]) n'est qu'un appelant de ces fonctions.
 
 pub mod auto_update;
 pub mod catalog;
 pub mod layout;
+pub mod manage;
 pub mod plugins;
 pub mod skills;
 pub mod sync;
@@ -215,12 +217,16 @@ impl Drop for UpdatesLock {
 /// Exécute `action` (une passe de mise à jour ou un retour arrière des skills et plugins de
 /// tiers) seule : les deux réécrivent le même état. Code 1 si une passe est déjà en cours.
 pub fn alone_on_updates(action: impl FnOnce() -> i32) -> i32 {
-    let lock = UpdatesLock::path(auto_update::LOCK_KEY).and_then(UpdatesLock::try_acquire_at);
-    let Some(_lock) = lock else {
+    try_alone_on_updates(action).unwrap_or_else(|| {
         println!("An update run is in progress: try again in a moment.");
-        return 1;
-    };
-    action()
+        1
+    })
+}
+
+/// Comme `alone_on_updates`, sans rien écrire : `None` quand une passe est déjà en cours.
+pub fn try_alone_on_updates(action: impl FnOnce() -> i32) -> Option<i32> {
+    let _lock = UpdatesLock::path(auto_update::LOCK_KEY).and_then(UpdatesLock::try_acquire_at)?;
+    Some(action())
 }
 
 // ─── Ligne de commande ───────────────────────────────────────────────────
@@ -238,13 +244,29 @@ fn print_usage() {
   update-skills [NAME] [--apply]                  Show the upstream diff of vendor skills; --apply installs the reviewed copies
   update-plugins [NAME] [--apply]                 Show the upstream diff of vendor plugins; --apply installs the reviewed copy
   auto-update                                     Update the adopted third-party skills and plugins without review (delay, safety check)
-  rollback-update NAME                            Put the previous copy of a vendor skill or plugin back"
+  rollback-update NAME                            Put the previous copy of a vendor skill or plugin back
+
+  sync, add-skill, update-skills, update-plugins and rollback-update take --json: one JSON document on
+  standard output instead of text (with --apply, update-skills and update-plugins then need a NAME)"
     );
 }
 
 /// `McpHub agents <commande> [options]` : `args` commence à la commande. Rend le code de sortie.
 pub fn run_cli(args: &[String]) -> i32 {
     let rest = args.get(1..).unwrap_or_default();
+    if rest.iter().any(|arg| arg == "--json") {
+        let json_args: Vec<String> = rest
+            .iter()
+            .filter(|arg| *arg != "--json")
+            .cloned()
+            .collect();
+        if let Some(code) = args
+            .first()
+            .and_then(|command| manage::run_json(command, &json_args))
+        {
+            return code;
+        }
+    }
     match args.first().map(String::as_str) {
         Some("setup") => sync::setup_agents(rest),
         Some("list-tools") => sync::list_tools(),

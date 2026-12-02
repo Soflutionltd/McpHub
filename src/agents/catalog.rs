@@ -111,7 +111,7 @@ fn server_origin(url: &str) -> Option<String> {
 
 /// L'URL d'un dépôt sans l'utilisateur ni le mot de passe de son autorité
 /// (`https://token@github.com/...`) : le chemin nomme le dépôt.
-fn without_userinfo(url: &str) -> String {
+pub(crate) fn without_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };

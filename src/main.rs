@@ -1,4 +1,5 @@
 mod add;
+mod agents_api;
 mod audit;
 mod benchmark;
 mod cache;

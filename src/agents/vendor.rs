@@ -51,7 +51,7 @@ pub fn read_source(dir: &Path) -> Option<Source> {
 }
 
 /// Un nom de skill est un seul nom de dossier : lettres, chiffres, `-` et `_`.
-fn valid_name(name: &str) -> bool {
+pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 64
         && name
@@ -61,7 +61,7 @@ fn valid_name(name: &str) -> bool {
 
 /// Découpe `owner/repo`, `owner/repo@skill`, une URL Git ou un chemin local (chacun avec un
 /// `@skill` facultatif) en URL à cloner et skill demandé.
-fn parse_spec(spec: &str) -> Result<(String, Option<String>), String> {
+pub(crate) fn parse_spec(spec: &str) -> Result<(String, Option<String>), String> {
     let spec = spec.trim();
     let (location, skill) = match spec.rsplit_once('@') {
         Some((location, skill)) if !location.is_empty() && valid_name(skill) => {
@@ -373,7 +373,7 @@ pub fn same_content(a: &Path, b: &Path) -> bool {
         })
 }
 
-fn short(commit: &str) -> &str {
+pub(crate) fn short(commit: &str) -> &str {
     &commit[..commit.len().min(7)]
 }
 
@@ -557,7 +557,7 @@ pub fn vendor_root() -> Result<PathBuf, String> {
 }
 
 /// La valeur qui suit `flag` dans `args`.
-fn option<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+pub(crate) fn option<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
@@ -566,7 +566,7 @@ fn option<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 /// Un skill personnel du même nom cacherait celui de tiers.
-fn own_skill_exists(root: &Path, name: &str) -> bool {
+pub(crate) fn own_skill_exists(root: &Path, name: &str) -> bool {
     root.parent()
         .is_some_and(|agents| agents.join("skills").join(name).exists())
 }

@@ -174,6 +174,105 @@ pub fn settings() -> Settings {
     parse_settings(file.as_deref(), variable.as_deref())
 }
 
+/// Une variable d'environnement décide-t-elle de `auto` à la place du fichier de réglages ?
+pub fn auto_forced() -> bool {
+    let variable = SETTING_VARIABLES
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok());
+    matches!(
+        variable.as_deref().map(str::trim),
+        Some("1" | "true" | "0" | "false")
+    )
+}
+
+/// Plus long délai accepté par `save_settings`, en jours.
+pub const MAX_DELAY_DAYS: u64 = 30;
+
+/// Les réglages à changer : un champ absent garde sa valeur.
+#[derive(Debug, Default, PartialEq)]
+pub struct SettingsChange {
+    pub auto: Option<bool>,
+    pub delay_days: Option<u64>,
+    pub trusted: Option<Vec<String>>,
+}
+
+/// Dossiers des skills et plugins de tiers suivis : les seuls noms qu'on peut déclarer de
+/// confiance.
+pub fn followed_names(agents: &Path) -> Vec<String> {
+    let folders = |root: PathBuf, source_file: &str| -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .filter(|name| !name.starts_with('.') && root.join(name).join(source_file).is_file())
+            .collect();
+        names.sort();
+        names
+    };
+    let mut names = folders(agents.join("vendor"), skills::SOURCE_FILE);
+    for name in folders(agents.join("plugins"), plugins::SOURCE_FILE) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names
+}
+
+/// Écrit les réglages demandés dans `config/agents-updates.json` en gardant les autres clés
+/// du fichier, puis rend les réglages effectifs. Rien n'est écrit quand une valeur est
+/// refusée ou que le fichier en place n'est pas un objet JSON.
+pub fn save_settings(change: &SettingsChange) -> Result<Settings, String> {
+    if let Some(days) = change.delay_days.filter(|days| *days > MAX_DELAY_DAYS) {
+        return Err(format!(
+            "delay_days must be between 0 and {}, not {}",
+            MAX_DELAY_DAYS, days
+        ));
+    }
+    if let Some(trusted) = &change.trusted {
+        let followed = agents_dir().map(|agents| followed_names(&agents))?;
+        if let Some(unknown) = trusted.iter().find(|name| !followed.contains(name)) {
+            return Err(format!(
+                "'{}' is not a third-party skill or plugin followed for updates",
+                unknown
+            ));
+        }
+    }
+    let path = layout::path(Area::Config, SETTINGS_FILE).ok_or("Cannot find home directory")?;
+    let mut file = match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Object(map)) => map,
+            Ok(_) => return Err(format!("{} is not a JSON object", path.display())),
+            Err(e) => return Err(format!("{} is not valid JSON: {}", path.display(), e)),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
+        Err(e) => return Err(format!("{} cannot be read: {}", path.display(), e)),
+    };
+    if let Some(auto) = change.auto {
+        file.insert("auto".into(), auto.into());
+    }
+    if let Some(days) = change.delay_days {
+        file.insert("delay_days".into(), days.into());
+    }
+    if let Some(trusted) = &change.trusted {
+        let mut names = trusted.clone();
+        names.sort();
+        names.dedup();
+        file.insert("trusted".into(), names.into());
+    }
+    let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())? + "\n";
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+    }
+    let partial = path.with_extension(format!("json.{}", std::process::id()));
+    std::fs::write(&partial, text).map_err(|e| format!("{}: {}", partial.display(), e))?;
+    if let Err(e) = std::fs::rename(&partial, &path) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!("{}: {}", path.display(), e));
+    }
+    Ok(settings())
+}
+
 /// Ce qui est connu d'un skill ou d'un plugin entre deux passes.
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
 struct Item {
@@ -338,6 +437,22 @@ pub fn take_report() -> Option<(String, String)> {
     let report: Report = read_json(Some(path.clone()));
     let _ = std::fs::remove_file(path);
     (!report.is_empty()).then(|| (report.text(false), report.text(true)))
+}
+
+/// Le compte rendu que `take_report` dira, lu sans le consommer : ce qui a été mis à jour
+/// tout seul et ce qui a été retenu, avec la raison (pour les yeux de l'utilisateur).
+pub fn pending_report() -> Option<(Vec<String>, Vec<(String, String)>)> {
+    let report: Report = read_json(report_path());
+    (!report.is_empty()).then(|| {
+        (
+            report.updated,
+            report
+                .held
+                .into_iter()
+                .map(|held| (held.name, held.reason))
+                .collect(),
+        )
+    })
 }
 
 /// Où en est un skill (`skill`) ou un plugin (`plugin`) de tiers suivi par les passes.

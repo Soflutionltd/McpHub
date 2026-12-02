@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
 /// Plus gros fichier rendu par `get_json`, pour qu'un appel tienne dans le contexte d'un modèle.
-const MAX_FILE_BYTES: u64 = 256 * 1024;
+pub const MAX_FILE_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentSkill {
@@ -155,7 +155,7 @@ pub fn find<'a>(skills: &'a [AgentSkill], name: &str) -> Result<&'a AgentSkill, 
 }
 
 /// Fichiers du dossier du skill autres que SKILL.md, relatifs et triés.
-fn skill_files(dir: &Path) -> Vec<String> {
+pub(crate) fn skill_files(dir: &Path) -> Vec<String> {
     let mut files = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
     while let Some(current) = stack.pop() {
@@ -184,7 +184,7 @@ fn skill_files(dir: &Path) -> Vec<String> {
 
 /// Lit un fichier du dossier du skill. `file` est relatif au dossier et ne peut pas en
 /// sortir (ni `..`, ni chemin absolu, ni lien symbolique qui pointe dehors).
-fn read_skill_file(dir: &Path, file: &str) -> Result<String, String> {
+pub(crate) fn read_skill_file(dir: &Path, file: &str) -> Result<String, String> {
     let rel = Path::new(file);
     if rel.is_absolute()
         || rel

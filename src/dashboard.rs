@@ -271,6 +271,65 @@ fn json_ok(data: Value) -> Vec<u8> {
     http_response(200, "OK", "application/json", &data.to_string())
 }
 
+/// Réponse d'une route `/api/agents/*` : son code et son corps JSON, tels quels.
+fn agents_reply(reply: crate::agents_api::Reply) -> Vec<u8> {
+    let text = match reply.status {
+        200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        502 => "Bad Gateway",
+        504 => "Gateway Timeout",
+        _ => "Error",
+    };
+    http_response(
+        reply.status,
+        text,
+        "application/json",
+        &reply.body.to_string(),
+    )
+}
+
+/// Écritures de `/api/agents/*` (synchroniser, préparer et appliquer une mise à jour, ajouter
+/// un skill, annuler, réglages) : seulement depuis la page, et chacune notée au journal d'audit.
+async fn handle_agents_write(
+    req: &HttpRequest,
+    path: &str,
+    proxy: Option<Arc<ProxyServer>>,
+) -> Vec<u8> {
+    let write = match crate::agents_api::Write::route(&req.method, path) {
+        Ok(write) => write,
+        Err(reply) => return agents_reply(reply),
+    };
+    if !from_dashboard_page(req) {
+        let refusal = "This action is only available from the dashboard page.";
+        audit_dashboard_action(
+            &proxy,
+            None,
+            write.action().to_string(),
+            &Err(refusal.to_string()),
+        )
+        .await;
+        return http_response(
+            403,
+            "Forbidden",
+            "application/json",
+            &json!({"error": refusal, "code": "forbidden"}).to_string(),
+        );
+    }
+    let outcome = crate::agents_api::write(write, &req.body).await;
+    let audited = match outcome.reply.failure() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    };
+    audit_dashboard_action(&proxy, None, outcome.action, &audited).await;
+    agents_reply(outcome.reply)
+}
+
 fn json_err(status: u16, msg: &str) -> Vec<u8> {
     http_response(
         status,
@@ -1771,7 +1830,6 @@ fn key_response(result: Result<Value, KeyError>) -> Vec<u8> {
                 400 => "Bad Request",
                 404 => "Not Found",
                 413 => "Payload Too Large",
-                422 => "Unprocessable Entity",
                 502 => "Bad Gateway",
                 _ => "Internal Server Error",
             };
@@ -2545,7 +2603,13 @@ async fn route(
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
         ("GET", "/api/settings/view") => handle_settings_view(),
-        // Lecture seule : le catalogue de skills et de règles que MemoryPilot tient à jour.
+        ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
+        ("GET", "/api/agents/item") => agents_reply(crate::agents_api::item(
+            query_param(&req.path, "type"),
+            query_param(&req.path, "name"),
+            query_param(&req.path, "file"),
+        )),
+        // Le catalogue des skills, règles et plugins du dossier des agents.
         ("GET", "/api/skills") => match crate::skills::agents_dir() {
             None => json_ok(json!({"available": false})),
             Some(dir) => match crate::skills::catalog(&dir, dirs::home_dir().as_deref()) {
@@ -2561,6 +2625,9 @@ async fn route(
         }
         ("POST", "/api/generate") => handle_generate().await,
         _ => {
+            if path.starts_with("/api/agents/") {
+                return handle_agents_write(req, path, proxy).await;
+            }
             if let Some(rest) = path.strip_prefix("/api/tenants/") {
                 return route_tenant(req, rest, proxy).await;
             }

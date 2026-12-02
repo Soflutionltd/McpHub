@@ -1,0 +1,1248 @@
+//! Ce que le tableau de bord lit et demande : l'état du dossier des agents, le contenu d'un
+//! élément, et les variantes `--json` des commandes `McpHub agents ...`.
+//!
+//! Deux moitiés, pour deux appelants :
+//!
+//! - les lectures ([`status`], [`item`]) ne font que lire des fichiers : le démon les appelle
+//!   dans son propre processus ;
+//! - les écritures ([`run_json`]) lancent `git` et `claude` : elles ne tournent que dans un
+//!   processus `McpHub agents <commande> --json`, que le démon lance et dont il lit la sortie.
+//!   Une commande `--json` écrit un seul document JSON sur sa sortie standard ; en cas de
+//!   refus, `{"error": ..., "code": ...}` et un code de sortie non nul.
+
+use super::plugins::{self, files, UNDONE_PREFIX};
+use super::{auto_update, catalog, skills, sync, vendor};
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+
+/// Taille maximale du diff rendu pour une relecture, en octets. Le diff complet reste dans
+/// `.updates/<nom>.diff`.
+pub const DIFF_LIMIT_BYTES: usize = 64 * 1024;
+/// Lignes d'erreur du journal de synchronisation rendues par [`status`].
+const SYNC_ERRORS_SHOWN: usize = 5;
+const MAX_NAME_CHARS: usize = 128;
+const BACKUPS_DIR: &str = ".backups";
+/// Fichiers qu'un agent ne fait que lire ; tout autre fichier d'un skill est à lire avant de
+/// l'installer (script ou binaire).
+const TEXT_EXTENSIONS: [&str; 7] = ["md", "txt", "json", "yaml", "yml", "toml", "csv"];
+
+/// Un refus, avec le code HTTP que le tableau de bord rend.
+#[derive(Debug, PartialEq)]
+pub struct Refusal {
+    pub status: u16,
+    pub message: String,
+}
+
+fn refuse(status: u16, message: impl Into<String>) -> Refusal {
+    Refusal {
+        status,
+        message: message.into(),
+    }
+}
+
+/// Les deux genres d'éléments de tiers.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Skill,
+    Plugin,
+}
+
+impl Kind {
+    pub fn parse(text: &str) -> Option<Kind> {
+        match text {
+            "skill" => Some(Kind::Skill),
+            "plugin" => Some(Kind::Plugin),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Skill => "skill",
+            Kind::Plugin => "plugin",
+        }
+    }
+
+    /// `vendor/` ou `plugins/`.
+    fn root(self, agents: &Path) -> PathBuf {
+        agents.join(match self {
+            Kind::Skill => "vendor",
+            Kind::Plugin => "plugins",
+        })
+    }
+
+    fn source_file(self) -> &'static str {
+        match self {
+            Kind::Skill => vendor::SOURCE_FILE,
+            Kind::Plugin => plugins::SOURCE_FILE,
+        }
+    }
+
+    /// Dépôt et commit du fichier source de `dir`.
+    fn source(self, dir: &Path) -> Option<(String, String, Option<String>)> {
+        match self {
+            Kind::Skill => vendor::read_source(dir).map(|s| (s.repo, s.commit, s.branch)),
+            Kind::Plugin => plugins::read_source(dir).map(|s| (s.repo, s.commit, s.branch)),
+        }
+    }
+}
+
+// ─── Noms et chemins reçus de l'extérieur ────────────────────────────────
+
+/// Un nom d'élément est un seul nom de dossier (`<plugin>:<skill>` pour un skill de plugin) :
+/// jamais un chemin.
+pub fn valid_item_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= MAX_NAME_CHARS
+        && !name.starts_with(['.', '-'])
+        && !name.contains("..")
+        && !name
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\'))
+}
+
+/// Un fichier demandé est un chemin relatif fait de noms seulement : ni `..`, ni racine.
+pub fn valid_relative_file(file: &str) -> bool {
+    let path = Path::new(file);
+    !file.is_empty()
+        && file.len() <= 512
+        && !file.chars().any(|c| c.is_control() || c == '\\')
+        && !path.is_absolute()
+        && path
+            .components()
+            .all(|part| matches!(part, std::path::Component::Normal(_)))
+}
+
+fn folder_name(dir: &Path) -> String {
+    dir.file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string()
+}
+
+/// Le plugin rangé sous le dossier `name`, à défaut celui que son manifeste nomme ainsi.
+fn find_plugin(root: &Path, name: &str) -> Option<plugins::Plugin> {
+    let all = plugins::list(root);
+    all.iter()
+        .find(|plugin| folder_name(&plugin.dir) == name)
+        .or_else(|| all.iter().find(|plugin| plugin.name == name))
+        .cloned()
+}
+
+// ─── Relecture d'une copie préparée ──────────────────────────────────────
+
+fn has_backup(root: &Path, name: &str) -> bool {
+    std::fs::read_dir(root.join(BACKUPS_DIR).join(name))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry.path().is_dir()
+                && !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(UNDONE_PREFIX)
+        })
+}
+
+fn is_text(relative: &Path) -> bool {
+    relative
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| TEXT_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Fichiers qui diffèrent entre la copie rangée (`old`, absente pour un nouvel élément) et la
+/// copie préparée : chemin, ce qui change, taille, et si c'est du texte à lire seulement.
+fn changed_files(old: Option<&Path>, new: &Path, skip: &[&str]) -> Vec<Value> {
+    let before = old.map(|dir| files(dir, skip)).unwrap_or_default();
+    let after = files(new, skip);
+    let mut all: Vec<&PathBuf> = before.iter().chain(&after).collect();
+    all.sort();
+    all.dedup();
+    all.into_iter()
+        .filter_map(|relative| {
+            let stored = old.filter(|_| before.contains(relative));
+            let change = match (stored, after.contains(relative)) {
+                (None, true) => "added",
+                (Some(_), false) => "removed",
+                (Some(dir), true) => {
+                    if std::fs::read(dir.join(relative)).ok()
+                        == std::fs::read(new.join(relative)).ok()
+                    {
+                        return None;
+                    }
+                    "modified"
+                }
+                (None, false) => return None,
+            };
+            let on_disk = if change == "removed" {
+                stored.map(|dir| dir.join(relative))
+            } else {
+                Some(new.join(relative))
+            };
+            let size = on_disk
+                .and_then(|path| std::fs::metadata(path).ok())
+                .map(|meta| meta.len());
+            Some(json!({
+                "path": relative.to_string_lossy(),
+                "change": change,
+                "size": size,
+                "text": is_text(relative),
+            }))
+        })
+        .collect()
+}
+
+/// Diff unifié entre deux dossiers de `root`, chemins relatifs à `root` (`git diff
+/// --no-index` sort avec le code 1 quand ils diffèrent, ce qui n'est pas une erreur ici).
+fn unified_diff(root: &Path, old: &Path, new: &Path) -> Result<String, String> {
+    let out = std::process::Command::new("git")
+        .args(["diff", "--no-index", "--no-color", "--no-ext-diff", "--"])
+        .arg(old)
+        .arg(new)
+        .current_dir(root)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("git diff: {}", e))?;
+    match out.status.code() {
+        Some(0) | Some(1) => Ok(String::from_utf8_lossy(&out.stdout).to_string()),
+        _ => Err(format!(
+            "git diff: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )),
+    }
+}
+
+fn diff_file(root: &Path, name: &str) -> PathBuf {
+    root.join(vendor::UPDATES_DIR)
+        .join(format!("{}.diff", name))
+}
+
+/// Écrit `.updates/<nom>.diff` : le diff de la copie rangée vers la copie préparée, ou tout
+/// le contenu de la copie préparée quand rien n'est encore rangé.
+fn write_diff(root: &Path, name: &str) -> Result<(), String> {
+    let staged = Path::new(vendor::UPDATES_DIR).join(name);
+    let stored = root.join(name);
+    let diff = if stored.exists() {
+        unified_diff(root, Path::new(name), &staged)?
+    } else {
+        let empty = Path::new(vendor::UPDATES_DIR).join(format!(".empty-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(&empty)).map_err(|e| e.to_string())?;
+        let diff = unified_diff(root, &empty, &staged);
+        let _ = std::fs::remove_dir(root.join(&empty));
+        diff?
+    };
+    let path = diff_file(root, name);
+    std::fs::write(&path, diff).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+/// Coupe `text` à `limit` octets au plus, sur une frontière de caractère.
+fn truncate_bytes(text: &str, limit: usize) -> &str {
+    if text.len() <= limit {
+        return text;
+    }
+    let mut end = limit;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// La copie préparée de `name` dans `.updates/`, pour qui va la relire : d'où elle vient, ce
+/// qu'elle change, et le diff écrit au moment où elle a été préparée (coupé à
+/// `DIFF_LIMIT_BYTES`). `None` quand rien n'est préparé.
+pub fn review(kind: Kind, agents: &Path, name: &str) -> Option<Value> {
+    let root = kind.root(agents);
+    let staged = root.join(vendor::UPDATES_DIR).join(name);
+    let (repo, to_commit, _) = kind.source(&staged)?;
+    let stored = root.join(name);
+    let from_commit = kind.source(&stored).map(|(_, commit, _)| commit);
+    let diff = std::fs::read_to_string(diff_file(&root, name)).ok();
+    let shown = diff
+        .as_deref()
+        .map(|text| truncate_bytes(text, DIFF_LIMIT_BYTES));
+    Some(json!({
+        "kind": kind.label(),
+        "name": name,
+        "repo": catalog::without_userinfo(&repo),
+        "from_commit": from_commit,
+        "to_commit": to_commit,
+        "new": !stored.exists(),
+        "files": changed_files(
+            stored.exists().then_some(stored.as_path()),
+            &staged,
+            &[kind.source_file()],
+        ),
+        "diff": shown,
+        "diff_bytes": diff.as_ref().map(String::len),
+        "diff_truncated": diff.as_ref().is_some_and(|text| text.len() > DIFF_LIMIT_BYTES),
+        "diff_limit_bytes": DIFF_LIMIT_BYTES,
+    }))
+}
+
+// ─── Lectures, pour le démon ─────────────────────────────────────────────
+
+/// Skills et plugins de tiers rangés : d'où ils viennent, si une mise à jour préparée attend
+/// d'être relue, et si une copie précédente peut être remise.
+fn third_party(agents: &Path, trusted: &[String]) -> Vec<Value> {
+    let entry = |kind: Kind, name: &str, title: &str, dir: &Path| -> Option<Value> {
+        let (repo, commit, branch) = kind.source(dir)?;
+        let root = kind.root(agents);
+        let staged = kind
+            .source(&root.join(vendor::UPDATES_DIR).join(name))
+            .map(|(_, staged_commit, _)| staged_commit)
+            .filter(|staged_commit| *staged_commit != commit);
+        Some(json!({
+            "kind": kind.label(),
+            "name": name,
+            "title": title,
+            "repo": catalog::without_userinfo(&repo),
+            "commit": commit,
+            "branch": branch,
+            "update_ready": staged.is_some(),
+            "staged_commit": staged,
+            "has_backup": has_backup(&root, name),
+            "trusted": trusted.iter().any(|trusted| trusted == name),
+        }))
+    };
+    let vendor_root = Kind::Skill.root(agents);
+    let mut names: Vec<String> = std::fs::read_dir(&vendor_root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|name| !name.starts_with('.') && vendor_root.join(name).join("SKILL.md").is_file())
+        .collect();
+    names.sort();
+    let mut out: Vec<Value> = names
+        .iter()
+        .filter_map(|name| entry(Kind::Skill, name, name, &vendor_root.join(name)))
+        .collect();
+    out.extend(
+        plugins::list(&Kind::Plugin.root(agents))
+            .iter()
+            .filter_map(|plugin| {
+                entry(
+                    Kind::Plugin,
+                    &folder_name(&plugin.dir),
+                    &plugin.name,
+                    &plugin.dir,
+                )
+            }),
+    );
+    out
+}
+
+/// L'état du dossier des agents : outils branchés, réglages et état des mises à jour
+/// automatiques, dernier compte rendu, éléments de tiers, dernières erreurs de
+/// synchronisation. Ne fait que lire.
+pub fn status() -> Result<Value, String> {
+    let agents = super::agents_dir().ok_or("Cannot find home directory")?;
+    let (set_up, tools, manifest_error) = match sync::tools_state() {
+        Ok(Some(tools)) => (true, tools, None),
+        Ok(None) => (false, Vec::new(), None),
+        Err(error) => (true, Vec::new(), Some(error)),
+    };
+    let updates = auto_update::status();
+    let delay_secs = updates.delay_days * 24 * 3600;
+    let listed = |keep: fn(&auto_update::ItemStatus) -> bool| -> Vec<Value> {
+        updates
+            .items
+            .iter()
+            .filter(|item| keep(item))
+            .map(|item| {
+                json!({
+                    "kind": item.kind,
+                    "name": item.name,
+                    "waiting_since": item.waiting_since,
+                    "installs_after": item.waiting_since.map(|since| since + delay_secs),
+                    "reason": item.held,
+                })
+            })
+            .collect()
+    };
+    let report = auto_update::pending_report().map(|(updated, held)| {
+        json!({
+            "updated": updated,
+            "held": held
+                .into_iter()
+                .map(|(name, reason)| json!({"name": name, "reason": reason}))
+                .collect::<Vec<_>>(),
+        })
+    });
+    Ok(json!({
+        "agents_dir": agents.display().to_string(),
+        "exists": agents.is_dir(),
+        "set_up": set_up,
+        "manifest_error": manifest_error,
+        "tools": tools
+            .iter()
+            .map(|tool| json!({
+                "id": tool.id,
+                "name": tool.name,
+                "wired": tool.wired,
+                "detected": tool.detected,
+            }))
+            .collect::<Vec<_>>(),
+        "auto_update": {
+            "auto": updates.auto,
+            "auto_forced": auto_update::auto_forced(),
+            "delay_days": updates.delay_days,
+            "max_delay_days": auto_update::MAX_DELAY_DAYS,
+            "trusted": updates.trusted,
+            "last_run": updates.last_run,
+        },
+        "updates": {
+            "waiting": listed(|item| item.waiting_since.is_some() && item.held.is_none()),
+            "held": listed(|item| item.held.is_some()),
+            "rejected": listed(|item| item.rejected),
+        },
+        "last_report": report,
+        "third_party": third_party(&agents, &updates.trusted),
+        "sync_errors": sync::recent_errors(SYNC_ERRORS_SHOWN),
+    }))
+}
+
+/// Lit un fichier texte sous `base` sans en sortir par un lien symbolique, dans la limite de
+/// taille d'une lecture de skill.
+fn read_inside(base: &Path, path: &Path, label: &str) -> Result<String, Refusal> {
+    let root = base
+        .canonicalize()
+        .map_err(|_| refuse(404, format!("{} does not exist", base.display())))?;
+    let resolved = path
+        .canonicalize()
+        .map_err(|_| refuse(404, format!("{} does not exist", label)))?;
+    if !resolved.starts_with(&root) || !resolved.is_file() {
+        return Err(refuse(
+            400,
+            format!("{} is not a file inside {}", label, base.display()),
+        ));
+    }
+    let size = resolved.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if size > skills::MAX_FILE_BYTES {
+        return Err(refuse(
+            413,
+            format!(
+                "{} is {} KB, above the {} KB limit of one read",
+                label,
+                size / 1024,
+                skills::MAX_FILE_BYTES / 1024
+            ),
+        ));
+    }
+    std::fs::read_to_string(&resolved)
+        .map_err(|_| refuse(415, format!("{} is not a text file", label)))
+}
+
+/// Refus de `skills::read_skill_file`, avec le code qui lui correspond.
+fn file_refusal(message: String) -> Refusal {
+    let status = if message.starts_with("No file ") {
+        404
+    } else if message.contains("KB limit") {
+        413
+    } else if message.ends_with("is not a text file.") {
+        415
+    } else {
+        400
+    };
+    refuse(status, message)
+}
+
+/// Le contenu d'un skill rangé dans un dossier quelconque (`dir`) : son `SKILL.md` et la
+/// liste de ses autres fichiers, ou un de ces fichiers. Mêmes gardes que pour un skill du
+/// dossier des agents.
+pub fn skill_at(
+    dir: &Path,
+    name: &str,
+    origin: &str,
+    file: Option<&str>,
+) -> Result<Value, Refusal> {
+    match file {
+        Some(file) => {
+            if !valid_relative_file(file) {
+                return Err(refuse(
+                    400,
+                    "file must be a relative path inside the skill folder, without '..'",
+                ));
+            }
+            Ok(json!({
+                "type": "skill",
+                "name": name,
+                "file": file,
+                "content": skills::read_skill_file(dir, file).map_err(file_refusal)?,
+            }))
+        }
+        None => Ok(json!({
+            "type": "skill",
+            "name": name,
+            "origin": origin,
+            "dir": dir.display().to_string(),
+            "file": "SKILL.md",
+            "content": skills::read_skill_file(dir, "SKILL.md").map_err(file_refusal)?,
+            "files": skills::skill_files(dir),
+        })),
+    }
+}
+
+fn skill_item(agents: &Path, name: &str, file: Option<&str>) -> Result<Value, Refusal> {
+    let all = skills::list(agents);
+    let skill = skills::find(&all, name).map_err(|message| refuse(404, message))?;
+    let mut item = skill_at(&skill.dir, &skill.name, &skill.origin, file)?;
+    if file.is_none() && skill.origin == "vendor" {
+        let folder = folder_name(&skill.dir);
+        let source = vendor::read_source(&skill.dir);
+        item["source"] = json!(source.map(|source| json!({
+            "repo": catalog::without_userinfo(&source.repo),
+            "commit": source.commit,
+            "branch": source.branch,
+            "path": source.path,
+        })));
+        item["update"] = json!(review(Kind::Skill, agents, &folder));
+        item["has_backup"] = json!(has_backup(&Kind::Skill.root(agents), &folder));
+    }
+    Ok(item)
+}
+
+fn rule_item(agents: &Path, name: &str) -> Result<Value, Refusal> {
+    if name != "AGENTS.md" {
+        return Err(refuse(404, format!("No rules file named '{}'.", name)));
+    }
+    let path = agents.join("rules").join("AGENTS.md");
+    Ok(json!({
+        "type": "rule",
+        "name": name,
+        "path": path.display().to_string(),
+        "content": read_inside(agents, &path, "rules/AGENTS.md")?,
+    }))
+}
+
+fn plugin_item(agents: &Path, name: &str) -> Result<Value, Refusal> {
+    let root = Kind::Plugin.root(agents);
+    let plugin = find_plugin(&root, name)
+        .ok_or_else(|| refuse(404, format!("No plugin named '{}'.", name)))?;
+    let folder = folder_name(&plugin.dir);
+    let manifest = read_inside(
+        &root,
+        &plugin.dir.join(".claude-plugin").join("plugin.json"),
+        ".claude-plugin/plugin.json",
+    )?;
+    let prefix = format!("plugin:{}", folder);
+    let plugin_skills: Vec<Value> = skills::list(agents)
+        .into_iter()
+        .filter(|skill| skill.origin == prefix)
+        .map(|skill| json!({"name": skill.name, "description": skill.description}))
+        .collect();
+    let source = plugins::read_source(&plugin.dir);
+    Ok(json!({
+        "type": "plugin",
+        "name": folder,
+        "title": plugin.name,
+        "version": plugin.version,
+        "description": plugin.description,
+        "dir": plugin.dir.display().to_string(),
+        "cursor_variant": plugin.cursor_dir.is_some(),
+        "manifest": manifest,
+        "source": source.map(|source| json!({
+            "repo": catalog::without_userinfo(&source.repo),
+            "commit": source.commit,
+            "branch": source.branch,
+            "claude": source.claude,
+            "cursor": source.cursor,
+        })),
+        "skills": plugin_skills,
+        "update": review(Kind::Plugin, agents, &folder),
+        "has_backup": has_backup(&root, &folder),
+    }))
+}
+
+/// Le contenu lisible d'un élément : `kind` vaut `skill`, `rule` ou `plugin`. `file` ne vaut
+/// que pour un skill (un autre fichier de son dossier). Ne fait que lire.
+pub fn item(kind: &str, name: &str, file: Option<&str>) -> Result<Value, Refusal> {
+    if !matches!(kind, "skill" | "rule" | "plugin") {
+        return Err(refuse(400, "type must be skill, rule or plugin"));
+    }
+    if !valid_item_name(name) {
+        return Err(refuse(400, "name must be the name of one item, not a path"));
+    }
+    if file.is_some() && kind != "skill" {
+        return Err(refuse(400, "file is only read for a skill"));
+    }
+    if file.is_some_and(|file| !valid_relative_file(file)) {
+        return Err(refuse(
+            400,
+            "file must be a relative path inside the skill folder, without '..'",
+        ));
+    }
+    let agents = super::agents_dir().ok_or_else(|| refuse(500, "Cannot find home directory"))?;
+    match kind {
+        "skill" => skill_item(&agents, name, file),
+        "rule" => rule_item(&agents, name),
+        _ => plugin_item(&agents, name),
+    }
+}
+
+// ─── Commandes `--json`, pour le processus enfant ────────────────────────
+
+type Answer = (i32, Value);
+
+fn fail(code: &str, message: impl Into<String>) -> Answer {
+    (1, json!({"error": message.into(), "code": code}))
+}
+
+fn sync_value(outcome: &sync::SyncOutcome) -> Value {
+    json!({
+        "ok": outcome.errors.is_empty(),
+        "catalog_updated": outcome.catalog_updated,
+        "done": outcome.done,
+        "skipped": outcome.skipped,
+        "errors": outcome.errors,
+    })
+}
+
+fn sync_json() -> Answer {
+    let outcome = sync::sync_now();
+    if !outcome.set_up && outcome.errors.is_empty() {
+        return fail(
+            "not_set_up",
+            "No tool is wired yet: run McpHub agents setup first.",
+        );
+    }
+    (0, sync_value(&outcome))
+}
+
+fn agents_root() -> Result<PathBuf, Answer> {
+    let agents = super::agents_dir().ok_or_else(|| fail("failed", "Cannot find home directory"))?;
+    if !agents.is_dir() {
+        return Err(fail(
+            "not_set_up",
+            format!(
+                "{} does not exist: run McpHub agents setup first.",
+                agents.display()
+            ),
+        ));
+    }
+    Ok(agents)
+}
+
+/// Le premier argument qui n'est ni une option ni la valeur d'une option.
+fn positional<'a>(args: &'a [String], valued: &[&str]) -> Option<&'a str> {
+    let mut skip = false;
+    for arg in args {
+        if skip {
+            skip = false;
+        } else if valued.contains(&arg.as_str()) {
+            skip = true;
+        } else if !arg.starts_with("--") {
+            return Some(arg);
+        }
+    }
+    None
+}
+
+/// Prépare la tête amont d'un skill de tiers et dit où il en est.
+fn check_skill(agents: &Path, name: &str) -> Value {
+    let root = Kind::Skill.root(agents);
+    let stored = root.join(name);
+    let Some(source) = vendor::read_source(&stored) else {
+        return json!({"kind": "skill", "name": name, "status": "manual"});
+    };
+    let path = (source.path != ".").then_some(source.path.as_str());
+    let staged = match vendor::stage(
+        &root,
+        &source.repo,
+        source.branch.as_deref(),
+        Some(name),
+        path,
+    ) {
+        Ok(staged) => staged,
+        Err(vendor::StageError::Choose(_)) => {
+            return json!({
+                "kind": "skill", "name": name, "status": "error",
+                "error": "its repository now holds several skills at its root: add it again from its repository",
+            })
+        }
+        Err(vendor::StageError::Other(error)) => {
+            return json!({"kind": "skill", "name": name, "status": "error", "error": error})
+        }
+    };
+    if vendor::same_content(&stored, &staged.dir) {
+        let _ = std::fs::remove_dir_all(&staged.dir);
+        return json!({
+            "kind": "skill", "name": name, "status": "up_to_date", "commit": staged.source.commit,
+        });
+    }
+    if let Err(error) = write_diff(&root, name) {
+        return json!({"kind": "skill", "name": name, "status": "error", "error": error});
+    }
+    json!({
+        "kind": "skill", "name": name, "status": "update",
+        "links_left_out": staged.links.iter().map(|link| link.to_string_lossy()).collect::<Vec<_>>(),
+        "review": review(Kind::Skill, agents, name),
+    })
+}
+
+/// Prépare la tête amont d'un plugin de tiers et dit où il en est.
+fn check_plugin(agents: &Path, plugin: &plugins::Plugin) -> Option<Value> {
+    let root = Kind::Plugin.root(agents);
+    let folder = folder_name(&plugin.dir);
+    let source = plugins::read_source(&plugin.dir)?;
+    let base = json!({"kind": "plugin", "name": folder, "title": plugin.name});
+    let with = |extra: Value| {
+        let mut item = base.clone();
+        if let (Some(item), Some(extra)) = (item.as_object_mut(), extra.as_object()) {
+            item.extend(extra.clone());
+        }
+        item
+    };
+    Some(
+        match plugins::stage(&root, plugins::UPDATES_DIR, &folder, &source) {
+            Err(error) => with(json!({"status": "error", "error": error})),
+            Ok((staged, upstream)) if upstream.commit == source.commit => {
+                let _ = std::fs::remove_dir_all(&staged);
+                with(json!({"status": "up_to_date", "commit": source.commit}))
+            }
+            Ok(_) => match write_diff(&root, &folder) {
+                Err(error) => with(json!({"status": "error", "error": error})),
+                Ok(()) => with(json!({
+                    "status": "update",
+                    "review": review(Kind::Plugin, agents, &folder),
+                })),
+            },
+        },
+    )
+}
+
+/// `update-skills [NOM] --json` et `update-plugins [NOM] --json` : prépare sans rien appliquer.
+fn check_json(kind: Kind, only: Option<&str>) -> Answer {
+    let agents = match agents_root() {
+        Ok(agents) => agents,
+        Err(answer) => return answer,
+    };
+    if only.is_some_and(|name| !valid_item_name(name)) {
+        return fail("invalid", "the name must be one folder name");
+    }
+    let items: Vec<Value> = match kind {
+        Kind::Skill => {
+            let root = kind.root(&agents);
+            let mut names: Vec<String> = std::fs::read_dir(&root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| !name.starts_with('.') && root.join(name).join("SKILL.md").is_file())
+                .filter(|name| only.is_none_or(|wanted| wanted == name))
+                .collect();
+            names.sort();
+            names
+                .iter()
+                .map(|name| check_skill(&agents, name))
+                .collect()
+        }
+        Kind::Plugin => plugins::list(&kind.root(&agents))
+            .iter()
+            .filter(|plugin| only.is_none_or(|wanted| wanted == folder_name(&plugin.dir)))
+            .filter_map(|plugin| check_plugin(&agents, plugin))
+            .collect(),
+    };
+    if let (Some(name), true) = (only, items.is_empty()) {
+        return fail(
+            "not_found",
+            format!("No third-party {} named '{}'.", kind.label(), name),
+        );
+    }
+    (
+        0,
+        json!({"items": items, "diff_limit_bytes": DIFF_LIMIT_BYTES}),
+    )
+}
+
+/// `update-skills NOM --apply --json` et `update-plugins NOM --apply --json` : installe la
+/// copie préparée d'un élément déjà rangé, puis synchronise.
+fn apply_update_json(kind: Kind, only: Option<&str>) -> Answer {
+    let Some(name) = only.filter(|name| valid_item_name(name)) else {
+        return fail("invalid", "--apply --json needs the name of one item");
+    };
+    let agents = match agents_root() {
+        Ok(agents) => agents,
+        Err(answer) => return answer,
+    };
+    let root = kind.root(&agents);
+    let missing = || {
+        fail(
+            "not_found",
+            format!("No third-party {} named '{}'.", kind.label(), name),
+        )
+    };
+    let nothing_staged = || {
+        fail(
+            "nothing_staged",
+            format!(
+                "Nothing is staged for {}: check for updates first and read what changes.",
+                name
+            ),
+        )
+    };
+    let (folder, commit, kept) = match kind {
+        Kind::Skill => {
+            let Some(source) = vendor::read_source(&root.join(name)) else {
+                return missing();
+            };
+            if vendor::read_source(&root.join(vendor::UPDATES_DIR).join(name)).is_none() {
+                return nothing_staged();
+            }
+            match vendor::apply_staged(&root, name, Some(&source.repo)) {
+                Ok((applied, kept)) => (name.to_string(), applied.commit, kept),
+                Err(error) => return fail("failed", format!("{}: {}", name, error)),
+            }
+        }
+        Kind::Plugin => {
+            let Some(plugin) = find_plugin(&root, name)
+                .filter(|plugin| plugins::read_source(&plugin.dir).is_some())
+            else {
+                return missing();
+            };
+            let folder = folder_name(&plugin.dir);
+            let Some(staged) = plugins::read_source(&root.join(plugins::UPDATES_DIR).join(&folder))
+            else {
+                return nothing_staged();
+            };
+            match plugins::apply_staged(&root, &folder, &plugin.dir) {
+                Ok(kept) => {
+                    let _ = std::fs::remove_file(diff_file(&root, &folder));
+                    (folder, staged.commit, Some(kept))
+                }
+                Err(error) => return fail("failed", format!("{}: {}", name, error)),
+            }
+        }
+    };
+    let outcome = sync::sync_now();
+    (
+        0,
+        json!({
+            "kind": kind.label(),
+            "name": folder,
+            "commit": commit,
+            "backup": kept.map(|kept| kept.display().to_string()),
+            "sync": sync_value(&outcome),
+        }),
+    )
+}
+
+/// `add-skill <dépôt> [--skill NOM] [--path DOSSIER] [--branch B] --json` : prépare un skill
+/// de tiers dans `vendor/.updates/`, sans rien installer.
+fn stage_skill_json(args: &[String]) -> Answer {
+    let valued = ["--skill", "--path", "--branch"];
+    let Some(spec) = positional(args, &valued) else {
+        return fail("invalid", "add-skill needs a repository");
+    };
+    let agents = match agents_root() {
+        Ok(agents) => agents,
+        Err(answer) => return answer,
+    };
+    let root = Kind::Skill.root(&agents);
+    let (repo, from_spec) = match vendor::parse_spec(spec) {
+        Ok(parsed) => parsed,
+        Err(error) => return fail("invalid", error),
+    };
+    let skill = vendor::option(args, "--skill")
+        .map(String::from)
+        .or(from_spec);
+    if let Some(name) = skill.as_deref().filter(|name| !vendor::valid_name(name)) {
+        return fail(
+            "invalid",
+            format!("'{}' is not a skill name (letters, digits, - and _)", name),
+        );
+    }
+    let staged = match vendor::stage(
+        &root,
+        &repo,
+        vendor::option(args, "--branch"),
+        skill.as_deref(),
+        vendor::option(args, "--path"),
+    ) {
+        Ok(staged) => staged,
+        // Pas un refus : le dépôt en contient plusieurs, à l'appelant de dire lequel.
+        Err(vendor::StageError::Choose(names)) => {
+            return (
+                0,
+                json!({"status": "choose", "repo": repo, "choose": names}),
+            )
+        }
+        Err(vendor::StageError::Other(error)) => return fail("fetch_failed", error),
+    };
+    let stored = root.join(&staged.name);
+    let installed = stored.exists();
+    let base = json!({
+        "name": staged.name,
+        "repo": staged.source.repo,
+        "commit": staged.source.commit,
+        "path": staged.source.path,
+        "branch": staged.source.branch,
+        "installed": installed,
+        "hidden_by_own": vendor::own_skill_exists(&root, &staged.name),
+        "links_left_out": staged.links.iter().map(|link| link.to_string_lossy()).collect::<Vec<_>>(),
+    });
+    let with = |extra: Value| {
+        let mut answer = base.clone();
+        if let (Some(answer), Some(extra)) = (answer.as_object_mut(), extra.as_object()) {
+            answer.extend(extra.clone());
+        }
+        answer
+    };
+    if installed
+        && vendor::read_source(&stored).is_some()
+        && vendor::same_content(&stored, &staged.dir)
+    {
+        let _ = std::fs::remove_dir_all(&staged.dir);
+        return (0, with(json!({"status": "up_to_date"})));
+    }
+    if let Err(error) = write_diff(&root, &staged.name) {
+        return fail("failed", error);
+    }
+    (
+        0,
+        with(json!({
+            "status": "staged",
+            "review": review(Kind::Skill, &agents, &staged.name),
+        })),
+    )
+}
+
+/// `add-skill <dépôt> --skill NOM --apply --json` : installe la copie préparée depuis ce
+/// dépôt, puis synchronise.
+fn apply_skill_json(args: &[String]) -> Answer {
+    let valued = ["--skill", "--path", "--branch"];
+    let Some(spec) = positional(args, &valued) else {
+        return fail("invalid", "add-skill needs a repository");
+    };
+    let (repo, from_spec) = match vendor::parse_spec(spec) {
+        Ok(parsed) => parsed,
+        Err(error) => return fail("invalid", error),
+    };
+    let Some(name) = vendor::option(args, "--skill")
+        .map(String::from)
+        .or(from_spec)
+        .filter(|name| vendor::valid_name(name))
+    else {
+        return fail("invalid", "--apply needs the skill name (--skill NAME)");
+    };
+    let agents = match agents_root() {
+        Ok(agents) => agents,
+        Err(answer) => return answer,
+    };
+    let root = Kind::Skill.root(&agents);
+    if vendor::own_skill_exists(&root, &name) {
+        return fail(
+            "conflict",
+            format!(
+                "{}: a skill of yours has this name in skills/, it would hide the imported one.",
+                name
+            ),
+        );
+    }
+    let Some(staged) = vendor::read_source(&root.join(vendor::UPDATES_DIR).join(&name)) else {
+        return fail(
+            "nothing_staged",
+            format!("Nothing is staged for {}: fetch it for review first.", name),
+        );
+    };
+    if staged.repo != repo {
+        return fail(
+            "conflict",
+            format!(
+                "The copy of {} that was reviewed comes from {}, not from {}: fetch it again from the repository you mean.",
+                name,
+                catalog::without_userinfo(&staged.repo),
+                catalog::without_userinfo(&repo)
+            ),
+        );
+    }
+    match vendor::apply_staged(&root, &name, Some(&repo)) {
+        Ok((source, kept)) => {
+            let outcome = sync::sync_now();
+            (
+                0,
+                json!({
+                    "kind": "skill",
+                    "name": name,
+                    "repo": catalog::without_userinfo(&source.repo),
+                    "commit": source.commit,
+                    "backup": kept.map(|kept| kept.display().to_string()),
+                    "sync": sync_value(&outcome),
+                }),
+            )
+        }
+        Err(error) => fail("failed", format!("{}: {}", name, error)),
+    }
+}
+
+/// `rollback-update NOM --json` : remet la copie précédente, seul sur le verrou des passes.
+fn rollback_json(args: &[String]) -> Answer {
+    let Some(name) = positional(args, &[]).filter(|name| valid_item_name(name)) else {
+        return fail(
+            "invalid",
+            "rollback-update needs the folder name of one item",
+        );
+    };
+    let agents = match agents_root() {
+        Ok(agents) => agents,
+        Err(answer) => return answer,
+    };
+    let kind = if Kind::Skill
+        .root(&agents)
+        .join(name)
+        .join("SKILL.md")
+        .is_file()
+    {
+        Kind::Skill
+    } else if Kind::Plugin.root(&agents).join(name).is_dir() {
+        Kind::Plugin
+    } else {
+        return fail(
+            "not_found",
+            format!(
+                "{}: no third-party skill or plugin folder of that name.",
+                name
+            ),
+        );
+    };
+    if !has_backup(&kind.root(&agents), name) {
+        return fail(
+            "no_backup",
+            format!("{}: no previous copy is kept, nothing to undo.", name),
+        );
+    }
+    let mut result = None;
+    let ran = super::try_alone_on_updates(|| {
+        result = Some(auto_update::rollback_update(name));
+        0
+    });
+    match (ran, result) {
+        (None, _) => fail(
+            "busy",
+            "An update run is in progress: try again in a moment.",
+        ),
+        (Some(_), Some(Ok(()))) => (
+            0,
+            json!({"kind": kind.label(), "name": name, "restored": true}),
+        ),
+        (Some(_), Some(Err((_, message)))) => fail("failed", message),
+        (Some(_), None) => fail("failed", "the rollback did not run"),
+    }
+}
+
+/// Une commande `McpHub agents <commande> ... --json` : écrit un seul document JSON sur la
+/// sortie standard et rend le code de sortie. `None` pour une commande qui n'a pas de
+/// variante `--json`.
+pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
+    let apply = args.iter().any(|arg| arg == "--apply");
+    let (code, value) = match command {
+        "sync" => sync_json(),
+        "update-skills" | "update-plugins" => {
+            let kind = if command == "update-skills" {
+                Kind::Skill
+            } else {
+                Kind::Plugin
+            };
+            let only = positional(args, &[]);
+            if apply {
+                apply_update_json(kind, only)
+            } else {
+                check_json(kind, only)
+            }
+        }
+        "add-skill" if apply => apply_skill_json(args),
+        "add-skill" => stage_skill_json(args),
+        "rollback-update" => rollback_json(args),
+        _ => return None,
+    };
+    println!("{}", value);
+    Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDir(PathBuf);
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(label: &str) -> TempDir {
+        let dir =
+            std::env::temp_dir().join(format!("mcphub-manage-{}-{}", label, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir.canonicalize().unwrap())
+    }
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn un_nom_n_est_jamais_un_chemin() {
+        for name in ["release", "kit:review", "a_b-c.d", "AGENTS.md"] {
+            assert!(valid_item_name(name), "{}", name);
+        }
+        for name in [
+            "",
+            "..",
+            "a/b",
+            "../x",
+            "a\\b",
+            ".hidden",
+            "-rf",
+            "a..b",
+            "a\nb",
+            "/etc/passwd",
+        ] {
+            assert!(!valid_item_name(name), "{:?}", name);
+        }
+        assert!(!valid_item_name(&"x".repeat(MAX_NAME_CHARS + 1)));
+    }
+
+    #[test]
+    fn un_fichier_reste_dans_son_dossier() {
+        for file in ["SKILL.md", "references/guide.md", "a/b/c.txt"] {
+            assert!(valid_relative_file(file), "{}", file);
+        }
+        for file in ["", "/etc/hosts", "../x", "a/../../x", "./a", "a\\b", "a\0b"] {
+            assert!(!valid_relative_file(file), "{:?}", file);
+        }
+    }
+
+    #[test]
+    fn la_relecture_liste_ce_qui_change_et_coupe_le_diff() {
+        let dir = temp_dir("review");
+        let agents = &dir.0;
+        let stored = agents.join("vendor/demo");
+        let staged = agents.join("vendor/.updates/demo");
+        write(&stored.join("SKILL.md"), "---\nname: demo\n---\nv1\n");
+        write(&stored.join("old.md"), "gone\n");
+        write(&stored.join("same.md"), "same\n");
+        write(
+            &stored.join(vendor::SOURCE_FILE),
+            r#"{"repo":"https://token@example.com/o/demo.git","commit":"1111111aaaa","path":"."}"#,
+        );
+        assert_eq!(review(Kind::Skill, agents, "demo"), None, "rien de préparé");
+
+        write(&staged.join("SKILL.md"), "---\nname: demo\n---\nv2\n");
+        write(&staged.join("same.md"), "same\n");
+        write(&staged.join("run.sh"), "echo hi\n");
+        write(
+            &staged.join(vendor::SOURCE_FILE),
+            r#"{"repo":"https://token@example.com/o/demo.git","commit":"2222222bbbb","path":"."}"#,
+        );
+        let long = "+line\n".repeat(DIFF_LIMIT_BYTES / 6 + 10);
+        write(&agents.join("vendor/.updates/demo.diff"), &long);
+
+        let seen = review(Kind::Skill, agents, "demo").expect("préparé");
+        assert_eq!(seen["repo"], "https://example.com/o/demo.git", "sans jeton");
+        assert_eq!(seen["from_commit"], "1111111aaaa");
+        assert_eq!(seen["to_commit"], "2222222bbbb");
+        assert_eq!(seen["new"], false);
+        let changes: Vec<(String, String, bool)> = seen["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap().to_string(),
+                    f["change"].as_str().unwrap().to_string(),
+                    f["text"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            vec![
+                ("SKILL.md".to_string(), "modified".to_string(), true),
+                ("old.md".to_string(), "removed".to_string(), true),
+                ("run.sh".to_string(), "added".to_string(), false),
+            ]
+        );
+        assert_eq!(seen["diff_truncated"], true);
+        assert_eq!(seen["diff_limit_bytes"], DIFF_LIMIT_BYTES);
+        assert_eq!(seen["diff"].as_str().unwrap().len(), DIFF_LIMIT_BYTES);
+        assert_eq!(seen["diff_bytes"], long.len());
+
+        let listed = third_party(agents, &["demo".to_string()]);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0]["update_ready"], true);
+        assert_eq!(listed[0]["staged_commit"], "2222222bbbb");
+        assert_eq!(listed[0]["has_backup"], false);
+        assert_eq!(listed[0]["trusted"], true);
+        write(
+            &agents.join("vendor/.backups/demo/undone-20260101-000000/SKILL.md"),
+            "x",
+        );
+        assert!(
+            !has_backup(&agents.join("vendor"), "demo"),
+            "une copie annulée ne se remet pas"
+        );
+        write(
+            &agents.join("vendor/.backups/demo/1111111-20260101-000000/SKILL.md"),
+            "x",
+        );
+        assert!(has_backup(&agents.join("vendor"), "demo"));
+    }
+
+    #[test]
+    fn un_diff_coupe_reste_du_texte_valide() {
+        assert_eq!(truncate_bytes("abc", 10), "abc");
+        assert_eq!(truncate_bytes("aéé", 2), "a");
+        assert_eq!(truncate_bytes("aéé", 3), "aé");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn une_lecture_ne_sort_pas_du_dossier_par_un_lien() {
+        let dir = temp_dir("read");
+        let agents = dir.0.join("agents");
+        write(&dir.0.join("outside.md"), "secret\n");
+        write(&agents.join("rules/real.md"), "rules\n");
+        std::os::unix::fs::symlink(dir.0.join("outside.md"), agents.join("rules/AGENTS.md"))
+            .unwrap();
+        let refused = read_inside(&agents, &agents.join("rules/AGENTS.md"), "rules/AGENTS.md")
+            .expect_err("lien vers l'extérieur");
+        assert_eq!(refused.status, 400, "{}", refused.message);
+        assert_eq!(
+            read_inside(&agents, &agents.join("rules/real.md"), "rules/real.md").as_deref(),
+            Ok("rules\n")
+        );
+        assert_eq!(
+            read_inside(&agents, &agents.join("rules/none.md"), "rules/none.md")
+                .expect_err("absent")
+                .status,
+            404
+        );
+        write(
+            &agents.join("rules/big.md"),
+            &"x".repeat(skills::MAX_FILE_BYTES as usize + 1),
+        );
+        assert_eq!(
+            read_inside(&agents, &agents.join("rules/big.md"), "rules/big.md")
+                .expect_err("trop gros")
+                .status,
+            413
+        );
+    }
+
+    #[test]
+    fn le_premier_argument_libre_ignore_les_valeurs_d_options() {
+        let args: Vec<String> = ["--skill", "demo", "owner/repo", "--json"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(positional(&args, &["--skill"]), Some("owner/repo"));
+        assert_eq!(positional(&args, &[]), Some("demo"));
+        assert_eq!(positional(&args[3..], &[]), None);
+    }
+}

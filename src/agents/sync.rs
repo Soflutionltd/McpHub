@@ -1650,28 +1650,55 @@ fn sync_log(message: &str) {
     }
 }
 
+/// Ce qu'une synchronisation a fait.
+#[derive(Debug, Default, PartialEq)]
+pub struct SyncOutcome {
+    /// Faux tant que `agents setup` n'a branché aucun outil (pas de manifeste) : rien n'est fait.
+    pub set_up: bool,
+    /// `catalog.json` a été réécrit.
+    pub catalog_updated: bool,
+    pub done: Vec<String>,
+    pub skipped: Vec<String>,
+    pub errors: Vec<String>,
+}
+
 /// Point d'entrée de `agents sync`, appelable tel quel par le démon. N'échoue jamais ;
 /// n'écrit rien quand les entrées correspondent au manifeste.
 pub fn sync_agents() {
+    sync_now();
+}
+
+/// La synchronisation de `sync_agents`, avec ce qu'elle a fait : mêmes écritures, mêmes
+/// lignes au journal.
+pub fn sync_now() -> SyncOutcome {
+    let mut outcome = SyncOutcome::default();
     let Some(paths) = Paths::from_env() else {
-        return;
+        outcome.errors.push("Cannot find home directory".into());
+        return outcome;
     };
     let manifest = match load_manifest(&paths) {
         Ok(Some(m)) => m,
-        Ok(None) => return,
+        Ok(None) => return outcome,
         Err(e) => {
             sync_log(&format!("sync: {}", e));
-            return;
+            outcome.set_up = true;
+            outcome.errors.push(e);
+            return outcome;
         }
     };
+    outcome.set_up = true;
     // Le catalogue suit aussi les modifications de contenu et les déploiements, que
     // l'empreinte ne couvre pas : il est rafraîchi à chaque synchronisation.
-    if let Err(e) = write_catalog(&paths, &manifest.tools) {
-        sync_log(&format!("sync error: catalog: {}", e));
+    match write_catalog(&paths, &manifest.tools) {
+        Ok(written) => outcome.catalog_updated = written,
+        Err(e) => {
+            sync_log(&format!("sync error: catalog: {}", e));
+            outcome.errors.push(format!("catalog: {}", e));
+        }
     }
     let inputs = inputs_fingerprint(&paths, &manifest.tools);
     if inputs == manifest.inputs {
-        return;
+        return outcome;
     }
     let mut ctx = Ctx {
         paths: &paths,
@@ -1695,8 +1722,9 @@ pub fn sync_agents() {
     if let Err(e) = save_manifest(&paths, &updated) {
         ctx.fail(e);
     }
-    if let Err(e) = write_catalog(&paths, &tools) {
-        ctx.fail(e);
+    match write_catalog(&paths, &tools) {
+        Ok(written) => outcome.catalog_updated |= written,
+        Err(e) => ctx.fail(e),
     }
     for line in &ctx.report.done {
         sync_log(&format!("sync: {}", line));
@@ -1707,6 +1735,70 @@ pub fn sync_agents() {
     for line in &ctx.report.errors {
         sync_log(&format!("sync error: {}", line));
     }
+    outcome.done = ctx.report.done;
+    outcome.skipped = ctx.report.skipped;
+    outcome.errors.extend(ctx.report.errors);
+    outcome
+}
+
+/// Un outil connu : branché par `agents setup`, ou seulement détecté sur la machine.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolState {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub wired: bool,
+    pub detected: bool,
+}
+
+/// Les outils branchés (lus dans le manifeste) et ceux détectés sans l'être. `None` tant
+/// qu'aucun manifeste n'existe ; un manifeste illisible est une erreur.
+pub fn tools_state() -> Result<Option<Vec<ToolState>>, String> {
+    let paths = Paths::from_env().ok_or("Cannot find home directory")?;
+    let Some(manifest) = load_manifest(&paths)? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        TOOLS
+            .iter()
+            .map(|(id, name)| ToolState {
+                id,
+                name,
+                wired: manifest.tools.iter().any(|tool| tool == id),
+                detected: detected(&paths, id),
+            })
+            .filter(|tool| tool.wired || tool.detected)
+            .collect(),
+    ))
+}
+
+/// Les `max` dernières lignes d'erreur du journal de synchronisation, de la plus ancienne à
+/// la plus récente. Seule la fin du journal est lue.
+pub fn recent_errors(max: usize) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const TAIL_BYTES: u64 = 64 * 1024;
+    let Some(path) = layout::path(layout::Area::Logs, SYNC_LOG) else {
+        return Vec::new();
+    };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let size = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    let start = size.saturating_sub(TAIL_BYTES);
+    let mut tail = Vec::new();
+    if file.seek(SeekFrom::Start(start)).is_err() || file.read_to_end(&mut tail).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&tail);
+    // Une lecture qui commence au milieu du fichier commence au milieu d'une ligne.
+    let mut errors: Vec<String> = text
+        .lines()
+        .skip(usize::from(start > 0))
+        .filter(|line| line.contains(" sync error: "))
+        .map(String::from)
+        .collect();
+    let keep = errors.len().saturating_sub(max);
+    errors.drain(..keep);
+    errors
 }
 
 /// Point d'entrée de `agents uninstall [--tools a,b] [--dry-run]`.
