@@ -4294,6 +4294,13 @@ fn le_cout_au_demarrage_se_lit_en_texte_et_en_json() {
         "description: Installed by another tool.\n",
         "",
     );
+    // Un skill que seul Cursor a : compté, mais pas dans la liste de Claude Code.
+    cost_skill(
+        &home.p(".cursor/skills/cursor-only"),
+        "cursor-only",
+        "description: Lives in Cursor.\n",
+        "",
+    );
     let outside = home.0.with_extension("outside");
     cost_skill(
         &outside,
@@ -4306,6 +4313,9 @@ fn le_cout_au_demarrage_se_lit_en_texte_et_en_json() {
         serde_json::json!({"items": [
             {"type": "skill", "name": "other", "origin": "external",
                 "path": home.p(".claude/skills/other")},
+            {"type": "skill", "name": "cursor-only", "origin": "external",
+                "path": home.p(".cursor/skills/cursor-only"),
+                "targets": {"claude_code": false, "cursor": true}},
             {"type": "skill", "name": "outside", "origin": "external", "path": outside},
             {"type": "skill", "name": "climbing", "origin": "external",
                 "path": home.p(".claude/skills/other/../other")},
@@ -4348,6 +4358,7 @@ fn le_cout_au_demarrage_se_lit_en_texte_et_en_json() {
             "when",
             "other",
             "accents",
+            "cursor-only",
             "kit:short",
             "short",
             "bare"
@@ -4369,20 +4380,23 @@ fn le_cout_au_demarrage_se_lit_en_texte_et_en_json() {
     assert_eq!(item("accents")["startup_chars"], 7 + 10);
     assert_eq!(item("accents")["startup_tokens_estimated"], 7, "27 octets");
     assert_eq!(item("other")["origin"], "external");
+    assert_eq!(item("other")["listed_in_claude_code"], true);
+    assert_eq!(item("cursor-only")["listed_in_claude_code"], false);
+    assert_eq!(item("cursor-only")["claude_code_chars"], 0);
     assert_eq!(item("kit:short")["origin"], "plugin:kit");
 
     // Les totaux sont la somme des lignes ; les jetons, ceux de la somme des octets.
     let sum = |key: &str| -> u64 { items.iter().map(|item| item[key].as_u64().unwrap()).sum() };
-    assert_eq!(cost["skills"]["count"], 8);
+    assert_eq!(cost["skills"]["count"], 9);
     assert_eq!(cost["skills"]["startup_chars"], sum("startup_chars"));
-    assert_eq!(cost["skills"]["startup_chars"], 3298);
+    assert_eq!(cost["skills"]["startup_chars"], 3325);
     assert_eq!(
-        cost["skills"]["startup_tokens_estimated"], 827,
-        "3 308 octets"
+        cost["skills"]["startup_tokens_estimated"], 834,
+        "3 335 octets"
     );
     assert_eq!(cost["skills"]["truncated_chars"], 64);
     assert_eq!(cost["skills"]["body_chars"], sum("body_chars"));
-    assert_eq!(cost["startup_tokens_estimated"], 833, "3 308 + 23 octets");
+    assert_eq!(cost["startup_tokens_estimated"], 840, "3 335 + 23 octets");
     let origins: Vec<(&str, u64)> = cost["skills"]["by_origin"]
         .as_array()
         .unwrap()
@@ -4394,7 +4408,7 @@ fn le_cout_au_demarrage_se_lit_en_texte_et_en_json() {
             )
         })
         .collect();
-    assert_eq!(origins, [("perso", 6), ("external", 1), ("plugin", 1)]);
+    assert_eq!(origins, [("perso", 6), ("external", 2), ("plugin", 1)]);
 
     // Les budgets documentés, et rien d'inventé pour les autres outils.
     let budgets = cost["budgets"].as_array().unwrap();
@@ -4402,8 +4416,8 @@ fn le_cout_au_demarrage_se_lit_en_texte_et_en_json() {
     assert_eq!(budgets[0]["percent_of_context"], 1);
     assert_eq!(
         budgets[0]["listing_chars"],
-        3298 - 64,
-        "descriptions coupées"
+        3325 - 27 - 64,
+        "descriptions coupées, sans le skill que seul Cursor a"
     );
     assert_eq!(
         budgets[0]["windows"][0],
@@ -4448,8 +4462,8 @@ fn le_cout_au_demarrage_se_lit_en_texte_et_en_json() {
         "run /context in Claude Code",
         "Rules (rules/AGENTS.md), loaded in full at the start of every conversation",
         "21 characters, about 6 tokens (estimated)",
-        "Skills: 8, name and description loaded at the start of every conversation",
-        "3,298 characters, about 827 tokens (estimated)",
+        "Skills: 9, name and description loaded at the start of every conversation",
+        "3,325 characters, about 834 tokens (estimated)",
         "Claude Code: about 811 tokens (estimated), budget 1% of the context window",
         "200,000 token window: budget 2,000 tokens, 40% used",
         "Other tools: no documented budget",

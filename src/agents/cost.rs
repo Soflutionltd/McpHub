@@ -67,6 +67,9 @@ const CONTEXT_WINDOWS: [usize; 3] = [200_000, 400_000, 1_000_000];
 const SIMILAR_PERCENT: usize = 80;
 /// En dessous, deux descriptions courtes se ressemblent par hasard.
 const SIMILAR_MIN_WORDS: usize = 6;
+/// Paires de descriptions quasi identiques nommées une à une ; le reste est compté en une ligne,
+/// pour qu'un dossier de skills tous semblables ne rende pas des mégaoctets.
+const SIMILAR_SHOWN: usize = 20;
 const BYTES_PER_TOKEN: usize = 4;
 
 /// Jetons estimés d'un texte de `bytes` octets UTF-8.
@@ -132,7 +135,8 @@ pub struct SkillCost {
     pub description: String,
     pub name_chars: usize,
     pub when_to_use_chars: usize,
-    /// Caractères de la description au-delà de la coupe de Claude Code.
+    /// Caractères de la description au-delà de la coupe de Claude Code ; zéro pour un skill
+    /// qu'il ne liste pas.
     pub truncated_chars: usize,
     /// Nom et description entiers : ce qu'un outil sans coupe charge au démarrage.
     pub startup: Size,
@@ -177,9 +181,13 @@ pub fn skill_cost(name: &str, origin: &str, text: &str) -> SkillCost {
         description_source,
         name_chars: name_size.chars,
         when_to_use_chars: when_to_use.map_or(0, |text| text.chars().count()),
-        truncated_chars: description_size
-            .chars
-            .saturating_sub(CLAUDE_CODE_DESCRIPTION_CAP),
+        truncated_chars: if listed_in_claude_code {
+            description_size
+                .chars
+                .saturating_sub(CLAUDE_CODE_DESCRIPTION_CAP)
+        } else {
+            0
+        },
         startup: name_size.plus(description_size),
         listed_in_claude_code,
         claude_code: if listed_in_claude_code {
@@ -193,8 +201,9 @@ pub fn skill_cost(name: &str, origin: &str, text: &str) -> SkillCost {
 }
 
 /// Skills que le catalogue dit `external` (installés par un autre outil, hors du dossier des
-/// agents) : lus seulement sous le dossier personnel, liens résolus, sans `..`.
-fn external_skills(agents: &Path, home: Option<&Path>) -> Vec<AgentSkill> {
+/// agents) : lus seulement sous le dossier personnel, liens résolus, sans `..`. Avec chacun, si
+/// le catalogue le dit dans `~/.claude/skills` : sinon Claude Code ne le charge pas.
+fn external_skills(agents: &Path, home: Option<&Path>) -> Vec<(AgentSkill, bool)> {
     let Some(home) = home.and_then(|home| home.canonicalize().ok()) else {
         return Vec::new();
     };
@@ -213,11 +222,16 @@ fn external_skills(agents: &Path, home: Option<&Path>) -> Vec<AgentSkill> {
                 return None;
             }
             let dir: PathBuf = path.canonicalize().ok()?;
-            dir.starts_with(&home).then(|| AgentSkill {
-                name: name.to_string(),
-                description: String::new(),
-                origin: "external".to_string(),
-                dir,
+            dir.starts_with(&home).then(|| {
+                (
+                    AgentSkill {
+                        name: name.to_string(),
+                        description: String::new(),
+                        origin: "external".to_string(),
+                        dir,
+                    },
+                    item["targets"]["claude_code"] != false,
+                )
             })
         })
         .collect()
@@ -226,13 +240,22 @@ fn external_skills(agents: &Path, home: Option<&Path>) -> Vec<AgentSkill> {
 /// Le coût de chaque skill que les outils chargent : ceux du dossier des agents (perso,
 /// vendor, plugins) puis ceux des autres outils, du plus cher au démarrage au moins cher.
 pub fn skill_costs(agents: &Path, home: Option<&Path>) -> Vec<SkillCost> {
-    let mut all = skills::list(agents);
+    let mut all: Vec<(AgentSkill, bool)> = skills::list(agents)
+        .into_iter()
+        .map(|skill| (skill, true))
+        .collect();
     all.extend(external_skills(agents, home));
     let mut costs: Vec<SkillCost> = all
         .iter()
-        .filter_map(|skill| {
+        .filter_map(|(skill, in_claude_code)| {
             let text = std::fs::read_to_string(skill.dir.join("SKILL.md")).ok()?;
-            Some(skill_cost(&skill.name, &skill.origin, &text))
+            let mut cost = skill_cost(&skill.name, &skill.origin, &text);
+            if !in_claude_code {
+                cost.listed_in_claude_code = false;
+                cost.truncated_chars = 0;
+                cost.claude_code = Size::default();
+            }
+            Some(cost)
         })
         .collect();
     costs.sort_by(|a, b| {
@@ -336,13 +359,18 @@ pub fn findings(costs: &[SkillCost]) -> Vec<Value> {
         }
     }
     let sets: Vec<BTreeSet<String>> = costs.iter().map(|cost| words(&cost.description)).collect();
+    let mut similar = 0;
     for (first, a) in sets.iter().enumerate() {
         for (second, b) in sets.iter().enumerate().skip(first + 1) {
             if a.len() < SIMILAR_MIN_WORDS || b.len() < SIMILAR_MIN_WORDS {
                 continue;
             }
             let percent = similarity_percent(a, b);
-            if percent >= SIMILAR_PERCENT {
+            if percent < SIMILAR_PERCENT {
+                continue;
+            }
+            similar += 1;
+            if similar <= SIMILAR_SHOWN {
                 out.push(json!({
                     "kind": "similar_descriptions",
                     "skills": [costs[first].name, costs[second].name],
@@ -354,6 +382,17 @@ pub fn findings(costs: &[SkillCost]) -> Vec<Value> {
                 }));
             }
         }
+    }
+    if similar > SIMILAR_SHOWN {
+        out.push(json!({
+            "kind": "similar_descriptions",
+            "skills": [],
+            "count": similar - SIMILAR_SHOWN,
+            "message": format!(
+                "{} more pairs of skills have nearly the same description.",
+                grouped(similar - SIMILAR_SHOWN)
+            ),
+        }));
     }
     out
 }
@@ -771,6 +810,8 @@ mod tests {
         let cost = skill_cost("demo", "perso", text);
         assert!(!cost.listed_in_claude_code);
         assert_eq!(cost.claude_code, Size::default());
+        let long = text.replace("Ships it.", &"a".repeat(1600));
+        assert_eq!(skill_cost("demo", "perso", &long).truncated_chars, 0);
         assert_eq!(cost.startup.chars, 4 + 9, "compté pour les autres outils");
     }
 
@@ -812,6 +853,21 @@ mod tests {
         );
         assert!(of("no_description").is_empty());
         assert!(found.iter().all(|finding| finding["message"].is_string()));
+    }
+
+    #[test]
+    fn les_descriptions_semblables_sont_nommees_jusqu_a_un_plafond() {
+        let same = "Audits a landing page for speed, accessibility and search ranking problems.";
+        let costs: Vec<SkillCost> = (0..8)
+            .map(|n| skill_cost(&format!("s{}", n), "perso", &skill(same)))
+            .collect();
+        let found = findings(&costs);
+        assert_eq!(found.len(), SIMILAR_SHOWN + 1, "28 paires");
+        assert_eq!(found[SIMILAR_SHOWN]["count"], 8);
+        assert_eq!(
+            found[SIMILAR_SHOWN]["message"],
+            "8 more pairs of skills have nearly the same description."
+        );
     }
 
     #[test]
