@@ -51,32 +51,54 @@ fn unquote(value: &str) -> String {
     value.to_string()
 }
 
-/// `name` et `description` du front matter d'un SKILL.md. Gère les scalaires sur une ligne
-/// et les blocs `>` / `|` que les plugins utilisent souvent.
-pub fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
+/// Un champ du front matter d'un SKILL.md. Gère les scalaires sur une ligne et les blocs
+/// `>` / `|` que les plugins utilisent souvent.
+pub fn frontmatter_field(text: &str, key: &str) -> Option<String> {
     let mut lines = text.lines();
     if lines.next().map(str::trim) != Some("---") {
-        return (None, None);
+        return None;
     }
     let body: Vec<&str> = lines.take_while(|l| l.trim() != "---").collect();
-    let field = |key: &str| -> Option<String> {
-        let prefix = format!("{}:", key);
-        let start = body.iter().position(|l| l.starts_with(&prefix))?;
-        let rest = body[start][prefix.len()..].trim();
-        if rest.starts_with('>') || rest.starts_with('|') {
-            let block: Vec<&str> = body[start + 1..]
-                .iter()
-                .take_while(|l| l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t'))
-                .map(|l| l.trim())
-                .collect();
-            let joiner = if rest.starts_with('>') { " " } else { "\n" };
-            let text = block.join(joiner).trim().to_string();
-            return (!text.is_empty()).then_some(text);
+    let prefix = format!("{}:", key);
+    let start = body.iter().position(|l| l.starts_with(&prefix))?;
+    let rest = body[start][prefix.len()..].trim();
+    if rest.starts_with('>') || rest.starts_with('|') {
+        let block: Vec<&str> = body[start + 1..]
+            .iter()
+            .take_while(|l| l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t'))
+            .map(|l| l.trim())
+            .collect();
+        let joiner = if rest.starts_with('>') { " " } else { "\n" };
+        let text = block.join(joiner).trim().to_string();
+        return (!text.is_empty()).then_some(text);
+    }
+    let value = unquote(rest);
+    (!value.is_empty()).then_some(value)
+}
+
+/// `name` et `description` du front matter d'un SKILL.md.
+pub fn parse_frontmatter(text: &str) -> (Option<String>, Option<String>) {
+    (
+        frontmatter_field(text, "name"),
+        frontmatter_field(text, "description"),
+    )
+}
+
+/// Ce qui suit le front matter d'un SKILL.md : le texte chargé quand le skill sert. Le
+/// fichier entier s'il n'a pas de front matter fermé.
+pub fn body(text: &str) -> &str {
+    let mut lines = text.split_inclusive('\n');
+    if lines.next().map(str::trim) != Some("---") {
+        return text;
+    }
+    let mut offset = text.find('\n').map_or(text.len(), |at| at + 1);
+    for line in lines {
+        offset += line.len();
+        if line.trim() == "---" {
+            return &text[offset..];
         }
-        let value = unquote(rest);
-        (!value.is_empty()).then_some(value)
-    };
-    (field("name"), field("description"))
+    }
+    text
 }
 
 fn read_skill(dir: &Path, name: String, origin: String) -> Option<AgentSkill> {

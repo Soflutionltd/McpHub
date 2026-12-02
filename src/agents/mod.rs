@@ -11,6 +11,7 @@
 //! - [`vendor`] : skills de tiers (`vendor/`), ajout et mise à jour après relecture ;
 //! - [`plugins`] : plugins entiers (`plugins/`), place de marché Claude Code, mise à jour ;
 //! - [`catalog`] : `catalog.json`, tout ce que le dossier fournit et où c'est déployé ;
+//! - [`cost`] : ce que règles et skills coûtent au début de chaque conversation (estimation) ;
 //! - [`auto_update`] : mises à jour sans relecture (délai, contrôle, liste de confiance),
 //!   état, compte rendu et retour arrière ;
 //! - [`enforced`] : réglages imposés aux clients (`enforced.json`), dont les outils refusés à
@@ -25,6 +26,7 @@
 
 pub mod auto_update;
 pub mod catalog;
+pub mod cost;
 pub mod coverage;
 pub mod enforced;
 pub mod enforced_codex;
@@ -269,6 +271,7 @@ fn print_usage() {
   setup [--tools claude,cursor,...] [--dry-run]   Create the agents folder (your rules and skills) and wire it into your tools
   list-tools                                      List the tools detected on this machine
   sync                                            Wire new skills, regenerate rule copies (no write when nothing changed, never fails)
+  cost                                            Estimate what your rules and skills cost at the start of every conversation
   uninstall [--tools ...] [--dry-run]             Unwire what setup added; your rules and skills stay
   add-skill <owner/repo[@skill]> [--skill NAME] [--path DIR] [--branch B] [--apply]
                                                   Fetch a third-party skill into agents/vendor for review; --apply installs the copy just reviewed
@@ -288,7 +291,7 @@ fn print_usage() {
   The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
   only that one exists.
 
-  setup, sync, uninstall, add-skill, update-skills, update-plugins, auto-update, rollback-update, move and enforced take --json: one
+  setup, sync, cost, uninstall, add-skill, update-skills, update-plugins, auto-update, rollback-update, move and enforced take --json: one
   JSON document on standard output instead of text (with --apply, update-skills and update-plugins then
   need a NAME)"
     );
@@ -318,6 +321,7 @@ pub fn run_cli(args: &[String]) -> i32 {
             0
         }
         Some("uninstall") => sync::uninstall_agents(rest),
+        Some("cost") => cost::cost_cli(false),
         Some("add-skill") => vendor::add_skill(rest),
         Some("update-skills") => vendor::update_skills(rest),
         Some("update-plugins") => plugins::update_plugins(rest),

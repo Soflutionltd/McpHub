@@ -581,6 +581,65 @@ fn l_etat_et_le_contenu_se_lisent_avec_le_jeton_ou_la_session() {
 }
 
 #[test]
+fn l_etat_donne_le_cout_estime_au_demarrage() {
+    let mut sandbox = fixture("cost");
+    sandbox.write_agents(
+        "skills/release/SKILL.md",
+        &format!(
+            "---\nname: release\ndescription: {}\nwhen_to_use: Before a tag.\n---\nTag, then publish.\n",
+            "r".repeat(1600)
+        ),
+    );
+    sandbox.serve();
+    let (status, _) = sandbox.request("GET", "/api/agents/status", None, None);
+    assert_eq!(status, 401, "sans jeton");
+    let (status, state) = sandbox.get("/api/agents/status");
+    assert_eq!(status, 200, "{}", state);
+    let cost = &state["cost"];
+    assert_eq!(cost["estimated"], true);
+    assert!(cost["method"].as_str().unwrap().contains("estimates"));
+    assert!(cost["real_cost"].as_str().unwrap().contains("/context"));
+    assert_eq!(cost["rules"]["chars"], 34);
+    assert_eq!(cost["rules"]["tokens_estimated"], 9);
+    assert_eq!(
+        cost["rules"]["loaded"],
+        "in full at the start of every conversation"
+    );
+    let rows: Vec<(&str, u64, u64)> = cost["skills"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["name"].as_str().unwrap(),
+                item["startup_chars"].as_u64().unwrap(),
+                item["truncated_chars"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("release", 7 + 1600 + 1 + 13, 1614 - 1536),
+            ("demo", 24, 0),
+            ("kit:audit", 22, 0),
+            ("review", 20, 0),
+        ]
+    );
+    assert_eq!(cost["skills"]["count"], 4);
+    assert_eq!(cost["skills"]["startup_chars"], 1621 + 24 + 22 + 20);
+    assert_eq!(cost["skills"]["startup_tokens_estimated"], 422);
+    assert_eq!(cost["startup_tokens_estimated"], 431, "1 687 + 34 octets");
+    assert_eq!(cost["budgets"][0]["tool"], "claude_code");
+    assert_eq!(cost["budgets"][0]["listing_chars"], 1687 - 78);
+    assert_eq!(cost["budgets"][1]["tool"], "codex");
+    assert_eq!(cost["budgets"][2]["note"], "no documented budget");
+    assert_eq!(cost["findings"][0]["kind"], "truncated");
+    assert_eq!(cost["findings"][0]["skills"], json!(["release"]));
+    assert_eq!(cost["findings"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn les_ecritures_sont_reservees_a_la_page() {
     let mut sandbox = fixture("forbidden");
     sandbox.serve();
