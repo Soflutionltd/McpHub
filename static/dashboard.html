@@ -316,6 +316,20 @@
   .cost details ul { margin: 4px 0 0; padding-left: 18px; color: var(--ink-soft); }
   .cost details li { margin-top: 4px; max-width: 80ch; overflow-wrap: anywhere; }
   .cost .note { margin-top: 10px; max-width: 80ch; }
+  .profiles h3 { margin: 28px 0 0; font-size: 0.9375rem; font-weight: 600; }
+  .profiles .rows { margin-top: 8px; }
+  .profiles .mono, .profiles .rule { overflow-wrap: anywhere; }
+  .profiles .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .profiles .chips { margin-top: 8px; }
+  .profiles .chip { display: inline-flex; align-items: center; gap: 2px; padding: 0 2px 0 10px; font-family: var(--mono); }
+  .profiles .chip button { display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 999px; background: none; color: var(--ink-muted); }
+  .profiles .chip button:hover { background: var(--panel-strong); color: var(--ink); }
+  .profiles .chip svg { width: 10px; height: 10px; }
+  .profiles .row .inline { margin-top: 4px; max-width: 420px; }
+  .profiles .facets { margin-top: 8px; }
+  .profiles .override { grid-column: 1 / -1; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--hairline); font-size: 0.875rem; }
+  .profiles .override label { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 16px; max-width: 520px; padding: 6px 0; }
+  .profiles .override .inp { width: 190px; }
   .skills .name .rule { font-family: var(--mono); font-size: 0.875rem; font-weight: 600; overflow-wrap: anywhere; }
   .skills .client { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 10px; padding: 20px 8px 8px; border-bottom: 1px solid var(--hairline); font-size: 0.8125rem; color: var(--ink-muted); }
   .skills .client strong { font-size: 0.875rem; color: var(--ink); }
@@ -510,6 +524,8 @@
     .skills .row { grid-template-columns: 36px minmax(0, 1fr); row-gap: 6px; }
     .skills .mark { width: 36px; height: 36px; }
     .skills .act { grid-column: 2; justify-content: flex-start; }
+    .profiles .chip button { width: 36px; height: 36px; }
+    .profiles .override .inp { width: 100%; }
     .modal { padding: 20px 16px; }
     .modal-actions .btn { flex: 1 1 auto; }
     .setting .inp, .setting .inp.long { width: 132px; }
@@ -691,6 +707,7 @@
     </div>
     <ul class="rows skills" id="skill-list"></ul>
     <div class="cost" id="agents-cost"></div>
+    <div class="cost profiles" id="agents-profiles"></div>
     <div id="agents-auto"></div>
   </section>
 
@@ -1365,7 +1382,7 @@ function agentsEnter(kind){
 async function fetchSkills(){
   if(!skillCatalog)document.getElementById('skill-list').innerHTML=skeleton(5);
   try{
-    const [catalog,status]=await Promise.all([agentsCall('/api/skills'),agentsCall('/api/agents/status')]);
+    const [catalog,status]=await Promise.all([agentsCall('/api/skills'),agentsCall('/api/agents/status'),fetchProfiles()]);
     skillCatalog=catalog;agentStatus=status;agentsError=null;
   }catch(e){agentsError=e.message}
   renderSkills();
@@ -1606,16 +1623,16 @@ function renderSkills(){
   document.getElementById('agents-title').textContent=text.title;
   document.getElementById('agents-lede').textContent=text.lede;
   document.getElementById('agents-layers').classList.toggle('hidden',skillKind!=='enforced');
-  const list=document.getElementById('skill-list'),body=document.getElementById('agents-body'),autoBox=document.getElementById('agents-auto'),costBox=document.getElementById('agents-cost');
+  const list=document.getElementById('skill-list'),body=document.getElementById('agents-body'),autoBox=document.getElementById('agents-auto'),costBox=document.getElementById('agents-cost'),profilesBox=document.getElementById('agents-profiles');
   const c=skillCatalog,s=agentStatus;
   if(!c||!s){
-    body.classList.add('hidden');autoBox.innerHTML='';costBox.innerHTML='';
+    body.classList.add('hidden');autoBox.innerHTML='';costBox.innerHTML='';profilesBox.innerHTML='';
     if(agentsError)list.innerHTML=`<li>${problemPanel('Your skills, rules and plugins could not be read',agentsError)}<p class="note" style="margin-top:12px"><button type="button" class="btn" onclick="fetchSkills()">Try again</button></p></li>`;
     return;
   }
   const dir=esc(s.agents_dir);
   if(!c.available||!s.set_up){
-    body.classList.add('hidden');autoBox.innerHTML='';costBox.innerHTML='';
+    body.classList.add('hidden');autoBox.innerHTML='';costBox.innerHTML='';profilesBox.innerHTML='';
     // La liste des outils n'existe qu'une fois dans la page : ici, pas dans le corps caché.
     document.getElementById('agents-tools').innerHTML='';
     list.innerHTML=emptyState('Nothing is connected yet',
@@ -1637,6 +1654,7 @@ function renderSkills(){
   document.getElementById('agents-tools').innerHTML=agentsToolsHtml(s);
   document.getElementById('agents-notices').innerHTML=agentsNoticesHtml(s);
   costBox.innerHTML=agentsCostHtml(s);
+  profilesBox.innerHTML=skillKind==='skill'?profilesHtml():'';
   const sortable=skillKind==='skill'&&pool.length>1&&!!agentCost();
   document.getElementById('skill-sort').classList.toggle('hidden',!sortable);
   document.querySelectorAll('#skill-sort button').forEach(b=>b.setAttribute('aria-checked',b.dataset.sort===skillSort));
@@ -1893,6 +1911,284 @@ async function codexRemove(button){
     await agentsAfterWrite(d.sync);
     if(d.left_in_place&&!(d.sync&&Array.isArray(d.sync.errors)&&d.sync.errors.length))agentsShowResult(agentsPanel('quiet','Still disabled in Codex',`The ${label} is still disabled in ${d.file}. McpHub did not do that, so it does not undo it: change that file yourself if you want it back.`));
   }catch(e){pendingCodex=null;agentsShowResult(agentsPanel('bad','Not removed: '+label,e.message));await fetchSkills()}
+}
+
+// ─── Project skills ───
+// /api/agents/profiles : les familles de skills, les projets connus et ce que chacun garde listé en
+// entier. Les jetons sont toujours dits « estimated ». Tout ce qui vient de l'API (noms, chemins,
+// raisons, refus) passe par esc().
+let profilesView=null,profilesError=null,profilesResult='',profilesBusy=false,pendingFamily=null,profilesOverride=null,profilesSupportOpen=false;
+// Les deux formulaires gardent ce qui est tapé : la section est redessinée à chaque lecture.
+const profilesForm={name:'',files:'',signs:new Set(),problem:''},profilesFolder={value:'',problem:''};
+const PROFILES_X='<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg>';
+const PROFILES_RUN={preview:['Previewing','The preview did not run'],apply:['Applying','Not applied'],clear:['Removing','Not removed']};
+async function fetchProfiles(){
+  try{profilesView=await agentsCall('/api/agents/profiles');profilesError=null}catch(e){profilesError=e.message}
+}
+function profilesList(key){const list=profilesView&&profilesView[key];return Array.isArray(list)?list:[]}
+function profilesRefused(pass){return (pass&&Array.isArray(pass.projects)?pass.projects:[]).filter(p=>p&&typeof p.refused==='string')}
+// Ce qu'une passe (aperçu, application, retrait) a fait ou ferait, projet par projet.
+function profilesPassPanel(pass,kind){
+  const preview=kind==='preview',projects=pass&&Array.isArray(pass.projects)?pass.projects:[],refused=profilesRefused(pass),changed=projects.filter(p=>p&&p.changed);
+  const named=list=>Array.isArray(list)&&list.length?` (${list.join(', ')})`:'',size=list=>count(Array.isArray(list)?list.length:0);
+  const lines=projects.filter(p=>p&&(p.changed||typeof p.refused==='string')).flatMap(p=>[typeof p.refused==='string'
+    ?`Not written: ${p.refused}`
+    :`${p.root}: ${size(p.added)} ${preview?'would be ':''}listed by name only${named(p.added)}, ${size(p.removed)} ${preview?'would be ':''}fully listed again${named(p.removed)}`]
+    .concat(Array.isArray(p.notes)?p.notes.map(note=>'  '+note):[]))
+    .concat(pass&&Array.isArray(pass.notes)?pass.notes:[]);
+  const done=preview?`Preview: ${plural(changed.length,'project')} would change`:`${plural(changed.length,'project')} updated`;
+  if(refused.length)return agentsPanel('bad',`${plural(refused.length,'project')} cannot be written`,changed.length?done+'.':'Nothing else changed.',lines);
+  if(changed.length)return agentsPanel(preview?'quiet':'good',done,preview?'Nothing is written yet.':'',lines);
+  return agentsPanel('quiet',preview?'Preview: nothing would change':'Nothing to change',kind==='clear'?'McpHub has no entry left in your projects.':'Every project already has the entries your families call for.',lines);
+}
+function profilesShowResult(html){
+  profilesResult=html;renderSkills();
+  const box=document.getElementById('profiles-result');if(html&&box)box.scrollIntoView({block:'nearest'});
+}
+function profilesRowButton(root,run){
+  const row=[...document.querySelectorAll('#agents-profiles .row[data-root]')].find(r=>r.dataset.root===root);
+  return row?row.querySelector(`[data-run="${run}"]`):document.querySelector(`#agents-profiles .actions [data-run="${run}"]`);
+}
+// Aperçu, application ou retrait : une requête, puis la section relue. McpHub n'en accepte qu'une à la fois.
+async function profilesRun(button){
+  if(profilesBusy)return;
+  const kind=button.dataset.run,row=button.closest('.row'),root=row?row.dataset.root:'';
+  profilesBusy=true;busy(button,PROFILES_RUN[kind][0]);
+  let html;
+  try{html=profilesPassPanel(await agentsSend('POST','/api/agents/profiles/'+kind,root?{folder:root}:{}),kind)}
+  catch(e){html=agentsPanel('bad',PROFILES_RUN[kind][1],e.message)}
+  profilesBusy=false;await fetchProfiles();profilesShowResult(html);
+  const again=profilesRowButton(root,kind);if(again)again.focus();
+}
+// Une modification du fichier des familles, puis la section relue. Allumée, la fonction l'applique
+// aussitôt : un refus dans un projet est montré. `problem` reçoit l'erreur d'un formulaire.
+async function profilesEdit(body,said,focus,problem){
+  if(profilesBusy)return false;
+  profilesBusy=true;let ok=true,html='';
+  try{
+    const d=await agentsSend('PUT','/api/agents/profiles',body),applied=d.applied;
+    if(applied&&typeof applied.error==='string')html=agentsPanel('bad','Saved, but not applied to your projects',applied.error);
+    else if(profilesRefused(applied).length)html=profilesPassPanel(applied,'apply');
+    if(said)notify(said);
+  }catch(e){ok=false;if(problem)problem(e.message);else html=agentsPanel('bad','Not saved',e.message)}
+  profilesBusy=false;await fetchProfiles();
+  if(ok||!problem)profilesShowResult(html);else renderSkills();
+  const at=typeof focus==='function'?focus():focus?document.querySelector(focus):null;if(at)at.focus();
+  return ok;
+}
+function profilesAddForm(family,taken){
+  const free=profilesList('skills').filter(k=>k&&typeof k.name==='string'&&!taken.includes(k.name)),where=family?'the family '+family:'the core';
+  if(!free.length)return '';
+  return `<form class="inline" data-family="${esc(family)}" onsubmit="profilesSkillAdd(event)"><select class="inp" aria-label="Skill to add to ${esc(where)}"><option value="">Choose a skill</option>${free.map(k=>`<option value="${esc(k.name)}">${esc(k.name)}</option>`).join('')}</select><button type="submit" class="btn">Add</button></form>`;
+}
+function profilesChips(names,family){
+  const where=family?'the family '+family:'the core';
+  return names.length?`<div class="chips">${names.map(name=>`<span class="chip">${esc(name)}<button type="button" data-family="${esc(family)}" data-skill="${esc(name)}" aria-label="Remove ${esc(name)} from ${esc(where)}" onclick="profilesSkillRemove(this)">${PROFILES_X}</button></span>`).join('')}</div>`:'';
+}
+function profilesAddFocus(family){return ()=>[...document.querySelectorAll('#agents-profiles form[data-family] select')].find(el=>el.closest('form').dataset.family===family)}
+function profilesSkillAdd(event){
+  event.preventDefault();
+  const family=event.target.dataset.family,select=event.target.querySelector('select'),skill=select.value;
+  if(!skill){select.focus();return}
+  profilesEdit(family?{action:'family_add',family,skill}:{action:'core_add',skill},`${skill} added to ${family||'the core'}`,profilesAddFocus(family));
+}
+function profilesSkillRemove(button){
+  const {family,skill}=button.dataset;
+  profilesEdit(family?{action:'family_remove',family,skill}:{action:'core_remove',skill},`${skill} removed from ${family||'the core'}`,profilesAddFocus(family));
+}
+function profilesCoreRow(){
+  const v=profilesView,core=profilesList('core'),unknown=profilesList('unknown_core');
+  return `<li class="row" data-family="">
+    ${mark('Core')}
+    <div class="what">
+      <div class="name"><span class="rule">Core</span><span class="tag">Fully listed in every project</span></div>
+      <div class="meta"><span>${plural(core.length,'skill')}</span>${unknown.length?`<span>Not among the skills Claude Code lists: ${esc(unknown.join(', '))}</span>`:''}</div>
+      ${profilesChips(core,'')}${profilesAddForm('',core)}
+    </div><div class="act"></div>
+  </li>`;
+}
+function profilesFamilyRow(f){
+  const skills=Array.isArray(f.skills)?f.skills:[],signs=Array.isArray(f.signs)?f.signs:[],files=Array.isArray(f.files)?f.files:[],unknown=Array.isArray(f.unknown_skills)?f.unknown_skills:[];
+  const asking=pendingFamily===f.name;
+  const when=signs.map(id=>`<span class="tag">${esc(id)}</span>`).concat(files.map(file=>`<span class="tag mono">${esc(file)}</span>`)).join('');
+  return `<li class="row" data-family="${esc(f.name)}">
+    ${mark(f.name)}
+    <div class="what">
+      <div class="name"><span class="rule">${esc(f.name)}</span>${when||'<span class="tag fair">Only where you force it</span>'}</div>
+      <div class="meta"><span>${plural(skills.length,'skill')}</span>${when?'<span>Active in a project that has one of these</span>':''}${unknown.length?`<span>Not among the skills Claude Code lists: ${esc(unknown.join(', '))}</span>`:''}</div>
+      ${profilesChips(skills,f.name)}${profilesAddForm(f.name,skills)}
+    </div>
+    <div class="act">${asking?'':`<button type="button" class="btn" aria-label="Change what activates ${esc(f.name)}" onclick="profilesFamilyEdit(this)">Change signs</button><button type="button" class="btn btn-danger" aria-label="Delete the family ${esc(f.name)}" onclick="profilesFamilyAsk(this)">Delete</button>`}</div>
+    ${asking?`<div class="confirm" role="alert"><span>Delete the family <b>${esc(f.name)}</b>? Its skills stay in your agents folder and are fully listed in every project again.</span><button type="button" class="btn" onclick="profilesFamilyCancel()">Keep it</button><button type="button" class="btn btn-danger solid" onclick="profilesFamilyDelete(this)">Delete</button></div>`:''}
+  </li>`;
+}
+function profilesFamilyAsk(button){
+  pendingFamily=button.closest('.row').dataset.family;renderSkills();
+  const first=document.querySelector('#agents-profiles .confirm .btn');if(first)first.focus();
+}
+function profilesFamilyCancel(){const family=pendingFamily;pendingFamily=null;renderSkills();const at=profilesAddFocus(family)();if(at)at.focus()}
+function profilesFamilyDelete(button){
+  const family=button.closest('.row').dataset.family;pendingFamily=null;
+  profilesEdit({action:'family_delete',family},`Family ${family} deleted`,'#profiles-family-name');
+}
+function profilesFamilyEdit(button){
+  const family=profilesList('families').find(f=>f.name===button.closest('.row').dataset.family);
+  if(!family)return;
+  profilesForm.name=family.name;profilesForm.files=(family.files||[]).join(', ');profilesForm.signs=new Set(family.signs||[]);profilesForm.problem='';
+  renderSkills();
+  const first=document.querySelector('#profiles-family-form .facet');if(first){first.scrollIntoView({block:'center'});first.focus()}
+}
+function profilesSignToggle(button){
+  const id=button.dataset.sign;
+  if(profilesForm.signs.has(id))profilesForm.signs.delete(id);else profilesForm.signs.add(id);
+  button.setAttribute('aria-pressed',profilesForm.signs.has(id));
+}
+function profilesFormProblem(state,id,text){
+  state.problem=text;
+  const box=document.getElementById(id+'-error');
+  if(!box)return;
+  box.innerHTML=text?IC.alert+`<span>${esc(text)}</span>`:'';box.classList.toggle('hidden',!text);
+  document.getElementById(id+'-form').classList.toggle('missing',!!text);
+}
+async function profilesFamilySave(event){
+  event.preventDefault();
+  const name=profilesForm.name.trim(),files=profilesForm.files.split(',').map(file=>file.trim()).filter(Boolean);
+  if(!/^[A-Za-z0-9_][A-Za-z0-9_-]{0,39}$/.test(name)){
+    profilesFormProblem(profilesForm,'profiles-family','Name the family with letters, digits, - and _ (40 at most).');
+    document.getElementById('profiles-family-name').focus();return;
+  }
+  const existed=profilesList('families').some(f=>f.name===name);
+  const ok=await profilesEdit({action:'family_save',family:name,signs:[...profilesForm.signs],files},existed?`Family ${name} saved`:`Family ${name} created`,profilesAddFocus(name),text=>{profilesForm.problem=text});
+  if(ok){profilesForm.name='';profilesForm.files='';profilesForm.signs=new Set();profilesForm.problem='';renderSkills();const at=profilesAddFocus(name)()||document.getElementById('profiles-family-name');if(at)at.focus()}
+  else document.getElementById('profiles-family-name').focus();
+}
+function profilesFamilyFormHtml(){
+  const signs=profilesList('signs').filter(k=>k&&typeof k.id==='string');
+  return `<form class="field${profilesForm.problem?' missing':''}" id="profiles-family-form" onsubmit="profilesFamilySave(event)">
+    <label for="profiles-family-name">Create a family, or change what activates one</label>
+    <p class="hint" id="profiles-family-hint">A family is active in a project when the project holds one of its signs, or one of the files you name: a relative path, <code>*</code> for any characters in a name, a final <code>/</code> for a folder. McpHub only checks that the file is there. With neither, the family is active only in the projects where you force it. Type the name of an existing family to change its signs and files.</p>
+    <div class="inline wrap">
+      <input class="inp mono" id="profiles-family-name" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="40" placeholder="mobile" value="${esc(profilesForm.name)}" aria-describedby="profiles-family-hint profiles-family-error" oninput="profilesForm.name=this.value;profilesFormProblem(profilesForm,'profiles-family','')">
+      <input class="inp mono" id="profiles-family-files" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="400" placeholder="docs/, mkdocs.*" value="${esc(profilesForm.files)}" aria-label="Files that activate it, separated by commas" aria-describedby="profiles-family-hint" oninput="profilesForm.files=this.value">
+      <button type="submit" class="btn btn-primary" id="profiles-family-submit">Save family</button>
+    </div>
+    <div class="facets" role="group" aria-label="Built-in signs that activate it">${signs.map(k=>`<button type="button" class="facet" data-sign="${esc(k.id)}" aria-pressed="${profilesForm.signs.has(k.id)}" title="${esc((k.label||k.id)+': '+(Array.isArray(k.files)?k.files.join(', '):''))}" onclick="profilesSignToggle(this)">${esc(k.id)}</button>`).join('')}</div>
+    <p class="problem${profilesForm.problem?'':' hidden'}" id="profiles-family-error" role="alert">${profilesForm.problem?IC.alert+`<span>${esc(profilesForm.problem)}</span>`:''}</p>
+  </form>`;
+}
+function profilesProjectRow(p){
+  const v=profilesView,families=Array.isArray(p.families)?p.families:[],names=Array.isArray(p.names)?p.names:[],excluded=Array.isArray(p.detected_but_excluded)?p.detected_but_excluded:[],keptByUser=Array.isArray(p.kept_by_user)?p.kept_by_user:[];
+  const refused=typeof p.refused==='string'?p.refused:'',open=profilesOverride===p.root;
+  const state=refused?'<span class="tag bad">Not written</span>':p.off?'<span class="tag">Left alone</span>':p.pending&&v.enabled?`<span class="tag fair">${count(p.pending)} to change</span>`:p.written?`<span class="tag">${count(p.written)} written</span>`:'';
+  const why=families.map(f=>`${esc(f.name)} (${f.reason==='forced'?'forced':'because of '+esc(f.reason)})`).join(', ');
+  const meta=[
+    names.length?'Project '+esc(names.join(', ')):'Added by hand',
+    'Families: '+(why||'none'),
+    excluded.length?'Excluded here: '+esc(excluded.join(', ')):'',
+    p.off?'Every skill stays fully listed':`${count(p.visible)} fully listed, ${count(p.reduced)} by name only`,
+    p.off?'':`Listing estimated at about ${count(p.listing_tokens_estimated_before)} tokens, ${count(p.listing_tokens_estimated_after)} with these families`,
+    keptByUser.length?'Left as you set them: '+esc(keptByUser.join(', ')):'',
+  ].filter(Boolean);
+  const all=profilesList('families'),force=Array.isArray(p.force)?p.force:[],exclude=Array.isArray(p.exclude)?p.exclude:[];
+  const choice=f=>{const now=force.includes(f.name)?'force':exclude.includes(f.name)?'exclude':'auto';return `<label>${esc(f.name)}<select class="inp" data-family="${esc(f.name)}">${[['auto','By its signs'],['force','Always active here'],['exclude','Never active here']].map(([value,label])=>`<option value="${value}"${value===now?' selected':''}>${label}</option>`).join('')}</select></label>`};
+  const panel=open?`<form class="override" onsubmit="profilesOverrideSave(event)">
+      ${all.map(choice).join('')}
+      <label>Leave this project alone<span class="switch"><input type="checkbox" role="switch" ${p.off?'checked':''} aria-label="Leave this project alone: every skill stays fully listed"><i></i></span></label>
+      <div class="actions"><button type="submit" class="btn btn-primary">Save</button><button type="button" class="btn" onclick="profilesOverrideToggle(this)">Cancel</button>${p.explicit&&!names.length?'<button type="button" class="btn btn-danger" onclick="profilesForget(this)">Remove this folder</button>':''}</div>
+    </form>`:'';
+  return `<li class="row" data-root="${esc(p.root)}">
+    ${mark(String(p.root).split(/[\\/]/).filter(Boolean).pop()||'?')}
+    <div class="what">
+      <div class="name"><span class="rule">${esc(p.root)}</span>${state}</div>
+      <div class="meta">${meta.map(m=>`<span>${m}</span>`).join('')}</div>
+      ${refused?`<p class="problem">${IC.alert}<span>${esc(refused)}</span></p>`:''}
+    </div>
+    <div class="act"><button type="button" class="btn" data-run="preview" aria-label="Preview ${esc(p.root)}" onclick="profilesRun(this)">Preview</button><button type="button" class="btn" data-run="override" aria-expanded="${open}" aria-label="Overrides for ${esc(p.root)}" onclick="profilesOverrideToggle(this)">Overrides</button></div>
+    ${panel}
+  </li>`;
+}
+function profilesOverrideToggle(button){
+  const root=button.closest('.row').dataset.root,opening=profilesOverride!==root;
+  profilesOverride=opening?root:null;renderSkills();
+  const at=opening?document.querySelector('#agents-profiles .override select, #agents-profiles .override input'):profilesRowButton(root,'override');
+  if(at)at.focus();
+}
+function profilesOverrideSave(event){
+  event.preventDefault();
+  const form=event.target,root=form.closest('.row').dataset.root,force=[],exclude=[];
+  form.querySelectorAll('select[data-family]').forEach(select=>{if(select.value==='force')force.push(select.dataset.family);if(select.value==='exclude')exclude.push(select.dataset.family)});
+  const off=form.querySelector('input[type=checkbox]').checked;
+  profilesOverride=null;
+  profilesEdit({action:'project_set',folder:root,force,exclude,off},'Overrides saved',()=>profilesRowButton(root,'override'));
+}
+function profilesForget(button){
+  const root=button.closest('.row').dataset.root;profilesOverride=null;
+  profilesEdit({action:'project_forget',folder:root},'Folder removed from the list','#profiles-folder');
+}
+async function profilesFolderAdd(event){
+  event.preventDefault();
+  const folder=profilesFolder.value.trim();
+  if(!/^(\/|[A-Za-z]:[\\/])/.test(folder)){
+    profilesFormProblem(profilesFolder,'profiles-folder','Type the absolute path of a project folder, for example /Users/you/Code/demo-app.');
+    document.getElementById('profiles-folder').focus();return;
+  }
+  const ok=await profilesEdit({action:'project_set',folder},'Folder added','#profiles-folder',text=>{profilesFolder.problem=text});
+  if(ok){profilesFolder.value='';profilesFolder.problem='';renderSkills();document.getElementById('profiles-folder').focus()}
+}
+function profilesSupportHtml(){
+  const tools=profilesList('support').filter(t=>t&&typeof t.name==='string');
+  if(!tools.length)return '';
+  return `<details${profilesSupportOpen?' open':''} ontoggle="profilesSupportOpen=this.open"><summary>What each tool supports</summary><ul class="receives">${tools.map(t=>`<li><h3>${esc(t.name)}</h3><p><span class="tag${t.state==='documented'?'':' fair'}" style="margin-left:0">${t.state==='documented'?'Native and documented':'Not supported'}</span></p><p>${esc(t.detail||'')}${typeof t.source==='string'&&t.source.startsWith('https://')?` <a href="${esc(t.source)}" target="_blank" rel="noopener noreferrer">What its documentation says</a>`:''}</p></li>`).join('')}</ul></details>`;
+}
+function profilesHtml(){
+  const v=profilesView;
+  if(!v)return profilesError?'<h2>Project skills</h2>'+problemPanel('Project skills could not be read',profilesError):'';
+  const families=profilesList('families').filter(f=>f&&typeof f.name==='string'),projects=profilesList('projects').filter(p=>p&&typeof p.root==='string'),skills=profilesList('skills');
+  if(pendingFamily&&!families.some(f=>f.name===pendingFamily))pendingFamily=null;
+  if(profilesOverride&&!projects.some(p=>p.root===profilesOverride))profilesOverride=null;
+  const written=projects.reduce((n,p)=>n+(Number(p.written)||0),0),off=profilesBusy?' disabled':'';
+  const notices=[
+    profilesError?agentsPanel('bad','Project skills could not be refreshed',profilesError):'',
+    v.error?agentsPanel('bad','Your families file cannot be used','Nothing is written or removed until it is fixed. '+v.error):'',
+    v.state_error?agentsPanel('bad','The record of what McpHub wrote cannot be read',v.state_error):'',
+    v.projects_error?agentsPanel('bad','The list of your projects cannot be read','The projects it lists are left as they are. '+v.projects_error):'',
+  ].concat(profilesList('folder_problems').map(f=>agentsPanel('bad','A folder cannot be used',`${f.folder}: ${f.problem}`))).join('');
+  const state=v.enabled
+    ?'<b>On.</b> McpHub applies your families to the projects below every two minutes, and at once when you change them here.'
+    :`<b>Off.</b> Nothing is written in your projects. You can prepare your families and preview the result; to apply it, turn on Project skills in <button type="button" class="link" onclick="settingsOpenAt('settings-agents')">Settings, under Agents</button>.`;
+  return `<h2>Project skills</h2>
+    <p class="group-note">Claude Code lists the name and description of every skill at the start of every conversation. Here, each project keeps the full listing of the skills it uses and only the name of the others. Nothing is switched off: a skill listed by name can still be used, by you and by the agent.</p>
+    <p class="note" role="status">${state}</p>
+    <div class="actions">
+      <button type="button" class="btn" data-run="preview" onclick="profilesRun(this)"${off}>Preview all projects</button>
+      ${v.enabled?`<button type="button" class="btn btn-primary" data-run="apply" onclick="profilesRun(this)"${off}>Apply now</button>`:''}
+      ${!v.enabled&&written?`<button type="button" class="btn" data-run="clear" onclick="profilesRun(this)"${off}>Remove what McpHub wrote</button>`:''}
+    </div>
+    <div id="profiles-result">${profilesResult}</div>
+    ${notices}
+    <dl class="stats">
+      ${costStat('Skills that can be reduced',count(skills.length),'listed by Claude Code')}
+      ${costStat('In no family',count(v.unassigned),'fully listed in every project')}
+      ${costStat('Listing today','About '+count(v.listing_tokens_estimated),'estimated tokens')}
+    </dl>
+    <p class="note">${esc(v.plugin_note||'')}</p>
+    <h3 id="profiles-families">Families</h3>
+    <p class="group-note">Group the skills that belong to one kind of project. A skill may sit in several families; it stays fully listed wherever one of them is active. Kept in <span class="mono">${esc(v.file)}</span>, which you can also edit by hand.</p>
+    <ul class="rows skills">${profilesCoreRow()}${families.map(profilesFamilyRow).join('')}${families.length?'':emptyState('No family yet','Create one below, then add its skills. Until a skill is in a family, it stays fully listed everywhere.')}</ul>
+    ${profilesFamilyFormHtml()}
+    <h3 id="profiles-projects">Projects</h3>
+    <p class="group-note">The folders of your McpHub projects (<span class="mono">${esc(v.projects_file)}</span>) and the ones you add here. McpHub writes at the root of the git repository of each folder, in <span class="mono">.claude/settings.local.json</span>, and only its own entries.</p>
+    <ul class="rows skills">${projects.map(profilesProjectRow).join('')||emptyState('No project yet','Add the folder of a project below, or declare your projects in McpHub.')}</ul>
+    <form class="field${profilesFolder.problem?' missing':''}" id="profiles-folder-form" onsubmit="profilesFolderAdd(event)">
+      <label for="profiles-folder">Add a project folder</label>
+      <div class="inline">
+        <input class="inp mono" id="profiles-folder" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="1024" placeholder="/Users/you/Code/demo-app" value="${esc(profilesFolder.value)}" aria-describedby="profiles-folder-error" oninput="profilesFolder.value=this.value;profilesFormProblem(profilesFolder,'profiles-folder','')">
+        <button type="submit" class="btn">Add folder</button>
+      </div>
+      <p class="problem${profilesFolder.problem?'':' hidden'}" id="profiles-folder-error" role="alert">${profilesFolder.problem?IC.alert+`<span>${esc(profilesFolder.problem)}</span>`:''}</p>
+    </form>
+    ${profilesSupportHtml()}
+    <p class="note">${esc(v.method||'')} ${esc(v.real_cost||'')}</p>`;
 }
 
 // ─── Panneau de lecture : un élément, une mise à jour à relire, un skill à ajouter ───
@@ -2157,7 +2453,7 @@ function renderSettings(){
   const ask=Object.fromEntries(v.confirmations.map(c=>[c.tool,c]));
   const guard=[['off','Off'],['warn','Warn'],['block','Block']];
   document.getElementById('settings-body').innerHTML=`
-    <h2>Agents</h2>
+    <h2 id="settings-agents" tabindex="-1">Agents</h2>
     <div class="group">
       ${sChoice('mode','Mode','discover gives agents a few McpHub tools and lets them search the rest, which keeps tool definitions out of their context. passthrough exposes every tool of every server.',[['discover','discover'],['passthrough','passthrough']])}
       ${sSwitch('codeMode.enabled','Code mode','Lets an agent run one script that chains several tool calls (mcphub_run) and get only the final result. Off: every call goes through the conversation, which costs more tokens.')}
@@ -2166,6 +2462,7 @@ function renderSettings(){
       ${sNumber('requestTimeoutSecs','Request timeout','A tool call with no answer after this long is abandoned.',1,3600,'seconds')}
       ${sSwitch('agents.serveSkills','Serve skills over MCP','Agents that read skills from an MCP server (Claude Code 2.1.331 or later) get the skills of your agents folder straight from McpHub, named McpHub:<skill> after the server entry in its config. Takes effect when the agent restarts its McpHub server. Off: skills reach your tools only as files. With both, a tool that reads both lists each skill twice.')}
       ${sSwitch('agents.autoSync','Keep tools in sync','McpHub checks your agents folder every two minutes and wires new skills, rule changes and plugins into your tools; when automatic updates are on, it also runs them once a day. Only when the folder lives in the McpHub folder (after McpHub agents move): at ~/.MemoryPilot/agents, MemoryPilot still does it at each session start. Off: use Sync on the Skills page, or McpHub agents sync.')}
+      ${sSwitch('agents.projectSkills','Project skills','In each project McpHub knows, Claude Code keeps the full listing of the skills that project uses and only the name of the others, from the families you declare on the Skills page. McpHub writes skillOverrides entries with the value name-only in the .claude/settings.local.json of the project: never off, never over an entry of yours, never in a file tracked by git. Takes effect within two minutes, or at once with Apply now on the Skills page. Off: McpHub removes what it wrote.')}
       ${sNumber('deferAfterSecs','Answer "still running" after','A longer call gives the agent a job number and keeps running, the agent reads the result later. 0: never, the agent waits for the end.',0,3600,'seconds')}
     </div>
     <h2>Starting and stopping servers</h2>

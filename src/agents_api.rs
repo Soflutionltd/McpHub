@@ -1028,7 +1028,7 @@ fn profiles_edit_request(data: &Value) -> Result<Value, Reply> {
             ))
         }
     };
-    let listed = |key: &str, check: fn(&str) -> bool| -> Result<Value, Reply> {
+    let listed = |key: &str, check: fn(&str) -> bool, what: &str| -> Result<Value, Reply> {
         match data.get(key) {
             None | Some(Value::Null) => Ok(Value::Null),
             Some(Value::Array(items))
@@ -1038,11 +1038,12 @@ fn profiles_edit_request(data: &Value) -> Result<Value, Reply> {
                 Ok(json!(items))
             }
             Some(_) => Err(Reply::invalid(format!(
-                "{} must be a list of at most {} valid names",
-                key, MAX_LISTED
+                "{} must list at most {} {}",
+                key, MAX_LISTED, what
             ))),
         }
     };
+    const FAMILIES: &str = "family names";
     let pattern = |text: &str| profiles::check_pattern(text).is_ok();
     match action {
         "core_add" | "core_remove" => Ok(json!({"action": action, "skill": skill()?})),
@@ -1053,8 +1054,12 @@ fn profiles_edit_request(data: &Value) -> Result<Value, Reply> {
         "family_save" => Ok(json!({
             "action": action,
             "family": family()?,
-            "signs": listed("signs", profiles::valid_family_name)?,
-            "files": listed("files", pattern)?,
+            "signs": listed("signs", profiles::valid_family_name, "built-in signs")?,
+            "files": listed(
+                "files",
+                pattern,
+                "file patterns: a relative path, * for any characters in a name, a final / for a folder",
+            )?,
         })),
         "project_set" | "project_forget" => {
             let folder = profiles_folder(data)?
@@ -1067,8 +1072,8 @@ fn profiles_edit_request(data: &Value) -> Result<Value, Reply> {
             Ok(json!({
                 "action": action,
                 "folder": folder,
-                "force": listed("force", profiles::valid_family_name)?,
-                "exclude": listed("exclude", profiles::valid_family_name)?,
+                "force": listed("force", profiles::valid_family_name, FAMILIES)?,
+                "exclude": listed("exclude", profiles::valid_family_name, FAMILIES)?,
                 "off": off,
             }))
         }
