@@ -830,10 +830,9 @@ fn ce_qui_a_disparu_depuis_n_est_plus_dit_ecrit() {
         home.stdout(&["agents", "list-tools"]),
         "codex\tCodex\ngemini\tGemini CLI\n"
     );
-    // Le fichier effacé n'est pas refait tant que les règles ne changent pas : l'état le dit.
+    // Ce qui a été effacé n'est plus dit écrit, jusqu'à la synchronisation qui le remet.
     std::fs::remove_file(home.p(".gemini/GEMINI.md")).unwrap();
     std::fs::remove_file(home.p(".agents/skills/alpha")).unwrap();
-    home.run(&["agents", "sync"]);
     let listed = home.stdout(&["agents", "list-tools"]);
     for expected in [
         "# Gemini CLI, rules: not written. McpHub wrote this, and it is no longer there.",
@@ -843,7 +842,24 @@ fn ce_qui_a_disparu_depuis_n_est_plus_dit_ecrit() {
         assert!(listed.contains(expected), "{:?} in:\n{}", expected, listed);
     }
     assert!(!listed.contains("# Codex, rules"), "{}", listed);
-    // `agents setup` le remet.
+    assert!(
+        listed.contains("Missing, put back by the next sync (use Sync now): alpha."),
+        "{}",
+        listed
+    );
+    // La synchronisation le remet, sans que les règles aient changé.
+    home.run(&["agents", "sync"]);
+    assert!(home.p(".gemini/GEMINI.md").is_file());
+    assert!(is_link_to(
+        &home.p(".agents/skills/alpha"),
+        &home.p(".McpHub/agents/skills/alpha")
+    ));
+    assert_eq!(
+        home.stdout(&["agents", "list-tools"]),
+        "codex\tCodex\ngemini\tGemini CLI\n"
+    );
+    // `agents setup` aussi.
+    std::fs::remove_file(home.p(".gemini/GEMINI.md")).unwrap();
     home.run(&["agents", "setup"]);
     assert!(home.p(".gemini/GEMINI.md").is_file());
     assert_eq!(
@@ -1475,6 +1491,243 @@ fn lines(answer: &Value, key: &str) -> Vec<String> {
         .iter()
         .map(|line| line.as_str().unwrap().to_string())
         .collect()
+}
+
+#[test]
+fn une_destination_disparue_est_remise_sans_que_les_sources_changent() {
+    let home = Home::new("drift-gone");
+    home.mkdirs(&[".claude", ".cursor", ".codex", ".config/opencode", ".roo"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.write(".codex/AGENTS.md", "# Mine\n");
+    home.add_skill("alpha");
+    home.add_skill("beta");
+    home.run(&["agents", "setup"]);
+    let print = home.manifest()["inputs"].as_str().unwrap().to_string();
+    assert!(!print.is_empty());
+    let entries = home.manifest()["entries"].clone();
+
+    // Un outil réinstallé, une configuration restaurée, une suppression à la main : chaque
+    // sorte de destination disparaît, les sources ne bougent pas.
+    std::fs::remove_file(home.p(".claude/skills/alpha")).unwrap();
+    std::fs::remove_file(home.p(".agents/skills/beta")).unwrap();
+    home.write(".claude/CLAUDE.md", "# Restored\n");
+    home.write(".codex/AGENTS.md", "# Mine\n");
+    std::fs::remove_file(home.p(".cursor/rules/agents.mdc")).unwrap();
+    home.write(".config/opencode/opencode.json", "{}\n");
+    std::fs::remove_file(home.p(".roo/rules/memorypilot-agents.md")).unwrap();
+
+    let answer = sync_json(&home);
+    let done = lines(&answer, "done");
+    for expected in [
+        "link ~/.claude/skills/alpha",
+        "link ~/.agents/skills/beta",
+        "import rules in ~/.claude/CLAUDE.md",
+        "write rules block in ~/.codex/AGENTS.md",
+        "generate ~/.cursor/rules/agents.mdc",
+        "add rules to ~/.config/opencode/opencode.json",
+        "link ~/.roo/rules/memorypilot-agents.md",
+    ] {
+        assert!(
+            done.contains(&expected.to_string()),
+            "{} in {:?}",
+            expected,
+            done
+        );
+    }
+    assert_eq!(done.len(), 7, "only what was missing: {:?}", done);
+    assert_eq!(lines(&answer, "skipped"), Vec::<String>::new());
+    assert!(is_link_to(
+        &home.p(".claude/skills/alpha"),
+        &home.p(".McpHub/agents/skills/alpha")
+    ));
+    assert!(home
+        .read(".claude/CLAUDE.md")
+        .starts_with("# Restored\n\n<!-- MemoryPilot agents"));
+    assert!(home
+        .read(".codex/AGENTS.md")
+        .starts_with("# Mine\n\n<!-- MemoryPilot agents: begin -->"));
+    assert!(home
+        .read(".cursor/rules/agents.mdc")
+        .ends_with("Be brief.\n"));
+    assert!(home
+        .read(".config/opencode/opencode.json")
+        .contains("rules/AGENTS.md"));
+    let manifest = home.manifest();
+    assert_eq!(manifest["inputs"], print.as_str());
+    assert_eq!(manifest["entries"], entries, "the same wiring is noted");
+    assert_eq!(
+        home.stdout(&["agents", "list-tools"])
+            .lines()
+            .filter(|line| line.contains("not written"))
+            .count(),
+        0
+    );
+
+    // Tout est en place : la passe suivante ne fait et n'écrit rien.
+    let before = files_under(&home.0);
+    let manifest_written = mtimes(&[home.p(".McpHub/agents/.manifest.json")]);
+    std::thread::sleep(Duration::from_millis(30));
+    let answer = sync_json(&home);
+    assert_eq!(lines(&answer, "done"), Vec::<String>::new());
+    assert_eq!(files_under(&home.0), before);
+    assert_eq!(
+        mtimes(&[home.p(".McpHub/agents/.manifest.json")]),
+        manifest_written
+    );
+}
+
+#[test]
+fn une_destination_modifiee_par_quelqu_un_d_autre_n_est_pas_ecrasee() {
+    let home = Home::new("drift-edited");
+    home.mkdirs(&[".claude", ".cursor", ".codex"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.add_skill("alpha");
+    home.add_skill("beta");
+    home.run(&["agents", "setup", "--tools", "claude,cursor,codex"]);
+
+    // Un lien repointé ailleurs, un bloc et un fichier généré retouchés à la main.
+    home.write(
+        "elsewhere/alpha/SKILL.md",
+        "---\nname: alpha\n---\nTheirs.\n",
+    );
+    std::fs::remove_file(home.p(".claude/skills/alpha")).unwrap();
+    std::os::unix::fs::symlink(home.p("elsewhere/alpha"), home.p(".claude/skills/alpha")).unwrap();
+    let block = home
+        .read(".codex/AGENTS.md")
+        .replace("Be brief.", "Be brief, mostly.");
+    home.write(".codex/AGENTS.md", &block);
+    let rule = home.read(".cursor/rules/agents.mdc") + "One more line of mine.\n";
+    home.write(".cursor/rules/agents.mdc", &rule);
+
+    let answer = sync_json(&home);
+    assert_eq!(lines(&answer, "done"), Vec::<String>::new());
+    let skipped = lines(&answer, "skipped");
+    assert_eq!(
+        skipped,
+        [
+            "~/.claude/skills/alpha (name already taken)",
+            "~/.cursor/rules/agents.mdc (file already exists or edited by hand)",
+            "~/.codex/AGENTS.md: MemoryPilot block edited by hand, not regenerated",
+        ]
+    );
+    assert!(is_link_to(
+        &home.p(".claude/skills/alpha"),
+        &home.p("elsewhere/alpha")
+    ));
+    assert_eq!(home.read(".codex/AGENTS.md"), block);
+    assert_eq!(home.read(".cursor/rules/agents.mdc"), rule);
+    assert!(home
+        .read(".McpHub/agents-state/logs/agents-sync.log")
+        .contains("sync: skipped ~/.claude/skills/alpha (name already taken)"));
+
+    // L'état de chaque outil le dit, avec le nom du lien que McpHub n'a pas touché.
+    let listed = home.stdout(&["agents", "list-tools"]);
+    for expected in [
+        "# Claude Code, skills: not written. 1 of 2 skills linked. Not linked, the name is taken there by something McpHub did not write: alpha.",
+        "# Cursor, rules: not written. McpHub left this file alone",
+        "# Codex, rules: not written. McpHub left this file alone",
+    ] {
+        assert!(listed.contains(expected), "{:?} in:\n{}", expected, listed);
+    }
+    assert!(!listed.contains("# Codex, skills"), "{}", listed);
+
+    // Ce qui n'est plus à McpHub n'est plus noté : la passe suivante est à vide, et la
+    // désinstallation le laisse.
+    let manifest_written = mtimes(&[home.p(".McpHub/agents/.manifest.json")]);
+    std::thread::sleep(Duration::from_millis(30));
+    let answer = sync_json(&home);
+    assert_eq!(lines(&answer, "skipped"), Vec::<String>::new());
+    assert_eq!(
+        mtimes(&[home.p(".McpHub/agents/.manifest.json")]),
+        manifest_written
+    );
+    home.run(&["agents", "uninstall"]);
+    assert!(is_link_to(
+        &home.p(".claude/skills/alpha"),
+        &home.p("elsewhere/alpha")
+    ));
+    assert_eq!(home.read(".codex/AGENTS.md"), block);
+    assert_eq!(home.read(".cursor/rules/agents.mdc"), rule);
+    assert!(std::fs::symlink_metadata(home.p(".claude/skills/beta")).is_err());
+}
+
+#[test]
+fn un_fichier_illisible_n_est_jamais_reecrit() {
+    // Un fichier enregistré dans un autre encodage n'est pas un fichier vide : ni la pose, ni
+    // la passe qui remet ce qui manque ne le réécrivent.
+    let home = Home::new("unreadable");
+    home.mkdirs(&[".claude", ".codex", ".config/opencode"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    let latin1: &[u8] = b"# Mes r\xe8gles\nCaf\xe9 noir\n";
+    std::fs::write(home.p(".codex/AGENTS.md"), latin1).unwrap();
+    let out = home.stdout(&["agents", "setup", "--tools", "claude,codex,opencode"]);
+    assert!(
+        out.contains("skipped: ~/.codex/AGENTS.md cannot be read as text: not modified"),
+        "{}",
+        out
+    );
+    assert_eq!(std::fs::read(home.p(".codex/AGENTS.md")).unwrap(), latin1);
+
+    // Les fichiers où McpHub a écrit deviennent illisibles : ils restent tels quels, la
+    // synchronisation ne fait rien, et ce qui est noté le reste.
+    let entries = home.manifest()["entries"].clone();
+    std::fs::write(home.p(".claude/CLAUDE.md"), latin1).unwrap();
+    std::fs::write(home.p(".config/opencode/opencode.json"), latin1).unwrap();
+    let answer = sync_json(&home);
+    assert_eq!(lines(&answer, "done"), Vec::<String>::new());
+    assert_eq!(std::fs::read(home.p(".claude/CLAUDE.md")).unwrap(), latin1);
+    assert_eq!(
+        std::fs::read(home.p(".config/opencode/opencode.json")).unwrap(),
+        latin1
+    );
+    assert_eq!(home.manifest()["entries"], entries);
+    // Même quand les règles changent.
+    std::fs::write(home.rules(), "Be precise.\n").unwrap();
+    let answer = sync_json(&home);
+    assert!(
+        lines(&answer, "skipped")
+            .contains(&"~/.claude/CLAUDE.md cannot be read as text: not modified".to_string()),
+        "{:?}",
+        answer
+    );
+    for file in [
+        ".claude/CLAUDE.md",
+        ".codex/AGENTS.md",
+        ".config/opencode/opencode.json",
+    ] {
+        assert_eq!(std::fs::read(home.p(file)).unwrap(), latin1, "{}", file);
+    }
+}
+
+#[test]
+fn un_premier_branchement_en_echec_est_retente_a_la_synchronisation_suivante() {
+    let home = Home::new("setup-retry");
+    home.mkdirs(&[".claude"]);
+    home.write(
+        ".McpHub/agents/plugins/kit/.claude-plugin/plugin.json",
+        r#"{"name":"kit"}"#,
+    );
+    // Pas de commande `claude` : l'installation du plugin échoue dès `agents setup`.
+    let out = home.stdout(&["agents", "setup", "--tools", "claude"]);
+    assert!(out.contains("claude command not found"), "{}", out);
+    assert_eq!(
+        home.manifest()["inputs"],
+        "",
+        "empty print: the next sync retries"
+    );
+    fake_claude(&home);
+    home.run(&["agents", "sync"]);
+    assert_eq!(
+        claude_calls(&home).last().unwrap(),
+        "plugin install kit@memorypilot --scope user"
+    );
+    assert_ne!(home.manifest()["inputs"], "");
+    // Un branchement sans erreur note son empreinte : la synchronisation n'a rien à refaire.
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    assert_ne!(home.manifest()["inputs"], "");
+    let calls = claude_calls(&home).len();
+    home.run(&["agents", "sync"]);
+    assert_eq!(claude_calls(&home).len(), calls);
 }
 
 /// Deux plugins dans `agents` : `kit` (skill `audit`) a une variante Cursor, `solo` (skill

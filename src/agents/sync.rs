@@ -524,6 +524,70 @@ fn codex_drift(paths: &Paths, source: &enforced::Source) -> bool {
     }
 }
 
+/// Ce qu'une entrée du manifeste a posé chez un outil y est-il encore, tel que McpHub l'a
+/// posé : le lien vers sa cible, le texte de l'import, le bloc ou le fichier généré inchangé,
+/// la valeur dans son tableau JSON ? Lecture seule, quelques appels système par entrée.
+///
+/// Toujours vrai pour un plugin de Claude Code (le réinstaller à chaque passe relancerait
+/// `claude plugin install` toutes les deux minutes contre un utilisateur qui l'a retiré) et
+/// pour les réglages imposés, que `enforced_drift` suit.
+fn in_place(entry: &Entry) -> bool {
+    // Un fichier présent que McpHub ne peut pas lire (autre encodage, droits) n'est pas un
+    // écart : rien ne dit que ce qu'il y a posé manque, et il n'y écrit pas.
+    let text = match entry {
+        Entry::Import { path, .. } | Entry::Block { path, .. } | Entry::JsonArray { path, .. } => {
+            match read_existing(path) {
+                Ok(Some(text)) => text,
+                Ok(None) => return false,
+                Err(()) => return true,
+            }
+        }
+        _ => String::new(),
+    };
+    match entry {
+        Entry::Link { path, target, .. } => {
+            std::fs::read_link(path).is_ok_and(|written| written == *target)
+                || same_target(path, target)
+        }
+        Entry::Import { text: import, .. } => text.contains(import.as_str()),
+        Entry::Block { sha256, .. } => find_block(&text)
+            .is_some_and(|(start, end)| sha256_hex(&text.as_bytes()[start..end]) == *sha256),
+        Entry::File { path, sha256, .. } => {
+            std::fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == *sha256)
+        }
+        // Un fichier qui n'est pas du JSON en ce moment (une édition en cours) n'est pas un
+        // écart : `ensure` n'y écrirait rien et l'entrée serait perdue.
+        Entry::JsonArray { key, value, .. } => {
+            serde_json::from_str::<Value>(&text).map_or(true, |config| {
+                config[key.as_str()]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(value)))
+            })
+        }
+        Entry::ClaudePlugin { .. } | Entry::DenyRule { .. } | Entry::CodexSetting { .. } => true,
+    }
+}
+
+/// Le texte de `path`, `None` quand il n'existe pas. Une erreur quand il existe sans pouvoir
+/// être lu comme du texte (autre encodage, droits) : le prendre pour un fichier vide le
+/// ferait réécrire sans son contenu.
+fn read_existing(path: &Path) -> Result<Option<String>, ()> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+/// Une destination notée au manifeste a-t-elle disparu ou changé (outil réinstallé,
+/// configuration restaurée, suppression à la main) ? L'empreinte, qui ne lit que les sources,
+/// ne le voit pas. `reconcile` remet alors ce qui manque et laisse ce que quelqu'un d'autre a
+/// modifié, qu'il dit au compte rendu et retire du manifeste : la passe suivante est de
+/// nouveau à vide.
+fn wiring_drift(entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| !in_place(entry))
+}
+
 fn load_manifest(paths: &Paths) -> Result<Option<Manifest>, String> {
     match std::fs::read_to_string(paths.manifest()) {
         Ok(text) => serde_json::from_str(&text)
@@ -1036,6 +1100,18 @@ impl Ctx<'_> {
         }
     }
 
+    /// Le texte du fichier `path` où `ensure` va écrire (`Some(None)` : il n'existe pas). `None`
+    /// quand il existe sans pouvoir être lu : il est laissé tel quel, et le compte rendu le dit.
+    fn read_or_skip(&mut self, path: &Path, shown: &str) -> Option<Option<String>> {
+        match read_existing(path) {
+            Ok(existing) => Some(existing),
+            Err(()) => {
+                self.skip(format!("{} cannot be read as text: not modified", shown));
+                None
+            }
+        }
+    }
+
     /// Réalise une entrée voulue. Rend ce que le manifeste doit noter, ou None quand
     /// l'emplacement appartient à quelqu'un d'autre.
     fn ensure(&mut self, want: Entry, old: Option<&Entry>) -> Option<Entry> {
@@ -1091,7 +1167,9 @@ impl Ctx<'_> {
                     ));
                     return None;
                 }
-                let existing = std::fs::read_to_string(&path).ok();
+                let Some(existing) = self.read_or_skip(&path, &shown) else {
+                    return old.cloned();
+                };
                 let created_before = matches!(
                     old,
                     Some(Entry::Import {
@@ -1134,7 +1212,9 @@ impl Ctx<'_> {
                 };
                 let rules = std::fs::read_to_string(self.paths.rules()).unwrap_or_default();
                 let block = render_block(&rules, &display(self.paths, &self.paths.rules()));
-                let existing = std::fs::read_to_string(&path).ok();
+                let Some(existing) = self.read_or_skip(&path, &shown) else {
+                    return old.cloned();
+                };
                 let created_before = matches!(
                     old,
                     Some(Entry::Block {
@@ -1207,7 +1287,9 @@ impl Ctx<'_> {
                         ..
                     })
                 );
-                let existing = std::fs::read_to_string(&path).ok();
+                let Some(existing) = self.read_or_skip(&path, &shown) else {
+                    return old.cloned();
+                };
                 let text = existing.clone().unwrap_or_else(|| "{}\n".to_string());
                 let config = match serde_json::from_str::<Value>(&text) {
                     Ok(v) if v.is_object() => v,
@@ -2316,6 +2398,10 @@ pub fn list_tools() -> i32 {
     };
     let manifest = load_manifest(&paths).ok().flatten();
     let enforced = manifest.as_ref().and_then(|_| enforced_state().ok());
+    let wanted = manifest
+        .as_ref()
+        .map(|manifest| desired(&paths, &manifest.tools))
+        .unwrap_or_default();
     let mut caveats = Vec::new();
     for (id, name) in TOOLS {
         if !detected(&paths, id) {
@@ -2323,9 +2409,12 @@ pub fn list_tools() -> i32 {
         }
         println!("{}\t{}", id, name);
         match &manifest {
-            Some(manifest) if manifest.tools.iter().any(|tool| tool == id) => caveats.extend(
-                caveat_lines(id, &tool_contents(&paths, manifest, enforced.as_ref(), id)),
-            ),
+            Some(manifest) if manifest.tools.iter().any(|tool| tool == id) => {
+                caveats.extend(caveat_lines(
+                    id,
+                    &tool_contents(&paths, manifest, &wanted, enforced.as_ref(), id),
+                ))
+            }
             // Pas encore branché : la réserve connue d'avance, celle des règles.
             _ => {
                 let reading = coverage::rules(id, false);
@@ -2416,10 +2505,17 @@ fn setup_run(paths: &Paths, args: &[String]) -> Result<(Manifest, Report, bool),
         report: Report::default(),
     };
     let entries = ctx.reconcile(&manifest.entries, &tools);
+    // Comme dans `sync_now` : après une erreur, une empreinte vide fait réessayer la
+    // synchronisation suivante (l'installation d'un plugin qui a échoué, par exemple).
+    let inputs = if ctx.report.errors.is_empty() {
+        inputs_fingerprint(paths, &tools)
+    } else {
+        String::new()
+    };
     let new_manifest = Manifest {
         version: MANIFEST_VERSION,
         agents_dir: paths.agents.clone(),
-        inputs: inputs_fingerprint(paths, &tools),
+        inputs,
         tools: tools.clone(),
         entries,
     };
@@ -2536,10 +2632,11 @@ fn print_summary(
     }
     // McpHub sait ce qu'il a écrit, pas ce que l'outil charge : une ligne par réserve.
     let enforced = (!dry_run).then(|| enforced_state().ok()).flatten();
+    let wanted = desired(paths, &manifest.tools);
     for tool in &manifest.tools {
         for line in caveat_lines(
             tool,
-            &tool_contents(paths, manifest, enforced.as_ref(), tool),
+            &tool_contents(paths, manifest, &wanted, enforced.as_ref(), tool),
         ) {
             println!("  ! {}", line);
         }
@@ -2622,7 +2719,10 @@ pub fn sync_now() -> SyncOutcome {
         }
     }
     let inputs = inputs_fingerprint(&paths, &manifest.tools);
-    if inputs == manifest.inputs && !enforced_drift(&paths, &manifest.tools) {
+    if inputs == manifest.inputs
+        && !enforced_drift(&paths, &manifest.tools)
+        && !wiring_drift(&manifest.entries)
+    {
         return outcome;
     }
     let mut ctx = Ctx {
@@ -3035,8 +3135,8 @@ fn rules_wired_by_hand(paths: &Paths, tool: &str, file: &Path) -> bool {
 }
 
 /// Ce que l'entrée de règles a écrit est-il encore dans le fichier de l'outil ? La
-/// synchronisation ne refait rien tant que les règles ne changent pas : un fichier ou un bloc
-/// effacé depuis ne doit pas rester annoncé comme écrit.
+/// synchronisation suivante le remet (`wiring_drift`) : d'ici là, un fichier ou un bloc effacé
+/// ne doit pas rester annoncé comme écrit.
 fn rules_still_there(entry: &Entry) -> bool {
     let text = || std::fs::read_to_string(entry.path()).unwrap_or_default();
     match entry {
@@ -3115,7 +3215,7 @@ fn rules_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
         if !rules_still_there(entry) {
             return content(
                 State::NotWritten,
-                Some("McpHub wrote this, and it is no longer there. Run McpHub agents setup, or disconnect and connect the tool again, to put it back.".into()),
+                Some("McpHub wrote this, and it is no longer there. The next sync puts it back: use Sync now.".into()),
                 None,
             );
         }
@@ -3168,8 +3268,24 @@ fn rules_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
     content(reading.state, reading.detail, reading.action)
 }
 
-/// Les skills chez un outil branché : les liens notés au manifeste, là où l'outil les lit.
-fn skills_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
+/// Les noms de `links`, les cinq premiers puis le compte du reste.
+fn link_names(links: &[(&Path, &Path)]) -> String {
+    let mut names: Vec<String> = links
+        .iter()
+        .take(5)
+        .filter_map(|(path, _)| path.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .collect();
+    if links.len() > names.len() {
+        names.push(format!("and {} more", links.len() - names.len()));
+    }
+    names.join(", ")
+}
+
+/// Les skills chez un outil branché : les liens voulus (`wanted`) là où l'outil les lit, et
+/// ceux qui y sont vraiment. Le manifeste ne suffit pas : il oublie un lien dont le nom est
+/// pris ou que quelqu'un a fait pointer ailleurs.
+fn skills_content(paths: &Paths, manifest: &Manifest, wanted: &[Entry], tool: &str) -> Content {
     let with_claude = manifest.tools.iter().any(|t| t == "claude");
     let shared = shared_skills_needed(&manifest.tools);
     let through_claude = tool == "cursor" && with_claude && !shared;
@@ -3179,13 +3295,25 @@ fn skills_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
     } else {
         (SHARED_SKILLS, paths.home.join(".agents").join("skills"))
     };
-    let linked = manifest
-        .entries
+    // Un seul lien par nom, le premier voulu, comme `ensure` les pose.
+    let mut links: Vec<(&Path, &Path)> = Vec::new();
+    for entry in wanted {
+        if let Entry::Link {
+            tool, path, target, ..
+        } = entry
+        {
+            if tool == owner
+                && path.starts_with(&folder)
+                && !links.iter().any(|(known, _)| *known == path.as_path())
+            {
+                links.push((path, target));
+            }
+        }
+    }
+    let (in_place, absent): (Vec<_>, Vec<_>) = links
         .iter()
-        .filter(|entry| {
-            matches!(entry, Entry::Link { tool, path, target, .. } if tool == owner && path.starts_with(&folder) && is_symlink(path) && same_target(path, target))
-        })
-        .count();
+        .partition(|(path, target)| is_symlink(path) && same_target(path, target));
+    let linked = in_place.len();
     let location = Some(display(paths, &folder));
     let source = Some(reading.source).filter(|source| !source.is_empty());
     if !coverage::LINKS_AVAILABLE {
@@ -3198,7 +3326,7 @@ fn skills_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
             source: None,
         };
     }
-    if linked == 0 {
+    if links.is_empty() {
         let nothing = list_skills(paths).is_empty();
         return Content {
             kind: "skills",
@@ -3211,8 +3339,34 @@ fn skills_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Content {
             detail: Some(if nothing {
                 "No skill in the agents folder yet.".to_string()
             } else {
-                "No link written: the names are taken there, or the tool already has these skills in its own folder. Run McpHub agents setup to see the reason.".to_string()
+                "No link written: the tool already has these skills in its own folder.".to_string()
             }),
+            action: None,
+            source,
+        };
+    }
+    if !absent.is_empty() {
+        let (gone, taken): (Vec<_>, Vec<_>) = absent
+            .into_iter()
+            .partition(|(path, _)| std::fs::symlink_metadata(path).is_err());
+        let mut detail = format!("{} of {} skills linked.", linked, links.len());
+        if !gone.is_empty() {
+            detail.push_str(&format!(
+                " Missing, put back by the next sync (use Sync now): {}.",
+                link_names(&gone)
+            ));
+        }
+        if !taken.is_empty() {
+            detail.push_str(&format!(
+                " Not linked, the name is taken there by something McpHub did not write: {}. McpHub leaves it alone: rename or remove it, then use Sync now.",
+                link_names(&taken)
+            ));
+        }
+        return Content {
+            kind: "skills",
+            state: State::NotWritten,
+            location,
+            detail: Some(detail),
             action: None,
             source,
         };
@@ -3260,7 +3414,7 @@ fn plugins_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Option<Con
         .entries
         .iter()
         .filter(
-            |entry| matches!(entry, Entry::Link { tool, path, .. } if tool == "cursor" && path.starts_with(&local)),
+            |entry| matches!(entry, Entry::Link { tool, path, target, .. } if tool == "cursor" && path.starts_with(&local) && is_symlink(path) && same_target(path, target)),
         )
         .count();
     let variants = known
@@ -3426,16 +3580,17 @@ fn enforced_content(enforced: &EnforcedState, tool: &str) -> Option<Content> {
 }
 
 /// Ce qu'un outil branché reçoit, par type de contenu : règles et skills toujours, plugins
-/// et réglages imposés quand il y en a.
+/// et réglages imposés quand il y en a. `wanted` : le branchement voulu (`desired`).
 fn tool_contents(
     paths: &Paths,
     manifest: &Manifest,
+    wanted: &[Entry],
     enforced: Option<&EnforcedState>,
     tool: &str,
 ) -> Vec<Content> {
     let mut contents = vec![
         rules_content(paths, manifest, tool),
-        skills_content(paths, manifest, tool),
+        skills_content(paths, manifest, wanted, tool),
     ];
     contents.extend(plugins_content(paths, manifest, tool));
     contents.extend(enforced.and_then(|enforced| enforced_content(enforced, tool)));
@@ -3474,6 +3629,7 @@ pub fn tools_state() -> Result<(bool, Vec<ToolState>), String> {
         .map(|manifest| manifest.tools.as_slice())
         .unwrap_or_default();
     let enforced = enforced_state().ok();
+    let wanted = desired(&paths, wired);
     Ok((
         manifest.is_some(),
         TOOLS
@@ -3487,7 +3643,7 @@ pub fn tools_state() -> Result<(bool, Vec<ToolState>), String> {
                     detected: detected(&paths, id),
                     contents: match &manifest {
                         Some(manifest) if is_wired => {
-                            tool_contents(&paths, manifest, enforced.as_ref(), id)
+                            tool_contents(&paths, manifest, &wanted, enforced.as_ref(), id)
                         }
                         _ => Vec::new(),
                     },
