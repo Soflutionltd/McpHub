@@ -1456,7 +1456,8 @@ async function readMemorySource() {
   }
   return {
     source: {
-      ...preset,
+      // Les champs du serveur reconnu ne valent que pour son outil.
+      ...(tool === preset?.tool ? preset : {}),
       server,
       tool,
       ...(fixedArguments ? { arguments: fixedArguments } : {}),

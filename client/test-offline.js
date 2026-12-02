@@ -952,6 +952,10 @@ try {
       args: { working_dir: workspace, hints: 'deploy', episodes_only: true },
       bypass_cache: true
     });
+    // With another tool of that server, its recall arguments and trace no longer apply.
+    const otherTool = await withMemory({ server: 'MemoryPilot', tool: 'fetch_context' });
+    assert.equal(otherTool.memory, 'done fetch_context');
+    assert.deepEqual(received.at(-1).arguments, { working_dir: workspace, hints: 'deploy' });
     // Other settings without a memory entry leave the default in place.
     await withConfig(JSON.stringify({ settings: { agents: { serveSkills: false } } }));
     assert.equal(received.at(-1).server, 'MemoryPilot');
