@@ -29,6 +29,9 @@ pub struct Ctx<'a> {
     pub claude: &'a Path,
     /// Outils branchés par `agents setup` (`claude`, `cursor`, ...).
     pub tools: &'a [String],
+    /// Le dossier est à l'ancien emplacement, où MemoryPilot (4.19 et avant) écrit le même
+    /// fichier.
+    pub beside_memorypilot: bool,
 }
 
 fn read_json(path: &Path) -> Option<Value> {
@@ -149,9 +152,12 @@ impl Ctx<'_> {
         self.tools.iter().any(|t| t == tool)
     }
 
-    /// Claude Desktop lit les skills par MCP (get_agent_skill) quand il a MemoryPilot.
-    fn claude_app_has_memorypilot(&self) -> bool {
-        self.claude_app_has_server("MemoryPilot")
+    /// Claude Desktop ne reçoit ni skill ni plugin : MemoryPilot les lui servait par MCP
+    /// (`get_agent_skill`) et ne le fait plus depuis sa version 4.20. À l'ancien emplacement,
+    /// la valeur reste celle que MemoryPilot 4.19 écrit dans le même fichier, sinon les deux
+    /// le réécriraient l'un après l'autre.
+    fn claude_app_reads_skills(&self) -> bool {
+        self.beside_memorypilot && self.claude_app_has_server("MemoryPilot")
     }
 
     fn claude_app_has_server(&self, name: &str) -> bool {
@@ -397,7 +403,7 @@ impl Ctx<'_> {
     }
 
     pub fn render(&self) -> String {
-        let app = self.claude_app_has_memorypilot();
+        let app = self.claude_app_reads_skills();
         let mut items: Vec<Value> = self.rule().into_iter().collect();
         items.extend(self.skills("skills", "perso", app));
         items.extend(self.skills("vendor", "vendor", app));
@@ -445,6 +451,30 @@ mod tests {
         assert_eq!(updated(&dir.join("sub/file.md")), Some(today));
         assert_eq!(updated(&dir.join("missing")), None);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn claude_desktop_ne_recoit_plus_les_skills_par_memorypilot() {
+        let home = std::env::temp_dir().join(format!("mcphub-catalog-app-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let (agents, claude) = (home.join("agents"), home.join(".claude"));
+        std::fs::create_dir_all(agents.join("skills/deploy")).unwrap();
+        std::fs::write(agents.join("skills/deploy/SKILL.md"), "---\nname: deploy\n---\n").unwrap();
+        let config = home.join("Library/Application Support/Claude");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("claude_desktop_config.json"), r#"{"mcpServers":{"MemoryPilot":{"command":"MemoryPilot"}}}"#).unwrap();
+        let tools = ["claude".to_string()];
+        let ctx = |beside_memorypilot| Ctx { home: &home, agents: &agents, claude: &claude, tools: &tools, beside_memorypilot };
+
+        // Dossier tenu par McpHub seul : rien ne sert plus les skills à Claude Desktop.
+        let alone = ctx(false);
+        assert!(!alone.claude_app_reads_skills());
+        let skills = alone.skills("skills", "perso", alone.claude_app_reads_skills());
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0]["targets"]["claude_app"], false);
+        // Ancien emplacement : la valeur de MemoryPilot 4.19, qui écrit le même fichier.
+        assert!(ctx(true).claude_app_reads_skills());
+        std::fs::remove_dir_all(&home).unwrap();
     }
 
     #[test]
