@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { existsSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, dirname, join, normalize, parse, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, normalize, parse, sep } from 'node:path';
 
 import { Client, ProtocolError, SdkError, SdkErrorCode, SSEClientTransport } from '@modelcontextprotocol/client';
 import { getDefaultEnvironment, StdioClientTransport } from '@modelcontextprotocol/client/stdio';
@@ -93,16 +93,27 @@ const cursorCatalogDescriptionLimit = 200;
 // outil par mcp__<nom>__.
 const hubServerName = 'McpHub';
 
-// Trace des injections du hook SessionStart de MemoryPilot : workspace →
-// horodatage de la dernière injection réussie. À côté de MEMORYPILOT_DB quand
-// il est défini (tests), sinon dans state/ (MemoryPilot --migrate-layout),
-// sinon à la racine pour une installation pas encore rangée.
-const memoryPilotRoot = join(homedir(), '.MemoryPilot');
-const hookInjectionsPath = process.env.MEMORYPILOT_DB
-  ? join(dirname(process.env.MEMORYPILOT_DB), 'session-hook-injections.json')
-  : existsSync(join(memoryPilotRoot, 'state'))
-    ? join(memoryPilotRoot, 'state', 'session-hook-injections.json')
-    : join(memoryPilotRoot, 'session-hook-injections.json');
+// Serveurs de mémoire reconnus sans réglage. `settings.memory` de config.json désigne un autre
+// serveur, ou remplace un de ces champs.
+// `injectionTrace` : fichier où un hook de début de session note, par dossier, l'heure de sa
+// dernière injection réussie. `injectedArguments` : arguments de l'appel réduit fait quand la
+// mémoire est déjà dans le contexte (sa réponse JSON porte `episodes`).
+const memoryPresets = [
+  {
+    server: 'MemoryPilot',
+    tool: 'recall',
+    arguments: { mode: 'safe', compact: true },
+    injectedArguments: { episodes_only: true },
+    // À côté de MEMORYPILOT_DB quand il est défini (tests), sinon dans state/
+    // (MemoryPilot --migrate-layout), sinon à la racine pour une installation pas encore rangée.
+    injectionTrace: ((root) =>
+      process.env.MEMORYPILOT_DB
+        ? join(dirname(process.env.MEMORYPILOT_DB), 'session-hook-injections.json')
+        : existsSync(join(root, 'state'))
+          ? join(root, 'state', 'session-hook-injections.json')
+          : join(root, 'session-hook-injections.json'))(join(homedir(), '.MemoryPilot'))
+  }
+];
 // Au-delà, la session a pu être compactée ou reprise ailleurs : recall complet.
 const hookInjectionMaxAgeMs = 10 * 60_000;
 
@@ -1118,7 +1129,7 @@ class UnknownOutcomeError extends Error {
   }
 }
 
-// `replaySafe` : lecture pure (recherche, recall MemoryPilot), rejouable même après
+// `replaySafe` : lecture pure (recherche, recall de mémoire), rejouable même après
 // une coupure. Les appels d'outils et le code mode ne sont jamais rejoués une fois
 // envoyés.
 // Le secours stdio lance son propre McpHub, avec sa propre copie des jetons OAuth :
@@ -1399,30 +1410,101 @@ async function assertTenantSupport(workingDirectory) {
   }
 }
 
-// Le recall MemoryPilot n'est déclenché que par mcphub_bootstrap : il ne doit
-// jamais retarder un appel Supabase ou Cloudflare qui n'en a pas besoin.
-// Le processus vit aussi longtemps que la fenêtre Cursor, donc sur plusieurs
-// conversations : seuls les appels simultanés identiques partagent un recall.
-function recallContext(projectName, workspace, hints) {
-  const key = JSON.stringify([projectName, workspace, hints || '']);
-  const pending = pendingBootstraps.get(key);
-  if (pending) return pending;
+// Serveur de mémoire du bootstrap : `settings.memory` de config.json, relu à chaque
+// bootstrap. Sans réglage, le premier serveur reconnu (memoryPresets), et un hub qui ne
+// l'a pas répond sans mémoire. `false` : aucun serveur de mémoire.
+async function readMemorySource() {
+  let text;
+  try {
+    text = await readFile(hubConfigPath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return { source: { ...memoryPresets[0], implicit: true } };
+    return { error: `settings.memory cannot be read: ${hubConfigPath}: ${errorMessage(error)}` };
+  }
+  let setting;
+  try {
+    setting = JSON.parse(text)?.settings?.memory;
+  } catch (error) {
+    return { error: `settings.memory cannot be read: ${hubConfigPath} is not valid JSON (${errorMessage(error)}).` };
+  }
+  if (setting === undefined) return { source: { ...memoryPresets[0], implicit: true } };
+  if (setting === false) return {};
 
-  const recall = callHubTool('mcphub_call', {
+  const invalid = (reason) => ({
+    error: `settings.memory in ${hubConfigPath} is invalid: ${reason}. Write false for no memory server, or { "server": "name", "tool": "name" } with optional "arguments" (an object) and "injectionTrace" (an absolute path).`
+  });
+  if (setting === null || typeof setting !== 'object' || Array.isArray(setting)) {
+    return invalid('it must be false or an object');
+  }
+  const unknown = Object.keys(setting).find(
+    (key) => !['server', 'tool', 'arguments', 'injectionTrace'].includes(key)
+  );
+  if (unknown) return invalid(`"${unknown}" is not a known field`);
+  const { server, arguments: fixedArguments, injectionTrace } = setting;
+  if (typeof server !== 'string' || !serverKey(server)) return invalid('"server" must be a server name');
+  const preset = memoryPresets.find((known) => serverKey(known.server) === serverKey(server));
+  const tool = setting.tool ?? preset?.tool;
+  if (typeof tool !== 'string' || !tool.trim()) return invalid('"tool" must be a tool name');
+  if (
+    fixedArguments !== undefined &&
+    (fixedArguments === null || typeof fixedArguments !== 'object' || Array.isArray(fixedArguments))
+  ) {
+    return invalid('"arguments" must be an object');
+  }
+  if (injectionTrace !== undefined && (typeof injectionTrace !== 'string' || !isAbsolute(injectionTrace))) {
+    return invalid('"injectionTrace" must be an absolute path');
+  }
+  return {
+    source: {
+      ...preset,
+      server,
+      tool,
+      ...(fixedArguments ? { arguments: fixedArguments } : {}),
+      ...(injectionTrace ? { injectionTrace } : {})
+    }
+  };
+}
+
+function memoryCall(source, projectName, workspace, hints, extraArguments) {
+  return callHubTool('mcphub_call', {
     ...hubContext(workspace),
-    server: 'MemoryPilot',
-    tool: 'recall',
+    server: source.server,
+    tool: source.tool,
     arguments: {
       working_dir: workspace,
       ...(projectName ? { project: projectName } : {}),
-      hints: hints || 'project context',
-      mode: 'safe',
-      compact: true
+      hints,
+      ...extraArguments
     },
     bypass_cache: true
-  }, { replaySafe: true })
-    .then((result) => ({ memory: extractText(result) }))
-    .catch((error) => ({ memoryError: errorMessage(error) }))
+  }, { replaySafe: true });
+}
+
+// Un hub sans le serveur de mémoire reconnu par défaut n'est pas une erreur : pas de mémoire.
+// Un serveur écrit dans les réglages et introuvable en est une, avec où la corriger.
+function memoryFailure(source, message) {
+  if (!unknownServerPattern.test(message)) return { memoryError: message };
+  if (source.implicit) return {};
+  return {
+    memoryError: `${message} Fix settings.memory.server in ${hubConfigPath}, or set settings.memory to false.`
+  };
+}
+
+// Le recall de mémoire n'est déclenché que par mcphub_bootstrap : il ne doit
+// jamais retarder un appel Supabase ou Cloudflare qui n'en a pas besoin.
+// Le processus vit aussi longtemps que la fenêtre Cursor, donc sur plusieurs
+// conversations : seuls les appels simultanés identiques partagent un recall.
+function recallContext(source, projectName, workspace, hints) {
+  const key = JSON.stringify([source.server, source.tool, projectName, workspace, hints || '']);
+  const pending = pendingBootstraps.get(key);
+  if (pending) return pending;
+
+  const recall = memoryCall(source, projectName, workspace, hints || 'project context', source.arguments)
+    .then((result) => {
+      const text = extractText(result);
+      return result.isError && unknownServerPattern.test(text) ? memoryFailure(source, text) : { memory: text };
+    })
+    .catch((error) => memoryFailure(source, errorMessage(error)))
     .finally(() => pendingBootstraps.delete(key));
 
   pendingBootstraps.set(key, recall);
@@ -1444,13 +1526,13 @@ function traceCovers(candidate, root) {
   return insideWorkspace(trimmed(candidate), base);
 }
 
-// Le hook SessionStart de MemoryPilot note chaque injection réussie. Pour
+// Le hook de début de session du serveur de mémoire note chaque injection réussie. Pour
 // Claude Code, une trace récente pour ce workspace veut dire que la mémoire est
 // déjà dans le contexte : la rappeler ici la ferait payer deux fois. Les autres
 // clients font toujours le recall complet.
-async function recentHookInjection(workspace) {
-  if (!isClaudeCodeClient()) return undefined;
-  const traces = await readJson(hookInjectionsPath, {});
+async function recentHookInjection(tracePath, workspace) {
+  if (!tracePath || !isClaudeCodeClient()) return undefined;
+  const traces = await readJson(tracePath, {});
   const candidate = normalize(workspace);
   for (const [root, at] of Object.entries(traces ?? {})) {
     if (!traceCovers(candidate, root)) continue;
@@ -1460,24 +1542,41 @@ async function recentHookInjection(workspace) {
   return undefined;
 }
 
-// Faits et jalons déjà injectés par le hook : seuls les épisodes liés à la
-// tâche sont nouveaux, et MemoryPilot les filtre contre ce qu'il a injecté.
-function recallEpisodes(projectName, workspace, hints) {
+// Faits et jalons déjà injectés par le hook : seuls les épisodes liés à la tâche sont
+// nouveaux, et le serveur de mémoire les filtre contre ce qu'il a injecté. Un serveur
+// sans appel réduit (injectedArguments) n'est pas rappelé.
+function recallEpisodes(source, projectName, workspace, hints) {
+  if (!source.injectedArguments) return Promise.resolve({});
   if (!hints?.trim()) return Promise.resolve({ episodes: [] });
-  return callHubTool('mcphub_call', {
-    ...hubContext(workspace),
-    server: 'MemoryPilot',
-    tool: 'recall',
-    arguments: {
-      working_dir: workspace,
-      ...(projectName ? { project: projectName } : {}),
-      hints,
-      episodes_only: true
-    },
-    bypass_cache: true
-  }, { replaySafe: true })
+  return memoryCall(source, projectName, workspace, hints, source.injectedArguments)
     .then((result) => ({ episodes: JSON.parse(extractText(result)).episodes ?? [] }))
     .catch((error) => ({ memoryError: errorMessage(error) }));
+}
+
+// Ce que mcphub_bootstrap rend comme mémoire, selon le serveur réglé et la trace du hook.
+async function bootstrapMemory(projectName, workspace, hints) {
+  const { source, error } = await readMemorySource();
+  if (error) return { memoryError: error };
+  if (!source) return {};
+  const injection = await recentHookInjection(source.injectionTrace, workspace);
+  if (!injection) return recallContext(source, projectName, workspace, hints);
+  return {
+    memory: `Already in context: injected at ${injection.injectedAt} by the ${source.server} SessionStart hook.${source.injectedArguments ? ' Only episodes matching the hints follow.' : ''} For a targeted lookup, call mcphub_call with server ${source.server}, tool ${source.tool} and hints.`,
+    ...(await recallEpisodes(source, projectName, workspace, hints))
+  };
+}
+
+// Description de mcphub_bootstrap, selon le serveur de mémoire réglé au démarrage.
+function bootstrapDescription(source) {
+  const whenInjected = source?.injectedArguments ? 'only the episodes matching hints' : 'nothing is recalled again';
+  const memory = source
+    ? `, then recalls compact ${source.server} context${
+        source.injectionTrace
+          ? ` (in Claude Code, when the ${source.server} SessionStart hook injected it in the last 10 minutes, ${whenInjected})`
+          : ''
+      }. This is the only tool that triggers ${source.server} implicitly.`
+    : '.';
+  return `Call once per conversation. Resolves project aliases and permissions${memory} When the result has securityAlerts, tell the user which tools McpHub blocked and why.`;
 }
 
 function parseSearchPayload(result) {
@@ -1908,8 +2007,7 @@ const projectFields = {
 registerHubTool(
   'mcphub_bootstrap',
   {
-    description:
-      'Call once per conversation. Resolves project aliases and permissions, then recalls compact MemoryPilot context (in Claude Code, when the MemoryPilot SessionStart hook injected it in the last 10 minutes, only the episodes matching hints). This is the only tool that triggers MemoryPilot implicitly. When the result has securityAlerts, tell the user which tools McpHub blocked and why.',
+    description: bootstrapDescription((await readMemorySource()).source),
     inputSchema: {
       ...projectFields,
       hints: z.string().optional().describe('Current task keywords.')
@@ -1933,14 +2031,8 @@ registerHubTool(
     }
     usage.bootstrapCalls += 1;
     markUsageDirty();
-    const injection = await recentHookInjection(workspace);
     const [context, securityAlerts] = await Promise.all([
-      injection
-        ? recallEpisodes(projectName, workspace, hints).then((episodes) => ({
-            memory: `Already in context: injected at ${injection.injectedAt} by the MemoryPilot SessionStart hook. Only episodes matching the hints follow. For a targeted lookup, call mcphub_call with server MemoryPilot, tool recall and hints.`,
-            ...episodes
-          }))
-        : recallContext(projectName, workspace, hints),
+      bootstrapMemory(projectName, workspace, hints),
       readDaemonStatus()
         .then((s) => s.securityAlerts)
         .catch(() => [])

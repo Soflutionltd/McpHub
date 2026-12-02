@@ -230,7 +230,7 @@ Use `http://127.0.0.1:24680/sse` with the same `Authorization` header.
 
 `client/` is a small Node MCP server that sits between your editor and the daemon. It talks to the running daemon (SSE, token from `~/.McpHub/auth-token`) and falls back to `McpHub stdio`. It exposes seven tools:
 
-- `mcphub_bootstrap`: call once per conversation. Resolves the project from the workspace, returns its aliases and allowed servers, and recalls compact [MemoryPilot](https://github.com/Soflutionltd/MemoryPilot) context, also for folders without a project entry.
+- `mcphub_bootstrap`: call once per conversation. Resolves the project from the workspace, returns its aliases and allowed servers, and recalls compact context from your memory server, also for folders without a project entry: [MemoryPilot](https://github.com/Soflutionltd/MemoryPilot) when the hub has it, any other server with [`settings.memory`](#memory-server-for-mcphub_bootstrap), and nothing when there is none.
 - `mcphub_search`, `mcphub_call`: same as the daemon, plus suggestions on a misspelled tool or server, and the input schema on argument errors.
 - `mcphub_batch`: up to 20 independent calls in one round-trip. A JSON result is embedded as JSON (not as an escaped string), with a `notes` array when it was shaped.
 - Lighter results, on `mcphub_call` and on each call of `mcphub_batch`: a successful JSON result comes back compact, without its `null` and empty-string fields (empty arrays stay). `fields` keeps only the listed keys of each row, `max_rows` keeps the first rows (rows are the root array, or an array of objects held by a root key), `max_chars` cuts the text (default 60000, or `MCPHUB_RESULT_MAX_CHARS`), and `format: "toon"` writes the JSON as [TOON](https://github.com/toon-format/toon) (each list of rows as one header line plus one line per row), `format: "csv"` writes a plain list of rows as one header line and one line per row (the most compact when rows are flat), and `raw: true` returns the child result untouched. A text result loses its terminal noise: colour codes, progress bars redrawn in place, and a line of twenty characters or more repeated five times or more in a row is kept once with its count; anything else comes back as it was, short repeated lines and JSON that McpHub does not rewrite included. A cut result says how to go on without reading it all: `mcphub_call` with server `mcphub`, tool `search_result`, arguments `{ handle, query, context, max_matches }` returns only the passages that hold the words, each with its position, and tool `read_result`, arguments `{ handle, offset, length }` reads on from a position; the client keeps the last 16 cut results in memory. A result holding a number of 16 digits or more, or an exponent, is never rewritten. Errors and confirmation requests are never touched. Agents are told about `fields` and `max_rows` three ways: the server instructions sent at startup, the `mcphub_call` description, and a one-line reminder appended to a list result of 8000 characters or more that used neither.
@@ -259,6 +259,27 @@ A project can pin any argument of any server with `pinnedArgs`:
 - The value is a string, a number or a boolean, and the type counts (`"2"` is not `2`). The argument is found at any depth of the arguments, and neither the spelling of the server (`Task-Board`, `task_board`) nor that of the argument (`board_id`, `boardId`) gets around a pin.
 - Three aliases are shortcuts for a pin: `aliases.supabaseProjectId` pins `project_id` of `supabase`, `aliases.appStoreAppId` pins `appId` of `app-store-connect` and `appstore-operator`, `aliases.cloudflareProject` pins `cf_project_name` of `cf-orchestrator` (in `mcphub_call` and `mcphub_batch`, on its `add_project` tool only; write it in `pinnedArgs` to cover every tool). In a project that leaves one of these aliases out, `mcphub_call` and `mcphub_batch` refuse that argument and name the alias to add.
 - A `pinnedArgs` that cannot be read (not an object, a value that is not a string, a number or a boolean, a server or an argument named twice, a value that contradicts an alias) is an error on every call until the file is fixed.
+
+#### Memory server for `mcphub_bootstrap`
+
+`mcphub_bootstrap` asks one server for the context of the folder. Which one is the `memory` entry under `settings` in `~/.McpHub/config.json`, read again at each bootstrap:
+
+```json
+"settings": {
+  "memory": {
+    "server": "notes",
+    "tool": "fetch_context",
+    "arguments": { "limit": 5 },
+    "injectionTrace": "/Users/you/.notes/session-injections.json"
+  }
+}
+```
+
+- `server` and `tool`: the server of your hub and its tool to call. The call carries `working_dir`, `hints` (the task keywords, `project context` when none are given) and `project` when the folder belongs to one, plus the fixed `arguments` you list. The text it returns comes back as `memory`.
+- `injectionTrace` (optional, an absolute path): a JSON file `{ "/path/of/workspace": "2026-01-01T10:00:00.000Z" }` in which a session-start hook of your agent writes when it last put that context in a conversation. In Claude Code, a time less than 10 minutes old for the folder (or a parent folder other than your home folder) means the context is already there: `mcphub_bootstrap` says so and does not recall it a second time. Other agents always get the full recall.
+- Without the entry, McpHub calls MemoryPilot (`recall`, with its own injection trace, after which only the episodes matching the hints are asked for); a hub that has no such server answers without memory, and without an error. `"memory": { "server": "MemoryPilot" }` is the same thing written out, and each field you add replaces the default one.
+- `"memory": false`: no memory server, nothing is called.
+- An entry that cannot be read (wrong type, unknown field, a server your hub does not have) leaves the rest of the bootstrap intact and comes back as `memoryError`, with what to fix. The dashboard does not edit this entry: write it in `config.json`.
 
 Each release ships the client as a single file, `mcphub-client.mjs`, installed in `~/.McpHub/client/` by `get.sh` and kept at the daemon's version (the daemon replaces a missing or outdated one when it starts). Agents start it with `McpHub client`, which finds Node (20 or later, no `npm install`) and runs that file, so the agent's config names neither Node nor a file and survives a Node upgrade:
 

@@ -19,6 +19,8 @@ const runs = [];
 let declareRunPolicy = true;
 // A daemon that predates tenants does not declare `_mcphub_context` on mcphub_call.
 let declareTenantContext = true;
+// Servers the hub does not have: 'result' answers like a tool error, 'throw' like a protocol error.
+const unknownServers = new Map();
 
 function fakeHub() {
   const hub = new McpServer({ name: 'fake-hub', version: '1.0.0' });
@@ -36,6 +38,10 @@ function fakeHub() {
     },
     async (args) => {
       received.push(args);
+      if (unknownServers.get(args.server) === 'throw') throw new Error(`Unknown server: ${args.server}`);
+      if (unknownServers.has(args.server)) {
+        return { content: [{ type: 'text', text: `Unknown server: ${args.server}` }], isError: true };
+      }
       if (args.tool === 'send_email') return new Promise(() => {});
       if (args.tool === 'slow_report') {
         await new Promise((resolve) => setTimeout(resolve, 600));
@@ -835,11 +841,34 @@ try {
     await claudeCode.callTool(bootstrap('deploy'));
     assert.deepEqual(recalls(), [1, 0], 'no trace: full recall');
 
+    // Without settings.memory, the recall is the MemoryPilot one, argument for argument.
+    const recallOf = ({ server, tool, arguments: args, bypass_cache }) => ({ server, tool, args, bypass_cache });
+    assert.deepEqual(recallOf(received.at(-1)), {
+      server: 'MemoryPilot',
+      tool: 'recall',
+      args: { working_dir: workspace, hints: 'deploy', mode: 'safe', compact: true },
+      bypass_cache: true
+    });
+    assert.equal(
+      (await claudeCode.listTools()).tools.find((tool) => tool.name === 'mcphub_bootstrap').description,
+      'Call once per conversation. Resolves project aliases and permissions, then recalls compact MemoryPilot context (in Claude Code, when the MemoryPilot SessionStart hook injected it in the last 10 minutes, only the episodes matching hints). This is the only tool that triggers MemoryPilot implicitly. When the result has securityAlerts, tell the user which tools McpHub blocked and why.'
+    );
+
     await writeTrace(60_000);
     const fresh = JSON.parse(text(await claudeCode.callTool(bootstrap('deploy'))));
     assert.deepEqual(recalls(), [1, 1], 'fresh trace: episodes only');
     assert.match(fresh.memory, /SessionStart hook/);
     assert.deepEqual(fresh.episodes, [{ id: 'ep-1' }]);
+    assert.deepEqual(recallOf(received.at(-1)), {
+      server: 'MemoryPilot',
+      tool: 'recall',
+      args: { working_dir: workspace, hints: 'deploy', episodes_only: true },
+      bypass_cache: true
+    });
+    assert.match(
+      fresh.memory,
+      /^Already in context: injected at \S+ by the MemoryPilot SessionStart hook\. Only episodes matching the hints follow\. For a targeted lookup, call mcphub_call with server MemoryPilot, tool recall and hints\.$/
+    );
 
     await claudeCode.callTool(bootstrap());
     assert.deepEqual(recalls(), [1, 1], 'fresh trace, no hints: no call');
@@ -856,6 +885,129 @@ try {
     await writeTrace(60_000, home);
     await claudeCode.callTool(bootstrap('deploy'));
     assert.deepEqual(recalls(), [4, 1], 'trace for ~: full recall');
+
+    // A hub without any memory server: bootstrap answers without memory and without an error.
+    await rm(traces);
+    const memoryCalls = () => received.filter((call) => ['recall', 'fetch_context'].includes(call.tool)).length;
+    for (const answer of ['result', 'throw']) {
+      unknownServers.set('MemoryPilot', answer);
+      const none = await claudeCode.callTool(bootstrap('deploy'));
+      assert.notEqual(none.isError, true, answer);
+      const plainBootstrap = JSON.parse(text(none));
+      assert.equal(plainBootstrap.workspace, workspace);
+      assert.equal(plainBootstrap.policy, 'none: no McpHub project mapping for this folder, every server is reachable');
+      assert.equal('memory' in plainBootstrap || 'memoryError' in plainBootstrap || 'episodes' in plainBootstrap, false, answer);
+    }
+    unknownServers.clear();
+
+    // settings.memory in config.json, read again at each bootstrap, names the memory server.
+    const hubConfig = join(home, 'config.json');
+    const withConfig = async (config, caller = claudeCode) => {
+      await writeFile(hubConfig, config);
+      return JSON.parse(text(await caller.callTool(bootstrap('deploy'))));
+    };
+    const withMemory = (memory, caller) => withConfig(JSON.stringify({ settings: { memory } }), caller);
+    // false: no memory server, nothing is called.
+    let before = memoryCalls();
+    const off = await withMemory(false);
+    assert.equal(memoryCalls(), before);
+    assert.equal('memory' in off || 'memoryError' in off, false);
+    assert.equal(off.workspace, workspace);
+    // Another server and tool, with fixed arguments next to working_dir, project and hints.
+    await writeTrace(60_000);
+    const notes = await withMemory({ server: 'notes', tool: 'fetch_context', arguments: { limit: 5 } });
+    assert.equal(notes.memory, 'done fetch_context');
+    assert.equal('episodes' in notes, false);
+    assert.deepEqual(recallOf(received.at(-1)), {
+      server: 'notes',
+      tool: 'fetch_context',
+      args: { working_dir: workspace, hints: 'deploy', limit: 5 },
+      bypass_cache: true
+    });
+    // Its own injection trace: absent, the context is recalled; fresh, it is not recalled again.
+    const notesTrace = join(home, 'notes-injections.json');
+    const tracedNotes = { server: 'notes', tool: 'fetch_context', injectionTrace: notesTrace };
+    before = memoryCalls();
+    assert.equal((await withMemory(tracedNotes)).memory, 'done fetch_context');
+    assert.equal(memoryCalls(), before + 1, 'no trace file: recalled');
+    await writeFile(notesTrace, JSON.stringify({ [workspace]: new Date(Date.now() - 60_000).toISOString() }));
+    const injectedNotes = await withMemory(tracedNotes);
+    assert.equal(memoryCalls(), before + 1, 'fresh trace: not recalled again');
+    assert.match(
+      injectedNotes.memory,
+      /^Already in context: injected at \S+ by the notes SessionStart hook\. For a targeted lookup, call mcphub_call with server notes, tool fetch_context and hints\.$/
+    );
+    assert.equal('episodes' in injectedNotes, false);
+    assert.equal((await withMemory(tracedNotes, client)).memory, 'done fetch_context');
+    assert.equal(memoryCalls(), before + 2, 'not Claude Code: recalled');
+    await writeFile(notesTrace, JSON.stringify({ [workspace]: new Date(Date.now() - 11 * 60_000).toISOString() }));
+    await withMemory(tracedNotes);
+    assert.equal(memoryCalls(), before + 3, 'stale trace: recalled');
+    // A known server named in the settings keeps its tool, arguments and trace.
+    const renamed = await withMemory({ server: 'memory_pilot' });
+    assert.deepEqual(renamed.episodes, [{ id: 'ep-1' }]);
+    assert.deepEqual(recallOf(received.at(-1)), {
+      server: 'memory_pilot',
+      tool: 'recall',
+      args: { working_dir: workspace, hints: 'deploy', episodes_only: true },
+      bypass_cache: true
+    });
+    // Other settings without a memory entry leave the default in place.
+    await withConfig(JSON.stringify({ settings: { agents: { serveSkills: false } } }));
+    assert.equal(received.at(-1).server, 'MemoryPilot');
+    // A configured server the hub does not have is an error that says where to fix it.
+    unknownServers.set('notes', 'result');
+    const missing = await withMemory({ server: 'notes', tool: 'fetch_context' });
+    assert.match(missing.memoryError, /Unknown server: notes Fix settings\.memory\.server in .*config\.json, or set settings\.memory to false\./);
+    assert.equal(missing.workspace, workspace);
+    unknownServers.clear();
+    // A setting that cannot be read is reported, and nothing is called.
+    before = memoryCalls();
+    for (const [memory, expected] of [
+      ['notes', /settings\.memory in .*config\.json is invalid: it must be false or an object\. Write false for no memory server, or \{ "server": "name", "tool": "name" \}/],
+      [true, /it must be false or an object/],
+      [{ tool: 'fetch_context' }, /"server" must be a server name/],
+      [{ server: 'notes' }, /"tool" must be a tool name/],
+      [{ server: 'notes', tool: 'fetch_context', arguments: ['limit'] }, /"arguments" must be an object/],
+      [{ server: 'notes', tool: 'fetch_context', injectionTrace: 'notes-injections.json' }, /"injectionTrace" must be an absolute path/],
+      [{ server: 'notes', tool: 'fetch_context', trace: notesTrace }, /"trace" is not a known field/]
+    ]) {
+      const invalid = await withMemory(memory);
+      assert.match(invalid.memoryError, expected);
+      assert.equal(invalid.workspace, workspace);
+      assert.equal('memory' in invalid, false);
+    }
+    assert.match((await withConfig('{ "settings": ')).memoryError, /settings\.memory cannot be read: .*config\.json is not valid JSON/);
+    assert.equal(memoryCalls(), before);
+    // The tool description names the memory server set when the client started.
+    const describe = async (memory) => {
+      await writeFile(hubConfig, JSON.stringify({ settings: { memory } }));
+      const started = new Client({ name: 'mcphub-offline-memory', version: '1.0.0' });
+      await started.connect(
+        new StdioClientTransport({
+          command: process.execPath,
+          args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+          cwd: new URL('.', import.meta.url).pathname,
+          env: { ...process.env, ...clientEnv },
+          stderr: 'pipe'
+        })
+      );
+      try {
+        return (await started.listTools()).tools.find((tool) => tool.name === 'mcphub_bootstrap').description;
+      } finally {
+        await started.close();
+      }
+    };
+    assert.equal(
+      await describe(false),
+      'Call once per conversation. Resolves project aliases and permissions. When the result has securityAlerts, tell the user which tools McpHub blocked and why.'
+    );
+    assert.equal(
+      await describe(tracedNotes),
+      'Call once per conversation. Resolves project aliases and permissions, then recalls compact notes context (in Claude Code, when the notes SessionStart hook injected it in the last 10 minutes, nothing is recalled again). This is the only tool that triggers notes implicitly. When the result has securityAlerts, tell the user which tools McpHub blocked and why.'
+    );
+    await rm(hubConfig);
+    await rm(traces);
 
     // Claude Code: names against names.
     const savings = JSON.parse(text(await claudeCode.callTool({ name: 'mcphub_savings', arguments: {} })));
