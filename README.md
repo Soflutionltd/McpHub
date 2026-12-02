@@ -239,6 +239,19 @@ Use `http://127.0.0.1:24680/sse` with the same `Authorization` header.
 
 It can also serve your agent skills over MCP ([skills extension](https://modelcontextprotocol.io/extensions/skills/overview), protocol revision 2026-07-28): Claude Code 2.1.331 or later then lists them as `McpHub:<skill>`, named after the server entry in its config, without any link on disk. It is off by default, because a skill already linked in `~/.claude/skills` would appear twice. Turn it on in the dashboard (Settings, "Serve skills over MCP") or with `"agents": { "serveSkills": true }` under `settings` in `~/.McpHub/config.json` (or `MCPHUB_SERVE_SKILLS=1` in the entry's `env`), then restart the agent's MCP server. The skills come from `skills/` (yours) then `vendor/` (third-party) of the [agents folder](#your-rules-skills-and-plugins) (`~/.McpHub/agents`, or `MCPHUB_AGENTS_DIR`), 100 at most, yours first. A skill whose name is outside the Agent Skills rules (lowercase letters, digits and single hyphens), or that holds more than 512 files or 16 MiB, is skipped; `skill.source.json`, where McpHub records the origin of a third-party skill, is never served. A skill left out or skipped is named on the client's stderr. Plugin skills are not served: a plugin installs in the agent itself.
 
+An app that reads no skills folder, like the Claude desktop app, gets your skills another way, with no setting to turn on and no tool added to its list: its agent asks McpHub for them.
+
+```text
+mcphub_call  server=mcphub  tool=skills_list
+mcphub_call  server=mcphub  tool=skill_read  arguments={"name": "deploy"}
+mcphub_call  server=mcphub  tool=skill_read  arguments={"name": "deploy", "file": "references/steps.md"}
+```
+
+- `skills_list` returns the name, the description (cut at 300 characters) and the origin of each skill of the agents folder: yours, third-party ones, and the skills of your plugins (as `<plugin>:<skill>`). `skill_read` returns a skill's `SKILL.md` and the list of its other files, or one of those files. A file over 256 KB, a path that leaves the skill folder (a link included) and `skill.source.json` are refused. A long answer is cut and read on with its handle, like any other result.
+- **Who is told.** When a conversation starts, McpHub adds one line to its instructions (and to the answer of `mcphub_bootstrap`): how many skills there are and how to list and read them, never their names. Only an app that did not receive your skills on disk gets it: the Claude desktop app, an unknown app, a tool you have not connected. Claude Code, Cursor and the other [connected tools](#your-rules-skills-and-plugins) are not told, since they already load your skills. The app is recognised by the name it gives when it connects.
+- **Not automatic.** In a connected tool a skill loads by itself when a task matches its description. Here the agent has to ask: it reads the list, then the skill. A search for "skill" in `mcphub_search` returns both operations.
+- **Same guards as the other internal tools**: a rule with `"server": "mcphub"` in `settings.permissions` can deny or confirm them, a [profile](#profiles-per-client) can exclude them, a project that restricts its servers must allow `mcphub`, and from the folder of a client account they are refused unless `mcphub` is in its `sharedServers`. Every call is written to the audit log (`skills/<tool>`). The line itself is not filtered by these guards in the bundled client: it only says how to ask.
+
 Per-project policy lives in `~/.McpHub/projects.json` (or the path in `MCPHUB_PROJECTS`), see [`client/projects.example.json`](client/projects.example.json). For a workspace listed there, only its `allowedServers` are reachable (`["*"]` opens every server and keeps the pinned arguments). Without the file there is no policy; an unreadable file is an error, never silently ignored.
 
 A project can pin any argument of any server with `pinnedArgs`:
