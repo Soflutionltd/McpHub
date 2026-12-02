@@ -12,7 +12,7 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import { z } from 'zod';
 
-import { skillsNotice } from './skills.js';
+import { announceSkillsInTools, skillsNotice, skillsToolNote } from './skills.js';
 
 const token = 'mcphub_test_token';
 const received = [];
@@ -451,6 +451,35 @@ try {
   assert.equal(await skillsNotice(agentsFolder, 'cursor-vscode'), undefined);
   assert.equal(await skillsNotice(agentsFolder, 'claude-ai'), skillsNoticeLine);
   assert.equal(await skillsNotice(join(home, 'no-agents'), 'claude-ai'), undefined);
+
+  // The Claude desktop app shows its model the tools, not the instructions: the same apps are
+  // also told in the description of mcphub_call, the tool that lists and reads the skills. Every
+  // other tool, and everything for a connected tool, is left as it is.
+  const callDescription =
+    'Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the input schema. For a list result, pass fields and max_rows to keep it small.';
+  assert.equal(
+    skillsToolNote,
+    ' Also serves the user\'s agent skills (playbooks, how-tos) this app does not load: server "mcphub", tool "skills_list" lists them, tool "skill_read" with arguments {"name":"<skill>"} reads one before a task it covers.'
+  );
+  const listedTools = (await client.listTools()).tools;
+  assert.equal(
+    listedTools.find((tool) => tool.name === 'mcphub_call').description,
+    `${callDescription}${skillsToolNote}`
+  );
+  assert.deepEqual(
+    listedTools.filter((tool) => /skill/i.test(tool.description)).map((tool) => tool.name),
+    ['mcphub_call']
+  );
+  const plainTools = listedTools.map((tool) =>
+    tool.name === 'mcphub_call' ? { ...tool, description: callDescription } : tool
+  );
+  for (const app of ['claude-ai', 'some-new-app', '']) {
+    assert.deepEqual(await announceSkillsInTools(plainTools, agentsFolder, app), listedTools, app);
+  }
+  for (const app of ['claude-code', 'cursor', 'cursor-vscode']) {
+    assert.equal(await announceSkillsInTools(plainTools, agentsFolder, app), plainTools, app);
+  }
+  assert.equal(await announceSkillsInTools(plainTools, join(home, 'no-agents'), 'claude-ai'), plainTools);
 
   // A skill read through the hub is cut like any long result, and read on with its handle.
   const skill = await client.callTool({
@@ -987,6 +1016,11 @@ try {
       args: { working_dir: workspace, hints: 'deploy', mode: 'safe', compact: true },
       bypass_cache: true
     });
+    // Nor in a tool description: Claude Code pays for every character of it in each conversation.
+    assert.deepEqual(
+      (await claudeCode.listTools()).tools.filter((tool) => /skill/i.test(tool.description)),
+      []
+    );
     assert.equal(
       (await claudeCode.listTools()).tools.find((tool) => tool.name === 'mcphub_bootstrap').description,
       'Call once per conversation. Resolves project aliases and permissions, then recalls compact MemoryPilot context (in Claude Code, when the MemoryPilot SessionStart hook injected it in the last 10 minutes, only the episodes matching hints). This is the only tool that triggers MemoryPilot implicitly. When the result has securityAlerts, tell the user which tools McpHub blocked and why.'

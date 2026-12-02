@@ -127,24 +127,51 @@ async function countSkills(agentsDirectory) {
   return count;
 }
 
-/**
- * La ligne qui annonce les skills à une application qui ne les lit pas sur son disque
- * (l'application Claude) : leur nombre et comment les demander au hub, jamais leur liste. Rien
- * pour un outil branché (Claude Code, Cursor...), qui les reçoit sur disque, ni sans skill. Lue
- * dans les fichiers, sans le démon : même règle et même texte que lui (`notice` de
- * src/agents/skills.rs, `client_reads_skills_on_disk` de src/agents/sync.rs).
- */
-export async function skillsNotice(agentsDirectory, client) {
+// Nombre de skills à annoncer à une application (`clientInfo.name`) : 0 pour un outil branché
+// (Claude Code, Cursor...), qui les reçoit sur disque, et quand il n'y en a aucun. Lu dans les
+// fichiers, sans le démon : même règle que lui (`client_reads_skills_on_disk` de
+// src/agents/sync.rs).
+async function skillsToAnnounce(agentsDirectory, client) {
   try {
     const name = String(client ?? '').trim().toLowerCase();
     const tool = clientTools.find(([word]) => name.includes(word))?.[1];
-    if (tool && (await wiredTools(agentsDirectory)).includes(tool)) return undefined;
-    const count = await countSkills(agentsDirectory);
-    if (count === 0) return undefined;
-    return `The user has ${count} agent skill${count === 1 ? '' : 's'} (playbooks) this app does not load by itself. List them: mcphub_call server "mcphub", tool "skills_list". Before a task one of them covers, read it: tool "skill_read", arguments {"name":"<skill>"}.`;
+    if (tool && (await wiredTools(agentsDirectory)).includes(tool)) return 0;
+    return await countSkills(agentsDirectory);
   } catch {
-    return undefined;
+    return 0;
   }
+}
+
+/**
+ * La ligne qui annonce les skills à une application qui ne les lit pas sur son disque
+ * (l'application Claude) : leur nombre et comment les demander au hub, jamais leur liste. Même
+ * texte que le démon (`notice` de src/agents/skills.rs).
+ */
+export async function skillsNotice(agentsDirectory, client) {
+  const count = await skillsToAnnounce(agentsDirectory, client);
+  if (count === 0) return undefined;
+  return `The user has ${count} agent skill${count === 1 ? '' : 's'} (playbooks) this app does not load by itself. List them: mcphub_call server "mcphub", tool "skills_list". Before a task one of them covers, read it: tool "skill_read", arguments {"name":"<skill>"}.`;
+}
+
+// L'outil dont la description porte l'annonce, et l'annonce : c'est par lui que les skills se
+// listent et se lisent.
+export const skillsToolName = 'mcphub_call';
+export const skillsToolNote =
+  ' Also serves the user\'s agent skills (playbooks, how-tos) this app does not load: server "mcphub", tool "skills_list" lists them, tool "skill_read" with arguments {"name":"<skill>"} reads one before a task it covers.';
+
+/**
+ * Les outils de tools/list pour cette application : l'annonce des skills à la fin de la
+ * description de `skillsToolName` quand elle ne les lit pas sur son disque (l'application Claude
+ * ne montre pas les instructions d'un serveur à son modèle, seulement ses outils). Pour un outil
+ * branché, ou sans skill, la liste reçue, inchangée.
+ */
+export async function announceSkillsInTools(tools, agentsDirectory, client) {
+  if ((await skillsToAnnounce(agentsDirectory, client)) === 0) return tools;
+  return tools.map((tool) =>
+    tool.name === skillsToolName
+      ? { ...tool, description: `${tool.description ?? ''}${skillsToolNote}` }
+      : tool
+  );
 }
 
 function isInside(root, path) {

@@ -13,6 +13,7 @@ import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/s
 import { encode as encodeToon } from '@toon-format/toon';
 import { z } from 'zod';
 import {
+  announceSkillsInTools,
   holdCatalogRequests,
   resolveAgentsDirectory,
   serveAgentSkills,
@@ -1919,14 +1920,18 @@ function callerName() {
 }
 
 /**
- * Ajoute l'annonce des skills aux instructions rendues à l'initialisation (ou à server/discover
- * en révision 2026-07-28), selon l'application qui se présente : les instructions du serveur
- * sont fixées avant de la connaître. Lue dans les fichiers : l'initialisation n'attend pas le
- * démon.
+ * Ajoute l'annonce des skills, selon l'application qui se présente, aux instructions rendues à
+ * l'initialisation (ou à server/discover en révision 2026-07-28) et à la description d'un outil
+ * de tools/list : les instructions et les outils du serveur sont fixés avant de la connaître.
+ * L'application est connue avant tools/list dans les deux révisions : par l'initialize qui
+ * précède toute requête, ou par l'enveloppe de chaque requête en révision 2026-07-28. Lue dans
+ * les fichiers : ni l'initialisation ni la liste n'attendent le démon.
  */
 function announceSkills(transport) {
-  // Requêtes d'initialisation en attente de leur réponse : identifiant → nom de l'application.
+  // Requêtes en attente de leur réponse : identifiant → nom de l'application.
   const asking = new Map();
+  const listing = new Map();
+  let initialized = '';
   const announced = {
     start: () => transport.start(),
     send: async (message, options) => {
@@ -1942,6 +1947,14 @@ function announceSkills(transport) {
           return transport.send({ ...message, result: { ...message.result, instructions } }, options);
         }
       }
+      if (message.method === undefined && listing.has(message.id)) {
+        const client = listing.get(message.id);
+        listing.delete(message.id);
+        if (Array.isArray(message.result?.tools)) {
+          const tools = await announceSkillsInTools(message.result.tools, agentsDirectory, client);
+          return transport.send({ ...message, result: { ...message.result, tools } }, options);
+        }
+      }
       return transport.send(message, options);
     },
     close: () => transport.close(),
@@ -1949,9 +1962,12 @@ function announceSkills(transport) {
   };
   transport.onmessage = (message, extra) => {
     if (message.method === 'initialize' && message.id !== undefined) {
-      asking.set(message.id, String(message.params?.clientInfo?.name ?? ''));
+      initialized = String(message.params?.clientInfo?.name ?? '');
+      asking.set(message.id, initialized);
     } else if (message.method === 'server/discover' && message.id !== undefined) {
       asking.set(message.id, String(message.params?._meta?.[CLIENT_INFO_META_KEY]?.name ?? ''));
+    } else if (message.method === 'tools/list' && message.id !== undefined) {
+      listing.set(message.id, String(message.params?._meta?.[CLIENT_INFO_META_KEY]?.name ?? initialized));
     }
     announced.onmessage?.(message, extra);
   };

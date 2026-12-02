@@ -154,12 +154,14 @@ class RawConnection {
 
 // Revision 2026-07-28: no initialize, every request carries its envelope.
 class ModernConnection extends RawConnection {
+  appName = 'claude-code';
+
   request(method, params = {}) {
     return super.request(method, {
       ...params,
       _meta: {
         'io.modelcontextprotocol/protocolVersion': modernRevision,
-        'io.modelcontextprotocol/clientInfo': { name: 'claude-code', version: '2.1.331' },
+        'io.modelcontextprotocol/clientInfo': { name: this.appName, version: '2.1.331' },
         'io.modelcontextprotocol/clientCapabilities': {}
       }
     });
@@ -840,6 +842,53 @@ try {
     async () => skillNames(await fresh.request('skills/list')).includes('first'),
     'the skill of a new install, in the hub folder'
   );
+
+  // -------------------------------------------------------------------------
+  // The skills announced in a tool description, on the wire, in both revisions: only to an app
+  // that does not read them on disk. A connected tool gets tools/list byte for byte as without
+  // any skill.
+  // -------------------------------------------------------------------------
+  const announced = join(sandbox, 'agents-announced');
+  await writeSkill(announced, 'skills', 'deploy', { 'SKILL.md': skillMarkdown('deploy', 'Ships the site.') });
+  await writeSkill(announced, 'plugins/demo/skills', 'demo', { 'SKILL.md': skillMarkdown('demo', 'A demo.') });
+  await writeFile(join(announced, '.manifest.json'), JSON.stringify({ tools: ['claude', 'cursor'] }));
+  const note =
+    ' Also serves the user\'s agent skills (playbooks, how-tos) this app does not load: server "mcphub", tool "skills_list" lists them, tool "skill_read" with arguments {"name":"<skill>"} reads one before a task it covers.';
+  // The raw line of the tools/list answer, as the app receives it.
+  async function toolsOnTheWire(agentsDirectory, appName, modern, extra) {
+    const connection = open(modern ? ModernConnection : RawConnection, clientEnv(agentsDirectory, extra));
+    if (modern) {
+      connection.appName = appName;
+    } else {
+      await connection.request('initialize', {
+        protocolVersion: '2025-11-25',
+        capabilities: {},
+        clientInfo: { name: appName, version: '1.0.0' }
+      });
+      connection.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
+    }
+    const listed = await connection.request('tools/list');
+    connection.close();
+    return JSON.stringify(listed.result.tools);
+  }
+  for (const extra of [{}, { MCPHUB_SERVE_SKILLS: '0' }]) {
+    for (const modern of [false, true]) {
+      const plain = await toolsOnTheWire(join(sandbox, 'agents-none'), 'claude-ai', modern, extra);
+      assert.doesNotMatch(plain, /skill/i);
+      for (const appName of ['claude-code', 'cursor', 'cursor-vscode']) {
+        assert.equal(await toolsOnTheWire(announced, appName, modern, extra), plain, appName);
+      }
+      const withNote = JSON.stringify(
+        JSON.parse(plain).map((tool) =>
+          tool.name === 'mcphub_call' ? { ...tool, description: `${tool.description}${note}` } : tool
+        )
+      );
+      assert.notEqual(withNote, plain);
+      for (const appName of ['claude-ai', 'some-new-app', 'codex-mcp-client']) {
+        assert.equal(await toolsOnTheWire(announced, appName, modern, extra), withNote, appName);
+      }
+    }
+  }
 
   process.stdout.write('skills over MCP tests: ok\n');
 } finally {
