@@ -286,7 +286,7 @@ pub fn review(kind: Kind, agents: &Path, name: &str) -> Option<Value> {
 
 /// Skills et plugins de tiers rangés : d'où ils viennent, si une mise à jour préparée attend
 /// d'être relue, et si une copie précédente peut être remise.
-fn third_party(agents: &Path, trusted: &[String]) -> Vec<Value> {
+fn third_party(agents: &Path, updates: &auto_update::Settings) -> Vec<Value> {
     let entry = |kind: Kind, name: &str, title: &str, dir: &Path| -> Option<Value> {
         let (repo, commit, branch) = kind.source(dir)?;
         let root = kind.root(agents);
@@ -304,7 +304,15 @@ fn third_party(agents: &Path, trusted: &[String]) -> Vec<Value> {
             "update_ready": staged.is_some(),
             "staged_commit": staged,
             "has_backup": has_backup(&root, name),
-            "trusted": trusted.iter().any(|trusted| trusted == name),
+            // La confiance vaut pour l'origine à laquelle elle a été donnée, pas pour le nom.
+            "trusted": updates.trusts(
+                &format!("{}:{}", kind.label(), name),
+                match kind {
+                    Kind::Skill => auto_update::skill_origin(dir),
+                    Kind::Plugin => auto_update::plugin_origin(dir),
+                }
+                .as_ref(),
+            ),
         }))
     };
     let vendor_root = Kind::Skill.root(agents);
@@ -418,7 +426,7 @@ pub fn status() -> Result<Value, String> {
             "rejected": listed(|item| item.rejected),
         },
         "last_report": report,
-        "third_party": third_party(&agents, &updates.trusted),
+        "third_party": third_party(&agents, &auto_update::settings()),
         "sync_errors": sync::recent_errors(SYNC_ERRORS_SHOWN),
         "enforced": enforced_value()?,
     }))
@@ -1562,12 +1570,32 @@ mod tests {
         assert_eq!(seen["diff"].as_str().unwrap().len(), DIFF_LIMIT_BYTES);
         assert_eq!(seen["diff_bytes"], long.len());
 
-        let listed = third_party(agents, &["demo".to_string()]);
+        let trusting = |origin: Option<&str>| auto_update::Settings {
+            auto: true,
+            delay_days: 3,
+            trusted: vec!["demo".to_string()],
+            trusted_origins: origin
+                .map(|repo| {
+                    let origin = auto_update::Origin {
+                        repo: repo.to_string(),
+                        path: ".".to_string(),
+                    };
+                    ("skill:demo".to_string(), origin)
+                })
+                .into_iter()
+                .collect(),
+        };
+        let listed = third_party(agents, &trusting(None));
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0]["update_ready"], true);
         assert_eq!(listed[0]["staged_commit"], "2222222bbbb");
         assert_eq!(listed[0]["has_backup"], false);
         assert_eq!(listed[0]["trusted"], true);
+        // Liée à une origine : la confiance vaut pour ce dépôt (noté sans jeton), pas un autre.
+        let bound = third_party(agents, &trusting(Some("https://example.com/o/demo.git")));
+        assert_eq!(bound[0]["trusted"], true);
+        let elsewhere = third_party(agents, &trusting(Some("https://example.com/x/demo.git")));
+        assert_eq!(elsewhere[0]["trusted"], false);
         write(
             &agents.join("vendor/.backups/demo/undone-20260101-000000/SKILL.md"),
             "x",

@@ -9,7 +9,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use serde_json::{json, Value};
 
-/// Faux serveur : l'outil `get_identity` (lecture, donc mis en cache) renvoie le jeton, le
+/// Faux serveur : l'outil `get_identity` (désigné dans `responseCache.tools`, donc mis en
+/// cache) renvoie le jeton, le
 /// HOME, la clé .p8 littérale et une variable héritée du démon qu'il a reçus.
 const FAKE_SERVER: &str = r#"#!/bin/sh
 while IFS= read -r line; do
@@ -67,7 +68,10 @@ impl Fixture {
         };
         let config = json!({
             "servers": { "svc": server("${HUB_TOKEN}"), "other": server("${HUB_TOKEN}") },
-            "settings": { "preload": "none" }
+            "settings": {
+                "preload": "none",
+                "responseCache": { "tools": ["svc__get_identity", "other__get_identity"] }
+            }
         });
         std::fs::write(
             hub.join("config.json"),

@@ -1357,7 +1357,7 @@ impl ProxyServer {
             },
             {
                 "name": "mcphub_call",
-                "description": "Execute a tool on a specific MCP server. Prefer this over CLI commands. Idempotent reads (read_*, list_*, get_*, search_*, ...) are cached for 60s — set bypass_cache=true to force a fresh call.",
+                "description": "Execute a tool on a specific MCP server. Prefer this over CLI commands. Only the tools the user listed in settings.responseCache.tools are answered from a cache (the result then carries `_cache.hit`) — set bypass_cache=true to force a fresh call.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3254,23 +3254,28 @@ impl ProxyServer {
             ..Default::default()
         };
 
-        // Cache hit short-circuit: only for idempotent tools, only when caller didn't bypass.
-        // Lecture : par le nom, par l'annotation readOnlyHint ou par settings.responseCache.tools.
-        let read_only = cache_settings.is_cacheable(&server, &tool, read_only_hint);
-        let cacheable = !bypass_cache && read_only;
-        // Règle inchangée : tout appel non cacheable vide le cache de son serveur.
-        let mutating = !read_only;
+        // Cache hit short-circuit: only for the tools listed in settings.responseCache.tools,
+        // only when caller didn't bypass. Ni readOnlyHint: true ni le nom n'y admettent un outil.
+        let cache_ttl = cache_settings
+            .cache_ttl(&server, &tool, read_only_hint)
+            .filter(|_| !bypass_cache);
+        // Règle inchangée : tout appel qui n'est pas une lecture (par le nom, par readOnlyHint
+        // ou parce qu'il est listé) vide le cache de son serveur.
+        let mutating = !cache_settings.is_read(&server, &tool, read_only_hint);
         let epoch = self.child_manager.epoch();
         // Cache, processus et métriques : par instance (`serveur@tenant`), jamais partagés
         // entre McpHub et un tenant.
         let process_key = route.key().to_string();
         // Relevée avant l'appel : une écriture concurrente la fait avancer.
         let cache_generation = self.response_cache.generation(&process_key);
-        if cacheable {
-            if let Some(hit) =
-                self.response_cache
-                    .get(&process_key, &tool, &cache_args(&arguments), epoch)
-            {
+        if let Some(ttl) = cache_ttl {
+            if let Some(hit) = self.response_cache.get_within(
+                &process_key,
+                &tool,
+                &cache_args(&arguments),
+                epoch,
+                ttl,
+            ) {
                 let mut value = hit.value;
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert(
@@ -3410,14 +3415,17 @@ impl ProxyServer {
         match res {
             Ok(result) => {
                 let normalized = self.normalize_result_for_profile(result).await;
-                if cacheable {
+                if let Some(ttl) = cache_ttl {
                     self.response_cache.put_if_current(
                         &process_key,
                         &tool,
                         &cache_args(&arguments),
                         normalized.clone(),
                         epoch,
-                        cache_generation,
+                        crate::response_cache::Admission {
+                            generation: cache_generation,
+                            ttl,
+                        },
                     );
                 }
                 let normalized = present_result(normalized, tool_untrusted, &process_key);

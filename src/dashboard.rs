@@ -794,7 +794,10 @@ async fn handle_get_metrics(
         if let Some(s) = sse {
             m.active_sse_sessions = s.session_count().await;
         }
-        json_ok(json!(*m))
+        let mut metrics = json!(*m);
+        // Réponses servies par le cache et appels envoyés, par serveur puis par outil.
+        metrics["cache"] = json!(crate::metrics::cache_usage(&m.tools, m.servers.keys()));
+        json_ok(metrics)
     } else {
         json_err(503, "Metrics not available in dashboard-only mode")
     }

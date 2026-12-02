@@ -792,6 +792,30 @@ A server that keeps state in memory (the tabs of a driven browser, a booted simu
 
 A server can also say so itself, with no setting ([for server authors](#for-mcp-server-authors-which-project-which-conversation)). `mcphub_status` shows why a running server is spared (`keptAlive`: `idleTimeout: false`, `preloaded` or `holds state`). A number of seconds written on a server always wins: it stops that server even if it is preloaded or says it holds state.
 
+### Response cache
+
+McpHub can answer a repeated call from memory instead of asking the server again, but only for the tools you list in `settings.responseCache.tools`. Nothing is cached by default: a tool that only reads (`readOnlyHint`, or a name such as `get_…` or `list_…`) changes nothing, yet its answer can still go stale within seconds (a deployment status, a page that was just edited), and the agent would not know.
+
+```json
+"settings": {
+  "responseCache": {
+    "ttlSecs": 60,
+    "tools": [
+      "docs__resolve-library-id",
+      { "server": "docs", "tool": "get-page", "ttlSecs": 900 }
+    ]
+  }
+}
+```
+
+- An entry is `"server__tool"`, or an object with `server`, `tool` and an optional `ttlSecs` of its own (1 to 3600 seconds). Names are exact: no wildcard.
+- `ttlSecs` (default 60, at most 3600) applies to the entries without their own; `0` turns the cache off.
+- An answer is reused only for the same server, tool, arguments and project folder, and never across client accounts. A cached answer carries `"_cache": { "hit": true, "age_ms": … }`, and `bypass_cache: true` on `mcphub_call` forces a real call.
+- Any call on the same server that is not a read drops that server's cached answers, so a write followed by a read sees the write. Errors are never cached.
+- A listed tool is still not cached when its server declares `readOnlyHint: false` or when its name looks like a write (`create`, `update`, `delete`, `execute`…).
+
+To choose what to list, look at the figures: `GET /api/metrics` returns, under `cache`, how many calls were answered from the cache (`served_from_cache`) and how many went to the server (`sent_to_server`), per server and per tool, since the daemon started. A tool that is called often with the same arguments, and whose answer does not change within the minute, is a good candidate.
+
 ### Per-server options
 
 | Option | Effect |

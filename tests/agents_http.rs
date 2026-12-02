@@ -738,9 +738,15 @@ fn la_page_synchronise_et_change_les_reglages() {
     assert_eq!(saved["auto_update"]["delay_days"], 5);
     assert_eq!(saved["auto_update"]["trusted"], json!(["demo"]));
     let file: Value = serde_json::from_str(&sandbox.read("mp/config/agents-updates.json")).unwrap();
+    // La confiance est liée à l'origine rangée sous ce nom à cet instant.
     assert_eq!(
         file,
-        json!({"kept": "as is", "auto": true, "delay_days": 5, "trusted": ["demo"]})
+        json!({
+            "kept": "as is", "auto": true, "delay_days": 5, "trusted": ["demo"],
+            "trusted_origins": {
+                "skill:demo": {"repo": "https://skills.test.invalid/demo/other", "path": "."}
+            }
+        })
     );
     let (status, one) = sandbox.page("PUT", "/api/agents/settings", json!({"delay_days": 0}));
     assert_eq!(status, 200, "{}", one);

@@ -1161,7 +1161,7 @@ mod tests {
                 assert!(c
                     .response_cache
                     .tools
-                    .contains("context7__resolve-library-id"));
+                    .contains_key("context7__resolve-library-id"));
             }
             _ => panic!("responseCache valide"),
         }

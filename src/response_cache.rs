@@ -4,21 +4,24 @@
 //! Re-spawning the child + re-running the call costs latency + tokens for identical data.
 //!
 //! Strategy:
-//! - Cache only read tools: name matching an idempotency heuristic (read/list/get/search/find/...),
-//!   or MCP annotation `readOnlyHint: true`, or listed in `settings.responseCache.tools`.
-//!   `readOnlyHint: false` always wins over the name.
+//! - Cache only the tools listed in `settings.responseCache.tools`. "Read-only" says a tool
+//!   changes nothing, not that its answer is stable (a deployment status, a page just edited):
+//!   neither `readOnlyHint: true` nor a read-looking name admits a tool. A listed tool is still
+//!   refused when it declares `readOnlyHint: false` or has a mutating name.
 //! - Key = (server, tool, hash(args)), and the full key (server, tool, canonical args) is stored
 //!   and compared before serving: a hash collision is a miss, never a wrong answer.
-//! - TTL from `settings.responseCache.ttlSecs` (default 60s, 0 disables the cache).
+//! - TTL from `settings.responseCache.ttlSecs` (default 60s, 0 disables the cache), or the
+//!   listed entry's own `ttlSecs`.
 //! - Never cache an error result (`isError`): a transient failure must not be replayed.
-//! - Any non-cacheable call on a server drops that server's entries: a write followed by a read
-//!   (add_memory then search_memory) must see the write.
+//! - Any call that is not a read (by name, by `readOnlyHint` or because it is listed) drops that
+//!   server's entries: a write followed by a read (add_memory then search_memory) must see the
+//!   write.
 //! - Entries carry the child manager's epoch: a server restarted, lost or reconfigured since the
 //!   entry was stored is never served from cache.
 //! - Bounded by entry count, by size per entry and by total size (LRU eviction).
 //! - Caller can force a fresh call with `bypass_cache: true` in mcphub_call args.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -32,8 +35,8 @@ const DEFAULT_MAX_ENTRIES: usize = 256;
 const DEFAULT_MAX_ENTRY_BYTES: usize = 512 * 1024;
 const DEFAULT_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
-/// Tools matching ANY of these prefixes are considered safe to cache.
-/// Conservative on purpose: better to skip a cacheable read than to serve stale state.
+/// Tools matching ANY of these prefixes are reads: calling one does not drop the server's
+/// cached entries. A read prefix alone never admits a tool to the cache.
 const IDEMPOTENT_PREFIXES: &[&str] = &[
     "read_",
     "read-",
@@ -83,22 +86,72 @@ const MUTATING_PATTERNS: &[&str] = &[
     "stop", "start_", "start-", "spawn", "fork", "trigger", "invoke_", "invoke-",
 ];
 
-/// `settings.responseCache` : durée de vie et outils explicitement cacheables.
+/// `settings.responseCache` : durée de vie et outils désignés, les seuls mis en cache.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CacheSettings {
     /// Durée de vie d'une entrée, en secondes. 0 désactive le cache.
     pub ttl_secs: u64,
-    /// Outils toujours cacheables, sous la forme "serveur__outil".
-    pub tools: HashSet<String>,
+    /// Outils désignés : clé "serveur__outil", valeur = durée propre en secondes s'il y en a
+    /// une, sinon `ttl_secs` s'applique.
+    pub tools: HashMap<String, Option<u64>>,
 }
 
 impl Default for CacheSettings {
     fn default() -> Self {
         Self {
             ttl_secs: DEFAULT_TTL_SECS,
-            tools: HashSet::new(),
+            tools: HashMap::new(),
         }
     }
+}
+
+/// Une entrée de `settings.responseCache.tools` : "serveur__outil", ou
+/// `{"server": "...", "tool": "...", "ttlSecs": 300}` (durée propre facultative).
+fn listed_tool(item: &Value) -> Result<(String, Option<u64>), String> {
+    let invalid = || {
+        format!(
+            "settings.responseCache.tools : {} n'est ni \"serveur__outil\" ni {{\"server\", \"tool\", \"ttlSecs\"}}",
+            item
+        )
+    };
+    if let Some(name) = item.as_str() {
+        return name
+            .split_once("__")
+            .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
+            .map(|_| (name.to_string(), None))
+            .ok_or_else(invalid);
+    }
+    let object = item.as_object().ok_or_else(invalid)?;
+    if let Some(unknown) = object
+        .keys()
+        .find(|key| !matches!(key.as_str(), "server" | "tool" | "ttlSecs"))
+    {
+        return Err(format!(
+            "settings.responseCache.tools : cle inconnue \"{}\" dans {}",
+            unknown, item
+        ));
+    }
+    let name = |key: &str| {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+            .ok_or_else(invalid)
+    };
+    let own_ttl = match object.get("ttlSecs") {
+        None => None,
+        Some(ttl) => Some(
+            ttl.as_u64()
+                .filter(|secs| (1..=MAX_TTL_SECS).contains(secs))
+                .ok_or_else(|| {
+                    format!(
+                        "settings.responseCache.tools : ttlSecs de {} doit etre un entier entre 1 et {} (retirer l'entree pour ne plus la mettre en cache)",
+                        item, MAX_TTL_SECS
+                    )
+                })?,
+        ),
+    };
+    Ok((format!("{}__{}", name("server")?, name("tool")?), own_ttl))
 }
 
 impl CacheSettings {
@@ -122,44 +175,76 @@ impl CacheSettings {
         if let Some(tools) = object.get("tools") {
             let Some(list) = tools.as_array() else {
                 return Err(
-                    "settings.responseCache.tools doit etre une liste de \"serveur__outil\"".into(),
+                    "settings.responseCache.tools doit etre une liste de \"serveur__outil\" ou de {\"server\", \"tool\", \"ttlSecs\"}".into(),
                 );
             };
             for item in list {
-                let valid = item.as_str().filter(|name| {
-                    name.split_once("__")
-                        .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
-                });
-                let Some(name) = valid else {
-                    return Err(format!(
-                        "settings.responseCache.tools : {} n'est pas de la forme \"serveur__outil\"",
-                        item
-                    ));
-                };
-                settings.tools.insert(name.to_string());
+                let (name, own_ttl) = listed_tool(item)?;
+                settings.tools.insert(name, own_ttl);
             }
         }
         Ok(settings)
     }
 
-    /// Cet appel peut-il être servi depuis le cache ?
+    /// La liste telle qu'elle s'écrit dans `config.json`, triée : une chaîne par outil sans
+    /// durée propre, un objet sinon.
+    pub fn tools_json(&self) -> Vec<Value> {
+        let mut listed: Vec<(&String, &Option<u64>)> = self.tools.iter().collect();
+        listed.sort();
+        listed
+            .into_iter()
+            .map(|(name, own_ttl)| match (own_ttl, name.split_once("__")) {
+                (Some(ttl), Some((server, tool))) => {
+                    serde_json::json!({"server": server, "tool": tool, "ttlSecs": ttl})
+                }
+                _ => Value::String(name.clone()),
+            })
+            .collect()
+    }
+
+    /// Durée pendant laquelle la réponse de cet appel peut être servie depuis le cache, ou
+    /// `None` si elle ne doit pas l'être.
     /// 1. cache désactivé (ttl 0) : non ;
-    /// 2. outil listé dans `tools` : oui (choix explicite de l'utilisateur) ;
-    /// 3. `readOnlyHint: false` déclaré par le serveur : non, quel que soit le nom ;
-    /// 4. motif mutant dans le nom : non, même avec `readOnlyHint: true` ;
-    /// 5. `readOnlyHint: true` ou préfixe de lecture : oui.
-    pub fn is_cacheable(&self, server: &str, tool: &str, read_only_hint: Option<bool>) -> bool {
+    /// 2. outil absent de `tools` : non, ni `readOnlyHint: true` ni le nom ne suffisent
+    ///    (« lecture seule » ne dit pas que la réponse est stable) ;
+    /// 3. `readOnlyHint: false` ou motif mutant dans le nom : non, même listé ;
+    /// 4. sinon la durée propre de l'entrée, à défaut `ttlSecs`.
+    pub fn cache_ttl(
+        &self,
+        server: &str,
+        tool: &str,
+        read_only_hint: Option<bool>,
+    ) -> Option<Duration> {
         if self.ttl_secs == 0 {
-            return false;
+            return None;
         }
-        if self.tools.contains(&format!("{}__{}", server, tool)) {
-            return true;
+        let own_ttl = self.tools.get(&format!("{}__{}", server, tool))?;
+        if read_only_hint == Some(false) || ResponseCache::has_mutating_name(tool) {
+            return None;
         }
+        Some(Duration::from_secs(own_ttl.unwrap_or(self.ttl_secs)))
+    }
+
+    /// Cet appel est-il une lecture, qui laisse en place le cache de son serveur ? Règle
+    /// plus large que l'admission : `readOnlyHint: false` ou un nom mutant disent non ; un
+    /// outil listé, `readOnlyHint: true` ou un préfixe de lecture disent oui.
+    pub fn is_read(&self, server: &str, tool: &str, read_only_hint: Option<bool>) -> bool {
         if read_only_hint == Some(false) || ResponseCache::has_mutating_name(tool) {
             return false;
         }
-        read_only_hint == Some(true) || ResponseCache::is_cacheable(tool)
+        read_only_hint == Some(true)
+            || ResponseCache::is_cacheable(tool)
+            || self.tools.contains_key(&format!("{}__{}", server, tool))
     }
+}
+
+/// Ce qui autorise l'enregistrement d'une réponse, relevé avant l'appel au serveur.
+#[derive(Debug, Clone, Copy)]
+pub struct Admission {
+    /// `ResponseCache::generation` du serveur avant l'appel.
+    pub generation: u64,
+    /// Durée de vie de l'entrée (`CacheSettings::cache_ttl`).
+    pub ttl: Duration,
 }
 
 #[derive(Debug, Clone)]
@@ -176,6 +261,8 @@ struct Entry {
     value: Value,
     bytes: usize,
     epoch: u64,
+    /// Durée de vie retenue à l'enregistrement (celle de l'outil désigné).
+    ttl: Duration,
     stored_at: Instant,
     last_accessed: Instant,
 }
@@ -281,8 +368,9 @@ impl ResponseCache {
         MUTATING_PATTERNS.iter().any(|p| lower.contains(p))
     }
 
-    /// Returns true if this tool name alone is safe to cache.
-    /// Strictly: idempotent prefix AND no mutating pattern anywhere in the name.
+    /// Returns true if this tool name alone reads: its call keeps the server's cached entries.
+    /// Strictly: idempotent prefix AND no mutating pattern anywhere in the name. It never admits
+    /// a tool to the cache (see `CacheSettings::cache_ttl`).
     pub fn is_cacheable(tool: &str) -> bool {
         if Self::has_mutating_name(tool) {
             return false;
@@ -300,6 +388,7 @@ impl ResponseCache {
         )
     }
 
+    #[cfg(test)]
     pub fn get(
         &self,
         server: &str,
@@ -307,8 +396,20 @@ impl ResponseCache {
         args: &Value,
         epoch: u64,
     ) -> Option<CachedResponse> {
-        let ttl = self.ttl();
-        if ttl.is_zero() {
+        self.get_within(server, tool, args, epoch, self.ttl())
+    }
+
+    /// `ttl` : la durée de l'outil telle que la config en cours la donne
+    /// (`CacheSettings::cache_ttl`), pas celle du jour de l'enregistrement.
+    pub fn get_within(
+        &self,
+        server: &str,
+        tool: &str,
+        args: &Value,
+        epoch: u64,
+        ttl: Duration,
+    ) -> Option<CachedResponse> {
+        if ttl.is_zero() || self.ttl().is_zero() {
             return None;
         }
         let args_canonical = canonical_args(args);
@@ -331,7 +432,7 @@ impl ResponseCache {
         })
     }
 
-    /// À relever avant l'appel au serveur, puis à rendre à `put_if_current`.
+    /// À relever avant l'appel au serveur, puis à rendre à `put_if_current` (`Admission`).
     pub fn generation(&self, server: &str) -> u64 {
         self.store
             .lock()
@@ -341,12 +442,15 @@ impl ResponseCache {
 
     #[cfg(test)]
     pub fn put(&self, server: &str, tool: &str, args: &Value, value: Value, epoch: u64) {
-        let generation = self.generation(server);
-        self.put_if_current(server, tool, args, value, epoch, generation);
+        let admission = Admission {
+            generation: self.generation(server),
+            ttl: self.ttl(),
+        };
+        self.put_if_current(server, tool, args, value, epoch, admission);
     }
 
-    /// N'enregistre rien si le serveur a été invalidé depuis `generation` : la réponse a pu
-    /// être lue avant une écriture qui s'est terminée entre-temps.
+    /// N'enregistre rien si le serveur a été invalidé depuis `admission.generation` : la
+    /// réponse a pu être lue avant une écriture qui s'est terminée entre-temps.
     pub fn put_if_current(
         &self,
         server: &str,
@@ -354,10 +458,10 @@ impl ResponseCache {
         args: &Value,
         value: Value,
         epoch: u64,
-        generation: u64,
+        admission: Admission,
     ) {
-        let ttl = self.ttl();
-        if ttl.is_zero() {
+        let Admission { generation, ttl } = admission;
+        if ttl.is_zero() || self.ttl().is_zero() {
             return;
         }
         if value.get("isError").and_then(|v| v.as_bool()) == Some(true) {
@@ -379,7 +483,7 @@ impl ResponseCache {
             return;
         }
         store.remove(&key);
-        store.retain(|e| e.stored_at.elapsed() <= ttl && e.epoch == epoch);
+        store.retain(|e| e.stored_at.elapsed() <= e.ttl && e.epoch == epoch);
         while !store.entries.is_empty()
             && (store.entries.len() >= self.max_entries
                 || store.total_bytes + bytes > self.max_total_bytes)
@@ -404,6 +508,7 @@ impl ResponseCache {
                 value,
                 bytes,
                 epoch,
+                ttl,
                 stored_at: now,
                 last_accessed: now,
             },
@@ -443,7 +548,10 @@ mod tests {
             &args,
             json!({"items": []}),
             0,
-            generation,
+            Admission {
+                generation,
+                ttl: Duration::from_secs(60),
+            },
         );
         assert!(cache.get("db", "list_items", &args, 0).is_none());
 
@@ -455,7 +563,10 @@ mod tests {
             &args,
             json!({"items": ["x"]}),
             0,
-            generation,
+            Admission {
+                generation,
+                ttl: Duration::from_secs(60),
+            },
         );
         assert_eq!(
             cache.get("db", "list_items", &args, 0).map(|hit| hit.value),
@@ -492,9 +603,9 @@ mod tests {
         assert!(cache.get("s", "get_x", &json!({}), 0).is_none());
         let off = CacheSettings {
             ttl_secs: 0,
-            tools: ["s__get_x".to_string()].into(),
+            tools: [("s__get_x".to_string(), Some(300))].into(),
         };
-        assert!(!off.is_cacheable("s", "get_x", Some(true)));
+        assert_eq!(off.cache_ttl("s", "get_x", Some(true)), None);
 
         // Passage a 0 en cours de route (config rechargee) : les entrees existantes tombent.
         let cache = small(16);
@@ -514,35 +625,161 @@ mod tests {
     }
 
     #[test]
-    fn read_only_hint_decide_avant_le_nom() {
+    fn ni_read_only_hint_ni_le_nom_n_admettent_au_cache() {
         let settings = CacheSettings::default();
-        // true : cacheable meme sans prefixe de lecture.
-        assert!(settings.is_cacheable("context7", "resolve-library-id", Some(true)));
-        assert!(!settings.is_cacheable("context7", "resolve-library-id", None));
-        // true mais nom mutant : jamais.
-        assert!(!settings.is_cacheable("db", "execute_sql", Some(true)));
-        assert!(!settings.is_cacheable("db", "read_then_modify", Some(true)));
-        // false explicite : jamais, meme avec un prefixe de lecture.
-        assert!(!settings.is_cacheable("s", "get_user", Some(false)));
-        // Sans annotation : la regle par nom reste inchangee.
-        assert!(settings.is_cacheable("s", "get_user", None));
-        assert!(!settings.is_cacheable("s", "write_file", None));
+        // « Lecture seule » ne dit pas que la reponse est stable : rien n'entre sans etre liste.
+        assert_eq!(
+            settings.cache_ttl("docs", "resolve-id", Some(true)),
+            None,
+            "readOnlyHint: true ne suffit plus"
+        );
+        assert_eq!(
+            settings.cache_ttl("s", "get_user", None),
+            None,
+            "un prefixe de lecture ne suffit plus"
+        );
+        assert_eq!(settings.cache_ttl("s", "get_user", Some(true)), None);
+        assert_eq!(settings.cache_ttl("deploy", "get_status", Some(true)), None);
+        assert_eq!(settings.cache_ttl("s", "write_file", None), None);
     }
 
     #[test]
-    fn liste_explicite_toujours_cacheable() {
+    fn seuls_les_outils_listes_sont_mis_en_cache() {
         let settings = CacheSettings::from_json(&json!({
             "ttlSecs": 120,
-            "tools": ["context7__resolve-library-id"]
+            "tools": [
+                "docs__resolve-id",
+                {"server": "docs", "tool": "get_page", "ttlSecs": 900},
+                {"server": "wiki", "tool": "search_pages"},
+                "db__execute_sql",
+                "db__read_then_modify",
+                "s__get_user"
+            ]
         }))
         .unwrap();
         assert_eq!(settings.ttl_secs, 120);
-        assert!(settings.is_cacheable("context7", "resolve-library-id", None));
-        assert!(
-            !settings.is_cacheable("autre", "resolve-library-id", None),
-            "le serveur compte"
+        let secs = |server, tool, hint| {
+            settings
+                .cache_ttl(server, tool, hint)
+                .map(|ttl| ttl.as_secs())
+        };
+        // Liste : la duree generale, ou celle de l'entree.
+        assert_eq!(secs("docs", "resolve-id", None), Some(120));
+        assert_eq!(secs("docs", "resolve-id", Some(true)), Some(120));
+        assert_eq!(secs("docs", "get_page", None), Some(900));
+        assert_eq!(secs("wiki", "search_pages", None), Some(120));
+        assert_eq!(secs("autre", "resolve-id", None), None, "le serveur compte");
+        assert_eq!(secs("docs", "query-docs", Some(true)), None);
+        // Garde-fous : meme liste, un nom mutant ou readOnlyHint: false reste un refus.
+        assert_eq!(secs("db", "execute_sql", Some(true)), None);
+        assert_eq!(secs("db", "read_then_modify", None), None);
+        assert_eq!(secs("s", "get_user", Some(false)), None);
+        assert_eq!(secs("s", "get_user", None), Some(120));
+    }
+
+    #[test]
+    fn une_lecture_non_listee_ne_vide_pas_le_cache_de_son_serveur() {
+        let settings = CacheSettings::from_json(&json!({"tools": ["docs__resolve-id"]})).unwrap();
+        // Lectures : par le nom, par readOnlyHint ou par la liste.
+        assert!(settings.is_read("s", "get_user", None));
+        assert!(settings.is_read("docs", "query-docs", Some(true)));
+        assert!(settings.is_read("docs", "resolve-id", None));
+        // Tout le reste vide le cache du serveur.
+        assert!(!settings.is_read("docs", "query-docs", None));
+        assert!(!settings.is_read("s", "get_user", Some(false)));
+        assert!(!settings.is_read("s", "write_file", None));
+        assert!(!settings.is_read("db", "execute_sql", Some(true)));
+    }
+
+    #[test]
+    fn duree_propre_a_une_entree() {
+        let cache = small(16);
+        let args = json!({});
+        let admission = |cache: &ResponseCache, secs| Admission {
+            generation: cache.generation("docs"),
+            ttl: Duration::from_secs(secs),
+        };
+        cache.put_if_current(
+            "docs",
+            "get_page",
+            &args,
+            json!("page"),
+            0,
+            admission(&cache, 900),
         );
-        assert!(!settings.is_cacheable("context7", "query-docs", None));
+        std::thread::sleep(Duration::from_millis(20));
+        // Servie tant que la duree de l'outil n'est pas depassee, quelle que soit la generale.
+        assert!(cache
+            .get_within("docs", "get_page", &args, 0, Duration::from_secs(900))
+            .is_some());
+        // La config rechargee raccourcit la duree : l'entree plus vieille n'est plus servie.
+        assert!(cache
+            .get_within("docs", "get_page", &args, 0, Duration::from_millis(5))
+            .is_none());
+        assert!(
+            cache
+                .get_within("docs", "get_page", &args, 0, Duration::from_secs(900))
+                .is_none(),
+            "une entree perimee est retiree"
+        );
+        // Une entree a duree courte ne survit pas au menage du prochain enregistrement.
+        cache.put_if_current(
+            "docs",
+            "get_page",
+            &args,
+            json!("page"),
+            0,
+            Admission {
+                generation: cache.generation("docs"),
+                ttl: Duration::from_millis(5),
+            },
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        cache.put_if_current(
+            "docs",
+            "get_other",
+            &args,
+            json!("x"),
+            0,
+            admission(&cache, 900),
+        );
+        assert_eq!(cache.store.lock().unwrap().entries.len(), 1);
+        // Cache coupe (ttlSecs general a 0) : rien, meme avec une duree propre.
+        cache.set_ttl_secs(0);
+        cache.put_if_current(
+            "docs",
+            "get_page",
+            &args,
+            json!("page"),
+            0,
+            admission(&cache, 900),
+        );
+        assert!(cache
+            .get_within("docs", "get_page", &args, 0, Duration::from_secs(900))
+            .is_none());
+    }
+
+    #[test]
+    fn la_liste_se_reecrit_sans_perte() {
+        let written = json!([
+            {"server": "docs", "tool": "get_page", "ttlSecs": 900},
+            "docs__resolve-id",
+            {"server": "wiki", "tool": "search_pages"}
+        ]);
+        let settings = CacheSettings::from_json(&json!({"tools": written})).unwrap();
+        let listed = settings.tools_json();
+        assert_eq!(
+            listed,
+            vec![
+                json!({"server": "docs", "tool": "get_page", "ttlSecs": 900}),
+                json!("docs__resolve-id"),
+                json!("wiki__search_pages"),
+            ]
+        );
+        assert_eq!(
+            CacheSettings::from_json(&json!({"tools": listed})).unwrap(),
+            settings
+        );
     }
 
     #[test]
@@ -573,6 +810,12 @@ mod tests {
             json!({"tools": ["resolve-library-id"]}),
             json!({"tools": ["__outil"]}),
             json!({"tools": [42]}),
+            json!({"tools": [{"server": "docs"}]}),
+            json!({"tools": [{"server": "", "tool": "get_page"}]}),
+            json!({"tools": [{"server": "docs", "tool": "get_page", "ttlSecs": 0}]}),
+            json!({"tools": [{"server": "docs", "tool": "get_page", "ttlSecs": 3601}]}),
+            json!({"tools": [{"server": "docs", "tool": "get_page", "ttlSecs": "60"}]}),
+            json!({"tools": [{"server": "docs", "tool": "get_page", "ttl": 60}]}),
         ] {
             assert!(
                 CacheSettings::from_json(&invalid).is_err(),

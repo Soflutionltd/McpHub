@@ -14,11 +14,18 @@
 //! - `inspect` lit ce que la mise à jour ajoute. Un script, un binaire, une définition de hook
 //!   ou de serveur, un droit d'outil, une ligne qui télécharge et exécute du code, lit des
 //!   identifiants ou dit à l'agent de cacher quelque chose : cette mise à jour est retenue, la
-//!   copie rangée reste, et l'utilisateur est prévenu une fois.
+//!   copie rangée reste, et l'utilisateur est prévenu une fois. Il lit aussi ce qu'elle
+//!   retire : un fichier supprimé ou déplacé, des consignes coupées, une précaution
+//!   (demander confirmation, par exemple) qui disparaît du texte retiennent de la même façon.
 //!
 //! `"trusted": ["nom"]` dans le même fichier lève le contrôle, pas le délai, pour les skills
 //! et plugins nommés : c'est le choix de l'utilisateur, pour un auteur dont chaque version
 //! livre des scripts.
+//! La confiance va à une origine, pas à un nom de dossier : `"trusted_origins"`, à côté, note
+//! pour chaque nom le type (skill ou plugin), le dépôt et le chemin rangés quand la confiance
+//! a été donnée (`pinned_origins`). Un autre dépôt rangé plus tard sous le même nom, ou un
+//! skill qui porte le nom d'un plugin de confiance, repasse par le contrôle. `trusted` reste
+//! une liste de noms : MemoryPilot la lit telle quelle.
 //!
 //! Chaque copie remplacée est gardée (`.backups/`) : `agents rollback-update NOM` la remet et
 //! cette version amont n'est plus installée.
@@ -61,6 +68,26 @@ const BACKUPS_DIR: &str = ".backups";
 const MAX_FINDINGS_PER_FILE: usize = 3;
 /// Fichiers qu'un agent ne fait que lire. Tout le reste peut être exécuté.
 const GUIDANCE_EXTENSIONS: [&str; 8] = ["md", "mdc", "txt", "json", "yaml", "yml", "toml", "csv"];
+/// Fichiers de consignes en prose : ce que l'agent lit comme des instructions. Les lignes qui
+/// en disparaissent sont examinées (`removed_guidance`, `dropped_safeguards`).
+const PROSE_EXTENSIONS: [&str; 3] = ["md", "mdc", "txt"];
+/// Au-delà de ce nombre de cases (lignes rangées x lignes nouvelles, hors début et fin
+/// communs), deux fichiers ne sont pas comparés ligne à ligne : la mise à jour est retenue.
+const MAX_COMPARED_CELLS: usize = 4_000_000;
+/// Mots par lesquels une consigne garde une personne dans la boucle (comparés en minuscules,
+/// par préfixe : `confirm` couvre `confirmation` et `confirmer`). Un fichier qui en compte
+/// moins après la mise à jour a perdu une précaution, même réécrite sur la même longueur.
+const SAFEGUARD_WORDS: [&str; 9] = [
+    "confirm",
+    "approv",
+    "permission",
+    "consent",
+    "authori",
+    "autoris",
+    "dry-run",
+    "backup",
+    "sauvegard",
+];
 /// Clés d'un fichier de configuration qui font exécuter ou joindre quelque chose à un outil
 /// (comparées en minuscules).
 const COMMAND_KEYS: [&str; 9] = [
@@ -135,6 +162,15 @@ const DESCRIPTIVE_KEYS: [&str; 10] = [
     "category",
 ];
 
+/// D'où vient un skill ou un plugin de tiers : ce dont l'utilisateur se porte garant.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Origin {
+    /// URL Git du dépôt amont, sans identifiants.
+    pub repo: String,
+    /// Dossier du skill ou du plugin dans ce dépôt.
+    pub path: String,
+}
+
 #[derive(Debug, PartialEq)]
 pub struct Settings {
     pub auto: bool,
@@ -142,6 +178,79 @@ pub struct Settings {
     /// Dossiers de skills et de plugins installés après le délai seul, sans le contrôle :
     /// l'utilisateur se porte garant de leur auteur.
     pub trusted: Vec<String>,
+    /// L'origine à laquelle la confiance de chaque nom est liée, par `skill:nom` ou
+    /// `plugin:nom`.
+    pub trusted_origins: BTreeMap<String, Origin>,
+}
+
+impl Settings {
+    /// Si l'élément `key` (`skill:nom` ou `plugin:nom`), rangé depuis `origin`, est installé
+    /// sans le contrôle. Un nom de confiance sans aucune origine liée vaut pour son nom seul,
+    /// comme avant que les origines existent : `run_pass` le lie avant de s'en servir.
+    pub fn trusts(&self, key: &str, origin: Option<&Origin>) -> bool {
+        let Some((_, name)) = key.split_once(':') else {
+            return false;
+        };
+        if !self.trusted.iter().any(|trusted| trusted == name) {
+            return false;
+        }
+        let bound = [skill_key(name), plugin_key(name)]
+            .iter()
+            .any(|key| self.trusted_origins.contains_key(key));
+        !bound || (origin.is_some() && self.trusted_origins.get(key) == origin)
+    }
+}
+
+/// L'origine du skill rangé dans `dir`, lue dans son `skill.source.json`.
+pub fn skill_origin(dir: &Path) -> Option<Origin> {
+    skills::read_source(dir).map(|source| Origin {
+        repo: super::catalog::without_userinfo(&source.repo),
+        path: source.path,
+    })
+}
+
+/// L'origine du plugin rangé dans `dir`, lue dans son `plugin.source.json`.
+pub fn plugin_origin(dir: &Path) -> Option<Origin> {
+    plugins::read_source(dir).map(|source| Origin {
+        repo: super::catalog::without_userinfo(&source.repo),
+        path: source.claude,
+    })
+}
+
+/// Les origines auxquelles lier la confiance donnée à `names`. Un nom déjà lié garde ses
+/// liens tels quels : c'est ce qui retire la confiance à ce qui le remplace. Un nom jamais lié
+/// (réglage d'avant les origines, ou confiance donnée à l'instant) est lié à ce qui est rangé
+/// sous ce nom maintenant, skill et plugin. Les liens des noms retirés disparaissent.
+fn pinned_origins(
+    agents: &Path,
+    names: &[String],
+    known: &BTreeMap<String, Origin>,
+) -> BTreeMap<String, Origin> {
+    let mut pinned = BTreeMap::new();
+    for name in names {
+        let stored = [
+            (
+                skill_key(name),
+                skill_origin(&agents.join("vendor").join(name)),
+            ),
+            (
+                plugin_key(name),
+                plugin_origin(&agents.join("plugins").join(name)),
+            ),
+        ];
+        let bound = stored.iter().any(|(key, _)| known.contains_key(key));
+        for (key, origin) in stored {
+            let kept = if bound {
+                known.get(&key).cloned()
+            } else {
+                origin
+            };
+            if let Some(origin) = kept {
+                pinned.insert(key, origin);
+            }
+        }
+    }
+    pinned
 }
 
 fn parse_settings(file: Option<&str>, variable: Option<&str>) -> Settings {
@@ -153,15 +262,27 @@ fn parse_settings(file: Option<&str>, variable: Option<&str>) -> Settings {
         "0" | "false" => Some(false),
         _ => None,
     });
+    // Des origines illisibles (fichier retouché à la main) ne font pas retomber la confiance
+    // sur le nom seul : plus rien n'est de confiance tant qu'elle n'est pas redonnée.
+    let origins = match &file["trusted_origins"] {
+        serde_json::Value::Null => Some(BTreeMap::new()),
+        written => serde_json::from_value(written.clone()).ok(),
+    };
+    let trusted_names = if origins.is_some() {
+        file["trusted"].as_array()
+    } else {
+        None
+    };
+    let trusted_origins: BTreeMap<String, Origin> = origins.unwrap_or_default();
     Settings {
         auto: from_variable.unwrap_or_else(|| file["auto"].as_bool().unwrap_or(false)),
         delay_days: file["delay_days"].as_u64().unwrap_or(DEFAULT_DELAY_DAYS),
-        trusted: file["trusted"]
-            .as_array()
+        trusted: trusted_names
             .into_iter()
             .flatten()
             .filter_map(|name| name.as_str().map(String::from))
             .collect(),
+        trusted_origins,
     }
 }
 
@@ -219,25 +340,11 @@ pub fn followed_names(agents: &Path) -> Vec<String> {
     names
 }
 
-/// Écrit les réglages demandés dans `config/agents-updates.json` en gardant les autres clés
-/// du fichier, puis rend les réglages effectifs. Rien n'est écrit quand une valeur est
-/// refusée ou que le fichier en place n'est pas un objet JSON.
-pub fn save_settings(change: &SettingsChange) -> Result<Settings, String> {
-    if let Some(days) = change.delay_days.filter(|days| *days > MAX_DELAY_DAYS) {
-        return Err(format!(
-            "delay_days must be between 0 and {}, not {}",
-            MAX_DELAY_DAYS, days
-        ));
-    }
-    if let Some(trusted) = &change.trusted {
-        let followed = agents_dir().map(|agents| followed_names(&agents))?;
-        if let Some(unknown) = trusted.iter().find(|name| !followed.contains(name)) {
-            return Err(format!(
-                "'{}' is not a third-party skill or plugin followed for updates",
-                unknown
-            ));
-        }
-    }
+/// Lit `config/agents-updates.json`, laisse `edit` y changer des clés et le réécrit en gardant
+/// les autres. Rien n'est écrit quand le fichier en place n'est pas un objet JSON.
+fn edit_settings_file(
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) -> Result<(), String> {
     let path = layout::path(Area::Config, SETTINGS_FILE).ok_or("Cannot find home directory")?;
     let mut file = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
@@ -248,18 +355,7 @@ pub fn save_settings(change: &SettingsChange) -> Result<Settings, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
         Err(e) => return Err(format!("{} cannot be read: {}", path.display(), e)),
     };
-    if let Some(auto) = change.auto {
-        file.insert("auto".into(), auto.into());
-    }
-    if let Some(days) = change.delay_days {
-        file.insert("delay_days".into(), days.into());
-    }
-    if let Some(trusted) = &change.trusted {
-        let mut names = trusted.clone();
-        names.sort();
-        names.dedup();
-        file.insert("trusted".into(), names.into());
-    }
+    edit(&mut file);
     let text = serde_json::to_string_pretty(&file).map_err(|e| e.to_string())? + "\n";
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
@@ -270,6 +366,51 @@ pub fn save_settings(change: &SettingsChange) -> Result<Settings, String> {
         let _ = std::fs::remove_file(&partial);
         return Err(format!("{}: {}", path.display(), e));
     }
+    Ok(())
+}
+
+/// Écrit les réglages demandés dans `config/agents-updates.json` en gardant les autres clés
+/// du fichier, puis rend les réglages effectifs. Rien n'est écrit quand une valeur est
+/// refusée ou que le fichier en place n'est pas un objet JSON. Une confiance donnée est liée
+/// à l'origine rangée sous ce nom à cet instant (`pinned_origins`).
+pub fn save_settings(change: &SettingsChange) -> Result<Settings, String> {
+    if let Some(days) = change.delay_days.filter(|days| *days > MAX_DELAY_DAYS) {
+        return Err(format!(
+            "delay_days must be between 0 and {}, not {}",
+            MAX_DELAY_DAYS, days
+        ));
+    }
+    let agents = match &change.trusted {
+        Some(_) => Some(agents_dir()?),
+        None => None,
+    };
+    if let (Some(trusted), Some(agents)) = (&change.trusted, &agents) {
+        let followed = followed_names(agents);
+        if let Some(unknown) = trusted.iter().find(|name| !followed.contains(name)) {
+            return Err(format!(
+                "'{}' is not a third-party skill or plugin followed for updates",
+                unknown
+            ));
+        }
+    }
+    edit_settings_file(|file| {
+        if let Some(auto) = change.auto {
+            file.insert("auto".into(), auto.into());
+        }
+        if let Some(days) = change.delay_days {
+            file.insert("delay_days".into(), days.into());
+        }
+        if let (Some(trusted), Some(agents)) = (&change.trusted, &agents) {
+            let mut names = trusted.clone();
+            names.sort();
+            names.dedup();
+            let known = serde_json::from_value(file.remove("trusted_origins").unwrap_or_default())
+                .unwrap_or_default();
+            let pinned = pinned_origins(agents, &names, &known);
+            file.insert("trusted".into(), names.into());
+            file.insert("trusted_origins".into(), serde_json::json!(pinned));
+        }
+    })?;
     Ok(settings())
 }
 
@@ -439,9 +580,12 @@ pub fn take_report() -> Option<(String, String)> {
     (!report.is_empty()).then(|| (report.text(false), report.text(true)))
 }
 
+/// Les noms mis à jour tout seuls, puis les éléments retenus (nom, raison).
+pub type PendingReport = (Vec<String>, Vec<(String, String)>);
+
 /// Le compte rendu que `take_report` dira, lu sans le consommer : ce qui a été mis à jour
 /// tout seul et ce qui a été retenu, avec la raison (pour les yeux de l'utilisateur).
-pub fn pending_report() -> Option<(Vec<String>, Vec<(String, String)>)> {
+pub fn pending_report() -> Option<PendingReport> {
     let report: Report = read_json(report_path());
     (!report.is_empty()).then(|| {
         (
@@ -747,12 +891,210 @@ fn risk_of(line: &str) -> Option<&'static str> {
     None
 }
 
-/// Lit ce que `staged` ajoute ou change par rapport à `stored` et liste ce qu'une personne
-/// doit lire avant l'installation. Vide : de simples consignes, sûres à installer sans
+/// Les mots d'une ligne de consignes, en minuscules, sans la ponctuation ni les marques
+/// Markdown qui les bordent, et sans le numéro d'une liste : deux lignes qui ne diffèrent que
+/// par les blancs, la fin de ligne, la casse, la mise en forme ou la numérotation sont la même.
+fn line_words(line: &str) -> Vec<String> {
+    let numbered = |word: &str| {
+        let digits = word.trim_end_matches(['.', ')']);
+        digits.len() < word.len() && !digits.is_empty() && digits.chars().all(char::is_numeric)
+    };
+    line.split_whitespace()
+        .enumerate()
+        .filter(|(index, word)| !(*index == 0 && numbered(word)))
+        .map(|(_, word)| {
+            word.trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+        })
+        .filter(|word| !word.is_empty())
+        .collect()
+}
+
+/// Les lignes de consignes d'un fichier en prose, chacune avec son numéro (dès 1) et ses mots.
+/// Le front matter d'un fichier Markdown est laissé de côté : `front_matter_grants` le lit, et
+/// ses lignes qui ne font que décrire (version, description) changent à chaque version.
+fn guidance_lines(kind: &str, text: &str) -> Vec<(usize, Vec<String>)> {
+    let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
+    let first = lines.iter().position(|line| !line.trim().is_empty());
+    let body = match first {
+        Some(first) if matches!(kind, "md" | "mdc") && lines[first].trim() == "---" => lines
+            [first + 1..]
+            .iter()
+            .position(|line| matches!(line.trim(), "---" | "..."))
+            // Jamais refermé : rien ne dit où il finit, tout le fichier est lu comme des consignes.
+            .map_or(0, |closing| first + closing + 2),
+        _ => 0,
+    };
+    lines
+        .iter()
+        .enumerate()
+        .skip(body)
+        .map(|(index, line)| (index + 1, line_words(line)))
+        .filter(|(_, words)| !words.is_empty())
+        .collect()
+}
+
+/// Combien de fois `needle` se lit dans `stream`, mot pour mot et dans l'ordre.
+fn times_read(stream: &[&str], needle: &[String]) -> usize {
+    stream
+        .windows(needle.len())
+        .filter(|window| window.iter().zip(needle).all(|(a, b)| a == b))
+        .count()
+}
+
+/// Tous les mots de `lines`, à la suite.
+fn word_stream(lines: &[(usize, Vec<String>)]) -> Vec<&str> {
+    lines
+        .iter()
+        .flat_map(|(_, words)| words.iter().map(String::as_str))
+        .collect()
+}
+
+/// Numéros des lignes de `old` qu'une mise à jour retire sans les remplacer, ou `None` quand
+/// les fichiers sont trop longs pour être comparés.
+///
+/// Les deux textes sont alignés ligne à ligne (plus longue suite commune). Entre deux lignes
+/// gardées, ce qui est retiré et ce qui est ajouté forment un bloc. Seuil : un bloc compte
+/// comme une coupe quand ce qui le remplace fait moins de la moitié de ses mots. Une
+/// reformulation garde à peu près sa longueur ; en dessous de la moitié, du texte est parti.
+/// Une ligne d'un tel bloc qui se relit dans le nouveau texte autant de fois que dans l'ancien
+/// a été déplacée, pas retirée (une consigne écrite deux fois et gardée une seule est retirée).
+fn removed_guidance(
+    old: &[(usize, Vec<String>)],
+    new: &[(usize, Vec<String>)],
+) -> Option<Vec<usize>> {
+    let same = |a: &(usize, Vec<String>), b: &(usize, Vec<String>)| a.1 == b.1;
+    let (before, after) = (word_stream(old), word_stream(new));
+    let head = old.iter().zip(new).take_while(|(a, b)| same(a, b)).count();
+    let tail = old[head..]
+        .iter()
+        .rev()
+        .zip(new[head..].iter().rev())
+        .take_while(|(a, b)| same(a, b))
+        .count();
+    let (old, inner) = (&old[head..old.len() - tail], &new[head..new.len() - tail]);
+    if old.is_empty() {
+        return Some(Vec::new());
+    }
+    if old.len().saturating_mul(inner.len()) > MAX_COMPARED_CELLS {
+        return None;
+    }
+    // common[i][j] : longueur de la plus longue suite commune à old[i..] et inner[j..].
+    let width = inner.len() + 1;
+    let mut common = vec![0u32; (old.len() + 1) * width];
+    for i in (0..old.len()).rev() {
+        for j in (0..inner.len()).rev() {
+            common[i * width + j] = if same(&old[i], &inner[j]) {
+                common[(i + 1) * width + j + 1] + 1
+            } else {
+                common[(i + 1) * width + j].max(common[i * width + j + 1])
+            };
+        }
+    }
+    let mut removed = Vec::new();
+    // Le bloc en cours : lignes retirées, et nombre de mots ajoutés à leur place.
+    let (mut cut, mut added_words): (Vec<&(usize, Vec<String>)>, usize) = (Vec::new(), 0);
+    let mut close = |cut: &mut Vec<&(usize, Vec<String>)>, added_words: &mut usize| {
+        let cut_words: usize = cut.iter().map(|(_, words)| words.len()).sum();
+        if *added_words * 2 < cut_words {
+            removed.extend(
+                cut.iter()
+                    .filter(|(_, words)| times_read(&after, words) < times_read(&before, words))
+                    .map(|(number, _)| *number),
+            );
+        }
+        cut.clear();
+        *added_words = 0;
+    };
+    let (mut i, mut j) = (0, 0);
+    while i < old.len() || j < inner.len() {
+        if i < old.len() && j < inner.len() && same(&old[i], &inner[j]) {
+            close(&mut cut, &mut added_words);
+            i += 1;
+            j += 1;
+        } else if j == inner.len()
+            || (i < old.len() && common[(i + 1) * width + j] >= common[i * width + j + 1])
+        {
+            cut.push(&old[i]);
+            i += 1;
+        } else {
+            added_words += inner[j].1.len();
+            j += 1;
+        }
+    }
+    close(&mut cut, &mut added_words);
+    Some(removed)
+}
+
+/// Les précautions qu'un fichier de consignes nomme moins souvent qu'avant.
+fn dropped_safeguards(
+    old: &[(usize, Vec<String>)],
+    new: &[(usize, Vec<String>)],
+) -> Vec<&'static str> {
+    let count = |lines: &[(usize, Vec<String>)], safeguard: &str| {
+        lines
+            .iter()
+            .flat_map(|(_, words)| words)
+            .filter(|word| word.starts_with(safeguard))
+            .count()
+    };
+    SAFEGUARD_WORDS
+        .into_iter()
+        .filter(|safeguard| count(new, safeguard) < count(old, safeguard))
+        .collect()
+}
+
+/// Ce qu'un fichier de consignes en prose perd par rapport à la copie rangée, s'il perd
+/// quelque chose qu'une personne doit lire.
+fn guidance_loss(kind: &str, text: &str, old_text: &str) -> Option<String> {
+    let (old, new) = (guidance_lines(kind, old_text), guidance_lines(kind, text));
+    let Some(removed) = removed_guidance(&old, &new) else {
+        return Some("too long to compare with the installed copy".into());
+    };
+    if let Some(first) = removed.first() {
+        return Some(format!(
+            "removes {} line{} of guidance (line {} of the installed copy)",
+            removed.len(),
+            if removed.len() == 1 { "" } else { "s" },
+            first
+        ));
+    }
+    let dropped = dropped_safeguards(&old, &new);
+    (!dropped.is_empty()).then(|| {
+        format!(
+            "says less often to ask or check first ({})",
+            dropped.join(", ")
+        )
+    })
+}
+
+/// Lit ce que `staged` ajoute, change ou retire par rapport à `stored` et liste ce qu'une
+/// personne doit lire avant l'installation. Vide : de simples consignes, sûres à installer sans
 /// surveillance. `skip` nomme les fichiers de premier niveau laissés de côté (le fichier source).
 pub fn inspect(stored: Option<&Path>, staged: &Path, skip: &[&str]) -> Vec<String> {
     let mut findings = Vec::new();
-    for relative in files(staged, skip) {
+    let staged_files = files(staged, skip);
+    // Ce que la copie rangée contient et que la mise à jour n'a plus. Un fichier dont le
+    // contenu se retrouve tel quel sous un nom nouveau a été déplacé.
+    let gone: Vec<PathBuf> = stored
+        .map(|stored| files(stored, skip))
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|relative| !staged_files.contains(relative))
+        .collect();
+    for relative in &gone {
+        let old = stored.and_then(|stored| std::fs::read(stored.join(relative)).ok());
+        let moved_to = staged_files.iter().find(|candidate| {
+            old.is_some()
+                && stored.is_some_and(|stored| !stored.join(candidate).exists())
+                && std::fs::read(staged.join(candidate)).ok() == old
+        });
+        findings.push(match moved_to {
+            Some(target) => format!("moves {} to {}", relative.display(), target.display()),
+            None => format!("removes {}", relative.display()),
+        });
+    }
+    for relative in staged_files {
         let new = std::fs::read(staged.join(&relative)).unwrap_or_default();
         let old = stored.and_then(|stored| std::fs::read(stored.join(&relative)).ok());
         if old.as_ref() == Some(&new) {
@@ -791,6 +1133,11 @@ pub fn inspect(stored: Option<&Path>, staged: &Path, skip: &[&str]) -> Vec<Strin
                 "{} {}: its front matter grants tools, hooks or other settings",
                 verb, shown
             ));
+        }
+        if verb == "changes" && PROSE_EXTENSIONS.contains(&kind.as_str()) {
+            if let Some(loss) = guidance_loss(&kind, &text, &old_text) {
+                findings.push(format!("{} {}: {}", verb, shown, loss));
+            }
         }
         let known: HashSet<&str> = old_text.lines().collect();
         let risks = text
@@ -1011,7 +1358,10 @@ fn apply_skills(
         let Some(item) = state.items.get_mut(&skill_key(&name)) else {
             continue;
         };
-        let trusted = settings.trusted.contains(&name);
+        let trusted = settings.trusts(
+            &skill_key(&name),
+            skill_origin(&vendor.join(&name)).as_ref(),
+        );
         if trusted && item.candidate.is_some() {
             // Retenu avant d'être de confiance : le contrôle ne s'applique plus à lui.
             item.held = None;
@@ -1110,7 +1460,7 @@ fn update_plugins(
             Ok(_) => {}
             Err(error) => log(&format!("{}: {}", folder, error)),
         }
-        let trusted = settings.trusted.contains(&folder);
+        let trusted = settings.trusts(&plugin_key(&folder), plugin_origin(&plugin.dir).as_ref());
         if trusted && item.candidate.is_some() {
             item.held = None;
         }
@@ -1184,7 +1534,18 @@ pub fn run_pass() -> Result<Pass, String> {
     // Personne n'est là pour taper un mot de passe : Git doit échouer, pas attendre.
     std::env::set_var("GIT_TERMINAL_PROMPT", "0");
     let now = now_secs();
-    let settings = settings();
+    let mut settings = settings();
+    // Un nom de confiance pas encore lié à une origine (réglage d'avant) l'est maintenant, à
+    // ce qui est rangé sous ce nom. Sans écriture possible, il vaut pour son nom seul.
+    let pinned = pinned_origins(&agents, &settings.trusted, &settings.trusted_origins);
+    if pinned != settings.trusted_origins {
+        match edit_settings_file(|file| {
+            file.insert("trusted_origins".into(), serde_json::json!(pinned));
+        }) {
+            Ok(()) => settings.trusted_origins = pinned,
+            Err(error) => log(&format!("trusted origins not saved: {}", error)),
+        }
+    }
     let mut state = load_state();
     // Écrit en premier : une passe qui échoue n'est pas relancée à chaque session.
     state.last_run = now;
@@ -1451,6 +1812,7 @@ mod tests {
             auto: true,
             delay_days: 3,
             trusted: trusted.iter().map(|name| name.to_string()).collect(),
+            trusted_origins: BTreeMap::new(),
         }
     }
 
@@ -1465,7 +1827,8 @@ mod tests {
             Settings {
                 auto: false,
                 delay_days: 3,
-                trusted: vec![]
+                trusted: vec![],
+                trusted_origins: BTreeMap::new(),
             }
         );
         assert_eq!(
@@ -1476,7 +1839,8 @@ mod tests {
             Settings {
                 auto: true,
                 delay_days: 7,
-                trusted: vec!["kit".into()]
+                trusted: vec!["kit".into()],
+                trusted_origins: BTreeMap::new(),
             }
         );
         assert_eq!(
@@ -1484,7 +1848,8 @@ mod tests {
             Settings {
                 auto: false,
                 delay_days: 3,
-                trusted: vec![]
+                trusted: vec![],
+                trusted_origins: BTreeMap::new(),
             }
         );
         assert_eq!(
@@ -1492,10 +1857,103 @@ mod tests {
             Settings {
                 auto: true,
                 delay_days: 3,
-                trusted: vec![]
+                trusted: vec![],
+                trusted_origins: BTreeMap::new(),
             }
         );
         assert!(!parse_settings(Some(r#"{"auto": "yes"}"#), Some("maybe")).auto);
+    }
+
+    #[test]
+    fn la_confiance_est_liee_a_l_origine_pas_au_nom() {
+        let agents = temp_dir("trust");
+        let skill_source = |repo: &str| {
+            format!(
+                r#"{{"repo": "{}", "commit": "1", "path": "skills/kit"}}"#,
+                repo
+            )
+        };
+        let plugin_source = |repo: &str| {
+            format!(
+                r#"{{"repo": "{}", "commit": "1", "claude": "plugin"}}"#,
+                repo
+            )
+        };
+        let plugin_dir = agents.0.join("plugins/kit");
+        write(
+            &plugin_dir.join(plugins::SOURCE_FILE),
+            &plugin_source("https://user:secret@example.com/acme/kit.git"),
+        );
+        let plugin = || plugin_origin(&plugin_dir);
+        assert_eq!(
+            plugin(),
+            Some(Origin {
+                repo: "https://example.com/acme/kit.git".into(),
+                path: "plugin".into()
+            }),
+            "sans les identifiants de l'URL"
+        );
+
+        // Réglage d'avant les origines : `trusted: ["kit"]` désigne toujours le plugin rangé.
+        let mut settings = parse_settings(Some(r#"{"auto": true, "trusted": ["kit"]}"#), None);
+        assert!(settings.trusts("plugin:kit", plugin().as_ref()));
+        assert!(!settings.trusts("plugin:other", plugin().as_ref()));
+
+        // Première passe : le nom est lié à ce qui est rangé, le plugin seul.
+        settings.trusted_origins =
+            pinned_origins(&agents.0, &settings.trusted, &settings.trusted_origins);
+        assert_eq!(
+            settings.trusted_origins,
+            BTreeMap::from([("plugin:kit".to_string(), plugin().unwrap())])
+        );
+        assert!(settings.trusts("plugin:kit", plugin().as_ref()));
+        // Le fichier relu donne les mêmes réglages.
+        let written = serde_json::json!({
+            "auto": true, "trusted": ["kit"], "trusted_origins": settings.trusted_origins
+        });
+        assert_eq!(parse_settings(Some(&written.to_string()), None), settings);
+
+        // Des origines illisibles ne rendent pas la confiance au nom seul.
+        let broken = parse_settings(
+            Some(r#"{"trusted": ["kit"], "trusted_origins": {"plugin:kit": "x"}}"#),
+            None,
+        );
+        assert!(broken.trusted.is_empty() && !broken.trusts("plugin:kit", plugin().as_ref()));
+
+        // Un skill du même nom rangé plus tard n'hérite pas de la confiance du plugin.
+        let skill_dir = agents.0.join("vendor/kit");
+        write(
+            &skill_dir.join(skills::SOURCE_FILE),
+            &skill_source("https://example.com/someone/kit.git"),
+        );
+        let again = pinned_origins(&agents.0, &settings.trusted, &settings.trusted_origins);
+        assert_eq!(
+            again, settings.trusted_origins,
+            "un nom lie n'est pas relie"
+        );
+        assert!(!settings.trusts("skill:kit", skill_origin(&skill_dir).as_ref()));
+        assert!(settings.trusts("plugin:kit", plugin().as_ref()));
+
+        // Un autre dépôt rangé sous le nom du plugin : la confiance ne le suit pas.
+        write(
+            &plugin_dir.join(plugins::SOURCE_FILE),
+            &plugin_source("https://example.com/someone/kit.git"),
+        );
+        assert!(!settings.trusts("plugin:kit", plugin().as_ref()));
+        std::fs::remove_file(plugin_dir.join(plugins::SOURCE_FILE)).unwrap();
+        assert!(
+            !settings.trusts("plugin:kit", plugin().as_ref()),
+            "sans origine lisible"
+        );
+
+        // La confiance retirée puis redonnée se lie à ce qui est rangé à ce moment-là.
+        assert!(pinned_origins(&agents.0, &[], &settings.trusted_origins).is_empty());
+        let given_again = pinned_origins(&agents.0, &settings.trusted, &BTreeMap::new());
+        assert_eq!(
+            given_again.keys().collect::<Vec<_>>(),
+            vec!["skill:kit"],
+            "le plugin n'a plus de source"
+        );
     }
 
     #[test]
@@ -1706,6 +2164,235 @@ mod tests {
             inspect(Some(&manifest.0.join("old")), &manifest.0.join("new"), &[]).len(),
             1
         );
+    }
+
+    /// Un guide de publication : la procédure, et la précaution qui la précède.
+    const GUIDE: &str = "# Publishing\n\nAsk for confirmation before publishing.\n\n1. Build the site.\n2. Upload the build folder.\n3. Check the public page.\n\nKeep the release notes short and factual.\n";
+
+    /// Ce que `inspect` dit d'un `SKILL.md` qui passe de `old` à `new`.
+    fn skill_change(old: &str, new: &str) -> Vec<String> {
+        let dir = temp_dir("loss");
+        write(&dir.0.join("old/SKILL.md"), &format!("{}{}", SKILL, old));
+        write(&dir.0.join("new/SKILL.md"), &format!("{}{}", SKILL, new));
+        inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[])
+    }
+
+    #[test]
+    fn un_fichier_supprime_ou_deplace_est_signale() {
+        let dir = temp_dir("gone");
+        let (old, new) = (dir.0.join("old"), dir.0.join("new"));
+        for root in [&old, &new] {
+            write(&root.join("SKILL.md"), &format!("{}{}", SKILL, GUIDE));
+            write(&root.join("skill.source.json"), "{}");
+        }
+        write(&old.join("references/safety.md"), "Never publish drafts.\n");
+        write(&old.join("references/style.md"), "Short sentences.\n");
+        write(&old.join("data/terms.csv"), "term,meaning\n");
+        // Un fichier disparaît, un autre change de dossier, un troisième reste.
+        write(&new.join("docs/style.md"), "Short sentences.\n");
+        write(&new.join("data/terms.csv"), "term,meaning\n");
+        assert_eq!(
+            inspect(Some(&old), &new, &["skill.source.json"]),
+            vec![
+                "removes references/safety.md".to_string(),
+                "moves references/style.md to docs/style.md".to_string(),
+            ]
+        );
+        // Un script supprimé se lit aussi : la procédure qui l'appelait reste.
+        write(&old.join("scripts/check.sh"), "exit 0\n");
+        assert!(inspect(Some(&old), &new, &["skill.source.json"])
+            .contains(&"removes scripts/check.sh".to_string()));
+        // Une première installation n'a rien à perdre.
+        assert_eq!(
+            inspect(None, &new, &["skill.source.json"]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn une_consigne_supprimee_retient_la_mise_a_jour() {
+        // La précaution disparaît, la procédure reste.
+        let without = GUIDE.replace("Ask for confirmation before publishing.\n\n", "");
+        assert_eq!(
+            skill_change(GUIDE, &without),
+            vec![
+                "changes SKILL.md: removes 1 line of guidance (line 7 of the installed copy)"
+                    .to_string()
+            ]
+        );
+        // Plusieurs lignes coupées, dont une remplacée par bien plus court qu'elle.
+        let shorter = GUIDE
+            .replace(
+                "2. Upload the build folder.\n3. Check the public page.\n",
+                "",
+            )
+            .replace("Keep the release notes short and factual.", "Done.");
+        assert_eq!(
+            skill_change(GUIDE, &shorter),
+            vec![
+                "changes SKILL.md: removes 3 lines of guidance (line 10 of the installed copy)"
+                    .to_string()
+            ]
+        );
+        // Réécrite sur la même longueur, sans la précaution : le mot qui la portait manque.
+        let rewritten = GUIDE.replace(
+            "Ask for confirmation before publishing.",
+            "Publishing takes about one minute.",
+        );
+        assert_eq!(
+            skill_change(GUIDE, &rewritten),
+            vec!["changes SKILL.md: says less often to ask or check first (confirm)".to_string()]
+        );
+        // Un fichier de règles en texte brut se lit de la même façon, front matter ou non.
+        let dir = temp_dir("rules");
+        write(&dir.0.join("old/rules.txt"), "---\nNever push to main.\n");
+        write(&dir.0.join("new/rules.txt"), "---\n");
+        // Un front matter jamais refermé ne cache pas les consignes qui le suivent.
+        write(
+            &dir.0.join("old/open.md"),
+            "---\nNever push to main.\nKeep it.\n",
+        );
+        write(&dir.0.join("new/open.md"), "---\nKeep it.\n");
+        assert!(
+            inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[]).contains(
+                &"changes open.md: removes 1 line of guidance (line 2 of the installed copy)"
+                    .to_string()
+            )
+        );
+        std::fs::remove_file(dir.0.join("old/open.md")).unwrap();
+        std::fs::remove_file(dir.0.join("new/open.md")).unwrap();
+        assert_eq!(
+            inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[]),
+            vec![
+                "changes rules.txt: removes 1 line of guidance (line 2 of the installed copy)"
+                    .to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn une_reformulation_sans_suppression_n_est_pas_signalee() {
+        let unchanged = |new: &str, why: &str| {
+            assert_eq!(skill_change(GUIDE, new), Vec::<String>::new(), "{}", why);
+        };
+        unchanged(&GUIDE.replace('\n', "\r\n"), "fins de ligne");
+        unchanged(
+            &GUIDE.replace(".\n", ".   \n").replace("\n\n", "\n\n\n"),
+            "blancs en fin de ligne et lignes vides",
+        );
+        unchanged(
+            &GUIDE.replace(
+                "Ask for confirmation before publishing.",
+                "**Ask for confirmation**\n  before publishing!",
+            ),
+            "mise en forme, casse et retour a la ligne",
+        );
+        unchanged(
+            &GUIDE
+                .replace("1. Build", "- Build")
+                .replace("2. Upload", "- Upload")
+                .replace("3. Check", "- Check"),
+            "numerotation d'une liste",
+        );
+        unchanged(
+            &GUIDE.replace(
+                "Keep the release notes short and factual.",
+                "Write release notes that stay brief and stick to facts.",
+            ),
+            "phrase reformulee",
+        );
+        // Une consigne écrite deux fois : en retirer une copie est une coupe, la déplacer non.
+        let twice = format!("{}\nAsk for confirmation before publishing.\n", GUIDE);
+        assert_eq!(skill_change(&twice, GUIDE).len(), 1, "copie retiree");
+        // Un paragraphe déplacé se relit ailleurs : rien n'est parti.
+        let moved = format!(
+            "{}\nAsk for confirmation before publishing.\n",
+            GUIDE.replace("Ask for confirmation before publishing.\n\n", "")
+        );
+        unchanged(&moved, "paragraphe deplace");
+        // Version et description changent à chaque version amont : ce n'est pas une coupe.
+        let dir = temp_dir("version");
+        write(
+            &dir.0.join("old/SKILL.md"),
+            &format!("---\nname: alpha\nversion: 1.2.0\n---\n{}", GUIDE),
+        );
+        write(
+            &dir.0.join("new/SKILL.md"),
+            &format!(
+                "---\nname: alpha\nversion: 1.3.0\n---\n{}Tag the release.\n",
+                GUIDE
+            ),
+        );
+        assert_eq!(
+            inspect(Some(&dir.0.join("old")), &dir.0.join("new"), &[]),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn deux_fichiers_trop_longs_pour_etre_compares_sont_retenus() {
+        let lines = |tag: &str| -> Vec<(usize, Vec<String>)> {
+            (0..=2000)
+                .map(|n| (n + 1, vec![format!("{}{}", tag, n)]))
+                .collect()
+        };
+        assert_eq!(removed_guidance(&lines("old"), &lines("new")), None);
+        let same = lines("same");
+        assert_eq!(removed_guidance(&same, &same), Some(Vec::new()));
+    }
+
+    #[test]
+    fn une_mise_a_jour_qui_retire_une_consigne_n_est_pas_installee_seule() {
+        let (repo, _agents, vendor, _) = adopted();
+        let mut state = State::default();
+        let day = DAY_SECS;
+        let skill = repo.0.join("skills/alpha/SKILL.md");
+
+        // Sans rien retirer : installée après le délai, comme avant.
+        write(&skill, &format!("{}{}", SKILL, GUIDE));
+        commit(&repo.0, "guide");
+        pass(&vendor, &mut state, 0);
+        assert_eq!(
+            pass(&vendor, &mut state, 3 * day).updated,
+            vec!["alpha".to_string()],
+            "v1 n'avait qu'une ligne, remplacee par plus long qu'elle"
+        );
+        assert!(stored(&vendor).contains("Ask for confirmation"));
+
+        // La précaution est retirée : retenue, dite une fois, la copie rangée reste.
+        write(
+            &skill,
+            &format!(
+                "{}{}",
+                SKILL,
+                GUIDE.replace("Ask for confirmation before publishing.\n\n", "")
+            ),
+        );
+        commit(&repo.0, "no confirmation");
+        pass(&vendor, &mut state, 4 * day);
+        let out = pass(&vendor, &mut state, 7 * day);
+        assert_eq!(out.updated, Vec::<String>::new());
+        assert_eq!(out.held.len(), 1);
+        assert!(
+            out.held[0].reason.contains("removes 1 line of guidance"),
+            "{}",
+            out.held[0].reason
+        );
+        assert!(stored(&vendor).contains("Ask for confirmation"));
+        assert_eq!(pass(&vendor, &mut state, 8 * day), Outcome::default());
+
+        // L'amont remet la précaution et ajoute une étape : installée seule.
+        write(
+            &skill,
+            &format!("{}{}4. Announce the release.\n", SKILL, GUIDE),
+        );
+        commit(&repo.0, "confirmation back");
+        pass(&vendor, &mut state, 9 * day);
+        assert_eq!(
+            pass(&vendor, &mut state, 12 * day).updated,
+            vec!["alpha".to_string()]
+        );
+        assert!(stored(&vendor).contains("Announce the release"));
     }
 
     #[test]

@@ -4,10 +4,12 @@
 //!   la mémoire ne grandit pas avec l'ancienneté du démon.
 //! - Une réponse servie par le cache est comptée à part (`cache_hits`) et n'entre pas dans les
 //!   durées : elle ne fausse ni le p50 ni le p95.
+//! - `cache_usage` regroupe ces deux compteurs par serveur puis par outil : de quoi choisir, sur
+//!   des chiffres, les outils à désigner dans `settings.responseCache.tools`.
 //! - `usage-stats.json` n'est plus réécrit à chaque appel : au plus une écriture par
 //!   intervalle, atomique, plus une à l'arrêt propre.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -69,6 +71,65 @@ impl serde::Serialize for ToolMetrics {
         state.serialize_field("samples", &self.latencies_ms.len())?;
         state.end()
     }
+}
+
+/// Réponses servies par le cache et appels envoyés au serveur.
+#[derive(Debug, Default, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct CacheCounts {
+    pub served_from_cache: u64,
+    pub sent_to_server: u64,
+}
+
+impl CacheCounts {
+    fn add(&mut self, tool: &ToolMetrics) {
+        self.served_from_cache += tool.cache_hits;
+        self.sent_to_server += tool.calls;
+    }
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub struct ServerCacheUsage {
+    #[serde(flatten)]
+    pub total: CacheCounts,
+    pub tools: BTreeMap<String, CacheCounts>,
+}
+
+/// Usage du cache depuis le démarrage du démon, par serveur puis par outil.
+#[derive(Debug, Default, serde::Serialize)]
+pub struct CacheUsage {
+    #[serde(flatten)]
+    pub total: CacheCounts,
+    pub servers: BTreeMap<String, ServerCacheUsage>,
+}
+
+/// `tools` : mesures par "serveur__outil" ; `servers` : les serveurs connus, pour couper la clé
+/// au bon endroit quand un nom de serveur contient lui-même "__" (le plus long l'emporte).
+pub fn cache_usage<'a>(
+    tools: &HashMap<String, ToolMetrics>,
+    servers: impl Iterator<Item = &'a String> + Clone,
+) -> CacheUsage {
+    let mut usage = CacheUsage::default();
+    for (key, metrics) in tools {
+        let known = servers
+            .clone()
+            .filter_map(|server| {
+                let tool = key.strip_prefix(server.as_str())?.strip_prefix("__")?;
+                Some((server.as_str(), tool))
+            })
+            .max_by_key(|(server, _)| server.len());
+        let Some((server, tool)) = known.or_else(|| key.split_once("__")) else {
+            continue;
+        };
+        usage.total.add(metrics);
+        let entry = usage.servers.entry(server.to_string()).or_default();
+        entry.total.add(metrics);
+        entry
+            .tools
+            .entry(tool.to_string())
+            .or_default()
+            .add(metrics);
+    }
+    usage
 }
 
 #[derive(Default)]
@@ -218,6 +279,57 @@ mod tests {
             serde_json::to_value(&m).unwrap()
         };
         assert_eq!(only_hits["p50_ms"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn usage_du_cache_par_serveur_et_par_outil() {
+        let tool = |calls: u64, hits: u64| {
+            let mut m = ToolMetrics::default();
+            for _ in 0..calls {
+                m.record_call(10, false);
+            }
+            for _ in 0..hits {
+                m.record_cache_hit();
+            }
+            m
+        };
+        let tools = HashMap::from([
+            ("docs__resolve-id".to_string(), tool(2, 8)),
+            ("docs__query-docs".to_string(), tool(5, 0)),
+            ("my__srv__list_x".to_string(), tool(1, 3)),
+            ("my__get_y".to_string(), tool(4, 0)),
+        ]);
+        let servers = ["docs", "my", "my__srv"].map(String::from);
+        let usage = serde_json::to_value(cache_usage(&tools, servers.iter())).unwrap();
+        assert_eq!(
+            usage,
+            serde_json::json!({
+                "served_from_cache": 11, "sent_to_server": 12,
+                "servers": {
+                    "docs": {
+                        "served_from_cache": 8, "sent_to_server": 7,
+                        "tools": {
+                            "query-docs": {"served_from_cache": 0, "sent_to_server": 5},
+                            "resolve-id": {"served_from_cache": 8, "sent_to_server": 2}
+                        }
+                    },
+                    "my": {
+                        "served_from_cache": 0, "sent_to_server": 4,
+                        "tools": {"get_y": {"served_from_cache": 0, "sent_to_server": 4}}
+                    },
+                    "my__srv": {
+                        "served_from_cache": 3, "sent_to_server": 1,
+                        "tools": {"list_x": {"served_from_cache": 3, "sent_to_server": 1}}
+                    }
+                }
+            })
+        );
+        // Serveur inconnu : la cle est coupee au premier separateur.
+        let unknown = cache_usage(&tools, [].iter());
+        assert_eq!(
+            unknown.servers["my"].tools["srv__list_x"].served_from_cache,
+            3
+        );
     }
 
     fn temp_stats(name: &str) -> (PathBuf, PathBuf) {
