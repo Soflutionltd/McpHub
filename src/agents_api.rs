@@ -16,6 +16,7 @@
 //! commande accepte un chemin local ou une adresse SSH pour un dépôt ; la page, seulement
 //! `owner/repo`, `owner/repo@skill` ou une adresse https.
 
+use mcp_hub::agents::enforced_codex::Setting;
 use mcp_hub::agents::{auto_update, enforced, layout, manage, sync};
 use serde_json::{json, Value};
 use std::sync::Mutex;
@@ -475,6 +476,8 @@ pub enum Write {
     Settings,
     EnforcedDenyAdd,
     EnforcedDenyRemove,
+    EnforcedCodexAdd,
+    EnforcedCodexRemove,
 }
 
 impl Write {
@@ -491,6 +494,8 @@ impl Write {
             "/api/agents/settings" => ("PUT", Write::Settings),
             "/api/agents/enforced/deny" => ("POST", Write::EnforcedDenyAdd),
             "/api/agents/enforced/deny/remove" => ("POST", Write::EnforcedDenyRemove),
+            "/api/agents/enforced/codex" => ("POST", Write::EnforcedCodexAdd),
+            "/api/agents/enforced/codex/remove" => ("POST", Write::EnforcedCodexRemove),
             "/api/agents/status" | "/api/agents/item" => {
                 return Err(Reply::error(405, "method", "Method not allowed"))
             }
@@ -515,6 +520,8 @@ impl Write {
             Write::Settings => "agents.settings",
             Write::EnforcedDenyAdd => "agents.enforced.deny.add",
             Write::EnforcedDenyRemove => "agents.enforced.deny.remove",
+            Write::EnforcedCodexAdd => "agents.enforced.codex.add",
+            Write::EnforcedCodexRemove => "agents.enforced.codex.remove",
         }
     }
 }
@@ -815,7 +822,73 @@ pub async fn write(write: Write, body: &str) -> Outcome {
             };
             outcome(write, Some(rule), reply)
         }
+        Write::EnforcedCodexAdd | Write::EnforcedCodexRemove => {
+            let adding = write == Write::EnforcedCodexAdd;
+            let setting = match codex_setting(&data, adding) {
+                Ok(setting) => setting,
+                Err(reply) => return outcome(write, None, reply),
+            };
+            let (command, label) = if adding {
+                ("add-codex", "add an enforced setting")
+            } else {
+                ("remove-codex", "remove an enforced setting")
+            };
+            let mut args = vec!["enforced", command];
+            match &setting {
+                Setting::Server { server } => args.extend(["server", server.as_str()]),
+                Setting::Tool { server, tool } => args.extend(["tool", server, tool]),
+                Setting::Plugin { plugin } => args.extend(["plugin", plugin.as_str()]),
+            }
+            let reply = match Running::begin(label) {
+                Ok(_running) => run(&args, SYNC_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, Some(&args[2..].join(" ")), reply)
+        }
     }
+}
+
+/// Le réglage de Codex que nomme le corps d'une requête : `form` (`server`, `tool` ou
+/// `plugin`) et les noms que cette forme demande.
+fn codex_setting(data: &Value, adding: bool) -> Result<Setting, Reply> {
+    let name = |key: &str| -> Result<String, Reply> {
+        let name = required_field(data, key)?.trim();
+        if name.chars().count() > MAX_RULE_CHARS || name.chars().any(char::is_control) {
+            return Err(Reply::invalid(format!(
+                "{} must be one line of at most {} characters",
+                key, MAX_RULE_CHARS
+            )));
+        }
+        // Passé en argument d'une commande : jamais pris pour une option.
+        if name.starts_with("--") {
+            return Err(Reply::invalid(format!("{} cannot start with --", key)));
+        }
+        Ok(name.to_string())
+    };
+    let setting = match required_field(data, "form")? {
+        "server" => Setting::Server {
+            server: name("server")?,
+        },
+        "tool" => Setting::Tool {
+            server: name("server")?,
+            tool: name("tool")?,
+        },
+        "plugin" => Setting::Plugin {
+            plugin: name("plugin")?,
+        },
+        _ => return Err(Reply::invalid("form must be server, tool or plugin")),
+    };
+    // Un retrait n'a pas à nommer un réglage acceptable : un réglage écrit à la main dans le
+    // fichier source doit pouvoir en sortir. Un nom vide, lui, ne désigne rien.
+    let empty = match &setting {
+        Setting::Server { server } => server.is_empty(),
+        Setting::Tool { server, tool } => server.is_empty() || tool.is_empty(),
+        Setting::Plugin { plugin } => plugin.is_empty(),
+    };
+    if adding || empty {
+        setting.check().map_err(Reply::invalid)?;
+    }
+    Ok(setting)
 }
 
 #[cfg(test)]

@@ -614,6 +614,16 @@ fn les_ecritures_sont_reservees_a_la_page() {
             "/api/agents/enforced/deny/remove",
             json!({"rule": "mcp__Example_Server"}),
         ),
+        (
+            "POST",
+            "/api/agents/enforced/codex",
+            json!({"form": "server", "server": "example"}),
+        ),
+        (
+            "POST",
+            "/api/agents/enforced/codex/remove",
+            json!({"form": "server", "server": "example"}),
+        ),
     ];
     for (method, path, body) in &writes {
         // Le jeton principal (celui des clients MCP) lit, mais n'écrit pas.
@@ -647,6 +657,8 @@ fn les_ecritures_sont_reservees_a_la_page() {
         "agents.settings",
         "agents.enforced.deny.add",
         "agents.enforced.deny.remove",
+        "agents.enforced.codex.add",
+        "agents.enforced.codex.remove",
     ] {
         assert!(
             audit
@@ -908,6 +920,258 @@ fn la_page_impose_et_retire_un_outil_refuse() {
     assert!(
         !audit.contains("agents.enforced.deny.add:mcp__example__tool"),
         "une règle refusée n'est pas le sujet d'une action"
+    );
+}
+
+#[test]
+fn la_page_coupe_et_retablit_un_serveur_un_outil_et_un_plugin_de_codex() {
+    let mut sandbox = fixture("enforced-codex");
+    let config = "# Codex\nmodel = \"example-model\"\n\n[mcp_servers.example]\ncommand = \"npx\" # lanceur\n\n[mcp_servers.already-off]\ncommand = \"example\"\nenabled = false\n\n[plugins.\"example-plugin@example-market\"]\nenabled = true\n";
+    sandbox.write("home/.codex/config.toml", config);
+    let (code, out, err) = sandbox.cli(&["setup", "--tools", "claude,codex"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    sandbox.serve();
+    let codex = |sandbox: &Sandbox| -> Value {
+        let (status, state) = sandbox.get("/api/agents/status");
+        assert_eq!(status, 200, "{}", state);
+        state["enforced"]["clients"][1].clone()
+    };
+    let add = "/api/agents/enforced/codex";
+    let remove = "/api/agents/enforced/codex/remove";
+
+    // Rien d'imposé : l'état nomme Codex et son fichier, après Claude Code.
+    let client = codex(&sandbox);
+    assert_eq!(client["id"], "codex", "{}", client);
+    assert_eq!(client["wired"], true);
+    assert_eq!(client["file"], "~/.codex/config.toml");
+    assert_eq!(client["settings"], json!([]));
+    assert_eq!(sandbox.read("home/.codex/config.toml"), config);
+
+    // Les trois formes sont posées, un réglage déjà là est adopté, une cible absente attend.
+    let (status, added) = sandbox.page(
+        "POST",
+        add,
+        json!({"form": "server", "server": " example "}),
+    );
+    assert_eq!(status, 200, "{}", added);
+    assert_eq!(
+        added["setting"],
+        json!({"form": "server", "server": "example"})
+    );
+    assert_eq!(added["label"], "server \"example\"");
+    assert_eq!(added["state"], "applied", "{}", added);
+    assert_eq!(added["sync"]["errors"], json!([]));
+    let (status, added) = sandbox.page(
+        "POST",
+        add,
+        json!({"form": "tool", "server": "example", "tool": "delete_item"}),
+    );
+    assert_eq!(
+        (status, added["state"].as_str()),
+        (200, Some("applied")),
+        "{}",
+        added
+    );
+    let (status, added) = sandbox.page(
+        "POST",
+        add,
+        json!({"form": "plugin", "plugin": "example-plugin@example-market"}),
+    );
+    assert_eq!(
+        (status, added["state"].as_str()),
+        (200, Some("applied")),
+        "{}",
+        added
+    );
+    let (status, added) = sandbox.page(
+        "POST",
+        add,
+        json!({"form": "server", "server": "already-off"}),
+    );
+    assert_eq!(
+        (status, added["state"].as_str()),
+        (200, Some("adopted")),
+        "{}",
+        added
+    );
+    let (status, added) = sandbox.page("POST", add, json!({"form": "server", "server": "later"}));
+    assert_eq!(
+        (status, added["state"].as_str()),
+        (200, Some("missing")),
+        "{}",
+        added
+    );
+    assert!(
+        added["detail"]
+            .as_str()
+            .unwrap()
+            .contains("Codex has no MCP server \"later\""),
+        "{}",
+        added
+    );
+    let posed = config
+        .replace(
+            "command = \"npx\" # lanceur\n",
+            "command = \"npx\" # lanceur\nenabled = false\ndisabled_tools = [\"delete_item\"]\n",
+        )
+        .replace(
+            "[plugins.\"example-plugin@example-market\"]\nenabled = true",
+            "[plugins.\"example-plugin@example-market\"]\nenabled = false",
+        );
+    assert_eq!(sandbox.read("home/.codex/config.toml"), posed);
+    let rows = codex(&sandbox)["settings"].clone();
+    assert_eq!(
+        rows.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (
+                row["label"].as_str().unwrap(),
+                row["state"].as_str().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("server \"example\"", "applied"),
+            ("server \"already-off\"", "adopted"),
+            ("server \"later\"", "missing"),
+            ("tool \"delete_item\" of server \"example\"", "applied"),
+            ("plugin \"example-plugin@example-market\"", "applied"),
+        ]
+    );
+    assert_eq!(rows[3]["form"], "tool");
+    assert_eq!(rows[3]["server"], "example");
+    assert_eq!(rows[3]["tool"], "delete_item");
+
+    // Refus : forme inconnue, nom manquant, vide, d'un autre type, en double, mal nommé.
+    for (body, said) in [
+        (json!({}), "form is required"),
+        (
+            json!({"form": "feature", "server": "example"}),
+            "form must be server, tool or plugin",
+        ),
+        (json!({"form": "server"}), "server is required"),
+        (
+            json!({"form": "tool", "server": "example"}),
+            "tool is required",
+        ),
+        (
+            json!({"form": "server", "server": 3}),
+            "server must be a non-empty string",
+        ),
+        (
+            json!({"form": "server", "server": "   "}),
+            "cannot be empty",
+        ),
+        (
+            json!({"form": "server", "server": "a\tb"}),
+            "server must be one line",
+        ),
+        (
+            json!({"form": "server", "server": "--json"}),
+            "server cannot start with --",
+        ),
+        (
+            json!({"form": "tool", "server": "example", "tool": "--apply"}),
+            "tool cannot start with --",
+        ),
+        (
+            json!({"form": "server", "server": "x".repeat(301)}),
+            "at most 300 characters",
+        ),
+        (
+            json!({"form": "server", "server": "example"}),
+            "already in the list",
+        ),
+        (
+            json!({"form": "plugin", "plugin": "example-plugin"}),
+            "plugin-name@marketplace-name",
+        ),
+    ] {
+        let (status, refused) = sandbox.page("POST", add, body.clone());
+        assert_eq!(status, 400, "{} -> {}", body, refused);
+        assert_eq!(refused["code"], "invalid", "{}", refused);
+        assert!(
+            refused["error"].as_str().unwrap().contains(said),
+            "{} -> {}",
+            body,
+            refused
+        );
+    }
+    assert_eq!(sandbox.read("home/.codex/config.toml"), posed);
+
+    // Retraits : ce que McpHub a posé est défait, le réglage adopté reste et la page le sait.
+    for body in [
+        json!({"form": "server", "server": "example"}),
+        json!({"form": "tool", "server": "example", "tool": "delete_item"}),
+        json!({"form": "plugin", "plugin": "example-plugin@example-market"}),
+        json!({"form": "server", "server": "later"}),
+    ] {
+        let (status, removed) = sandbox.page("POST", remove, body.clone());
+        assert_eq!(status, 200, "{} -> {}", body, removed);
+        assert_eq!(removed["left_in_place"], false, "{}", removed);
+    }
+    assert_eq!(
+        sandbox.read("home/.codex/config.toml"),
+        config,
+        "octet pour octet"
+    );
+    let (status, removed) = sandbox.page(
+        "POST",
+        remove,
+        json!({"form": "server", "server": "already-off"}),
+    );
+    assert_eq!(status, 200, "{}", removed);
+    assert_eq!(removed["left_in_place"], true, "{}", removed);
+    assert_eq!(removed["file"], "~/.codex/config.toml");
+    assert_eq!(sandbox.read("home/.codex/config.toml"), config);
+    assert_eq!(codex(&sandbox)["settings"], json!([]));
+    assert!(!sandbox.agents("enforced.json").exists());
+    let (status, missing) = sandbox.page(
+        "POST",
+        remove,
+        json!({"form": "server", "server": "example"}),
+    );
+    assert_eq!(status, 404, "{}", missing);
+    assert_eq!(missing["code"], "not_found");
+
+    // Un fichier illisible : le réglage est gardé dans la liste, l'état dit pourquoi il
+    // n'est pas posé, et le fichier n'est pas écrit.
+    sandbox.write("home/.codex/config.toml", "[mcp_servers.example\n");
+    let (status, added) = sandbox.page("POST", add, json!({"form": "server", "server": "example"}));
+    assert_eq!(status, 200, "{}", added);
+    assert_eq!(added["state"], "error", "{}", added);
+    assert!(
+        added["sync"]["errors"]
+            .to_string()
+            .contains("not valid TOML"),
+        "{}",
+        added
+    );
+    assert_eq!(
+        sandbox.read("home/.codex/config.toml"),
+        "[mcp_servers.example\n"
+    );
+    assert!(
+        codex(&sandbox)["error"]
+            .as_str()
+            .unwrap()
+            .contains("not valid TOML"),
+        "{}",
+        codex(&sandbox)
+    );
+
+    // Au journal d'audit : l'action et le réglage validé.
+    let audit = sandbox.read("hub/audit.jsonl");
+    for action in [
+        "agents.enforced.codex.add:server example",
+        "agents.enforced.codex.add:tool example delete_item",
+        "agents.enforced.codex.add:plugin example-plugin@example-market",
+        "agents.enforced.codex.remove:server already-off",
+    ] {
+        assert!(audit.contains(action), "{} absent :\n{}", action, audit);
+    }
+    assert!(
+        !audit.contains("agents.enforced.codex.add:plugin example-plugin\""),
+        "un réglage refusé n'est pas le sujet d'une action"
     );
 }
 

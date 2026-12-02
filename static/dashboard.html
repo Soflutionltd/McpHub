@@ -168,6 +168,9 @@
   .field.missing .inp { border-color: var(--bad); }
   .inline { display: flex; gap: 8px; }
   .inline .inp { flex: 1; min-width: 0; }
+  .inline.wrap { flex-wrap: wrap; }
+  .inline.wrap .inp { flex: 1 1 180px; }
+  .inline.wrap select.inp { flex: 0 0 auto; }
 
   .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 24px; }
   .toolbar .search { flex: 1 1 260px; }
@@ -285,6 +288,8 @@
   .skills .row { grid-template-columns: 40px minmax(0, 1fr) auto; }
   .skills .name .tag { margin-left: 0; }
   .skills .name .rule { font-family: var(--mono); font-size: 0.875rem; font-weight: 600; overflow-wrap: anywhere; }
+  .skills .client { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 10px; padding: 20px 8px 8px; border-bottom: 1px solid var(--hairline); font-size: 0.8125rem; color: var(--ink-muted); }
+  .skills .client strong { font-size: 0.875rem; color: var(--ink); }
   .servers .row.asleep .mark { background: var(--ground); border-style: dashed; border-color: var(--hairline-strong); color: var(--ink-muted); }
   .switch { position: relative; display: grid; place-items: center; width: 48px; height: 32px; cursor: pointer; }
   .switch input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
@@ -622,6 +627,21 @@
           <button type="submit" class="btn btn-primary" id="enforced-submit">Add rule</button>
         </div>
         <p class="problem hidden" id="enforced-error" role="alert"></p>
+      </form>
+      <form class="field hidden" id="codex-form" onsubmit="codexAdd(event)">
+        <label for="codex-name">Disable an MCP server, a tool or a plugin in Codex</label>
+        <p class="hint" id="codex-hint">An MCP server by its name in Codex, the <code>example</code> of <code>[mcp_servers.example]</code>, one tool of that server, or a plugin as <code>name@marketplace</code>. McpHub only switches off what the config of Codex already describes: it never adds a server or a plugin there.</p>
+        <div class="inline wrap">
+          <select class="inp" id="codex-form-kind" aria-label="What to disable in Codex" onchange="codexFormKind()">
+            <option value="server">MCP server</option>
+            <option value="tool">Tool of a server</option>
+            <option value="plugin">Plugin</option>
+          </select>
+          <input class="inp mono" id="codex-name" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="300" placeholder="example" aria-label="MCP server name" aria-describedby="codex-hint codex-error" oninput="codexProblem('')">
+          <input class="inp mono hidden" id="codex-tool" autocomplete="off" autocapitalize="off" spellcheck="false" maxlength="300" placeholder="delete_item" aria-label="Tool name" aria-describedby="codex-hint codex-error" oninput="codexProblem('')">
+          <button type="submit" class="btn btn-primary" id="codex-submit">Disable</button>
+        </div>
+        <p class="problem hidden" id="codex-error" role="alert"></p>
       </form>
       <div class="controls" id="skill-filters">
         <div class="facets" role="group" aria-label="Origin" id="skill-origins">
@@ -1274,13 +1294,13 @@ async function regenerateCache(){
 // Trois entrées de navigation, une section : la vue donne le genre listé. /api/skills donne le
 // catalogue, /api/agents/status ce que McpHub suit (outils branchés, éléments de tiers, mises à
 // jour). Tout ce qui vient du catalogue, d'un dépôt ou d'un diff passe par esc().
-let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendingUndo=null,pendingEnforced=null,agentsResult='';
+let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendingUndo=null,pendingEnforced=null,pendingCodex=null,agentsResult='';
 const skillOrigins=new Set();
 const AGENT_TEXT={
   skill:{title:'Skills',one:'skill',many:'skills',lede:'A skill is a set of instructions an agent loads only when a task calls for it. Yours and the ones you adopt from others live in one folder, connected to each of your tools.'},
   rule:{title:'Rules',one:'rules file',many:'rules files',lede:'Rules are the instructions every agent loads at the start of every task. One file, connected to each of your tools.'},
   plugin:{title:'Plugins',one:'plugin',many:'plugins',lede:'A plugin bundles skills, agents, hooks and commands that are installed and updated together.'},
-  enforced:{title:'Enforced settings',one:'rule',many:'rules',lede:'Settings McpHub writes into your tools and keeps there. They live in your agents folder, so a new machine gets them with your skills and rules. For now: the tools Claude Code is denied.'},
+  enforced:{title:'Enforced settings',one:'rule',many:'rules',lede:'Settings McpHub writes into your tools and keeps there. They live in your agents folder, so a new machine gets them with your skills and rules: the tools Claude Code is denied, and the MCP servers, tools and plugins Codex has switched off.'},
 };
 const SKILL_ORIGIN={perso:'Yours',vendor:'Adopted',external:'Other tools'};
 const SKILL_TARGETS=[['claude_code','Claude Code'],['cursor','Cursor'],['claude_app','Claude app']];
@@ -1296,7 +1316,7 @@ async function agentsCall(url,options){
 }
 function agentsSend(method,url,body){return agentsCall(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body||{})})}
 function agentsEnter(kind){
-  if(skillKind!==kind){skillKind=kind;skillOrigins.clear();document.getElementById('skill-search').value='';pendingUndo=null;pendingEnforced=null;agentsResult='';enforcedProblem('')}
+  if(skillKind!==kind){skillKind=kind;skillOrigins.clear();document.getElementById('skill-search').value='';pendingUndo=null;pendingEnforced=null;pendingCodex=null;agentsResult='';enforcedProblem('');codexProblem('')}
   renderSkills();fetchSkills();
 }
 async function fetchSkills(){
@@ -1437,6 +1457,7 @@ function renderSkills(){
   document.getElementById('agents-add').classList.toggle('hidden',skillKind!=='skill');
   document.getElementById('agents-check').classList.toggle('hidden',skillKind==='rule'||skillKind==='enforced');
   document.getElementById('enforced-form').classList.toggle('hidden',skillKind!=='enforced');
+  document.getElementById('codex-form').classList.toggle('hidden',skillKind!=='enforced');
   document.getElementById('skill-search-box').classList.toggle('hidden',skillKind==='rule'||pool.length<2);
   document.getElementById('skill-origins').classList.toggle('hidden',skillKind!=='skill'||!pool.length);
   document.querySelectorAll('#skill-origins .facet').forEach(b=>b.setAttribute('aria-pressed',skillOrigins.has(b.dataset.origin)));
@@ -1540,8 +1561,13 @@ function enforcedNoticesHtml(status){
   let html='';
   if(e.source_error)html+=agentsPanel('bad','The list of enforced settings cannot be read','Nothing is added or removed until this file is fixed.',[e.source_error]);
   if(c.error)html+=agentsPanel('bad','The settings of Claude Code cannot be changed','McpHub writes nothing to this file until it is fixed.',[c.error]);
+  const x=codexClient(status),settings=codexSettings(status);
+  if(x.error)html+=agentsPanel('bad','The config of Codex cannot be changed','McpHub writes nothing to this file until it is fixed.',[x.error]);
   if(e.available===false)html+=agentsPanel('quiet','Not applied yet','Your agents folder is still at ~/.MemoryPilot/agents. Run McpHub agents move in a terminal: enforced settings are applied from the McpHub folder only.');
-  else if(!c.wired)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: run McpHub agents setup --tools claude in a terminal.');
+  else{
+    if(!c.wired)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: run McpHub agents setup --tools claude in a terminal.');
+    if(!x.wired&&settings.length)html+=agentsPanel('quiet','Codex is not connected','Its settings are kept in the list and written to Codex once it is connected: run McpHub agents setup --tools codex in a terminal.');
+  }
   return html;
 }
 function enforcedRow(r,file){
@@ -1564,11 +1590,17 @@ function enforcedRow(r,file){
     <div class="act">${asking?'':`<button type="button" class="btn btn-danger" aria-label="Remove ${rule}" onclick="enforcedRemoveAsk(this)">Remove</button>`}</div>${ask}
   </li>`;
 }
+function enforcedClientHead(name,file){return `<li class="client"><strong>${esc(name)}</strong><span class="mono">${esc(file)}</span></li>`}
 function enforcedListHtml(status){
-  const rules=enforcedRules(status),c=enforcedClient(status);
+  const rules=enforcedRules(status),c=enforcedClient(status),settings=codexSettings(status),x=codexClient(status);
   if(pendingEnforced&&!rules.some(r=>r.rule===pendingEnforced))pendingEnforced=null;
-  if(rules.length)return rules.map(r=>enforcedRow(r,c.file)).join('');
-  return emptyState('No enforced setting yet',`Deny a tool to Claude Code with the field above. McpHub writes the rule to <code>permissions.deny</code> in <code>${esc(c.file)}</code>, changes nothing else in that file, and puts the rule back if it disappears. The list is kept in <code>${esc((status.enforced||{}).source||'')}</code>.`);
+  if(pendingCodex&&!settings.some(r=>codexKey(r)===pendingCodex))pendingCodex=null;
+  if(!rules.length&&!settings.length)return emptyState('No enforced setting yet',`Deny a tool to Claude Code, or disable an MCP server, a tool or a plugin in Codex, with the fields above. McpHub writes the setting to <code>${esc(c.file)}</code> or <code>${esc(x.file)}</code>, changes nothing else in that file, and puts the setting back if it disappears. The list is kept in <code>${esc((status.enforced||{}).source||'')}</code>.`);
+  // Un titre par client dès que Codex a des réglages : sans lui, la liste reste celle de Claude Code.
+  let html='';
+  if(rules.length)html+=(settings.length?enforcedClientHead('Claude Code',c.file):'')+rules.map(r=>enforcedRow(r,c.file)).join('');
+  if(settings.length)html+=enforcedClientHead('Codex',x.file)+settings.map(r=>codexRow(r,x.file)).join('');
+  return html;
 }
 function enforcedProblem(text){
   const box=document.getElementById('enforced-error');
@@ -1592,7 +1624,7 @@ async function enforcedAdd(event){
   idle(button,'Add rule');
 }
 function enforcedRemoveAsk(el){
-  pendingEnforced=el.closest('.row').dataset.rule;renderSkills();
+  pendingEnforced=el.closest('.row').dataset.rule;pendingCodex=null;renderSkills();
   const first=document.querySelector('#skill-list .confirm .btn');if(first)first.focus();
 }
 function enforcedRemoveCancel(){pendingEnforced=null;renderSkills()}
@@ -1604,6 +1636,85 @@ async function enforcedRemove(button){
     await agentsAfterWrite(d.sync);
     if(d.left_in_place&&!(d.sync&&Array.isArray(d.sync.errors)&&d.sync.errors.length))agentsShowResult(agentsPanel('quiet','Still denied in Claude Code',`${rule} is still in ${d.file}. McpHub did not put it there, so it does not remove it: delete that line yourself if you no longer want it.`));
   }catch(e){pendingEnforced=null;agentsShowResult(agentsPanel('bad',rule+' was not removed',e.message));await fetchSkills()}
+}
+
+// ─── Enforced settings : les serveurs MCP, outils et plugins coupés à Codex ───
+const CODEX_STATE={applied:['Disabled by McpHub',''],adopted:['Already disabled',''],missing:['Not disabled in Codex yet','bad'],error:['Not applied','bad']};
+const CODEX_FORM={server:['MCP server','MCP server name','example'],tool:['Tool','MCP server name','example'],plugin:['Plugin','Plugin, as name@marketplace','example-plugin@example-market']};
+function codexClient(status){
+  const e=status&&status.enforced,clients=e&&Array.isArray(e.clients)?e.clients:[];
+  return clients.find(c=>c&&c.id==='codex')||{settings:[],file:'',wired:false};
+}
+function codexSettings(status){const list=codexClient(status).settings;return (Array.isArray(list)?list:[]).filter(r=>r&&CODEX_FORM[r.form]&&typeof r.label==='string')}
+// Ce que la route attend pour nommer un réglage : sa forme et les noms de cette forme.
+function codexBody(r){return r.form==='tool'?{form:'tool',server:r.server,tool:r.tool}:r.form==='plugin'?{form:'plugin',plugin:r.plugin}:{form:'server',server:r.server}}
+function codexKey(r){return JSON.stringify(codexBody(r))}
+function codexName(r){return r.form==='tool'?r.tool:r.form==='plugin'?r.plugin:r.server}
+function codexRow(r,file){
+  const [label,cls]=CODEX_STATE[r.state]||CODEX_STATE.missing;
+  const key=codexKey(r),asking=pendingCodex===key,where=`<span class="mono">${esc(file)}</span>`;
+  const name=esc(codexName(r)),what=r.form==='tool'?`tool <b class="mono">${name}</b> of server <b class="mono">${esc(r.server)}</b>`:`${r.form==='plugin'?'plugin':'MCP server'} <b class="mono">${name}</b>`;
+  const note=r.state==='applied'?`Disabled in ${where}. Removing it here puts back what that file had.`
+    :r.state==='adopted'?`Was disabled in ${where} before McpHub. It stays disabled if you remove it here.`
+    :r.state==='missing'&&r.detail?esc(r.detail):'';
+  const question=r.state==='adopted'?`Remove the ${what} from this list? It stays disabled in ${where}, as it was before McpHub: change that file yourself to use it again.`
+    :r.state==='applied'?`Stop disabling the ${what}? McpHub puts back what ${where} had, and Codex uses it again.`
+    :`Remove the ${what} from this list?`;
+  const ask=asking?`<div class="confirm" role="alert"><span>${question}</span><button type="button" class="btn" onclick="codexRemoveCancel()">Keep it</button><button type="button" class="btn btn-danger solid" onclick="codexRemove(this)">Remove</button></div>`:'';
+  return `<li class="row" data-setting="${esc(key)}">
+    ${mark(codexName(r))}
+    <div class="what">
+      <div class="name"><span class="rule">${name}</span><span class="tag">${CODEX_FORM[r.form][0]}${r.form==='tool'?' of '+esc(r.server):''}</span><span class="tag${cls?' '+cls:''}">${label}</span></div>
+      ${note?`<div class="meta"><span>${note}</span></div>`:''}
+      ${r.state==='error'&&r.detail?`<p class="problem">${IC.alert}<span>${esc(r.detail)}</span></p>`:''}
+    </div>
+    <div class="act">${asking?'':`<button type="button" class="btn btn-danger" aria-label="Remove ${esc(r.label)}" onclick="codexRemoveAsk(this)">Remove</button>`}</div>${ask}
+  </li>`;
+}
+function codexProblem(text){
+  const box=document.getElementById('codex-error');
+  box.innerHTML=text?IC.alert+`<span>${esc(text)}</span>`:'';box.classList.toggle('hidden',!text);
+  document.getElementById('codex-form').classList.toggle('missing',!!text);
+}
+function codexFormKind(){
+  const form=document.getElementById('codex-form-kind').value,name=document.getElementById('codex-name');
+  name.setAttribute('aria-label',CODEX_FORM[form][1]);name.placeholder=CODEX_FORM[form][2];
+  document.getElementById('codex-tool').classList.toggle('hidden',form!=='tool');
+  codexProblem('');
+}
+async function codexAdd(event){
+  event.preventDefault();
+  const form=document.getElementById('codex-form-kind').value,name=document.getElementById('codex-name'),tool=document.getElementById('codex-tool'),button=document.getElementById('codex-submit');
+  const first=name.value.trim(),second=tool.value.trim();
+  const body=codexBody({form,server:first,tool:second,plugin:first});
+  const [refused,field]=!first?[form==='plugin'?'Type the name of a plugin, as name@marketplace.':'Type the name of an MCP server, as Codex knows it.',name]
+    :form==='tool'&&!second?['Type the name of the tool to disable.',tool]
+    :form==='plugin'&&!/^[^@]+@[^@]+$/.test(first)?['Codex names a plugin name@marketplace.',name]
+    :codexSettings(agentStatus).some(r=>codexKey(r)===JSON.stringify(body))?['This setting is already in the list.',name]:['',name];
+  if(refused){codexProblem(refused);field.focus();return}
+  busy(button,'Disabling');
+  try{
+    const d=await agentsSend('POST','/api/agents/enforced/codex',body);
+    name.value='';tool.value='';codexProblem('');
+    notify(d.state==='adopted'?'Already disabled in Codex, kept as it is: '+d.label:d.state==='applied'?'Disabled in Codex: '+d.label:'Added to the list: '+d.label);
+    await agentsAfterWrite(d.sync);
+  }catch(e){codexProblem(e.message);name.focus()}
+  idle(button,'Disable');
+}
+function codexRemoveAsk(el){
+  pendingCodex=el.closest('.row').dataset.setting;pendingEnforced=null;renderSkills();
+  const first=document.querySelector('#skill-list .confirm .btn');if(first)first.focus();
+}
+function codexRemoveCancel(){pendingCodex=null;renderSkills()}
+async function codexRemove(button){
+  const key=button.closest('.row').dataset.setting,row=codexSettings(agentStatus).find(r=>codexKey(r)===key),label=row?row.label:'this setting';
+  busy(button,'Removing');
+  try{
+    const d=await agentsSend('POST','/api/agents/enforced/codex/remove',JSON.parse(key));
+    pendingCodex=null;notify('Removed from the list: '+label);
+    await agentsAfterWrite(d.sync);
+    if(d.left_in_place&&!(d.sync&&Array.isArray(d.sync.errors)&&d.sync.errors.length))agentsShowResult(agentsPanel('quiet','Still disabled in Codex',`The ${label} is still disabled in ${d.file}. McpHub did not do that, so it does not undo it: change that file yourself if you want it back.`));
+  }catch(e){pendingCodex=null;agentsShowResult(agentsPanel('bad','Not removed: '+label,e.message));await fetchSkills()}
 }
 
 // ─── Panneau de lecture : un élément, une mise à jour à relire, un skill à ajouter ───
