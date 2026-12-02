@@ -36,7 +36,8 @@ const MANIFEST_VERSION: u32 = 1;
 /// Révision de la façon de brancher les outils, comptée dans l'empreinte : l'augmenter fait
 /// refaire le branchement des installations existantes à leur synchronisation suivante.
 /// 2 : Gemini CLI reçoit les règles en bloc et plus par import.
-const WIRING_REVISION: u32 = 2;
+/// 3 : Windsurf / Devin reçoit les règles, qu'il n'avait pas.
+const WIRING_REVISION: u32 = 3;
 /// Que Cursor lise `~/.cursor/rules/agents.mdc` n'est pas documenté. Interrupteur unique :
 /// à false, la synchronisation suivante retire la règle générée.
 const CURSOR_RULE_FROM_AGENTS_MD: bool = true;
@@ -157,7 +158,17 @@ fn detected(paths: &Paths, id: &str) -> bool {
         "copilot" => {
             home.join(".copilot").is_dir() || home.join(".vscode").is_dir() || on_path("code")
         }
-        "windsurf" => home.join(".codeium/windsurf").is_dir() || on_path("windsurf"),
+        // Windsurf est devenu Devin Desktop : même agent que Devin CLI, configuré dans
+        // `~/.config/devin` (règles, skills, MCP) et `~/.devin` (règles), l'ancien dossier
+        // `~/.codeium/windsurf` restant lu. Source : docs.devin.ai/cli/extensibility/rules
+        // et docs.devin.ai/desktop/devin-local/customization.
+        "windsurf" => {
+            devin_config(paths).is_dir()
+                || home.join(".devin").is_dir()
+                || home.join(".codeium/windsurf").is_dir()
+                || on_path("devin")
+                || on_path("windsurf")
+        }
         "opencode" => paths.opencode.is_dir() || on_path("opencode"),
         "cline" => {
             home.join("Documents/Cline").is_dir()
@@ -388,6 +399,11 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
         paths.opencode.display()
     ) + &enforced_fingerprint(paths);
     sha256_hex(text.as_bytes())
+}
+
+/// Dossier de configuration utilisateur de Devin (Devin CLI et Devin Desktop, ex-Windsurf).
+fn devin_config(paths: &Paths) -> PathBuf {
+    paths.home.join(".config").join("devin")
 }
 
 /// Fichier de réglages utilisateur de Claude Code.
@@ -769,6 +785,17 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
         out.push(Entry::Block {
             tool: "copilot".into(),
             path: paths.home.join(".copilot/copilot-instructions.md"),
+            sha256: block_sha.clone(),
+            created_file: false,
+        });
+    }
+    if has("windsurf") {
+        // Règles globales de Devin : « placing an AGENTS.md file in your user config
+        // directory », `~/.config/devin/AGENTS.md` sous macOS et Linux.
+        // Source : docs.devin.ai/cli/extensibility/rules, « Global Rules ».
+        out.push(Entry::Block {
+            tool: "windsurf".into(),
+            path: devin_config(paths).join("AGENTS.md"),
             sha256: block_sha,
             created_file: false,
         });
@@ -2736,6 +2763,7 @@ pub fn still_pointing_at(old: &Path) -> Vec<String> {
         paths.gemini.join("GEMINI.md"),
         paths.codex.join("AGENTS.md"),
         home.join(".copilot/copilot-instructions.md"),
+        devin_config(&paths).join("AGENTS.md"),
         home.join(".cursor/rules/agents.mdc"),
         paths.opencode.join("opencode.json"),
     ];

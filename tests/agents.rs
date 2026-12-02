@@ -314,6 +314,12 @@ fn relancer_ne_cree_aucun_doublon() {
             .count(),
         1
     );
+    assert_eq!(
+        home.read(".config/devin/AGENTS.md")
+            .matches("MemoryPilot agents: begin")
+            .count(),
+        1
+    );
     let opencode: Value =
         serde_json::from_str(&home.read(".config/opencode/opencode.json")).unwrap();
     assert_eq!(opencode["instructions"], serde_json::json!([rules]));
@@ -754,6 +760,98 @@ fn un_import_modifie_a_la_main_reste_a_cote_du_bloc() {
 }
 
 #[test]
+fn windsurf_devenu_devin_est_detecte_et_recoit_les_regles() {
+    // Chacun de ces signes suffit à proposer l'outil.
+    for (tag, dir, command) in [
+        ("devin-config", Some(".config/devin"), None),
+        ("devin-home", Some(".devin"), None),
+        ("devin-legacy", Some(".codeium/windsurf"), None),
+        ("devin-cli", None, Some("bin/devin")),
+        ("devin-editor", None, Some("bin/windsurf")),
+    ] {
+        let home = Home::new(tag);
+        if let Some(dir) = dir {
+            home.mkdirs(&[dir]);
+        }
+        if let Some(command) = command {
+            home.write(command, "");
+        }
+        assert_eq!(
+            home.stdout(&["agents", "list-tools"]),
+            "windsurf\tWindsurf / Devin\n",
+            "{}",
+            tag
+        );
+    }
+
+    let home = Home::new("devin-rules");
+    home.mkdirs(&[".config/devin"]);
+    home.write(".config/devin/AGENTS.md", "# My Global Rules\n\n- Mine.\n");
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.add_skill("alpha");
+    let out = home.stdout(&["agents", "setup"]);
+    assert!(
+        out.contains("write rules block in ~/.config/devin/AGENTS.md"),
+        "{}",
+        out
+    );
+    assert_eq!(
+        home.read(".config/devin/AGENTS.md"),
+        "# My Global Rules\n\n- Mine.\n\n<!-- MemoryPilot agents: begin -->\n<!-- Generated from ~/.McpHub/agents/rules/AGENTS.md by MemoryPilot: edit that file, not this block. -->\nBe brief.\n<!-- MemoryPilot agents: end -->\n"
+    );
+    assert!(is_link_to(
+        &home.p(".agents/skills/alpha"),
+        &home.p(".McpHub/agents/skills/alpha")
+    ));
+    std::fs::write(home.rules(), "Be precise.\n").unwrap();
+    home.run(&["agents", "sync"]);
+    let rules = home.read(".config/devin/AGENTS.md");
+    assert!(
+        rules.contains("Be precise.") && !rules.contains("Be brief."),
+        "{}",
+        rules
+    );
+    assert_eq!(rules.matches("MemoryPilot agents: begin").count(), 1);
+    home.run(&["agents", "uninstall"]);
+    assert_eq!(
+        home.read(".config/devin/AGENTS.md"),
+        "# My Global Rules\n\n- Mine.\n"
+    );
+}
+
+#[test]
+fn un_windsurf_deja_branche_recoit_ses_regles_a_la_synchronisation_suivante() {
+    let home = Home::new("devin-existing");
+    home.mkdirs(&[".codeium/windsurf"]);
+    home.write(".McpHub/agents/rules/AGENTS.md", "Be brief.\n");
+    home.run(&["agents", "setup"]);
+    // Comme une version précédente l'avait laissé : branché, sans aucune règle posée.
+    std::fs::remove_dir_all(home.p(".config/devin")).unwrap();
+    let mut manifest = home.manifest();
+    assert_eq!(manifest["tools"], serde_json::json!(["windsurf"]));
+    manifest["entries"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["tool"] != "windsurf");
+    manifest["inputs"] = "fingerprint of the previous wiring".into();
+    home.write(
+        ".McpHub/agents/.manifest.json",
+        &serde_json::to_string_pretty(&manifest).unwrap(),
+    );
+    home.run(&["agents", "sync"]);
+    let rules = home.read(".config/devin/AGENTS.md");
+    assert!(
+        rules.starts_with("<!-- MemoryPilot agents: begin -->\n")
+            && rules.ends_with("Be brief.\n<!-- MemoryPilot agents: end -->\n"),
+        "{}",
+        rules
+    );
+    // Le fichier n'existait que pour McpHub : le débranchement le retire.
+    home.run(&["agents", "uninstall"]);
+    assert!(!home.p(".config/devin/AGENTS.md").exists());
+}
+
+#[test]
 fn desinstaller_un_outil_puis_tous() {
     let home = Home::new("uninstall");
     home.all_tools();
@@ -800,6 +898,7 @@ fn desinstaller_un_outil_puis_tous() {
     for gone in [
         ".claude/CLAUDE.md",
         ".copilot/copilot-instructions.md",
+        ".config/devin/AGENTS.md",
         ".cursor/rules/agents.mdc",
         ".claude/skills/one",
         ".agents/skills/one",
