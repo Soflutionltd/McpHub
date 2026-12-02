@@ -367,8 +367,7 @@ pub fn view(config: &Value) -> Result<Value, String> {
             })
         })
         .collect();
-    let mut cache_tools: Vec<&String> = parsed.response_cache.tools.iter().collect();
-    cache_tools.sort();
+    let cache_tools = parsed.response_cache.tools_json();
     Ok(json!({
         "mode": match parsed.mode {
             crate::config::Mode::Passthrough => "passthrough",
