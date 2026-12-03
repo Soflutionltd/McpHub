@@ -842,6 +842,18 @@ impl ServerPool {
         })
     }
 
+    /// Attend la fin des appels en cours, `max` au plus ; `true` s'il n'en reste aucun.
+    async fn drain(&self, max: Duration) -> bool {
+        let start = Instant::now();
+        while self.busy() {
+            if start.elapsed() >= max {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        true
+    }
+
     async fn kill_now(&self) {
         for handle in &self.handles {
             match handle {
@@ -849,6 +861,20 @@ impl ServerPool {
                 KillHandle::Remote(remote) => remote.close().await,
             }
         }
+    }
+}
+
+/// Laisse finir les appels en cours d'un serveur qu'on va arrêter, `STOP_DRAIN_MAX` au plus.
+async fn wait_calls(name: &str, pool: &ServerPool) {
+    if !pool.busy() {
+        return;
+    }
+    eprintln!("[McpHub][INFO] {name}: waiting for its calls in progress before stopping it");
+    if !pool.drain(STOP_DRAIN_MAX).await {
+        eprintln!(
+            "[McpHub][WARN] {name}: calls still running after {}s, stopped anyway",
+            STOP_DRAIN_MAX.as_secs()
+        );
     }
 }
 
@@ -1097,6 +1123,11 @@ pub struct ChildManager {
 /// Attente maximale avant d'appliquer la nouvelle config d'un serveur qui garde un état : un
 /// serveur qui ne le rend jamais ne garde pas une ancienne config (bac à sable, secrets) indéfiniment.
 const CONFIG_DEFER_MAX: Duration = Duration::from_secs(30 * 60);
+
+/// Attente maximale des appels en cours d'un serveur qu'on arrête (relance, config changée, arrêt
+/// du démon) : un clic à moitié fait ne meurt pas avec son processus. Sous les 20 s que launchd
+/// laisse au démon avant de le tuer.
+const STOP_DRAIN_MAX: Duration = Duration::from_secs(15);
 
 /// Erreur de démarrage qui ne disparaît pas en réessayant : authentification refusée ou à
 /// refaire, programme introuvable ou non exécutable. Tout le reste (connexion coupée, délai
@@ -1768,6 +1799,7 @@ impl ChildManager {
         let removed = self.pools.lock().await.remove(name);
         if let Some(pool) = removed {
             self.bump_epoch();
+            wait_calls(name, &pool).await;
             pool.kill_now().await;
             eprintln!("[McpHub][INFO] Stopped server: {}", name);
         }
@@ -1776,6 +1808,17 @@ impl ChildManager {
     pub async fn stop_all(&self) {
         let drained: Vec<(String, Arc<ServerPool>)> = self.pools.lock().await.drain().collect();
         self.bump_epoch();
+        // Tous ensemble : l'arrêt du démon attend STOP_DRAIN_MAX au plus, pas une fois par serveur.
+        let start = Instant::now();
+        for (name, pool) in drained.iter().filter(|(_, pool)| pool.busy()) {
+            eprintln!(
+                "[McpHub][INFO] {name}: waiting for its calls in progress before stopping it"
+            );
+            let left = STOP_DRAIN_MAX.saturating_sub(start.elapsed());
+            if !pool.drain(left).await {
+                eprintln!("[McpHub][WARN] {name}: calls still running, stopped anyway");
+            }
+        }
         for (name, pool) in drained {
             pool.kill_now().await;
             eprintln!("[McpHub][INFO] Stopped server: {}", name);
@@ -1932,6 +1975,7 @@ impl ChildManager {
 
     pub async fn restart_server(&self, name: &str) -> Result<usize, String> {
         if let Some(pool) = self.pool(name).await {
+            wait_calls(name, &pool).await;
             self.discard(name, &pool).await;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2944,6 +2988,33 @@ done
         manager.start_server("etat").await.unwrap();
         manager.update_configs(configs).await;
         assert!(manager.pool("etat").await.is_none());
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn arret_attend_les_appels_en_cours() {
+        let dir = fake_dir("arret-appel");
+        let mut configs = HashMap::new();
+        configs.insert("lent".to_string(), fake_config(&dir, &[], 10));
+        let manager = Arc::new(ChildManager::new(configs, 300_000, 10));
+        manager.start_server("lent").await.unwrap();
+        let calling = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .call_tool("lent", "slow", serde_json::json!({}))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Arrêté (relance, config changée) en plein appel : l'appel finit avant le processus.
+        manager.stop_server("lent").await;
+        let answer = calling
+            .await
+            .unwrap()
+            .expect("l'appel en cours a ete coupe par l'arret");
+        assert_eq!(answer["content"][0]["text"], "slow");
+        assert!(manager.pool("lent").await.is_none());
         manager.stop_all().await;
     }
 
