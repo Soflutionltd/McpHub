@@ -33,6 +33,9 @@ jobs:
       # Les jonctions de dossiers (agents/link.rs) ne s'exécutent que sous Windows.
       - name: Test agents
         run: cargo test --locked --lib -- agents::link agents::sync agents::coverage
+      # Le coffre chiffré par DPAPI (vault.rs) ne s'exécute que sous Windows.
+      - name: Test vault
+        run: cargo test --locked --bin McpHub -- vault::sealed_file
 
   client:
     runs-on: ubuntu-latest

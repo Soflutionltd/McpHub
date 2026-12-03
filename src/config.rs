@@ -208,14 +208,10 @@ fn load_secrets_env() {
                 }
             );
         }
-        // Même fichier que le coffre hors macOS (~/.McpHub/secrets.env, ou le dossier de l'instance).
-        let path = match crate::vault::secrets_env_path() {
-            Some(p) => p,
-            None => return,
-        };
-        let content = match fs::read_to_string(&path) {
-            Ok(c) => c,
-            Err(_) => return,
+        // Même fichier que le coffre hors macOS (~/.McpHub/secrets.env, ou le dossier de
+        // l'instance), déchiffré là où le système le chiffre (Windows).
+        let Some(content) = crate::vault::hub_file_content() else {
+            return;
         };
         let mut n = 0;
         for line in content.lines() {

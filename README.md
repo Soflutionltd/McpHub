@@ -786,7 +786,8 @@ McpHub install                # systemd --user service
 ```
 
 - **Sandbox with bubblewrap**: same policy as on macOS. Every secret folder (`~/.ssh`, `~/.aws`, `~/.McpHub`...) is replaced by an empty folder in memory, every secret file by an empty file; `strict` mode makes the whole system read-only except temporary folders, caches and `allowWrite`.
-- **Secrets** in `~/.McpHub/secrets.env`, mode 600, hidden from sandboxed servers. `McpHub vault set NAME` works the same.
+- **Secrets** in `~/.McpHub/secrets.env`, mode 600, hidden from sandboxed servers. `McpHub vault set NAME` works the same. The file is not encrypted: it is protected by its permissions only.
+- **On Windows**, secrets live in `secrets.dpapi` in the McpHub folder, encrypted by Windows with your session (DPAPI, the equivalent of the macOS Keychain): no passphrase, and another account on the machine, a copied disk or a backup cannot read it. This holds for your own vault and for each client account's. A `secrets.env` left by an earlier version is encrypted into it at the next start, read back, then deleted. If Windows can no longer decrypt the file (an administrator reset your password, or the profile was rebuilt), McpHub says so and changes nothing: import your secrets again (`McpHub sync import FILE --secrets`) or set them again with `McpHub vault set NAME`.
 
 **Move your setup from one machine to another without any plaintext secret:**
 
