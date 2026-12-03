@@ -163,8 +163,10 @@ pub fn marketplace_path(root: &Path) -> PathBuf {
     root.join(".claude-plugin").join("marketplace.json")
 }
 
-/// Le `marketplace.json` généré, qui liste tous les plugins de `root`.
-pub fn render_marketplace(root: &Path) -> String {
+/// Le `marketplace.json` généré, qui liste tous les plugins de `root`. Avec `through_hub`, un
+/// plugin qui déclare des serveurs distants est livré depuis sa copie sans serveurs (voir
+/// `plugin_servers`).
+pub fn render_marketplace(root: &Path, through_hub: bool) -> String {
     let plugins: Vec<Value> = list(root)
         .iter()
         .map(|p| {
@@ -174,7 +176,8 @@ pub fn render_marketplace(root: &Path) -> String {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let mut entry = json!({ "name": p.name, "source": format!("./{}", folder) });
+            let source = super::plugin_servers::source_of(&folder, &p.dir, through_hub);
+            let mut entry = json!({ "name": p.name, "source": source });
             if !p.version.is_empty() {
                 entry["version"] = json!(p.version);
             }
@@ -380,7 +383,7 @@ pub fn through_link(base: &Path, relative: &Path) -> bool {
 
 /// Copie un dossier sans ses liens symboliques : celui d'un dépôt amont pourrait pointer
 /// vers n'importe quel fichier de la machine qui le clone.
-fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
+pub(super) fn copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     for rel in files(from, &[]) {
         let is_link = std::fs::symlink_metadata(from.join(&rel))
             .map(|m| m.file_type().is_symlink())
@@ -703,7 +706,7 @@ mod tests {
             Some(r.join("kit/cursor").as_path())
         );
         assert!(plugins[1].cursor_dir.is_none());
-        let market: Value = serde_json::from_str(&render_marketplace(r)).unwrap();
+        let market: Value = serde_json::from_str(&render_marketplace(r, true)).unwrap();
         assert_eq!(market["name"], MARKETPLACE);
         assert_eq!(
             market["plugins"][0],

@@ -37,6 +37,7 @@ pub mod enforced_codex;
 pub mod layout;
 mod link;
 pub mod manage;
+pub mod plugin_servers;
 pub mod plugins;
 pub mod profiles;
 pub mod relocate;

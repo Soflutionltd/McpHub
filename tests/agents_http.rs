@@ -2409,3 +2409,83 @@ fn le_demon_applique_les_skills_par_projet_puis_les_reprend_quand_on_eteint() {
         "turning the setting off removes what McpHub wrote"
     );
 }
+
+/// Un plug-in qui déclare un serveur distant : McpHub le reprend à sa configuration, éteint, et
+/// Claude Code reçoit une copie du plug-in sans ce serveur. Le réglage remis à `false` rend le
+/// plug-in tel que son éditeur l'a écrit.
+#[test]
+fn les_serveurs_distants_d_un_plugin_passent_par_le_hub() {
+    let sandbox = Sandbox::new("plugin-servers");
+    sandbox.fake_claude();
+    sandbox.setup();
+    sandbox.write_agents(
+        "plugins/kit/.claude-plugin/plugin.json",
+        r#"{"name":"kit","version":"1.0.0","description":"A kit."}"#,
+    );
+    sandbox.write_agents(
+        "plugins/kit/skills/audit/SKILL.md",
+        &skill_md("audit", "Audit a page.", "Look at it."),
+    );
+    let declared =
+        r#"{"mcpServers":{"tracker":{"type":"http","url":"https://mcp.tracker.test/mcp"}}}"#;
+    sandbox.write_agents("plugins/kit/.mcp.json", declared);
+
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+
+    // L'original reste celui de l'éditeur ; la copie livrée n'a plus de serveur.
+    assert_eq!(sandbox.read("mp/agents/plugins/kit/.mcp.json"), declared);
+    let delivered = sandbox.agents("plugins/.delivered/kit");
+    assert!(delivered.join("skills/audit/SKILL.md").is_file());
+    assert!(!delivered.join(".mcp.json").exists());
+    let marketplace: Value =
+        serde_json::from_str(&sandbox.read("mp/agents/plugins/.claude-plugin/marketplace.json"))
+            .unwrap();
+    assert_eq!(marketplace["plugins"][0]["source"], "./.delivered/kit");
+
+    // Le serveur est connu du hub, éteint : rien ne se connecte sans que l'utilisateur l'allume.
+    let config: Value = serde_json::from_str(&sandbox.read("hub/config.json")).unwrap();
+    let tracker = &config["servers"]["tracker"];
+    assert_eq!(tracker["url"], "https://mcp.tracker.test/mcp");
+    assert_eq!(tracker["disabled"], true);
+    assert_eq!(config["settings"]["preload"], "none", "{}", config);
+
+    // Une seconde passe n'ajoute rien et ne réinstalle rien.
+    let calls = sandbox.read("home/claude-calls.log");
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    assert_eq!(sandbox.read("home/claude-calls.log"), calls);
+
+    // La copie effacée à la main est refaite à la passe suivante.
+    std::fs::remove_dir_all(&delivered).unwrap();
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    assert!(
+        delivered.join("skills/audit/SKILL.md").is_file(),
+        "{}{}",
+        out,
+        err
+    );
+    assert!(!delivered.join(".mcp.json").exists());
+    let calls = sandbox.read("home/claude-calls.log");
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    assert_eq!(sandbox.read("home/claude-calls.log"), calls);
+
+    // Réglage coupé : le plug-in est livré depuis son dossier d'origine, serveur compris.
+    let mut config: Value = serde_json::from_str(&sandbox.read("hub/config.json")).unwrap();
+    config["settings"]["agents"] = json!({"pluginServersThroughHub": false});
+    sandbox.write("hub/config.json", &config.to_string());
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    let marketplace: Value =
+        serde_json::from_str(&sandbox.read("mp/agents/plugins/.claude-plugin/marketplace.json"))
+            .unwrap();
+    assert_eq!(marketplace["plugins"][0]["source"], "./kit");
+    assert!(!delivered.exists(), "the delivered copy is dropped");
+    assert_ne!(
+        sandbox.read("home/claude-calls.log"),
+        calls,
+        "Claude Code is told the plugin changed"
+    );
+}

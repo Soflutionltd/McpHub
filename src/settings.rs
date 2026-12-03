@@ -162,6 +162,7 @@ fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
             "serveSkills" => Some(boolean("agents.serveSkills", field)),
             "autoSync" => Some(boolean("agents.autoSync", field)),
             "projectSkills" => Some(boolean("agents.projectSkills", field)),
+            "pluginServersThroughHub" => Some(boolean("agents.pluginServersThroughHub", field)),
             _ => None,
         }),
         "registry" => object(key, value, |name, field| match name {
@@ -346,6 +347,7 @@ pub fn view(config: &Value) -> Result<Value, String> {
     let serve_skills = settings.pointer("/agents/serveSkills") == Some(&json!(true));
     let auto_sync = settings.pointer("/agents/autoSync") != Some(&json!(false));
     let project_skills = settings.pointer("/agents/projectSkills") == Some(&json!(true));
+    let plugin_servers = settings.pointer("/agents/pluginServersThroughHub") != Some(&json!(false));
     let confirmations: Vec<Value> = CONFIRMABLE_TOOLS
         .iter()
         .map(|tool| {
@@ -429,6 +431,7 @@ pub fn view(config: &Value) -> Result<Value, String> {
             "serveSkills": serve_skills,
             "autoSync": auto_sync,
             "projectSkills": project_skills,
+            "pluginServersThroughHub": plugin_servers,
         },
         "autoUpdate": parsed.auto_update,
         "audit": {
@@ -684,7 +687,7 @@ mod tests {
         let mut cfg = config(json!({}));
         assert_eq!(
             view(&cfg).unwrap()["agents"],
-            json!({"serveSkills": false, "autoSync": true, "projectSkills": false})
+            json!({"serveSkills": false, "autoSync": true, "projectSkills": false, "pluginServersThroughHub": true})
         );
         // Sans la page : ce n'est pas un réglage de sécurité.
         assert!(!SECURITY_KEYS.contains(&"agents"));
@@ -693,7 +696,7 @@ mod tests {
         assert_eq!(cfg["settings"]["agents"], json!({"serveSkills": true}));
         assert_eq!(
             view(&cfg).unwrap()["agents"],
-            json!({"serveSkills": true, "autoSync": true, "projectSkills": false})
+            json!({"serveSkills": true, "autoSync": true, "projectSkills": false, "pluginServersThroughHub": true})
         );
         // Ni une autre valeur qu'un booléen, ni une clé inconnue.
         for patch in [
@@ -738,6 +741,28 @@ mod tests {
             400
         );
         assert!(view(&config(json!({"agents": {"projectSkills": "on"}}))).is_err());
+        // Les serveurs des plugins passent par le hub tant que ce n'est pas écrit `false`.
+        let changed = apply(
+            &mut cfg,
+            &json!({"agents": {"pluginServersThroughHub": false}}),
+            false,
+        )
+        .unwrap();
+        assert_eq!(changed, ["agents"]);
+        assert_eq!(
+            view(&cfg).unwrap()["agents"]["pluginServersThroughHub"],
+            false
+        );
+        assert_eq!(
+            apply(
+                &mut cfg,
+                &json!({"agents": {"pluginServersThroughHub": "no"}}),
+                false
+            )
+            .unwrap_err()
+            .status,
+            400
+        );
     }
 
     #[test]

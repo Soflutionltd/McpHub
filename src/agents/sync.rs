@@ -25,7 +25,7 @@
 //! ancien emplacement. `retarget` suit un dossier déplacé (`agents move`).
 
 use super::coverage::{self, Content, State};
-use super::{catalog, enforced, enforced_codex as codex, layout, link, plugins};
+use super::{catalog, enforced, enforced_codex as codex, layout, link, plugin_servers, plugins};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -90,6 +90,8 @@ struct Paths {
     codex: PathBuf,
     gemini: PathBuf,
     opencode: PathBuf,
+    /// `config.json` du hub : le réglage des serveurs de plugins, et où ils sont repris.
+    hub_config: PathBuf,
 }
 
 fn env_dir(key: &str) -> Option<PathBuf> {
@@ -112,6 +114,7 @@ impl Paths {
                 .join(".gemini"),
             opencode: env_dir("OPENCODE_CONFIG_DIR")
                 .unwrap_or_else(|| home.join(".config").join("opencode")),
+            hub_config: crate::instance::hub_dir().join("config.json"),
             home,
         })
     }
@@ -360,13 +363,14 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
     let rules = std::fs::read(paths.rules())
         .map(|b| sha256_hex(&b))
         .unwrap_or_else(|_| "none".into());
+    let through_hub = plugin_servers::through_hub(&paths.hub_config);
     let plugins: Vec<String> = plugins::list(&paths.plugins())
         .iter()
         .map(|p| {
             format!(
                 "{}:{}:{}",
                 p.name,
-                plugins::claude_fingerprint(&p.dir),
+                plugin_servers::delivery_fingerprint(&p.dir, through_hub),
                 p.cursor_dir.is_some()
             )
         })
@@ -529,9 +533,10 @@ fn codex_drift(paths: &Paths, source: &enforced::Source) -> bool {
 /// posé : le lien vers sa cible, le texte de l'import, le bloc ou le fichier généré inchangé,
 /// la valeur dans son tableau JSON ? Lecture seule, quelques appels système par entrée.
 ///
-/// Toujours vrai pour un plugin de Claude Code (le réinstaller à chaque passe relancerait
-/// `claude plugin install` toutes les deux minutes contre un utilisateur qui l'a retiré) et
-/// pour les réglages imposés, que `enforced_drift` suit.
+/// Pour un plugin de Claude Code, seule sa copie sans serveurs est regardée : son installation
+/// ne l'est pas (le réinstaller à chaque passe relancerait `claude plugin install` toutes les
+/// deux minutes contre un utilisateur qui l'a retiré). Toujours vrai pour les réglages imposés,
+/// que `enforced_drift` suit.
 fn in_place(entry: &Entry) -> bool {
     // Un fichier présent que McpHub ne peut pas lire (autre encodage, droits) n'est pas un
     // écart : rien ne dit que ce qu'il y a posé manque, et il n'y écrit pas.
@@ -565,7 +570,9 @@ fn in_place(entry: &Entry) -> bool {
                     .is_some_and(|items| items.iter().any(|item| item.as_str() == Some(value)))
             })
         }
-        Entry::ClaudePlugin { .. } | Entry::DenyRule { .. } | Entry::CodexSetting { .. } => true,
+        // La copie sans serveurs est à McpHub, pas à Claude Code : effacée, elle est refaite.
+        Entry::ClaudePlugin { path, sha256, .. } => plugin_servers::delivery_in_place(path, sha256),
+        Entry::DenyRule { .. } | Entry::CodexSetting { .. } => true,
     }
 }
 
@@ -883,11 +890,12 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
             _ => true,
         });
     }
+    let through_hub = plugin_servers::through_hub(&paths.hub_config);
     for plugin in plugins::list(&paths.plugins()) {
         if has("claude") {
             out.push(Entry::ClaudePlugin {
                 tool: "claude".into(),
-                sha256: plugins::claude_fingerprint(&plugin.dir),
+                sha256: plugin_servers::delivery_fingerprint(&plugin.dir, through_hub),
                 path: plugin.dir.clone(),
                 name: plugin.name.clone(),
             });
@@ -1370,10 +1378,14 @@ impl Ctx<'_> {
             } => {
                 let id = format!("{}@{}", name, plugins::MARKETPLACE);
                 let root = self.paths.plugins();
+                let through_hub = plugin_servers::through_hub(&self.paths.hub_config);
+                if !self.dry_run && !self.hand_servers_to_hub(&root, &path, &name, through_hub) {
+                    return old.cloned();
+                }
                 let market = plugins::marketplace_path(&root);
                 if !self.write(
                     &market,
-                    &plugins::render_marketplace(&root),
+                    &plugins::render_marketplace(&root, through_hub),
                     format!("generate {}", display(self.paths, &market)),
                 ) {
                     return None;
@@ -1448,8 +1460,13 @@ impl Ctx<'_> {
     /// plugin de Claude Code n'a pas pu être désinstallé, ou un réglage imposé retiré du
     /// fichier de son client : l'entrée doit rester notée.
     fn remove(&mut self, entry: &Entry) -> bool {
-        if let Entry::ClaudePlugin { name, .. } = entry {
-            return self.uninstall_claude_plugin(name);
+        if let Entry::ClaudePlugin { name, path, .. } = entry {
+            let removed = self.uninstall_claude_plugin(name);
+            if removed && !self.dry_run {
+                let folder = path.file_name().unwrap_or_default().to_string_lossy();
+                plugin_servers::drop_delivered(&self.paths.plugins(), &folder);
+            }
+            return removed;
         }
         if let Entry::DenyRule { .. } = entry {
             return self.remove_deny(entry);
@@ -1459,6 +1476,47 @@ impl Ctx<'_> {
         }
         self.remove_wiring(entry);
         true
+    }
+
+    /// Avant de livrer un plugin à Claude Code : ses serveurs distants sont repris par le hub
+    /// (ajoutés inactifs à `config.json`), puis sa copie sans serveurs est fabriquée. Réglage
+    /// éteint : la copie est retirée, le plugin est livré tel quel. Faux quand l'un des deux a
+    /// échoué : le plugin n'est alors pas livré autrement qu'avant.
+    fn hand_servers_to_hub(
+        &mut self,
+        root: &Path,
+        dir: &Path,
+        name: &str,
+        through_hub: bool,
+    ) -> bool {
+        if plugin_servers::takes_servers(dir, through_hub) {
+            match plugin_servers::adopt(&self.paths.hub_config, dir) {
+                Ok(added) if added.is_empty() => {}
+                Ok(added) => self.did(format!(
+                    "add to McpHub, inactive, the servers of plugin {}: {}",
+                    name,
+                    added.join(", ")
+                )),
+                Err(e) => {
+                    self.fail(format!("servers of plugin {}: {}", name, e));
+                    return false;
+                }
+            }
+        }
+        match plugin_servers::deliver(root, dir, through_hub) {
+            Ok(true) if plugin_servers::takes_servers(dir, through_hub) => {
+                self.did(format!(
+                    "prepare plugin {} without its remote servers (McpHub holds them)",
+                    name
+                ));
+                true
+            }
+            Ok(_) => true,
+            Err(e) => {
+                self.fail(format!("plugin {} without its servers: {}", name, e));
+                false
+            }
+        }
     }
 
     fn uninstall_claude_plugin(&mut self, name: &str) -> bool {
@@ -3179,7 +3237,9 @@ fn rules_still_there(entry: &Entry) -> bool {
             })
         }
         Entry::Link { path, target, .. } => link::is_link(path) && same_target(path, target),
-        Entry::ClaudePlugin { .. } | Entry::DenyRule { .. } | Entry::CodexSetting { .. } => true,
+        // La copie sans serveurs est à McpHub, pas à Claude Code : effacée, elle est refaite.
+        Entry::ClaudePlugin { path, sha256, .. } => plugin_servers::delivery_in_place(path, sha256),
+        Entry::DenyRule { .. } | Entry::CodexSetting { .. } => true,
     }
 }
 
@@ -4082,6 +4142,7 @@ mod tests {
             codex: home.join(".codex"),
             gemini: home.join(".gemini"),
             opencode: home.join(".config/opencode"),
+            hub_config: home.join(".McpHub/config.json"),
             home: home.clone(),
         };
         std::fs::create_dir_all(paths.agents.join("rules")).unwrap();
@@ -4110,6 +4171,7 @@ mod tests {
             codex: home.join(".codex"),
             gemini: home.join(".gemini"),
             opencode: home.join(".config").join("opencode"),
+            hub_config: home.join(".McpHub").join("config.json"),
             home,
         }
     }
