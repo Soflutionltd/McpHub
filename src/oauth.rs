@@ -952,9 +952,21 @@ fn background_open_args(auth_url: &str, browser: Option<&LoginBrowser>) -> Vec<S
     args
 }
 
-/// Le navigateur réglé pour les connexions, lu dans la config à chaque connexion.
-pub fn login_browser() -> Option<LoginBrowser> {
-    crate::config::auto_detect().oauth_browser
+/// Le navigateur réglé pour les connexions, relu dans `config.json` à chaque connexion (ce seul
+/// réglage). Un réglage illisible est une erreur : retomber sur le navigateur par défaut ouvrirait
+/// la page dans l'instance qu'on voulait justement éviter.
+pub fn login_browser() -> Result<Option<LoginBrowser>, String> {
+    let path = crate::config::dedicated_config_path();
+    let raw = crate::config::read_raw(&path)
+        .map_err(|e| format!("config illisible, navigateur de connexion inconnu : {}", e))?;
+    match raw
+        .as_ref()
+        .and_then(|r| r.get("settings"))
+        .and_then(|s| s.get("oauthBrowser"))
+    {
+        None | Some(Value::Null) => Ok(None),
+        Some(b) => LoginBrowser::from_json(b).map(Some),
+    }
 }
 
 /// Où la page de connexion a été ouverte, pour les messages.
@@ -997,10 +1009,10 @@ pub async fn start_login(
     url: &str,
     www_authenticate: Option<&str>,
 ) -> Result<StartedLogin, String> {
-    let prepared = prepare_login(server, url, www_authenticate).await?;
     let browser = tokio::task::spawn_blocking(login_browser)
         .await
-        .unwrap_or(None);
+        .map_err(|e| e.to_string())??;
+    let prepared = prepare_login(server, url, www_authenticate).await?;
     open_login_page(server, &prepared.auth_url, browser.as_ref());
     Ok(StartedLogin {
         auth_url: prepared.auth_url.clone(),

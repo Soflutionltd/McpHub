@@ -2549,9 +2549,23 @@ impl ProxyServer {
                     server.clone(),
                     service.url.to_string(),
                 );
-                let started = crate::oauth::start_login(&srv, &url, None)
-                    .await
-                    .map_err(|e| format!("{} : connexion non lancee : {}", server, e))?;
+                let started = match crate::oauth::start_login(&srv, &url, None).await {
+                    Ok(started) => started,
+                    // Rappelé pendant l'attente : la page déjà ouverte reste la bonne.
+                    Err(e) if e.contains("deja en cours") => {
+                        return Ok(with(
+                            base,
+                            serde_json::json!({
+                                "status": "waiting_authorization",
+                                "next": format!(
+                                    "A {} sign-in is already waiting for the user in the browser (5 minutes from when it opened): ask the user to finish it. Then check again with mcphub_call server=mcphub tool=ready arguments={{\"server\": \"{}\"}}.",
+                                    service.label, server
+                                ),
+                            }),
+                        ))
+                    }
+                    Err(e) => return Err(format!("{} : connexion non lancee : {}", server, e)),
+                };
                 let auth_url = started.auth_url.clone();
                 let opened_in = started.opened_in.clone();
                 tokio::spawn(async move {
