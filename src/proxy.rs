@@ -4793,20 +4793,8 @@ async fn watch_tools_changed(
         for name in names {
             match manager.refresh_tools(&name).await {
                 Some(Ok(tools)) => {
-                    // Une instance de dossier met à jour le catalogue de son serveur ; les
-                    // instances de tenant ne sont pas au catalogue partagé.
-                    if let Some(entry) = cache.servers.get_mut(crate::child::base_server(&name)) {
-                        // Un serveur qui démarre s'annonce toujours : le catalogue n'est réécrit
-                        // que si ses outils ont réellement changé.
-                        if !same_tools(entry, &tools) {
-                            eprintln!(
-                                "[McpHub][INFO] {} : liste d'outils changee, {} outils relus",
-                                name,
-                                tools.len()
-                            );
-                            *entry = tools;
-                            changed = true;
-                        }
+                    if apply_refreshed_tools(&mut cache, &name, tools) {
+                        changed = true;
                     }
                 }
                 Some(Err(e)) => eprintln!(
@@ -4824,6 +4812,45 @@ async fn watch_tools_changed(
             crate::cache::save_cache_state(&cache);
         }
     }
+}
+
+/// Range au catalogue les outils qu'un serveur démarré vient d'annoncer. Renvoie vrai si le
+/// catalogue a changé.
+fn apply_refreshed_tools(
+    cache: &mut crate::cache::SchemaCache,
+    name: &str,
+    tools: Vec<ToolDef>,
+) -> bool {
+    // Une instance de dossier met à jour le catalogue de son serveur ; les instances de tenant ne
+    // sont pas au catalogue partagé.
+    let base = crate::child::base_server(name);
+    if let Some(entry) = cache.servers.get_mut(base) {
+        // Un serveur qui démarre s'annonce toujours : le catalogue n'est réécrit que si ses outils
+        // ont réellement changé.
+        if same_tools(entry, &tools) {
+            return false;
+        }
+        eprintln!(
+            "[McpHub][INFO] {} : liste d'outils changee, {} outils relus",
+            name,
+            tools.len()
+        );
+        *entry = tools;
+        return true;
+    }
+    // Un serveur en erreur au catalogue qui démarre maintenant (jeton renouvelé, programme
+    // réparé) n'est plus en erreur : le tableau de bord et mcphub_status le montraient en panne
+    // alors que ses appels réussissaient.
+    if crate::tenant::split_instance(base).is_none() && cache.errors.remove(base).is_some() {
+        eprintln!(
+            "[McpHub][INFO] {} : demarre, erreur du catalogue effacee, {} outils",
+            name,
+            tools.len()
+        );
+        cache.servers.insert(base.to_string(), tools);
+        return true;
+    }
+    false
 }
 
 /// Applique au catalogue ce qu'une reconstruction a obtenu, et rien d'autre : les serveurs retirés,
@@ -5138,6 +5165,37 @@ mod tests {
         assert!(!audit_error(&Ok(secret))
             .unwrap()
             .contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
+    }
+
+    #[test]
+    fn un_serveur_en_erreur_qui_demarre_quitte_l_erreur() {
+        let tool = |name: &str| -> ToolDef {
+            serde_json::from_value(serde_json::json!({"name": name, "description": "", "inputSchema": {"type": "object"}})).unwrap()
+        };
+        let mut cache = crate::cache::SchemaCache {
+            version: "x".into(),
+            servers: HashMap::from([("ok".to_string(), vec![tool("a")])]),
+            errors: HashMap::from([
+                ("pay".to_string(), "jeton refuse".to_string()),
+                ("crm".to_string(), "jeton refuse".to_string()),
+            ]),
+            server_hashes: HashMap::new(),
+        };
+        assert!(apply_refreshed_tools(&mut cache, "pay", vec![tool("list")]));
+        assert!(!cache.errors.contains_key("pay"));
+        assert_eq!(cache.servers["pay"].len(), 1);
+        // Une instance de tenant ne touche pas au catalogue partagé.
+        assert!(!apply_refreshed_tools(
+            &mut cache,
+            "crm@acme",
+            vec![tool("list")]
+        ));
+        assert!(cache.errors.contains_key("crm") && !cache.servers.contains_key("crm"));
+        // Un serveur absent du catalogue et sans erreur n'y est pas ajouté ici.
+        assert!(!apply_refreshed_tools(&mut cache, "autre", vec![tool("x")]));
+        assert!(!cache.servers.contains_key("autre"));
+        // Mêmes outils : rien à réécrire.
+        assert!(!apply_refreshed_tools(&mut cache, "ok", vec![tool("a")]));
     }
 
     #[test]

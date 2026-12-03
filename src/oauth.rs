@@ -61,6 +61,10 @@ pub struct Tokens {
     pub expires_at: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
+    /// Refus définitif du jeton de rafraîchissement par le serveur d'autorisation (motif, sans
+    /// secret) : il n'est plus présenté, la connexion est à refaire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_refused: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -570,7 +574,30 @@ fn parse_tokens(v: &Value, previous_refresh: Option<String>) -> Result<Tokens, S
             .and_then(|x| x.as_u64())
             .map(|s| now_ms() + s * 1000),
         scope: v.get("scope").and_then(|x| x.as_str()).map(String::from),
+        refresh_refused: None,
     })
+}
+
+/// Commande qui refait la connexion d'un serveur (ou d'une instance de tenant).
+fn login_command(server: &str) -> String {
+    match crate::tenant::split_instance(server) {
+        Some((base, tenant)) => format!("McpHub oauth login {} --tenant {}", base, tenant),
+        None => format!("McpHub oauth login {}", server),
+    }
+}
+
+/// Refus du jeton lui-même (400, 401) : définitif. Un 429, un 5xx ou une panne réseau passent.
+fn refusal_is_definitive(error: &str) -> bool {
+    error.starts_with("jeton refuse (400") || error.starts_with("jeton refuse (401")
+}
+
+/// Motif court d'un refus (`invalid_grant`), sans le corps de la réponse.
+fn refusal_reason(error: &str) -> String {
+    ["invalid_grant", "invalid_client", "unauthorized_client"]
+        .into_iter()
+        .find(|code| error.contains(code))
+        .map(String::from)
+        .unwrap_or_else(|| error.chars().take(40).collect())
 }
 
 async fn token_request(
@@ -676,6 +703,14 @@ fn same_target(stored: &str, url: &str) -> bool {
 
 async fn refresh_locked(server: &str, url: &str, s: &mut Stored) -> Result<String, String> {
     let tokens = s.tokens.clone().ok_or("aucun jeton")?;
+    if let Some(reason) = &tokens.refresh_refused {
+        // Déjà refusé : le présenter encore ne sert à rien et peut faire révoquer la session.
+        return Err(format!(
+            "jeton refuse (deja refuse : {}) : connexion a refaire, {}",
+            reason,
+            login_command(server)
+        ));
+    }
     let refresh = tokens
         .refresh_token
         .clone()
@@ -709,11 +744,13 @@ async fn refresh_locked(server: &str, url: &str, s: &mut Stored) -> Result<Strin
                     s.tokens = latest;
                     return Ok(access);
                 }
-                Recovery::RetryWith(next) => (
-                    token_request(&meta, &client, refresh_form(&next)).await?,
-                    next,
-                ),
-                Recovery::GiveUp => return Err(refused),
+                Recovery::RetryWith(next) => {
+                    match token_request(&meta, &client, refresh_form(&next)).await {
+                        Ok(v) => (v, next),
+                        Err(refused) => return Err(remember_refusal(server, s, refused)),
+                    }
+                }
+                Recovery::GiveUp => return Err(remember_refusal(server, s, refused)),
             }
         }
     };
@@ -723,6 +760,32 @@ async fn refresh_locked(server: &str, url: &str, s: &mut Stored) -> Result<Strin
     save(server, s)?;
     eprintln!("[McpHub][OAUTH] {} : jeton rafraichi", server);
     Ok(access)
+}
+
+/// Après un refus du serveur de jetons : un refus définitif est enregistré avec le jeton (pour
+/// `oauth status` et pour ne plus le présenter), et l'erreur dit comment refaire la connexion.
+fn remember_refusal(server: &str, s: &mut Stored, refused: String) -> String {
+    if !refusal_is_definitive(&refused) {
+        return refused;
+    }
+    if let Some(tokens) = s.tokens.as_mut() {
+        tokens.refresh_refused = Some(refusal_reason(&refused));
+        if let Err(e) = save(server, s) {
+            eprintln!(
+                "[McpHub][OAUTH] {} : refus du jeton non enregistre : {}",
+                server, e
+            );
+        }
+    }
+    eprintln!(
+        "[McpHub][OAUTH] {} : jeton de rafraichissement refuse, connexion a refaire",
+        server
+    );
+    format!(
+        "{} ; connexion a refaire : {}",
+        refused,
+        login_command(server)
+    )
 }
 
 fn server_lock(server: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
@@ -1046,7 +1109,7 @@ async fn tenant_cli(tenant: &str, args: &[String]) -> i32 {
         for server in def.credentials.keys() {
             let instance = crate::tenant::instance_name(server, tenant);
             let state = load(&instance)
-                .map(|s| describe(&s))
+                .map(|s| describe(&instance, &s))
                 .unwrap_or_else(|| "pas de jeton OAuth".into());
             println!("{:24} {}", server, state);
         }
@@ -1178,9 +1241,16 @@ fn remote_servers() -> Vec<(String, crate::config::ServerConfig)> {
     v
 }
 
-fn describe(s: &Stored) -> String {
+fn describe(server: &str, s: &Stored) -> String {
     match &s.tokens {
         None => "pas de jeton".into(),
+        Some(t) if t.refresh_refused.is_some() && !t.expires_at.is_none_or(|e| e > now_ms()) => {
+            format!(
+                "connexion a refaire : rafraichissement refuse ({}), {}",
+                t.refresh_refused.as_deref().unwrap_or_default(),
+                login_command(server)
+            )
+        }
         Some(t) => {
             let exp = match t.expires_at {
                 Some(e) if e > now_ms() => format!("expire dans {} min", (e - now_ms()) / 60_000),
@@ -1190,10 +1260,10 @@ fn describe(s: &Stored) -> String {
             format!(
                 "connecte, {}{}",
                 exp,
-                if t.refresh_token.is_some() {
-                    ", rafraichissable"
-                } else {
-                    ""
+                match (&t.refresh_refused, &t.refresh_token) {
+                    (Some(_), _) => ", rafraichissement refuse (a refaire a l'expiration)",
+                    (None, Some(_)) => ", rafraichissable",
+                    (None, None) => "",
                 }
             )
         }
@@ -1262,7 +1332,7 @@ pub async fn run_cli(args: &[String]) -> i32 {
                     "en-tetes fixes (pas d'OAuth)".to_string()
                 } else {
                     load(&name)
-                        .map(|s| describe(&s))
+                        .map(|s| describe(&name, &s))
                         .unwrap_or_else(|| "non connecte : McpHub oauth login".into())
                 };
                 println!("{:24} {}", name, state);
@@ -1557,7 +1627,44 @@ mod tests {
             refresh_token: refresh.map(String::from),
             expires_at: Some((now_ms() as i64 + expires_in_ms) as u64),
             scope: None,
+            refresh_refused: None,
         }
+    }
+
+    #[test]
+    fn un_refus_definitif_du_jeton_se_voit_dans_l_etat() {
+        assert!(refusal_is_definitive(
+            "jeton refuse (400 Bad Request) : {\"error\":\"invalid_grant\"}"
+        ));
+        assert!(!refusal_is_definitive(
+            "jeton refuse (503 Service Unavailable) : busy"
+        ));
+        assert!(!refusal_is_definitive(
+            "serveur de jetons : connexion refusee"
+        ));
+        assert_eq!(
+            refusal_reason("jeton refuse (400 Bad Request) : invalid_grant, Invalid refresh token"),
+            "invalid_grant"
+        );
+        let mut refused = tokens("a", Some("r"), -1_000);
+        refused.refresh_refused = Some("invalid_grant".into());
+        let stored = Stored {
+            tokens: Some(refused),
+            ..Default::default()
+        };
+        assert_eq!(
+            describe("crm@acme", &stored),
+            "connexion a refaire : rafraichissement refuse (invalid_grant), McpHub oauth login crm --tenant acme"
+        );
+        let mut still_valid = tokens("a", Some("r"), 600_000);
+        still_valid.refresh_refused = Some("invalid_grant".into());
+        let stored = Stored {
+            tokens: Some(still_valid),
+            ..Default::default()
+        };
+        assert!(
+            describe("pay", &stored).contains("rafraichissement refuse (a refaire a l'expiration)")
+        );
     }
 
     #[test]
