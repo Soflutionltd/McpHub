@@ -859,6 +859,53 @@ async fn finish_settings_change(
     }
 }
 
+/// Réglage `toolSecurity.newTools` demandé, s'il rend la garde des nouveaux outils moins
+/// stricte qu'aujourd'hui.
+fn loosened_new_tools<'a>(config: &Value, patch: &'a Value) -> Option<&'a Value> {
+    let wanted = patch
+        .pointer("/toolSecurity/newTools")
+        .filter(|v| !v.is_null())?;
+    let current = config.pointer("/settings/toolSecurity/newTools");
+    let (_, current_rank) = crate::toolguard::new_tools_level(current);
+    let (_, wanted_rank) = crate::toolguard::new_tools_level(Some(wanted));
+    (wanted_rank < current_rank).then_some(wanted)
+}
+
+fn new_tools_label(mode: &str) -> &'static str {
+    match mode {
+        "off" => "tout accepter sans rien demander",
+        "warn" => "tout accepter et le noter dans le journal",
+        "auto" => "filtre automatique, le reste est a approuver",
+        _ => "chaque nouvel outil est a approuver",
+    }
+}
+
+/// Assouplir la garde des nouveaux outils demande la fenêtre macOS native : ni la page ni un
+/// agent qui la piloterait ne peuvent la valider.
+async fn confirm_loosened_new_tools(config: &Value, wanted: &Value) -> Result<(), Vec<u8>> {
+    let (current_mode, _) =
+        crate::toolguard::new_tools_level(config.pointer("/settings/toolSecurity/newTools"));
+    let (wanted_mode, _) = crate::toolguard::new_tools_level(Some(wanted));
+    let message = format!(
+        "Le tableau de bord demande d'assouplir la garde des nouveaux outils.\n\nAujourd'hui : {}\nDemande : {}\n\nUn outil ajoute par un serveur deviendra utilisable par l'IA sans passer par vous.\n\nAutoriser ce changement ?",
+        new_tools_label(current_mode),
+        new_tools_label(wanted_mode)
+    );
+    use crate::confirm_dialog::DialogAnswer;
+    match crate::proxy::ask_human(message, 120).await {
+        DialogAnswer::Allow => Ok(()),
+        DialogAnswer::Deny => Err(json_err(403, "Change refused in the confirmation window")),
+        DialogAnswer::Timeout => Err(json_err(
+            403,
+            "No answer in the confirmation window: nothing changed",
+        )),
+        DialogAnswer::Unavailable => Err(json_err(
+            403,
+            "Confirmation window unavailable: set settings.toolSecurity.newTools in config.json",
+        )),
+    }
+}
+
 /// `PUT /api/settings` : réglages à changer. Chaque valeur est validée ; les réglages de sécurité
 /// ne s'écrivent que depuis la page (`crate::settings::SECURITY_KEYS`).
 async fn handle_update_settings(
@@ -870,6 +917,21 @@ async fn handle_update_settings(
         Ok(v) => v,
         Err(_) => return json_err(400, "Invalid JSON"),
     };
+    // Le changement est validé avant d'ouvrir la fenêtre : rien n'est demandé pour un réglage
+    // refusé de toute façon.
+    let current = match read_config() {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if let Err(refusal) = crate::settings::apply(&mut current.clone(), &data, from_page) {
+        return json_err(refusal.status, &refusal.message);
+    }
+    if let Some(wanted) = loosened_new_tools(&current, &data) {
+        if let Err(resp) = confirm_loosened_new_tools(&current, wanted).await {
+            return resp;
+        }
+    }
+    // Relue après la fenêtre : un serveur ajouté pendant l'attente ne doit pas être écrasé.
     let mut config = match read_config() {
         Ok(c) => c,
         Err(resp) => return resp,

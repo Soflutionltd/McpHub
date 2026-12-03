@@ -107,8 +107,17 @@ fn recent_denials() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> 
 /// Fenêtre de confirmation native ouverte hors d'un appel d'outil (tableau de bord) : les
 /// serveurs capables de piloter l'ordinateur sont mis en pause pendant ce temps aussi.
 pub async fn ask_human(message: String, timeout_secs: u64) -> crate::confirm_dialog::DialogAnswer {
+    ask_human_with(message, timeout_secs, crate::confirm_dialog::CONFIRM_LABELS).await
+}
+
+/// Comme `ask_human`, avec un autre titre et d'autres boutons.
+pub async fn ask_human_with(
+    message: String,
+    timeout_secs: u64,
+    labels: crate::confirm_dialog::DialogLabels,
+) -> crate::confirm_dialog::DialogAnswer {
     let _open = DialogOpen::enter();
-    crate::confirm_dialog::ask(message, timeout_secs).await
+    crate::confirm_dialog::ask_with(message, timeout_secs, labels).await
 }
 
 /// Profil actif : celui de la requête HTTP, sinon la variable MCPHUB_PROFILE (mode stdio).
