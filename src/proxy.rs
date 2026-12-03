@@ -327,7 +327,7 @@ impl ProxyServer {
     /// Route d'un appel vers un serveur (nom canonique) ; prépare l'instance du tenant.
     /// Seul chemin vers une instance `serveur@tenant`.
     async fn route_call(&self, ctx: &Context, server: &str) -> Result<Route, String> {
-        let route = crate::tenant::route(ctx, server)?;
+        let route = crate::tenant::route(ctx, server, &self.tenants.open_servers())?;
         if let (
             Route::Tenant {
                 server, instance, ..
@@ -1617,7 +1617,18 @@ impl ProxyServer {
                 .map(crate::catalog::suggestion_json)
                 .collect()
         };
-        all_server_names.retain(|s| crate::tenant::visible(&ctx, s));
+        let open = self.tenants.open_servers();
+        // Noms des secrets du coffre du tenant (jamais les valeurs) : un serveur à compte qu'il
+        // n'a pas déclaré n'apparaît qu'une fois ses secrets déposés.
+        let stored: std::collections::BTreeSet<String> = match &ctx {
+            Context::Tenant(t) => {
+                crate::vault::list_names_in(&crate::vault::Scope::Tenant(t.id.clone()))
+                    .into_iter()
+                    .collect()
+            }
+            Context::Hub => Default::default(),
+        };
+        all_server_names.retain(|s| crate::tenant::visible(&ctx, s, &open, &stored));
         // Les opérations internes qui servent les skills, quand la demande en parle : en tête
         // de la première page, hors pagination des outils indexés.
         let skill_tools = if offset == 0 {
@@ -3478,12 +3489,13 @@ impl ProxyServer {
         if self.child_manager.resolve_name(&server).await.is_none() {
             // Seulement un serveur que ce contexte peut utiliser : un compte client ne doit
             // pas découvrir par approximation un serveur qui ne lui est pas ouvert.
+            let open = self.tenants.open_servers();
             if let Some(close) = self
                 .child_manager
                 .closest_name(&server)
                 .await
                 .filter(|close| {
-                    crate::tenant::route(&ctx, close).is_ok()
+                    crate::tenant::route(&ctx, close, &open).is_ok()
                         && crate::toolguard::server_visible(close, current_profile().as_deref())
                 })
             {
@@ -3917,7 +3929,7 @@ impl ProxyServer {
         let tool = parts[1];
         // Le passthrough n'a pas de dossier de travail : comptes McpHub uniquement, jamais
         // une instance de tenant.
-        let route = match crate::tenant::route(&Context::Hub, server) {
+        let route = match crate::tenant::route(&Context::Hub, server, &Default::default()) {
             Ok(route) => route,
             Err(reason) => return self.refuse_for_tenant(id, None, server, tool, reason).await,
         };
@@ -4007,7 +4019,7 @@ impl ProxyServer {
         raw: &str,
         method: &'static str,
     ) -> Result<String, Box<JsonRpcResponse>> {
-        if let Err(reason) = crate::tenant::route(&Context::Hub, raw) {
+        if let Err(reason) = crate::tenant::route(&Context::Hub, raw, &Default::default()) {
             return Err(Box::new(
                 self.refuse_for_tenant(id.clone(), None, raw, method, reason)
                     .await,

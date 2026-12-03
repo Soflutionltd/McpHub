@@ -1351,6 +1351,7 @@ fn tenants_snapshot() -> Result<Value, String> {
             json!({ "name": name, "oauth": is_oauth_server(raw), "required": required, "optional": optional })
         })
         .collect();
+    let open = crate::tenant::open_servers(&configured, &tenants);
     let cf_path = cf_orchestrator_path();
     let mut out = Vec::new();
     for t in &tenants.tenants {
@@ -1406,6 +1407,22 @@ fn tenants_snapshot() -> Result<Value, String> {
             "workspaces": t.workspaces,
             "servers": servers,
             "shared_servers": t.shared_servers,
+            // Partagés qui répondent avec un compte de McpHub (permis, mais à connaître).
+            "shared_warnings": crate::tenant::shared_warnings(t, &configured)
+                .into_iter()
+                .map(|(server, reason)| json!({ "server": server, "reason": reason }))
+                .collect::<Vec<_>>(),
+            // Serveurs à compte non déclarés dont le coffre du client a déjà les secrets.
+            "account_ready": open
+                .account
+                .iter()
+                .filter(|(server, vars)| {
+                    !t.owns(server)
+                        && !t.shared_servers.contains(*server)
+                        && vars.iter().all(|v| stored.contains(v))
+                })
+                .map(|(server, _)| server)
+                .collect::<Vec<_>>(),
             "cf": cf,
             "browser": tenant_browser_profile(&t.id).as_ref().map(profile_json),
         }));
@@ -1415,6 +1432,9 @@ fn tenants_snapshot() -> Result<Value, String> {
         "projects_path": path,
         "tenants": out,
         "available": available,
+        "global_servers": open.global,
+        "global_refused": open.refused,
+        "account_refused": open.account_refused,
         "config_error": config_error,
     }))
 }
@@ -1612,6 +1632,66 @@ async fn handle_remove_tenant(
     match purged {
         Ok(report) => json_ok(json!({ "ok": true, "report": report })),
         Err(e) if e == crate::tenant::STALE_PROJECTS => json_err(409, &e),
+        Err(e) => json_err(500, &e),
+    }
+}
+
+/// `POST /api/tenants/<id>/export` : {passphrase}. Renvoie le fichier d'export chiffré du
+/// client (ses serveurs, les secrets de son coffre), après accord dans la fenêtre macOS : ni la
+/// page ni un agent ne peuvent faire sortir ses secrets seuls.
+async fn handle_export_tenant(proxy: Option<Arc<ProxyServer>>, id: &str, body: &str) -> Vec<u8> {
+    let data: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return json_err(400, "JSON invalide"),
+    };
+    let passphrase = match required_str(&data, "passphrase") {
+        Ok(p) => p.to_string(),
+        Err(r) => return r,
+    };
+    if passphrase.chars().count() < 12 {
+        return json_err(400, "phrase de passe trop courte (12 caracteres minimum)");
+    }
+    let def = match crate::tenant::load_from(&crate::tenant::projects_path()) {
+        Ok(tenants) => match tenants.get(id) {
+            Some(def) => def.clone(),
+            None => return json_err(404, &format!("tenant {} inconnu", id)),
+        },
+        Err(e) => return json_err(500, &e),
+    };
+    let message = format!(
+        "Exporter le compte client \"{}\" ?\n\nSes serveurs et tous les secrets de son coffre seront ecrits dans un fichier chiffre par la phrase de passe saisie, a importer dans son propre McpHub. Aucun de vos secrets n'en fait partie.",
+        id
+    );
+    let refusal = match crate::proxy::ask_human(message, 120).await {
+        crate::confirm_dialog::DialogAnswer::Allow => None,
+        crate::confirm_dialog::DialogAnswer::Deny => {
+            Some("export refuse dans la fenetre de confirmation")
+        }
+        crate::confirm_dialog::DialogAnswer::Timeout => {
+            Some("pas de reponse dans la fenetre de confirmation : rien n'a ete exporte")
+        }
+        crate::confirm_dialog::DialogAnswer::Unavailable => Some(
+            "fenetre de confirmation macOS indisponible : utiliser McpHub tenant export dans un Terminal",
+        ),
+    };
+    if let Some(reason) = refusal {
+        audit_tenant_action(&proxy, id, "tenant.export".into(), &Err(reason.to_string())).await;
+        return json_err(403, reason);
+    }
+    let task_id = id.to_string();
+    let built = tokio::task::spawn_blocking(move || {
+        let export = crate::sync::tenant_export(&def)?;
+        let bundle = crate::sync::tenant_bundle_json(&task_id, &export, &passphrase)?;
+        let file = format!("{}.mcphub-sync.json", task_id);
+        let summary = crate::sync::tenant_export_summary(&task_id, &export, &file);
+        Ok::<_, String>(json!({ "ok": true, "file": file, "bundle": bundle, "summary": summary }))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    let outcome = built.as_ref().map(|_| ()).map_err(Clone::clone);
+    audit_tenant_action(&proxy, id, "tenant.export".into(), &outcome).await;
+    match built {
+        Ok(result) => json_ok(result),
         Err(e) => json_err(500, &e),
     }
 }
@@ -2324,6 +2404,7 @@ async fn route_tenant(req: &HttpRequest, rest: &str, proxy: Option<Arc<ProxyServ
         ("DELETE", []) => handle_remove_tenant(proxy, id, query_param(&req.path, "version")).await,
         ("PUT", ["servers"]) => handle_set_tenant_servers(proxy, id, &req.body).await,
         ("POST", ["check"]) => handle_check_tenant(id).await,
+        ("POST", ["export"]) => handle_export_tenant(proxy, id, &req.body).await,
         // `McpHub tenant rm` en Terminal : arrêter ses instances avant d'effacer son coffre.
         ("POST", ["stop"]) => {
             reset_tenant(&proxy, id).await;
@@ -2332,9 +2413,10 @@ async fn route_tenant(req: &HttpRequest, rest: &str, proxy: Option<Arc<ProxyServ
         ("PUT", ["secrets", name]) => handle_set_tenant_secret(proxy, id, name, &req.body).await,
         ("PUT", ["browser"]) => handle_set_tenant_browser(proxy, id, &req.body).await,
         ("DELETE", ["secrets", name]) => handle_delete_tenant_secret(proxy, id, name).await,
-        (_, [] | ["servers"] | ["check"] | ["stop"] | ["secrets", _] | ["browser"]) => {
-            json_err(405, "Method not allowed")
-        }
+        (
+            _,
+            [] | ["servers"] | ["check"] | ["export"] | ["stop"] | ["secrets", _] | ["browser"],
+        ) => json_err(405, "Method not allowed"),
         _ => json_err(404, "Not found"),
     }
 }
