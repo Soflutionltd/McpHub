@@ -28,6 +28,9 @@ scrypt = { version = "0.11", default-features = false }
 minisign-verify = "0.3"
 # Réglages imposés à Codex : analyse de config.toml avec la position de chaque valeur.
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
+# Accès distant par relais : WebSocket sortant (rustls, même fournisseur que reqwest).
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
 # Notifications natives de Windows et Linux ; macOS passe par osascript (health.rs).
 [target.'cfg(not(target_os = "macos"))'.dependencies]

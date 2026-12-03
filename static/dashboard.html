@@ -572,6 +572,7 @@
     <button type="button" data-view="plugins" onclick="switchView('plugins')">Plugins</button>
     <button type="button" data-view="enforced" onclick="switchView('enforced')">Enforced settings</button>
     <button type="button" data-view="clients" onclick="switchView('clients')">Client accounts</button>
+    <button type="button" data-view="remote" onclick="switchView('remote')">Remote access</button>
     <button type="button" data-view="stats" onclick="switchView('stats')">Statistics</button>
     <button type="button" data-view="logs" onclick="switchView('logs')">Logs</button>
     <button type="button" data-view="settings" onclick="switchView('settings')">Settings</button>
@@ -739,6 +740,23 @@
       <span class="note mono push" id="clients-path"></span>
     </div>
     <div id="clients-list"></div>
+  </section>
+
+  <!-- Remote access -->
+  <section id="view-remote" class="hidden">
+    <h1>Remote access</h1>
+    <p class="lede">Lets Gemini, claude.ai or ChatGPT reach McpHub from the Internet over OAuth. Remote clients only see the <code>remote</code> profile: always read-only, and only the servers named in it. Every new connection must be approved on this machine.</p>
+    <div class="toolbar">
+      <button type="button" class="btn" onclick="fetchRemote()">Refresh</button>
+    </div>
+    <div id="remote-status"></div>
+    <div id="remote-clients"></div>
+    <h2>Approve a pending connection</h2>
+    <p class="note">For a machine without a screen: type the code shown on the sign-in page.</p>
+    <div class="toolbar">
+      <input id="remote-code" aria-label="Connection code" class="inp sm mono" placeholder="ABCD-EFGH" maxlength="9" autocomplete="off" spellcheck="false">
+      <button type="button" class="btn btn-primary" onclick="remoteApprove()">Approve</button>
+    </div>
   </section>
 
   <!-- Statistics -->
@@ -1082,7 +1100,7 @@ function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" ari
 function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
 function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
-const VIEWS=['servers','library','tools','skills','rules','plugins','enforced','clients','stats','logs','settings'];
+const VIEWS=['servers','library','tools','skills','rules','plugins','enforced','clients','remote','stats','logs','settings'];
 // Skills, Rules, Plugins et Enforced settings partagent une section : la vue choisit le genre
 // qu'elle liste.
 const AGENT_VIEWS={skills:'skill',rules:'rule',plugins:'plugin',enforced:'enforced'};
@@ -1095,6 +1113,7 @@ function switchView(view){
   if(view==='tools')renderTools();
   if(view==='stats'){fetchStats();fetchMetrics()}
   if(view==='clients')fetchClients();
+  if(view==='remote')fetchRemote();
   if(view==='library'&&!libLoaded)libSearch();
   if(view==='settings')fetchSettings();
   if(AGENT_VIEWS[view])agentsEnter(AGENT_VIEWS[view]);
@@ -3135,6 +3154,45 @@ async function api(method,url,body){
 function clientShow(id){document.getElementById(id).classList.remove('hidden')}
 function clientHide(id){document.getElementById(id).classList.add('hidden')}
 function tenantUrl(t,suffix){return '/api/tenants/'+encodeURIComponent(t.id)+(suffix||'')}
+// Remote access
+function remoteDate(secs){return secs?new Date(secs*1000).toLocaleString():'never'}
+async function fetchRemote(){
+  const box=document.getElementById('remote-status'),list=document.getElementById('remote-clients');
+  let d;
+  try{d=await api('GET','/api/remote')}catch(e){box.innerHTML=problemPanel('Remote access unavailable',e.message);list.innerHTML='';return}
+  const s=d.settings||{};
+  const on=!!s.enabled&&!!s.publicUrl;
+  const url=on?s.publicUrl+'/mcp':'';
+  const profile=d.profileProblem
+    ?`<div class="is-bad">Closed: ${esc(d.profileProblem)}</div><div class="note">Add a server: <code>McpHub remote allow SERVER</code></div>`
+    :`<div>Read-only, servers: <b>${esc((d.servers||[]).join(', '))}</b></div>`;
+  box.innerHTML=`<div class="panel">
+    <div class="panel-title">${on?'<i class="dot" aria-hidden="true"></i>Enabled':'<i class="dot off" aria-hidden="true"></i>Off'}${on?` <span class="muted">(${esc(s.transport)})</span>`:''}</div>
+    <div class="panel-text">${on?`<span class="mono">${esc(url)}</span> <button type="button" class="link" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(url))}).then(()=>notify('Address copied'))">Copy MCP address</button>`:'Turn it on from a terminal: <code>McpHub remote enable --tunnel hub.example.com</code> or <code>McpHub remote enable --relay https://relay.example.com</code>'}</div>
+    <div class="panel-text">${profile}</div>
+  </div>`;
+  const clients=d.clients||[];
+  list.innerHTML=`<h2>Connected clients (${clients.length})</h2>`+(clients.length?clients.map(c=>`<div class="panel">
+      <div class="panel-title">${esc(c.name||'Unnamed client')} <span class="muted">${esc(c.kind)}</span></div>
+      <div class="panel-text mono">${esc(c.clientId)}</div>
+      <div class="panel-text note">Approved: ${esc(remoteDate(c.approvedAt))}, last token: ${esc(remoteDate(c.lastUsed))}</div>
+      <div class="panel-text"><button type="button" class="btn btn-danger" onclick="remoteRevoke(${esc(JSON.stringify(c.clientId))})">Disconnect</button></div>
+    </div>`).join(''):'<p class="note">No client yet.</p>');
+}
+async function remoteRevoke(id){
+  if(!confirm('Disconnect this client? Its tokens stop working immediately.'))return;
+  try{await api('POST','/api/remote/revoke',{clientId:id});notify('Client disconnected');fetchRemote()}catch(e){notify(e.message,'danger')}
+}
+async function remoteApprove(){
+  const input=document.getElementById('remote-code');
+  try{
+    const d=await api('POST','/api/remote/approve',{code:input.value});
+    if(!confirm('Allow '+d.client+'\nReturn to: '+d.returnHost+'\nFrom: '+d.origin+' ?'))return;
+    await api('POST','/api/remote/approve',{code:input.value,confirm:true});
+    input.value='';notify('Approved: the sign-in page continues on its own.');
+  }catch(e){notify(e.message,'danger')}
+}
+
 async function fetchClients(){
   const box=document.getElementById('clients-list');
   if(!clients)box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';

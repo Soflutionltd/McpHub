@@ -74,6 +74,8 @@ pub struct AuditEntry {
     /// Application qui a fait l'appel (`clientInfo.name` vu par le client McpHub, ex. `cursor`).
     /// Déclarée par l'appelant : elle sert à tracer, jamais à autoriser.
     pub agent: Option<String>,
+    /// Client arrivé par l'accès distant (nom et identifiant OAuth) ; absent = client local.
+    pub remote_client: Option<String>,
 }
 
 pub struct AuditLogger {
@@ -139,6 +141,9 @@ pub fn format_entry(cfg: &AuditConfig, e: &AuditEntry) -> String {
     }
     if let Some(a) = &e.agent {
         obj["agent"] = json!(a);
+    }
+    if let Some(c) = &e.remote_client {
+        obj["remote_client"] = json!(c);
     }
     if cfg.log_arguments {
         if let Some(args) = &e.arguments {

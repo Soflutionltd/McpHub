@@ -30,6 +30,8 @@ tokio::task_local! {
     /// Application à l'origine de l'appel en cours (déclarée par le client McpHub) : notée dans
     /// chaque entrée du journal d'audit.
     static CALL_AGENT: Option<String>;
+    /// Client de l'accès distant à l'origine de la requête : noté dans le journal d'audit.
+    static REMOTE_CLIENT: Option<String>;
 }
 
 /// L'application qui a fait l'appel en cours, si son client McpHub l'a déclarée.
@@ -104,6 +106,15 @@ fn recent_denials() -> std::sync::MutexGuard<'static, HashMap<String, Instant>> 
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Fenêtre de connexion distante (code à recopier) : mêmes pauses que `ask_human`.
+pub async fn ask_human_code(
+    message: String,
+    timeout_secs: u64,
+) -> crate::confirm_dialog::CodeAnswer {
+    let _open = DialogOpen::enter();
+    crate::confirm_dialog::ask_code(message, timeout_secs).await
+}
+
 /// Fenêtre de confirmation native ouverte hors d'un appel d'outil (tableau de bord) : les
 /// serveurs capables de piloter l'ordinateur sont mis en pause pendant ce temps aussi.
 pub async fn ask_human(message: String, timeout_secs: u64) -> crate::confirm_dialog::DialogAnswer {
@@ -119,6 +130,20 @@ pub async fn ask_human_with(
     let _open = DialogOpen::enter();
     crate::confirm_dialog::ask_with(message, timeout_secs, labels).await
 }
+
+/// Appel venu de l'accès distant (Gemini, claude.ai…) : pas de dossier de session, pas de
+/// tenant, pas de code mode ni d'outil qui consomme les comptes du propriétaire.
+pub fn is_remote_call() -> bool {
+    REMOTE_CLIENT.try_with(|c| c.is_some()).unwrap_or(false)
+}
+
+fn remote_client_label() -> Option<String> {
+    REMOTE_CLIENT.try_with(|c| c.clone()).ok().flatten()
+}
+
+/// Outils internes refusés aux clients distants : `mcphub_run` lance Node à chaque appel,
+/// `crawl` consomme le jeton Cloudflare du propriétaire.
+const REMOTE_DENIED_TOOLS: &[&str] = &["mcphub_run", "crawl"];
 
 /// Profil actif : celui de la requête HTTP, sinon la variable MCPHUB_PROFILE (mode stdio).
 pub fn current_profile() -> Option<String> {
@@ -445,6 +470,9 @@ impl ProxyServer {
         }
         if entry.agent.is_none() {
             entry.agent = call_agent();
+        }
+        if entry.remote_client.is_none() {
+            entry.remote_client = REMOTE_CLIENT.try_with(|c| c.clone()).ok().flatten();
         }
         let cfg = self.audit_config().await;
         self.audit.record(&cfg, entry);
@@ -1248,6 +1276,22 @@ impl ProxyServer {
             .await
     }
 
+    /// Requête d'un client de l'accès distant : toujours dans le profil `remote`, et le client
+    /// est noté dans chaque entrée du journal d'audit.
+    pub async fn handle_request_remote(
+        &self,
+        req: JsonRpcRequest,
+        client: String,
+    ) -> Option<JsonRpcResponse> {
+        let profile = Some(crate::toolguard::REMOTE_PROFILE.to_string());
+        REQUEST_PROFILE
+            .scope(
+                profile,
+                REMOTE_CLIENT.scope(Some(client), self.handle_request(req)),
+            )
+            .await
+    }
+
     pub async fn handle_request(&self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         let _in_flight = InFlight::enter(&self.in_flight);
         match req.method.as_str() {
@@ -1384,10 +1428,19 @@ impl ProxyServer {
             config.mode.clone()
         };
 
-        let tools = match mode {
+        let mut tools = match mode {
             Mode::Discover => self.get_discover_tools().await,
             Mode::Passthrough => self.get_passthrough_tools().await,
         };
+        if is_remote_call() {
+            if let Some(list) = tools.as_array_mut() {
+                list.retain(|t| {
+                    !t.get("name")
+                        .and_then(|n| n.as_str())
+                        .is_some_and(|n| REMOTE_DENIED_TOOLS.contains(&n))
+                });
+            }
+        }
 
         JsonRpcResponse::success(id, serde_json::json!({ "tools": tools }))
     }
@@ -1544,6 +1597,14 @@ impl ProxyServer {
             .get("arguments")
             .cloned()
             .unwrap_or(serde_json::json!({}));
+
+        if is_remote_call() && REMOTE_DENIED_TOOLS.contains(&tool_name) {
+            return JsonRpcResponse::error(
+                id,
+                -32601,
+                format!("{} n'est pas disponible par l'acces distant", tool_name),
+            );
+        }
 
         let mode = {
             let config = self.config.lock().await;
@@ -2404,6 +2465,7 @@ impl ProxyServer {
             error: outcome.as_ref().err().cloned(),
             tenant: None,
             agent: None,
+            remote_client: None,
         })
         .await;
         let mut payload = crate::codemode::run_payload(calls, elapsed, logs, policy.is_some());
@@ -2993,6 +3055,7 @@ impl ProxyServer {
                 error: outcome.as_ref().err().cloned(),
                 tenant: None,
                 agent: None,
+                remote_client: None,
             })
             .await;
         }
@@ -3079,6 +3142,7 @@ impl ProxyServer {
             error: outcome.as_ref().err().cloned(),
             tenant: None,
             agent: None,
+            remote_client: None,
         })
         .await;
         let (payload, is_error) = match outcome {
@@ -3157,6 +3221,7 @@ impl ProxyServer {
             error: outcome.as_ref().err().cloned(),
             tenant: None,
             agent: None,
+            remote_client: None,
         })
         .await;
         let (payload, is_error) = match outcome {
@@ -3321,6 +3386,7 @@ impl ProxyServer {
             error: outcome.as_ref().err().cloned(),
             tenant: None,
             agent: None,
+            remote_client: None,
         })
         .await;
         let (payload, is_error) = match outcome {
@@ -3439,6 +3505,7 @@ impl ProxyServer {
             error: outcome.as_ref().err().cloned(),
             tenant: None,
             agent: None,
+            remote_client: None,
         })
         .await;
         match outcome {
@@ -3765,6 +3832,8 @@ impl ProxyServer {
             policy: gate_policy,
             arguments: Some(arguments.clone()),
             agent: call_agent(),
+            // L'entrée finale est écrite depuis une autre tâche : le client y est noté ici.
+            remote_client: remote_client_label(),
             ..Default::default()
         };
 
@@ -4037,6 +4106,7 @@ impl ProxyServer {
             error: audit_error(&res),
             tenant: None,
             agent: None,
+            remote_client: None,
         })
         .await;
 

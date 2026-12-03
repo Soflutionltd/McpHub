@@ -13,3 +13,5 @@ secrets-trouves.csv
 # Banc d essai : environnement Python local
 bench/.venv/
 bench/__pycache__/
+relay/node_modules/
+relay/.wrangler/
