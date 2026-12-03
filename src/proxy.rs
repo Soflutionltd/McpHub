@@ -1071,17 +1071,43 @@ impl ProxyServer {
         self.child_manager.stop_all().await;
     }
 
-    /// Minimal init for stdio mode: load cache only, no background tasks.
-    /// No HTTP server, no preload, no health monitor, no idle reaper, no catalog refresh.
-    /// Goal: respond to initialize + tools/list as fast and quietly as possible.
+    /// Minimal init for stdio mode: load cache, no HTTP server, no preload, no health monitor,
+    /// no idle reaper. Goal: respond to initialize + tools/list as fast and quietly as possible.
+    /// Seule tâche de fond : sans cache, ou pour les serveurs configurés que le cache ne connaît
+    /// pas, le catalogue est construit une fois (sinon la recherche ne trouverait jamais rien).
     pub async fn init_minimal(&self) {
-        if let Some(cached) = crate::cache::load_cache() {
+        let configured = self.configured_server_names().await;
+        let cached = crate::cache::load_cache();
+        if let Some(cached) = &cached {
             let all_tools = indexed_tools_from_servers(&cached.servers);
             if !all_tools.is_empty() {
                 let mut eng = self.search_engine.lock().await;
                 eng.build_index(all_tools);
             }
         }
+        let to_build = servers_missing_from_cache(&configured, cached.as_ref());
+        if to_build.is_empty() {
+            return;
+        }
+        let (server_hashes, delay_ms) = {
+            let config = self.config.lock().await;
+            (
+                crate::cache::server_config_hashes(&config.servers),
+                config.preload_delay_ms,
+            )
+        };
+        spawn_catalog_refresh(
+            format!("stdio: {} server(s) not in cache", to_build.len()),
+            self.child_manager.clone(),
+            self.search_engine.clone(),
+            CatalogChanges {
+                names_to_refresh: to_build,
+                removed_names: Vec::new(),
+                server_hashes,
+            },
+            delay_ms,
+            self.catalog_refresh_in_progress.clone(),
+        );
     }
 
     async fn normalize_result_for_profile(&self, result: serde_json::Value) -> serde_json::Value {
@@ -1386,7 +1412,7 @@ impl ProxyServer {
         let mut tools = serde_json::json!([
             {
                 "name": "mcphub_search",
-                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default (no schemas) — set expand=true to get inputSchemas. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke).",
+                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default: inputSchema for the top 3 results only — set expand=true to get every inputSchema. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1567,6 +1593,22 @@ impl ProxyServer {
         }
     }
 
+    /// Juste après un démarrage sans cache, l'index se construit en tâche de fond (en une fois,
+    /// à la fin) : une recherche lancée là ne verrait que des noms de serveurs, et l'agent
+    /// devrait chercher une seconde fois. On attend donc l'index (5 s au plus) tant qu'il est
+    /// vide et que la reconstruction tourne. Un index déjà construit n'attend jamais, même si un
+    /// serveur en panne y manque.
+    async fn wait_for_index(&self) {
+        const LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+        let started = Instant::now();
+        while self.search_engine.lock().await.tool_count() == 0
+            && self.catalog_refresh_in_progress.load(Ordering::SeqCst)
+            && started.elapsed() < LIMIT
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    }
+
     async fn handle_discover(
         &self,
         id: Option<serde_json::Value>,
@@ -1656,6 +1698,7 @@ impl ProxyServer {
         let skill_hits = self
             .skill_search_hits(query, caller, &ctx, explicit_server_filter.as_deref())
             .await;
+        self.wait_for_index().await;
         let engine = self.search_engine.lock().await;
         let (effective_server_filter, filter_source) = infer_discover_server_filter(
             query,
@@ -1719,7 +1762,8 @@ impl ProxyServer {
             let mut seen_servers: Vec<String> = Vec::new();
             let tools_json: Vec<serde_json::Value> = paginated
                 .into_iter()
-                .map(|hit| {
+                .enumerate()
+                .map(|(rank, hit)| {
                     let tool = match hit {
                         SearchHit::Skill(entry) => return entry,
                         SearchHit::Tool(tool) => tool,
@@ -1727,7 +1771,8 @@ impl ProxyServer {
                     if !seen_servers.contains(&tool.server_name) {
                         seen_servers.push(tool.server_name.clone());
                     }
-                    // Compact: short description, no schema. Expand mode includes full schema.
+                    // Compact : description courte ; schéma des premiers résultats seulement, pour
+                    // que l'agent appelle l'outil sans chercher une seconde fois. Expand : tous.
                     let desc_limit = if expand { 200 } else { 120 };
                     let desc = cut_on_word(&tool.description, desc_limit);
                     let key = format!("{}__{}", tool.server_name, tool.original_name);
@@ -1751,6 +1796,9 @@ impl ProxyServer {
                             "tool": tool.original_name,
                             "description": desc,
                         });
+                        if rank < COMPACT_SCHEMAS {
+                            obj["inputSchema"] = strip_schema(&tool.tool_def.input_schema);
+                        }
                         if calls > 0 {
                             obj["calls"] = serde_json::json!(calls);
                         }
@@ -1804,7 +1852,7 @@ impl ProxyServer {
             }
             if !expand && !tools_json.is_empty() {
                 payload["hint"] = serde_json::json!(
-                    "Compact mode (no schemas). Re-call with expand=true to see inputSchemas, or use mcphub_call directly which returns the schema on argument error."
+                    "Compact mode: inputSchema for the top results only. Call mcphub_call directly; re-call with expand=true only if the tool you need has no inputSchema here."
                 );
             }
             let text = serde_json::to_string(&payload).unwrap();
@@ -1951,7 +1999,11 @@ impl ProxyServer {
                 ),
             },
             "total_indexed": 0,
-            "note": "Servers loading in background. Results based on server names. Use execute to call tools.",
+            "note": if self.catalog_refresh_in_progress.load(Ordering::SeqCst) {
+                "Tool catalog is being built: retry mcphub_search in a few seconds. Results below are server names only; mcphub_call works already."
+            } else {
+                "No tool catalog yet: results are server names only. Use mcphub_call with the server name and tool name."
+            },
             "available_servers": server_names,
             "results": matches,
         });
@@ -4760,6 +4812,9 @@ fn unknown_arguments(schema: &serde_json::Value, arguments: &serde_json::Value) 
     unknown
 }
 
+/// Résultats de `mcphub_search` (mode compact) qui portent leur schéma d'arguments.
+const COMPACT_SCHEMAS: usize = 3;
+
 /// Strip noise from inputSchema: remove title, examples, $schema, additionalProperties.
 /// Keeps type, properties, required, description (on root only), items, enum.
 fn strip_schema(schema: &serde_json::Value) -> serde_json::Value {
@@ -4864,6 +4919,22 @@ async fn preload_servers(manager: Arc<ChildManager>, names: Vec<String>, delay_m
 }
 
 /// Ce qui a changé dans la config : serveurs à réindexer, serveurs retirés, empreintes à jour.
+/// Serveurs configurés que le cache ne connaît pas encore (ni outils ni erreur enregistrée).
+/// Sans cache, ou avec un cache vide, ce sont tous les serveurs configurés.
+fn servers_missing_from_cache(
+    configured: &[String],
+    cached: Option<&crate::cache::SchemaCache>,
+) -> Vec<String> {
+    let Some(cached) = cached.filter(|c| c.servers.values().any(|tools| !tools.is_empty())) else {
+        return configured.to_vec();
+    };
+    configured
+        .iter()
+        .filter(|name| !cached.servers.contains_key(*name) && !cached.errors.contains_key(*name))
+        .cloned()
+        .collect()
+}
+
 struct CatalogChanges {
     names_to_refresh: Vec<String>,
     removed_names: Vec<String>,
@@ -5365,6 +5436,35 @@ async fn config_and_cache_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdio_sans_cache_construit_tout_le_catalogue() {
+        let configured = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(servers_missing_from_cache(&configured, None), configured);
+
+        let tool: crate::protocol::ToolDef =
+            serde_json::from_value(serde_json::json!({"name": "t"})).unwrap();
+        let mut cache = crate::cache::SchemaCache {
+            version: String::new(),
+            servers: HashMap::from([("a".to_string(), Vec::new())]),
+            errors: HashMap::new(),
+            server_hashes: HashMap::new(),
+        };
+        // Cache sans aucun outil : comme pas de cache.
+        assert_eq!(
+            servers_missing_from_cache(&configured, Some(&cache)),
+            configured
+        );
+
+        // Cache utile : seuls les serveurs inconnus (ni outils ni erreur) sont construits.
+        cache.servers.insert("a".to_string(), vec![tool]);
+        assert_eq!(
+            servers_missing_from_cache(&configured, Some(&cache)),
+            vec!["b".to_string()]
+        );
+        cache.errors.insert("b".to_string(), "echec".to_string());
+        assert!(servers_missing_from_cache(&configured, Some(&cache)).is_empty());
+    }
 
     #[test]
     fn resultat_relu_garde_la_marque_des_donnees_externes() {
@@ -5936,6 +6036,35 @@ done
             error.message.contains("Bloque par McpHub"),
             "{}",
             error.message
+        );
+        hub.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn serveur_mal_tape_refuse_sans_rien_executer() {
+        let hub = preload_hub(
+            "faute",
+            &["alpha", "omega"],
+            crate::config::Preload::None,
+            300_000,
+        );
+        let reply = hub
+            .handle_execute(
+                Some(serde_json::json!(1)),
+                serde_json::json!({"server": "alpah", "tool": "ping", "arguments": {}}),
+            )
+            .await;
+        let error = reply.error.expect("refus attendu");
+        assert!(
+            error.message.starts_with("Unknown server 'alpah'"),
+            "{}",
+            error.message
+        );
+        assert_eq!(error.data.unwrap()["did_you_mean"], "alpha");
+        assert!(
+            !hub.child_manager.is_running("alpha").await,
+            "rien n'est lance"
         );
         hub.shutdown().await;
     }

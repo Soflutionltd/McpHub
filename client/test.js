@@ -296,8 +296,10 @@ try {
   });
   assert.match(text(acmeBatch), /belongs to project/);
 
+  // Sans dossier : pas d'erreur (l'agent ne refait pas d'appel), mais ni mémoire ni projet.
   const noFolder = await client.callTool({ name: 'mcphub_bootstrap', arguments: {} });
-  assert.equal(noFolder.isError, true);
+  assert.equal(noFolder.isError, undefined);
+  assert.equal(JSON.parse(text(noFolder)).project, null);
 
   const savings = await client.callTool({
     name: 'mcphub_savings',
