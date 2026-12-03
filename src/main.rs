@@ -33,6 +33,7 @@ mod response_cache;
 mod sandbox;
 mod search;
 mod server_admin;
+mod server_permissions;
 mod settings;
 mod skills;
 mod sse;

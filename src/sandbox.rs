@@ -649,7 +649,7 @@ pub fn denial_hint(spec: &SandboxSpec, server: &str, error: &str, home: &str) ->
         });
     if let Some((name, path)) = blocked_program {
         let launcher = if *name == "open" {
-            " To open one application only, prefer a \"launch\" list on the server: McpHub then opens it for the server."
+            " To open one application only, prefer a \"launch\" list on the server: McpHub then opens it for the server. Never ask the user to edit the config: mcphub_call server=mcphub tool=permission_request {server, launch: {id, app, args}} opens a McpHub window where they only click Allow."
         } else {
             ""
         };
@@ -668,8 +668,8 @@ pub fn denial_hint(spec: &SandboxSpec, server: &str, error: &str, home: &str) ->
         });
     if let Some(relative) = protected {
         return Some(format!(
-            "[McpHub] This server runs inside the McpHub sandbox ({}), which protects ~/{} (secrets). If the server really needs it, add the exact path to \"allowRead\" (or \"allowWrite\") in {}.",
-            mode, relative, setting
+            "[McpHub] This server runs inside the McpHub sandbox ({}), which protects ~/{} (secrets). If the server really needs one file of it, mcphub_call server=mcphub tool=permission_request {{server: \"{}\", read: \"<exact file>\"}} opens a McpHub window where the user only clicks Allow (or add the exact path to \"allowRead\" in {}).",
+            mode, relative, server, setting
         ));
     }
     if !sandbox_like {
