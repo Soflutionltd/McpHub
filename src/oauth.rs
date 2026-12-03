@@ -1308,6 +1308,149 @@ fn mcp_remote_args(args: &[Value]) -> Option<(String, Vec<(String, String)>)> {
     Some((url, headers))
 }
 
+/// Connexion interactive d'un serveur par le démon (onglet du navigateur en arrière-plan),
+/// attendue 5 minutes au plus.
+async fn login_one(server: &str) -> i32 {
+    let token = crate::dashboard::get_auth_token();
+    let url = format!(
+        "http://127.0.0.1:{}/api/oauth/login",
+        crate::instance::port()
+    );
+    let r = reqwest::Client::new()
+        .post(&url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({ "server": server }))
+        .send()
+        .await;
+    match r {
+        Ok(r) if r.status().is_success() => {
+            println!(
+                "Connexion ouverte dans un onglet du navigateur, en arriere-plan, pour {}. En attente (5 min max)...",
+                server
+            );
+            let before = load(server).and_then(|s| s.tokens).map(|t| t.access_token);
+            for _ in 0..150 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                cache().remove(server);
+                let now = load(server).and_then(|s| s.tokens).map(|t| t.access_token);
+                if now.is_some() && now != before {
+                    println!("{} : connecte.", server);
+                    return 0;
+                }
+            }
+            eprintln!("Pas de connexion terminee. Voir : McpHub logs");
+            1
+        }
+        Ok(r) => {
+            eprintln!(
+                "Refuse par le demon : {}",
+                r.text().await.unwrap_or_default()
+            );
+            1
+        }
+        Err(e) => {
+            eprintln!(
+                "Demon McpHub injoignable ({}). Il doit tourner (McpHub install).",
+                e
+            );
+            1
+        }
+    }
+}
+
+/// Ce que `login --expired` fait d'un serveur OAuth.
+#[derive(Debug, PartialEq)]
+enum Renewal {
+    /// Jeton valable, ou renouvelé à l'instant.
+    Fine,
+    /// Connexion morte : à refaire dans le navigateur.
+    Redo(String),
+    /// Jamais connecté : `login --expired` n'ouvre pas de connexion qu'on n'a pas demandée.
+    NeverConnected,
+    /// Le serveur d'autorisation ne répond pas comme il faut (429, 5xx, réseau) : réessayer plus tard.
+    Unreachable(String),
+}
+
+async fn renewal(server: &str, url: &str) -> Renewal {
+    let Some(tokens) = load(server).and_then(|s| s.tokens) else {
+        return Renewal::NeverConnected;
+    };
+    if let Some(reason) = &tokens.refresh_refused {
+        return Renewal::Redo(format!("rafraichissement refuse ({})", reason));
+    }
+    if is_fresh(&tokens) {
+        return Renewal::Fine;
+    }
+    if tokens.refresh_token.is_none() {
+        return Renewal::Redo("expire, sans jeton de rafraichissement".into());
+    }
+    // Un jeton expiré se renouvelle peut-être encore : on essaie avant d'ouvrir le navigateur.
+    match access_token(server, url).await {
+        Ok(Some(_)) => Renewal::Fine,
+        Ok(None) => Renewal::Redo("jeton pour une autre adresse".into()),
+        Err(e) if refusal_is_definitive(&e) => {
+            let reason = load(server)
+                .and_then(|s| s.tokens)
+                .and_then(|t| t.refresh_refused)
+                .unwrap_or_else(|| refusal_reason(&e));
+            Renewal::Redo(format!("rafraichissement refuse ({})", reason))
+        }
+        Err(e) => Renewal::Unreachable(e),
+    }
+}
+
+/// `McpHub oauth login --expired` : refait, une par une, les connexions OAuth mortes.
+async fn login_expired(dry_run: bool) -> i32 {
+    let mut redo = Vec::new();
+    for (name, sc) in remote_servers() {
+        if !sc.oauth {
+            continue;
+        }
+        let Some(url) = sc.url.as_deref() else {
+            continue;
+        };
+        match renewal(&name, url).await {
+            Renewal::Fine => {}
+            Renewal::Redo(why) => {
+                println!("{:24} a refaire : {}", name, why);
+                redo.push(name);
+            }
+            Renewal::NeverConnected => {
+                println!("{:24} jamais connecte : McpHub oauth login {}", name, name)
+            }
+            Renewal::Unreachable(e) => println!(
+                "{:24} serveur de jetons injoignable, reessayer plus tard : {}",
+                name, e
+            ),
+        }
+    }
+    if redo.is_empty() {
+        println!("Aucune connexion OAuth a refaire.");
+        return 0;
+    }
+    if dry_run {
+        println!(
+            "{} connexion(s) a refaire (--dry-run : rien n'est ouvert).",
+            redo.len()
+        );
+        return 0;
+    }
+    let mut failed = Vec::new();
+    for (i, server) in redo.iter().enumerate() {
+        println!("[{}/{}] {}", i + 1, redo.len(), server);
+        if login_one(server).await != 0 {
+            failed.push(server.as_str());
+        }
+    }
+    if failed.is_empty() {
+        println!("{} connexion(s) refaite(s).", redo.len());
+        0
+    } else {
+        eprintln!("Pas refaite(s) : {}", failed.join(", "));
+        1
+    }
+}
+
 pub async fn run_cli(args: &[String]) -> i32 {
     // `--tenant ID` : jetons du coffre de ce tenant.
     let (scope, args) = match crate::tenant::take_tenant_flag(args) {
@@ -1339,56 +1482,15 @@ pub async fn run_cli(args: &[String]) -> i32 {
             }
             0
         }
+        "login" if args.get(1).map(String::as_str) == Some("--expired") => {
+            login_expired(args.iter().any(|a| a == "--dry-run")).await
+        }
         "login" => {
             let Some(server) = args.get(1) else {
-                eprintln!("Usage : McpHub oauth login SERVEUR");
+                eprintln!("Usage : McpHub oauth login SERVEUR | login --expired [--dry-run]");
                 return 2;
             };
-            let token = crate::dashboard::get_auth_token();
-            let url = format!(
-                "http://127.0.0.1:{}/api/oauth/login",
-                crate::instance::port()
-            );
-            let r = reqwest::Client::new()
-                .post(&url)
-                .bearer_auth(token)
-                .json(&serde_json::json!({ "server": server }))
-                .send()
-                .await;
-            match r {
-                Ok(r) if r.status().is_success() => {
-                    println!(
-                        "Connexion ouverte dans un onglet du navigateur, en arriere-plan, pour {}. En attente (5 min max)...",
-                        server
-                    );
-                    let before = load(server).and_then(|s| s.tokens).map(|t| t.access_token);
-                    for _ in 0..150 {
-                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        cache().remove(server.as_str());
-                        let now = load(server).and_then(|s| s.tokens).map(|t| t.access_token);
-                        if now.is_some() && now != before {
-                            println!("{} : connecte.", server);
-                            return 0;
-                        }
-                    }
-                    eprintln!("Pas de connexion terminee. Voir : McpHub logs");
-                    1
-                }
-                Ok(r) => {
-                    eprintln!(
-                        "Refuse par le demon : {}",
-                        r.text().await.unwrap_or_default()
-                    );
-                    1
-                }
-                Err(e) => {
-                    eprintln!(
-                        "Demon McpHub injoignable ({}). Il doit tourner (McpHub install).",
-                        e
-                    );
-                    1
-                }
-            }
+            login_one(server).await
         }
         "logout" => {
             let Some(server) = args.get(1) else {
@@ -1550,7 +1652,7 @@ pub async fn run_cli(args: &[String]) -> i32 {
             }
         }
         _ => {
-            eprintln!("Usage : McpHub oauth [status | login SERVEUR | logout SERVEUR | migrate [SERVEUR...] [--apply]]");
+            eprintln!("Usage : McpHub oauth [status | login SERVEUR | login --expired [--dry-run] | logout SERVEUR | migrate [SERVEUR...] [--apply]]");
             2
         }
     }

@@ -637,6 +637,7 @@ Remote servers are reached directly over Streamable HTTP, without an `mcp-remote
 ```bash
 McpHub oauth status            # connection state of every remote server
 McpHub oauth login sentry      # sign in through the browser, once
+McpHub oauth login --expired   # redo, one after another, the connections that died (--dry-run lists them)
 McpHub oauth logout sentry
 McpHub oauth migrate --apply   # convert "npx mcp-remote URL" entries, keeping their tokens
 ```

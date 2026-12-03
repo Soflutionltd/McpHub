@@ -440,3 +440,74 @@ fn oauth_status_reports_a_refused_refresh_token() {
     drop(hub);
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), before);
 }
+
+#[test]
+fn login_expired_lists_only_dead_connections_and_tries_a_refresh_first() {
+    let (port, hits) = refusing_token_server();
+    let url = |path: &str| format!("http://127.0.0.1:{}/{}", port, path);
+    let fx = Fixture::new(
+        "expired",
+        json!({
+            "pay": { "url": url("mcp"), "auth": "oauth" },
+            "docs": { "url": url("docs"), "auth": "oauth" },
+            "fresh": { "url": url("fresh"), "auth": "oauth" }
+        }),
+    );
+    let stored = |server_url: String, expires_at: u64| {
+        json!({
+            "url": server_url,
+            "meta": { "authorization_endpoint": url("authorize"), "token_endpoint": url("token") },
+            "client": { "client_id": "mcphub-test" },
+            "tokens": { "access_token": "access", "refresh_token": "refresh", "expires_at": expires_at }
+        })
+    };
+    // `pay` has expired and its refresh token is dead; `docs` is valid for a long time; `fresh`
+    // was never connected.
+    std::fs::write(
+        fx.hub.join("secrets.env"),
+        format!(
+            "MCPHUB_OAUTH_PAY={}\nMCPHUB_OAUTH_DOCS={}\n",
+            stored(url("mcp"), 1000),
+            stored(url("docs"), 4_000_000_000_000)
+        ),
+    )
+    .unwrap();
+
+    let dry_run = || {
+        let out = fx
+            .command()
+            .args(["oauth", "login", "--expired", "--dry-run"])
+            .output()
+            .expect("McpHub oauth login --expired");
+        assert!(out.status.success(), "{:?}", out);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let listed = dry_run();
+    let line = |name: &str| {
+        listed
+            .lines()
+            .find(|line| line.starts_with(name))
+            .map(str::to_string)
+    };
+    assert!(
+        line("pay")
+            .is_some_and(|l| l.contains("a refaire : rafraichissement refuse (invalid_grant)")),
+        "{}",
+        listed
+    );
+    assert!(line("docs").is_none(), "{}", listed);
+    assert!(
+        line("fresh").is_some_and(|l| l.contains("jamais connecte")),
+        "{}",
+        listed
+    );
+    assert!(
+        listed.contains("1 connexion(s) a refaire (--dry-run"),
+        "{}",
+        listed
+    );
+    // The refresh was tried once, then remembered: a second listing sends nothing.
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(dry_run().contains("1 connexion(s) a refaire"));
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
