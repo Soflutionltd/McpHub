@@ -480,6 +480,17 @@ Under the sandbox your server cannot run `open` (`spawn EPERM`). Ask McpHub to o
 
 The answer is `{ "launched": true }`, or an error whose message says what the user has to allow (`-32602`: outside the list; `-32000`: the app did not start, or more than 10 launches in a minute). McpHub announces what it offers at `initialize`, in its capabilities: `experimental["com.soflution.mcphub/launch"].apps` lists what you may ask for, as `[{ "id": "browser", "app": "Google Chrome" }]` (absent when the user allowed none), and `experimental["com.soflution.mcphub/state"]` says it listens to the state notification above. Without these keys you are not behind McpHub: launch the app yourself as before.
 
+#### Storing a secret in the vault
+
+Under the sandbox your server can neither run `/usr/bin/security` nor write `~/.McpHub`: `McpHub vault set` fails there. To keep a secret your server obtained (a token a page shows once) without the agent ever seeing it, ask McpHub, outside the sandbox, to store it under a name of the list the user wrote for your server (`vaultWrite` in its config):
+
+```json
+{ "jsonrpc": "2.0", "id": 8, "method": "com.soflution.mcphub/vault",
+  "params": { "name": "CLOUDFLARE_BRANDCHECK", "value": "…", "tenant": "acme" } }
+```
+
+`tenant` is optional (the vault of that tenant instead of McpHub's). The answer is `{ "stored": true }`, or an error (`-32602`: name outside the list, reserved, or already in the vault, which a server never replaces; `-32000`: the vault failed, or more than 10 writes in a minute). The value is never logged: the audit log keeps the name only. McpHub lists the allowed names at `initialize` in `experimental["com.soflution.mcphub/vault"].names` (absent when the user allowed none).
+
 ## 🧠 Code mode
 
 <p align="center"><img src="docs/assets/codemode.svg" alt="Without code mode: 25 round trips. With mcphub_run: one call" width="100%"/></p>
@@ -592,6 +603,8 @@ Per server: `"sandbox": false`, `"strict"` (no writes outside temp folders and c
 - `args`: the options the server may pass, each checked against a pattern where `*` stands for any text. Without `args` it may pass none. A pattern must start with `-` and at least 3 fixed characters, so `*` or `--*` is refused. Mind what you allow: `--remote-debugging-port=*` on your everyday browser profile hands that browser to the server.
 - `urls`: the origins it may open (`https://example.com`, `http://127.0.0.1:*` for any port). Without `urls`, no address.
 - Anything else is refused, `..` in an argument included; at most 10 launches a minute per server; every request, accepted or refused, is in the audit log (`McpHub audit --server NAME`).
+
+**Storing a secret from an isolated server.** `vaultWrite` lists the names a server may create in the vault, McpHub writing them for it: `"vaultWrite": ["CLOUDFLARE_*", "acme/STRIPE_*"]` (`tenant/NAME` for a tenant's vault; a pattern is a name of at least 3 characters, optionally ending in `*`). A name already in the vault is never replaced by a server: you replace it yourself with `McpHub vault set`. At most 10 writes a minute per server, each in the audit log without its value.
 
 
 ```bash

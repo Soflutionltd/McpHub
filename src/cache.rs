@@ -129,6 +129,7 @@ mod tests {
             tenant: None,
             idle_timeout: None,
             launch: Default::default(),
+            vault_write: Vec::new(),
         }
     }
 

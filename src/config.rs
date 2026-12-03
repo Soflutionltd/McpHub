@@ -30,6 +30,8 @@ pub struct ServerConfig {
     pub idle_timeout: Option<IdleTimeout>,
     /// Applications que McpHub ouvre pour ce serveur à sa demande (`launch`), vide = aucune.
     pub launch: crate::launcher::LaunchConfig,
+    /// Noms que ce serveur peut créer dans le coffre par McpHub (`vaultWrite`), vide = aucun.
+    pub vault_write: Vec<crate::vault_bridge::NamePattern>,
 }
 
 /// `idleTimeout` d'un serveur : un serveur qui garde un état en mémoire (onglets d'un navigateur
@@ -433,6 +435,7 @@ pub(crate) fn parse_server_entry(
                     .map(|h| h.to_string_lossy().to_string())
                     .unwrap_or_default(),
             )?,
+            vault_write: crate::vault_bridge::parse(name, config.get("vaultWrite"))?,
         })
     } else if let Some(url) = config.get("url").and_then(|v| v.as_str()) {
         // Serveur distant natif : {"url": "...", "headers": {...}, "auth": "oauth" | "none"}
@@ -459,6 +462,7 @@ pub(crate) fn parse_server_entry(
             idle_timeout: idle_timeout(name, config)?,
             // Un serveur distant ne tourne pas sur cette machine : il n'y ouvre rien.
             launch: crate::launcher::LaunchConfig::new(),
+            vault_write: Vec::new(),
         })
     } else {
         Err(format!("{} : ni \"command\" ni \"url\"", name))
