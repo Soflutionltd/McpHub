@@ -75,6 +75,9 @@ if (!Number.isFinite(answerBeforeMs) || answerBeforeMs < 100) {
     `Invalid MCPHUB_ANSWER_BEFORE_MS "${process.env.MCPHUB_ANSWER_BEFORE_MS}": expected a number of milliseconds, 100 or more.`
   );
 }
+// Délai de chaque appel d'un lot : sous celui de la réponse d'attente, pour que le lot rende ses
+// réponses prêtes avant que l'attente ne le recouvre tout entier.
+const batchCallBeforeMs = Math.round(answerBeforeMs * 0.8);
 const pendingCallLimit = 20;
 const daemonRetryIntervalMs = Number(process.env.MCPHUB_DAEMON_RETRY_MS ?? 60_000);
 const usageFlushDelayMs = 2_000;
@@ -2085,18 +2088,20 @@ function deliver(settled) {
   return settled.value;
 }
 
-function pendingNotice(handle, { name, startedAt }) {
+function pendingMessage(handle, { name, startedAt }) {
   const seconds = Math.round((Date.now() - startedAt) / 1000);
+  return `Still running after ${seconds} s: ${name} continues in the background. Do not call it again, it may already have had its effect. Get its result with mcphub_call server "mcphub", tool "call_result", arguments {"handle":"${handle}"}.`;
+}
+
+function pendingNotice(handle, pending) {
   return {
-    ...textResult(
-      `Still running after ${seconds} s: ${name} continues in the background. Do not call it again, it may already have had its effect. Get its result with mcphub_call server "mcphub", tool "call_result", arguments {"handle":"${handle}"}.`
-    ),
+    ...textResult(pendingMessage(handle, pending)),
     _meta: { mcphub: { status: 'pending', handle } }
   };
 }
 
-async function answerInTime(name, work) {
-  const startedAt = Date.now();
+// Un appel suivi jusqu'à sa fin, que quelqu'un attende sa réponse ou non.
+function startPending(name, work, startedAt = Date.now()) {
   // Jamais de rejet non géré quand l'appel se termine après la réponse d'attente.
   const pending = { name, startedAt, finished: false };
   pending.outcome = Promise.resolve(work)
@@ -2107,8 +2112,11 @@ async function answerInTime(name, work) {
     .finally(() => {
       pending.finished = true;
     });
-  const settled = await waitFor(pending.outcome, answerBeforeMs);
-  if (settled) return deliver(settled);
+  return pending;
+}
+
+// Range un appel encore en cours sous une poignée, que call_result relira.
+function keepPending(pending) {
   pendingCallCount += 1;
   const handle = `c${pendingCallCount}`;
   pendingCalls.set(handle, pending);
@@ -2118,7 +2126,14 @@ async function answerInTime(name, work) {
     if (pendingCalls.size <= pendingCallLimit) break;
     if (oldCall.finished) pendingCalls.delete(oldHandle);
   }
-  return pendingNotice(handle, pending);
+  return handle;
+}
+
+async function answerInTime(name, work) {
+  const pending = startPending(name, work);
+  const settled = await waitFor(pending.outcome, answerBeforeMs);
+  if (settled) return deliver(settled);
+  return pendingNotice(keepPending(pending), pending);
 }
 
 async function readPendingCall({ handle }) {
@@ -2347,49 +2362,74 @@ registerHubTool(
     usage.calls += calls.length;
     markUsageDirty();
 
+    const startedAt = Date.now();
+    const runCall = async (call) => {
+      try {
+        const securedArgs = enforceProjectPolicy({
+          projectName,
+          projectConfig,
+          server: call.server,
+          tool: call.tool,
+          args: call.arguments ?? {},
+          workingDirectory: working_dir
+        });
+        const result = await callChildWithSuggestions({
+          server: call.server,
+          tool: call.tool,
+          args: securedArgs,
+          bypass_cache: call.bypass_cache,
+          visible: serverVisibility(projectConfig, working_dir),
+          workingDirectory: working_dir
+        });
+        const status = callStatus(result);
+        const shaped = shapeChildResult(withStructuredText(result), pickShaping(call), call.server);
+        recordServerUsage(call.server, result, shaped.value);
+        return {
+          id: call.id,
+          ok: status === 'ok',
+          status,
+          result: shaped.value,
+          ...(shaped.notes.length ? { notes: shaped.notes } : {}),
+          ...(status === 'confirmation_required'
+            ? {
+                confirmation_token:
+                  result._meta?.mcphub?.confirmation_token ?? result._mcphub?.confirmation_token
+              }
+            : {})
+        };
+      } catch (error) {
+        return {
+          id: call.id,
+          ok: false,
+          status: error?.status ?? error?.data?.status ?? 'error',
+          error: errorMessage(error)
+        };
+      }
+    };
+
+    // Chaque appel a son propre délai, sous celui de la réponse d'attente du lot : les
+    // réponses prêtes reviennent, et seul l'appel lent reçoit une poignée à relire.
     const results = await Promise.all(
       calls.map(async (call) => {
-        try {
-          const securedArgs = enforceProjectPolicy({
-            projectName,
-            projectConfig,
-            server: call.server,
-            tool: call.tool,
-            args: call.arguments ?? {},
-            workingDirectory: working_dir
-          });
-          const result = await callChildWithSuggestions({
-            server: call.server,
-            tool: call.tool,
-            args: securedArgs,
-            bypass_cache: call.bypass_cache,
-            visible: serverVisibility(projectConfig, working_dir),
-            workingDirectory: working_dir
-          });
-          const status = callStatus(result);
-          const shaped = shapeChildResult(withStructuredText(result), pickShaping(call), call.server);
-          recordServerUsage(call.server, result, shaped.value);
-          return {
-            id: call.id,
-            ok: status === 'ok',
-            status,
-            result: shaped.value,
-            ...(shaped.notes.length ? { notes: shaped.notes } : {}),
-            ...(status === 'confirmation_required'
-              ? {
-                  confirmation_token:
-                    result._meta?.mcphub?.confirmation_token ?? result._mcphub?.confirmation_token
-                }
-              : {})
-          };
-        } catch (error) {
-          return {
-            id: call.id,
-            ok: false,
-            status: error?.status ?? error?.data?.status ?? 'error',
-            error: errorMessage(error)
-          };
-        }
+        const entry = runCall(call);
+        const settled = await waitFor(
+          entry.then((value) => ({ value })),
+          batchCallBeforeMs
+        );
+        if (settled) return settled.value;
+        const pending = startPending(
+          `${call.server}/${call.tool} (batch call "${call.id}")`,
+          entry.then((late) => textResult(late, !late.ok)),
+          startedAt
+        );
+        const handle = keepPending(pending);
+        return {
+          id: call.id,
+          ok: false,
+          status: 'pending',
+          handle,
+          message: pendingMessage(handle, pending)
+        };
       })
     );
     return textResult({ project: projectName, results });

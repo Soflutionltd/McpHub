@@ -59,6 +59,10 @@ function fakeHub() {
         await new Promise((resolve) => setTimeout(resolve, 600));
         return { content: [{ type: 'text', text: 'report ready' }] };
       }
+      if (args.tool === 'slow_failure') {
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        throw new Error('report generation failed');
+      }
       if (args.tool === 'recall' && args.arguments?.episodes_only) {
         return { content: [{ type: 'text', text: JSON.stringify({ episodes: [{ id: 'ep-1' }] }) }] };
       }
@@ -1373,6 +1377,69 @@ try {
     while (failed._meta?.mcphub?.status === 'pending') failed = await callResult(stuck._meta.mcphub.handle);
     assert.equal(failed.isError, true);
     assert.equal(failed._meta?.mcphub?.status, 'unknown_outcome');
+
+    // In a batch, each call has its own delay: ready answers come back, and only the slow
+    // call gets a handle, named after its id.
+    const batch = async (calls) =>
+      JSON.parse(text(await patient.callTool({ name: 'mcphub_batch', arguments: { calls } })));
+    const readBatchResult = async (handle) => {
+      let late = await callResult(handle);
+      while (late._meta?.mcphub?.status === 'pending') late = await callResult(handle);
+      return late;
+    };
+    const reportsBefore = received.filter((call) => call.tool === 'slow_report').length;
+    const mixed = await batch([
+      { id: 'first', server: 'db', tool: 'read_row', arguments: { id: 1 } },
+      { id: 'report', server: 'reports', tool: 'slow_report', arguments: {} },
+      { id: 'second', server: 'db', tool: 'read_row', arguments: { id: 2 } }
+    ]);
+    assert.deepEqual(mixed.results[0], { id: 'first', ok: true, status: 'ok', result: 'done read_row' });
+    assert.deepEqual(mixed.results[2], { id: 'second', ok: true, status: 'ok', result: 'done read_row' });
+    const waitingReport = mixed.results[1];
+    assert.equal(waitingReport.id, 'report');
+    assert.equal(waitingReport.ok, false);
+    assert.equal(waitingReport.status, 'pending');
+    assert.match(waitingReport.handle, /^c\d+$/);
+    assert.match(waitingReport.message, /reports\/slow_report \(batch call "report"\)/);
+    assert.match(waitingReport.message, /Do not call it again/);
+    assert.ok(waitingReport.message.includes(`"handle":"${waitingReport.handle}"`));
+    const lateReport = await readBatchResult(waitingReport.handle);
+    assert.notEqual(lateReport.isError, true);
+    assert.deepEqual(JSON.parse(text(lateReport)), { id: 'report', ok: true, status: 'ok', result: 'report ready' });
+    assert.equal(received.filter((call) => call.tool === 'slow_report').length, reportsBefore + 1);
+
+    // All calls slow: each one has its own handle and keeps its id.
+    const allSlow = await batch([
+      { id: 'north', server: 'reports', tool: 'slow_report', arguments: { region: 'north' } },
+      { id: 'south', server: 'reports', tool: 'slow_report', arguments: { region: 'south' } }
+    ]);
+    assert.deepEqual(
+      allSlow.results.map(({ id, ok, status }) => ({ id, ok, status })),
+      [
+        { id: 'north', ok: false, status: 'pending' },
+        { id: 'south', ok: false, status: 'pending' }
+      ]
+    );
+    assert.notEqual(allSlow.results[0].handle, allSlow.results[1].handle);
+    for (const waitingCall of allSlow.results) {
+      const late = JSON.parse(text(await readBatchResult(waitingCall.handle)));
+      assert.deepEqual(late, { id: waitingCall.id, ok: true, status: 'ok', result: 'report ready' });
+    }
+
+    // A slow call that ends in error reports its failure, with its id, through the handle.
+    const failing = await batch([
+      { id: 'quick', server: 'db', tool: 'read_row', arguments: { id: 4 } },
+      { id: 'broken', server: 'reports', tool: 'slow_failure', arguments: {} }
+    ]);
+    assert.equal(failing.results[0].ok, true);
+    assert.equal(failing.results[1].status, 'pending');
+    const lateFailure = await readBatchResult(failing.results[1].handle);
+    assert.equal(lateFailure.isError, true);
+    const failure = JSON.parse(text(lateFailure));
+    assert.equal(failure.id, 'broken');
+    assert.equal(failure.ok, false);
+    assert.equal(failure.status, 'error');
+    assert.match(failure.result, /report generation failed/);
   } finally {
     await patient.close();
   }
