@@ -2549,8 +2549,13 @@ impl ProxyServer {
                     server.clone(),
                     service.url.to_string(),
                 );
+                let started = crate::oauth::start_login(&srv, &url, None)
+                    .await
+                    .map_err(|e| format!("{} : connexion non lancee : {}", server, e))?;
+                let auth_url = started.auth_url.clone();
+                let opened_in = started.opened_in.clone();
                 tokio::spawn(async move {
-                    match crate::oauth::interactive_login(&srv, &url, None).await {
+                    match started.done.await {
                         Ok(()) => {
                             if let Err(e) = index_server(&manager, &engine, &srv).await {
                                 eprintln!(
@@ -2568,9 +2573,13 @@ impl ProxyServer {
                     base,
                     serde_json::json!({
                         "status": "waiting_authorization",
+                        "url": auth_url,
+                        "openedIn": opened_in,
                         "next": format!(
-                            "A {} sign-in tab is open in the background in the browser: ask the user to go to it and click Authorize (5 minutes). Then check with mcphub_call server=mcphub tool=ready arguments={{\"server\": \"{}\"}}.",
-                            service.label, server
+                            "A {} sign-in tab is open in the background in {}: ask the user to go to it and click Authorize (5 minutes). If the user wants it in another browser or tab (another account), open \"url\" there instead, it is the same sign-in. Then check with mcphub_call server=mcphub tool=ready arguments={{\"server\": \"{}\"}}.",
+                            service.label,
+                            opened_in.as_deref().unwrap_or("the default browser"),
+                            server
                         ),
                     }),
                 ))

@@ -103,6 +103,8 @@ pub struct ProxyConfig {
     /// Serveurs déclarés capables de piloter l'ordinateur (`"controlsComputer": true`) : mis en
     /// pause pendant une fenêtre de confirmation, en plus de ceux reconnus à leur nom.
     pub controls_computer: std::collections::HashSet<String>,
+    /// Navigateur des pages de connexion OAuth (`settings.oauthBrowser`), None = celui par défaut.
+    pub oauth_browser: Option<crate::oauth::LoginBrowser>,
 }
 
 impl Default for ProxyConfig {
@@ -130,6 +132,7 @@ impl Default for ProxyConfig {
             auto_update: true,
             response_cache: crate::response_cache::CacheSettings::default(),
             controls_computer: std::collections::HashSet::new(),
+            oauth_browser: None,
         }
     }
 }
@@ -822,6 +825,9 @@ fn config_with(
         }
         if let Some(audit) = settings.get("audit") {
             config.audit = crate::audit::AuditConfig::from_json(audit);
+        }
+        if let Some(browser) = settings.get("oauthBrowser").filter(|b| !b.is_null()) {
+            config.oauth_browser = Some(crate::oauth::LoginBrowser::from_json(browser)?);
         }
     }
     Ok(config)
