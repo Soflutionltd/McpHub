@@ -619,7 +619,7 @@ The sandbox is a strong barrier against credential theft by a compromised packag
 - `deny` blocks a tool, `confirm` asks a human first through a native macOS dialog that the agent cannot answer. `autoClassify: true` applies `confirm` to every destructive tool (by name and by the MCP `destructiveHint` annotation).
 - While that dialog is open, servers able to drive the computer (and so to click "Allow" themselves) are paused: desktop-commander, computer, applescript, osascript, macos-automator, peekaboo and phonesimulator by name, plus any server marked `"controlsComputer": true` next to its `command`.
 - `McpHub policy test SERVER TOOL` shows which rule applies.
-- `McpHub audit --tail 50` shows the last calls, with secrets redacted, in `~/.McpHub/audit.jsonl` (rotated). Each line names the application that made the call (`agent`, such as `cursor` or `claude-code`), as the McpHub client received it from that application: `--agent NAME` keeps its calls only. The name is declared by the caller, so it traces, it does not prove; a call that reaches the daemon without the bundled client has none.
+- `McpHub audit --tail 50` shows the last calls, with secrets redacted, in `~/.McpHub/audit.jsonl` (rotated). Each line names the application that made the call (`agent`, such as `cursor` or `claude-code`), as the McpHub client received it from that application: `--agent NAME` keeps its calls only. The name is declared by the caller, so it traces, it does not prove; a call that reaches the daemon without the bundled client, or in passthrough mode, has none.
 
 </details>
 
