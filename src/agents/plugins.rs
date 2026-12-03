@@ -163,10 +163,9 @@ pub fn marketplace_path(root: &Path) -> PathBuf {
     root.join(".claude-plugin").join("marketplace.json")
 }
 
-/// Le `marketplace.json` généré, qui liste tous les plugins de `root`. Avec `through_hub`, un
-/// plugin qui déclare des serveurs distants est livré depuis sa copie sans serveurs (voir
-/// `plugin_servers`).
-pub fn render_marketplace(root: &Path, through_hub: bool) -> String {
+/// Le `marketplace.json` généré, qui liste tous les plugins de `root`. Avec `hub`, un plugin
+/// dont des serveurs partent est livré depuis sa copie sans eux (voir `plugin_servers`).
+pub fn render_marketplace(root: &Path, hub: Option<&super::plugin_servers::Hub>) -> String {
     let plugins: Vec<Value> = list(root)
         .iter()
         .map(|p| {
@@ -176,7 +175,7 @@ pub fn render_marketplace(root: &Path, through_hub: bool) -> String {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let source = super::plugin_servers::source_of(&folder, &p.dir, through_hub);
+            let source = super::plugin_servers::source_of(&folder, &p.dir, hub);
             let mut entry = json!({ "name": p.name, "source": source });
             if !p.version.is_empty() {
                 entry["version"] = json!(p.version);
@@ -728,7 +727,11 @@ mod tests {
             Some(r.join("kit/cursor").as_path())
         );
         assert!(plugins[1].cursor_dir.is_none());
-        let market: Value = serde_json::from_str(&render_marketplace(r, true)).unwrap();
+        let market: Value = serde_json::from_str(&render_marketplace(
+            r,
+            Some(&crate::agents::plugin_servers::Hub::default()),
+        ))
+        .unwrap();
         assert_eq!(market["name"], MARKETPLACE);
         assert_eq!(
             market["plugins"][0],

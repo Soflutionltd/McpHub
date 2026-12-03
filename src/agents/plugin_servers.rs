@@ -11,6 +11,10 @@
 //!   La copie rangée reste celle de l'éditeur : la mise à jour automatique compare toujours le
 //!   plugin amont à ce qui a été installé.
 //!
+//! La copie retire aussi ce que Claude Code ne peut pas joindre ou que le hub a déjà : un
+//! serveur sans adresse (un emplacement laissé vide par l'éditeur), et un serveur que McpHub
+//! connaît déjà sous le même nom ou à la même adresse, même s'il déclare sa propre connexion.
+//!
 //! Un serveur lancé par une commande reste dans le plugin : sa commande dépend souvent du dossier
 //! du plugin (`${CLAUDE_PLUGIN_ROOT}`), que McpHub ne peut pas reprendre tel quel.
 
@@ -23,7 +27,7 @@ use super::plugins;
 /// ne le prend pas pour un plugin.
 pub const DELIVERED_DIR: &str = ".delivered";
 /// Change quand la façon de fabriquer la copie change : les copies sont alors refaites.
-const RECIPE: &str = "1";
+const RECIPE: &str = "2";
 const ROOT_FILE: &str = ".mcp.json";
 const SETTING: &str = "/settings/agents/pluginServersThroughHub";
 
@@ -125,24 +129,88 @@ pub fn remote_servers(dir: &Path) -> Vec<(String, Value)> {
     found
 }
 
-/// Le réglage : vrai tant que `config.json` ne dit pas `false`. Faux aussi quand `config.json`
-/// manque ou ne se lit pas : sans lui, les serveurs retirés des plugins ne seraient rangés nulle
-/// part.
-pub fn through_hub(config: &Path) -> bool {
-    match read_json(config) {
-        Some(config) if config.is_object() => config.pointer(SETTING) != Some(&json!(false)),
-        _ => false,
+/// Les serveurs que le hub connaît déjà (nom, adresse), quand le réglage est allumé.
+#[derive(Debug, Default, Clone)]
+pub struct Hub {
+    known: Vec<(String, String)>,
+}
+
+impl Hub {
+    fn has(&self, name: &str, entry: &Value) -> bool {
+        let address = entry.get("url").and_then(Value::as_str).unwrap_or_default();
+        self.known.iter().any(|(known, url)| {
+            known.eq_ignore_ascii_case(name)
+                || (!address.trim().is_empty() && same_address(url, address))
+        })
     }
 }
 
-/// Vrai quand ce plugin est livré sans ses serveurs distants.
-pub fn takes_servers(dir: &Path, through_hub: bool) -> bool {
-    through_hub && !remote_servers(dir).is_empty()
+/// Le réglage et les serveurs du hub. `None` quand `config.json` dit `false`, et aussi quand il
+/// manque ou ne se lit pas : sans lui, les serveurs retirés des plugins ne seraient rangés nulle
+/// part.
+pub fn hub(config: &Path) -> Option<Hub> {
+    let config = read_json(config).filter(Value::is_object)?;
+    if config.pointer(SETTING) == Some(&json!(false)) {
+        return None;
+    }
+    let mut known = Vec::new();
+    for key in ["servers", "mcpServers"] {
+        for (name, entry) in config[key].as_object().into_iter().flatten() {
+            let url = entry.get("url").and_then(Value::as_str).unwrap_or_default();
+            known.push((name.clone(), url.to_string()));
+        }
+    }
+    Some(Hub { known })
+}
+
+/// Un serveur sans commande ni adresse : rien que Claude Code puisse joindre.
+fn is_placeholder(entry: &Value) -> bool {
+    entry.get("command").is_none()
+        && entry
+            .get("url")
+            .and_then(Value::as_str)
+            .is_none_or(|url| url.trim().is_empty())
+}
+
+/// Ce que la copie livrée retire : ce que le hub reprend, ce qu'il a déjà, les emplacements vides.
+fn leaves(name: &str, entry: &Value, hub: &Hub) -> bool {
+    is_remote(entry)
+        || is_placeholder(entry)
+        || (entry.get("command").is_none() && hub.has(name, entry))
+}
+
+/// Les noms des serveurs que la copie livrée retire, triés.
+fn dropped(dir: &Path, hub: &Hub) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut take = |servers: &Map<String, Value>| {
+        for (name, entry) in servers {
+            if leaves(name, entry, hub) && !names.contains(name) {
+                names.push(name.clone());
+            }
+        }
+    };
+    for file in server_files(dir) {
+        if let Some(servers) = read_json(&dir.join(file)).as_ref().and_then(servers_of) {
+            take(servers);
+        }
+    }
+    if let Some(manifest) = read_json(&manifest_path(dir)) {
+        if let Some(servers) = manifest["mcpServers"].as_object() {
+            take(servers);
+        }
+    }
+    names.sort();
+    names
+}
+
+/// Vrai quand ce plugin est livré sans une partie de ses serveurs.
+pub fn takes_servers(dir: &Path, hub: Option<&Hub>) -> bool {
+    hub.is_some_and(|hub| !dropped(dir, hub).is_empty())
 }
 
 /// La source du plugin dans la place de marché, relative à `plugins/`.
-pub fn source_of(folder: &str, dir: &Path, through_hub: bool) -> String {
-    if takes_servers(dir, through_hub) {
+pub fn source_of(folder: &str, dir: &Path, hub: Option<&Hub>) -> String {
+    if takes_servers(dir, hub) {
         format!("./{}/{}", DELIVERED_DIR, folder)
     } else {
         format!("./{}", folder)
@@ -151,12 +219,13 @@ pub fn source_of(folder: &str, dir: &Path, through_hub: bool) -> String {
 
 /// Empreinte de ce que Claude Code reçoit : celle du plugin, et le fait qu'il soit livré sans
 /// ses serveurs. Allumer ou éteindre le réglage demande donc une mise à jour à Claude Code.
-pub fn delivery_fingerprint(dir: &Path, through_hub: bool) -> String {
+pub fn delivery_fingerprint(dir: &Path, hub: Option<&Hub>) -> String {
     let content = plugins::claude_fingerprint(dir);
-    if takes_servers(dir, through_hub) {
-        format!("{}+hub{}", content, RECIPE)
-    } else {
-        content
+    match hub.map(|hub| dropped(dir, hub)) {
+        Some(names) if !names.is_empty() => {
+            format!("{}:{}+hub{}", content, names.join(","), RECIPE)
+        }
+        _ => content,
     }
 }
 
@@ -177,8 +246,8 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
     std::fs::write(path, text).map_err(|e| format!("{}: {}", path.display(), e))
 }
 
-/// Retire les serveurs distants d'une copie de plugin.
-fn strip(copy: &Path) -> Result<(), String> {
+/// Retire d'une copie de plugin les serveurs que `leaves` désigne.
+fn strip(copy: &Path, hub: &Hub) -> Result<(), String> {
     for file in server_files(copy) {
         let path = copy.join(&file);
         let Some(mut content) = read_json(&path) else {
@@ -187,7 +256,7 @@ fn strip(copy: &Path) -> Result<(), String> {
         let Some(servers) = servers_mut(&mut content) else {
             continue;
         };
-        servers.retain(|_, entry| !is_remote(entry));
+        servers.retain(|name, entry| !leaves(name, entry, hub));
         // Un `.mcp.json` vide ne sert à rien ; un fichier que le manifeste nomme doit rester.
         if servers.is_empty() && file == Path::new(ROOT_FILE) {
             std::fs::remove_file(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
@@ -199,7 +268,7 @@ fn strip(copy: &Path) -> Result<(), String> {
     if let Some(mut manifest) = read_json(&manifest_file) {
         let emptied = manifest["mcpServers"].as_object_mut().map(|servers| {
             let before = servers.len();
-            servers.retain(|_, entry| !is_remote(entry));
+            servers.retain(|name, entry| !leaves(name, entry, hub));
             (servers.len() != before, servers.is_empty())
         });
         if let Some((true, empty)) = emptied {
@@ -232,7 +301,7 @@ pub fn drop_delivered(root: &Path, folder: &str) {
 
 /// Met la copie livrée du plugin `dir` dans l'état voulu : fabriquée ou refaite quand le plugin
 /// a changé, retirée quand il est livré tel quel. Rend vrai quand quelque chose a été écrit.
-pub fn deliver(root: &Path, dir: &Path, through_hub: bool) -> Result<bool, String> {
+pub fn deliver(root: &Path, dir: &Path, hub: Option<&Hub>) -> Result<bool, String> {
     let folder = dir
         .file_name()
         .unwrap_or_default()
@@ -240,12 +309,17 @@ pub fn deliver(root: &Path, dir: &Path, through_hub: bool) -> Result<bool, Strin
         .to_string();
     let target = delivered_root(root).join(&folder);
     let stamp_file = stamp_path(root, &folder);
-    if !takes_servers(dir, through_hub) {
+    let Some(hub) = hub.filter(|hub| !dropped(dir, hub).is_empty()) else {
         let existed = target.exists() || stamp_file.exists();
         drop_delivered(root, &folder);
         return Ok(existed);
-    }
-    let wanted = format!("{}:{}", RECIPE, plugins::claude_fingerprint(dir));
+    };
+    let wanted = format!(
+        "{}:{}:{}",
+        RECIPE,
+        plugins::claude_fingerprint(dir),
+        dropped(dir, hub).join(",")
+    );
     if target.is_dir() && std::fs::read_to_string(&stamp_file).is_ok_and(|have| have == wanted) {
         return Ok(false);
     }
@@ -256,7 +330,7 @@ pub fn deliver(root: &Path, dir: &Path, through_hub: bool) -> Result<bool, Strin
         // Ni la variante de Cursor ni l'origine du plugin ne concernent Claude Code.
         let _ = std::fs::remove_dir_all(staging.join(plugins::CURSOR_DIR));
         let _ = std::fs::remove_file(staging.join(plugins::SOURCE_FILE));
-        strip(&staging)
+        strip(&staging, hub)
     });
     if let Err(error) = built {
         let _ = std::fs::remove_dir_all(&staging);
@@ -476,9 +550,51 @@ mod tests {
         );
         write(&none.join(ROOT_FILE), "{ not json");
         assert!(remote_servers(&none).is_empty());
-        assert!(!takes_servers(&none, true));
-        assert!(!takes_servers(&dir, false));
-        assert!(takes_servers(&dir, true));
+        assert!(!takes_servers(&none, Some(&Hub::default())));
+        assert!(!takes_servers(&dir, None));
+        assert!(takes_servers(&dir, Some(&Hub::default())));
+    }
+
+    #[test]
+    fn la_copie_retire_aussi_les_emplacements_vides_et_ce_que_le_hub_a_deja() {
+        let root = temp("dropped");
+        let dir = root.0.join("suite");
+        write(
+            &dir.join(".claude-plugin/plugin.json"),
+            r#"{"name":"suite","version":"1.0.0"}"#,
+        );
+        write(
+            &dir.join(ROOT_FILE),
+            r#"{"mcpServers":{
+                "gmail":{"type":"http","url":""},
+                "chat":{"type":"http","url":"https://chat.example.com/mcp","oauth":{"clientId":"x"}},
+                "other":{"type":"http","url":"https://other.example.com/mcp","oauth":{"clientId":"y"}},
+                "local":{"command":"node","args":["server.js"]}
+            }}"#,
+        );
+        let config = root.0.join("config.json");
+        write(
+            &config,
+            r#"{"servers":{"Chat":{"url":"https://elsewhere.example.com"}}}"#,
+        );
+        let hub = super::hub(&config).unwrap();
+        // L'emplacement vide part ; « chat » aussi, le hub l'a déjà ; « other » déclare sa
+        // propre connexion et le hub ne l'a pas : il reste, comme le serveur lancé par commande.
+        assert_eq!(dropped(&dir, &hub), ["chat", "gmail"]);
+        // Rien de cela n'est ajouté au hub.
+        assert!(adopt(&config, &dir).unwrap().is_empty());
+        assert!(deliver(&root.0, &dir, Some(&hub)).unwrap());
+        let kept = read(&root.0.join(".delivered/suite").join(ROOT_FILE));
+        let names: Vec<&String> = kept["mcpServers"].as_object().unwrap().keys().collect();
+        assert_eq!(names, ["local", "other"]);
+        // Le hub change : l'empreinte aussi, la copie est refaite.
+        let before = delivery_fingerprint(&dir, Some(&hub));
+        write(&config, r#"{"servers":{}}"#);
+        let empty = super::hub(&config).unwrap();
+        assert_ne!(delivery_fingerprint(&dir, Some(&empty)), before);
+        assert!(deliver(&root.0, &dir, Some(&empty)).unwrap());
+        let kept = read(&root.0.join(".delivered/suite").join(ROOT_FILE));
+        assert!(kept["mcpServers"].get("chat").is_some());
     }
 
     #[test]
@@ -486,18 +602,21 @@ mod tests {
         let root = temp("deliver");
         let dir = kit(&root.0);
         let stored = plugins::fingerprint(&dir, &[]);
-        assert_eq!(source_of("kit", &dir, true), "./.delivered/kit");
-        assert_eq!(source_of("kit", &dir, false), "./kit");
+        assert_eq!(
+            source_of("kit", &dir, Some(&Hub::default())),
+            "./.delivered/kit"
+        );
+        assert_eq!(source_of("kit", &dir, None), "./kit");
         assert_ne!(
-            delivery_fingerprint(&dir, true),
-            delivery_fingerprint(&dir, false)
+            delivery_fingerprint(&dir, Some(&Hub::default())),
+            delivery_fingerprint(&dir, None)
         );
         assert_eq!(
-            delivery_fingerprint(&dir, false),
+            delivery_fingerprint(&dir, None),
             plugins::claude_fingerprint(&dir)
         );
 
-        assert!(deliver(&root.0, &dir, true).unwrap());
+        assert!(deliver(&root.0, &dir, Some(&Hub::default())).unwrap());
         let copy = root.0.join(DELIVERED_DIR).join("kit");
         let servers = read(&copy.join(ROOT_FILE));
         let names: Vec<&String> = servers["mcpServers"].as_object().unwrap().keys().collect();
@@ -518,22 +637,22 @@ mod tests {
         assert_eq!(plugins::list(&root.0).len(), 1);
 
         // Rien à refaire tant que le plugin ne change pas ; refaite quand il change.
-        assert!(!deliver(&root.0, &dir, true).unwrap());
+        assert!(!deliver(&root.0, &dir, Some(&Hub::default())).unwrap());
         write(&dir.join("skills/a/SKILL.md"), "b");
-        assert!(deliver(&root.0, &dir, true).unwrap());
+        assert!(deliver(&root.0, &dir, Some(&Hub::default())).unwrap());
         assert_eq!(
             std::fs::read_to_string(copy.join("skills/a/SKILL.md")).unwrap(),
             "b"
         );
         // Une copie effacée à la main est refaite.
         std::fs::remove_dir_all(&copy).unwrap();
-        assert!(deliver(&root.0, &dir, true).unwrap());
+        assert!(deliver(&root.0, &dir, Some(&Hub::default())).unwrap());
         assert!(copy.is_dir());
 
         // Réglage éteint : la copie part, le dossier des copies aussi.
-        assert!(deliver(&root.0, &dir, false).unwrap());
+        assert!(deliver(&root.0, &dir, None).unwrap());
         assert!(!root.0.join(DELIVERED_DIR).exists());
-        assert!(!deliver(&root.0, &dir, false).unwrap());
+        assert!(!deliver(&root.0, &dir, None).unwrap());
     }
 
     #[test]
@@ -548,7 +667,7 @@ mod tests {
             &dir.join(ROOT_FILE),
             r#"{"only":{"url":"https://only.example.com"}}"#,
         );
-        deliver(&root.0, &dir, true).unwrap();
+        deliver(&root.0, &dir, Some(&Hub::default())).unwrap();
         let copy = root.0.join(DELIVERED_DIR).join("solo");
         assert!(!copy.join(ROOT_FILE).exists());
         assert_eq!(
@@ -565,10 +684,10 @@ mod tests {
         let config = root.0.join("config.json");
 
         // Sans config lisible : rien n'est repris, donc rien n'est retiré des plugins.
-        assert!(!through_hub(&config));
+        assert!(hub(&config).is_none());
         assert!(adopt(&config, &dir).is_err());
         write(&config, "{ not json");
-        assert!(!through_hub(&config));
+        assert!(hub(&config).is_none());
         assert!(adopt(&config, &dir).is_err());
 
         write(
@@ -578,7 +697,7 @@ mod tests {
                 "other":{"command":"x"}
             },"settings":{"mode":"discover"}}"#,
         );
-        assert!(through_hub(&config));
+        assert!(hub(&config).is_some());
         // `tracker` existe déjà sous un autre nom de casse : pas touché. `notes` est ajouté.
         assert_eq!(adopt(&config, &dir).unwrap(), ["notes"]);
         let saved = read(&config);
@@ -626,8 +745,8 @@ mod tests {
             &config,
             r#"{"settings":{"agents":{"pluginServersThroughHub":false}}}"#,
         );
-        assert!(!through_hub(&config));
+        assert!(hub(&config).is_none());
         write(&config, r#"{"settings":{"agents":{}}}"#);
-        assert!(through_hub(&config));
+        assert!(hub(&config).is_some());
     }
 }

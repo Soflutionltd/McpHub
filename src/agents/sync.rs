@@ -363,14 +363,14 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
     let rules = std::fs::read(paths.rules())
         .map(|b| sha256_hex(&b))
         .unwrap_or_else(|_| "none".into());
-    let through_hub = plugin_servers::through_hub(&paths.hub_config);
+    let hub = plugin_servers::hub(&paths.hub_config);
     let plugins: Vec<String> = plugins::list(&paths.plugins())
         .iter()
         .map(|p| {
             format!(
                 "{}:{}:{}",
                 p.name,
-                plugin_servers::delivery_fingerprint(&p.dir, through_hub),
+                plugin_servers::delivery_fingerprint(&p.dir, hub.as_ref()),
                 p.cursor_dir.is_some()
             )
         })
@@ -890,12 +890,12 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
             _ => true,
         });
     }
-    let through_hub = plugin_servers::through_hub(&paths.hub_config);
+    let hub = plugin_servers::hub(&paths.hub_config);
     for plugin in plugins::list(&paths.plugins()) {
         if has("claude") {
             out.push(Entry::ClaudePlugin {
                 tool: "claude".into(),
-                sha256: plugin_servers::delivery_fingerprint(&plugin.dir, through_hub),
+                sha256: plugin_servers::delivery_fingerprint(&plugin.dir, hub.as_ref()),
                 path: plugin.dir.clone(),
                 name: plugin.name.clone(),
             });
@@ -1378,14 +1378,17 @@ impl Ctx<'_> {
             } => {
                 let id = format!("{}@{}", name, plugins::MARKETPLACE);
                 let root = self.paths.plugins();
-                let through_hub = plugin_servers::through_hub(&self.paths.hub_config);
-                if !self.dry_run && !self.hand_servers_to_hub(&root, &path, &name, through_hub) {
+                // Relue après la reprise : un serveur que le hub vient d'ajouter en fait partie.
+                if !self.dry_run && !self.hand_servers_to_hub(&root, &path, &name) {
                     return old.cloned();
                 }
                 let market = plugins::marketplace_path(&root);
                 if !self.write(
                     &market,
-                    &plugins::render_marketplace(&root, through_hub),
+                    &plugins::render_marketplace(
+                        &root,
+                        plugin_servers::hub(&self.paths.hub_config).as_ref(),
+                    ),
                     format!("generate {}", display(self.paths, &market)),
                 ) {
                     return None;
@@ -1508,14 +1511,9 @@ impl Ctx<'_> {
     /// (ajoutés inactifs à `config.json`), puis sa copie sans serveurs est fabriquée. Réglage
     /// éteint : la copie est retirée, le plugin est livré tel quel. Faux quand l'un des deux a
     /// échoué : le plugin n'est alors pas livré autrement qu'avant.
-    fn hand_servers_to_hub(
-        &mut self,
-        root: &Path,
-        dir: &Path,
-        name: &str,
-        through_hub: bool,
-    ) -> bool {
-        if plugin_servers::takes_servers(dir, through_hub) {
+    fn hand_servers_to_hub(&mut self, root: &Path, dir: &Path, name: &str) -> bool {
+        let hub = plugin_servers::hub(&self.paths.hub_config);
+        if hub.is_some() {
             match plugin_servers::adopt(&self.paths.hub_config, dir) {
                 Ok(added) if added.is_empty() => {}
                 Ok(added) => self.did(format!(
@@ -1529,10 +1527,11 @@ impl Ctx<'_> {
                 }
             }
         }
-        match plugin_servers::deliver(root, dir, through_hub) {
-            Ok(true) if plugin_servers::takes_servers(dir, through_hub) => {
+        let hub = plugin_servers::hub(&self.paths.hub_config);
+        match plugin_servers::deliver(root, dir, hub.as_ref()) {
+            Ok(true) if plugin_servers::takes_servers(dir, hub.as_ref()) => {
                 self.did(format!(
-                    "prepare plugin {} without its remote servers (McpHub holds them)",
+                    "prepare plugin {} without its MCP servers (McpHub holds them)",
                     name
                 ));
                 true
