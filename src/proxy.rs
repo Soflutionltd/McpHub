@@ -1377,7 +1377,7 @@ impl ProxyServer {
         let mut tools = serde_json::json!([
             {
                 "name": "mcphub_search",
-                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default (no schemas) — set expand=true to get inputSchemas. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list.",
+                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default (no schemas) — set expand=true to get inputSchemas. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2813,6 +2813,7 @@ impl ProxyServer {
         // Le profil du client s'applique aussi aux outils internes : un profil en lecture seule
         // ne désactive, n'ajoute ni n'installe aucun serveur.
         let mutating = crate::server_admin::is_write_tool(tool)
+            || (crate::server_permissions::is_permission_tool(tool) && tool != "permissions_list")
             || crate::registry::is_install_tool(tool)
             || crate::catalog::is_catalog_write_tool(tool);
         if let Some(reason) =
@@ -2839,6 +2840,9 @@ impl ProxyServer {
             return self
                 .handle_admin_tool(id, tool, arguments, confirmation_token)
                 .await;
+        }
+        if crate::server_permissions::is_permission_tool(tool) {
+            return self.handle_permission_tool(id, tool, arguments).await;
         }
         if crate::catalog::is_catalog_tool(tool) {
             return self.handle_catalog_tool(id, tool, arguments).await;
@@ -2995,6 +2999,142 @@ impl ProxyServer {
             ),
         };
         JsonRpcResponse::success(id, text_result(payload, is_error))
+    }
+
+    /// Permissions d'un serveur isolé (`server_permissions`). Une demande d'accord passe
+    /// toujours par la fenêtre macOS, quels que soient les réglages : jamais de jeton, jamais
+    /// de règle qui l'autoriserait d'office. Retirer ou lister ne demande rien.
+    async fn handle_permission_tool(
+        &self,
+        id: Option<serde_json::Value>,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> JsonRpcResponse {
+        let started = std::time::Instant::now();
+        let config_path = crate::config::dedicated_config_path();
+        let mut decision_label = "allow";
+        let outcome: Result<serde_json::Value, String> = match tool {
+            "permissions_list" => {
+                let server = arguments
+                    .get("server")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let path = config_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    crate::server_permissions::list(&path, server.as_deref())
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("erreur interne : {}", e)))
+            }
+            "permission_revoke" => {
+                let path = config_path.clone();
+                let args = arguments.clone();
+                tokio::task::spawn_blocking(move || crate::server_permissions::revoke(&path, &args))
+                    .await
+                    .unwrap_or_else(|e| Err(format!("erreur interne : {}", e)))
+            }
+            _ => match self
+                .permission_request(&id, tool, &arguments, &config_path)
+                .await
+            {
+                Err(response) => return *response,
+                Ok(result) => {
+                    decision_label = "confirmed_human";
+                    result
+                }
+            },
+        };
+        if outcome.as_ref().is_ok_and(|v| {
+            tool != "permissions_list" && v.get("unchanged") != Some(&serde_json::json!(true))
+        }) {
+            // Le serveur dont la config a changé est relancé avec ses nouveaux droits.
+            self.reload_config_now().await;
+        }
+        self.record_audit(AuditEntry {
+            server: "mcphub".into(),
+            tool: format!("permissions/{}", tool),
+            mode: "admin",
+            decision: decision_label,
+            policy: "mcphub:permissions".into(),
+            status: if outcome.is_ok() { "ok" } else { "error" },
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            arguments: Some(crate::audit::safe_arguments(&arguments)),
+            error: outcome.as_ref().err().cloned(),
+            tenant: None,
+            agent: None,
+        })
+        .await;
+        let (payload, is_error) = match outcome {
+            Ok(v) => (v, false),
+            Err(e) => (serde_json::json!({ "error": e }), true),
+        };
+        JsonRpcResponse::success(
+            id,
+            serde_json::json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }],
+                "isError": is_error,
+            }),
+        )
+    }
+
+    /// Demande validée, puis fenêtre de confirmation, puis écriture. `Err` : réponse déjà prête
+    /// (refus de l'utilisateur, pas de fenêtre possible).
+    async fn permission_request(
+        &self,
+        id: &Option<serde_json::Value>,
+        tool: &str,
+        arguments: &serde_json::Value,
+        config_path: &std::path::Path,
+    ) -> Result<Result<serde_json::Value, String>, Box<JsonRpcResponse>> {
+        let Some(server) = arguments.get("server").and_then(|v| v.as_str()) else {
+            return Ok(Err("server required".into()));
+        };
+        let listed = crate::server_permissions::list(config_path, Some(server));
+        let known = listed
+            .as_ref()
+            .ok()
+            .and_then(|v| v["servers"].as_array())
+            .and_then(|rows| rows.first())
+            .and_then(|row| row["server"].as_str())
+            .map(String::from);
+        let Some(server) = known else {
+            return Ok(Err(listed.err().unwrap_or_else(|| {
+                format!("no local server named {} (servers_list shows them)", server)
+            })));
+        };
+        let grant = match crate::server_permissions::parse_grant(&server, arguments) {
+            Ok(g) => g,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut permissions = self.config.lock().await.permissions.clone();
+        permissions.confirm_via_dialog = true;
+        permissions.dialog_fallback_token = false;
+        let decision = crate::permissions::Decision {
+            action: Action::Confirm,
+            source: "mcphub:permissions".into(),
+            reason: Some(crate::server_permissions::describe(&server, &grant)),
+        };
+        let target = GateTarget {
+            mode: "admin",
+            server: "mcphub",
+            instance: "mcphub",
+            tool,
+            arguments,
+        };
+        match self
+            .permission_gate(id, target, None, &permissions, decision)
+            .await
+        {
+            PolicyGate::Respond(response) => Err(Box::new(response)),
+            PolicyGate::Proceed { .. } => {
+                let path = config_path.to_path_buf();
+                Ok(tokio::task::spawn_blocking(move || {
+                    crate::server_permissions::grant(&path, &server, &grant)
+                })
+                .await
+                .unwrap_or_else(|e| Err(format!("erreur interne : {}", e))))
+            }
+        }
     }
 
     /// Gestion des serveurs de config.json par l'agent (lister, ajouter, retirer, activer,
@@ -3286,6 +3426,7 @@ impl ProxyServer {
                 // Lister aussi : la liste nomme les serveurs et les comptes clients qui les utilisent.
                 // Catalogue et diagnostic aussi : ils décrivent les serveurs et jetons de McpHub.
                 if crate::server_admin::is_admin_tool(&tool)
+                    || crate::server_permissions::is_permission_tool(&tool)
                     || crate::catalog::is_catalog_tool(&tool)
                 {
                     let reason = format!(

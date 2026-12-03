@@ -357,6 +357,8 @@
   .switch input:checked + i { background: var(--accent); }
   .switch input:checked + i::after { transform: translateX(16px); }
   .switch:hover i { filter: brightness(0.94); }
+  .perm-list { list-style: none; margin: 8px 0 0; padding: 0; }
+  .perm-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; overflow-wrap: anywhere; }
   .switch input:active + i::after { width: 21px; }
   .switch input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 2px; }
 
@@ -834,6 +836,7 @@
     </div>
     <div class="error hidden" id="edit-json-error" role="alert"></div>
     <div id="edit-info-box"></div>
+    <div id="perm-section"></div>
     <div id="repair-section"></div>
     <div class="modal-actions">
       <button type="button" class="btn btn-danger left" onclick="deleteCurrentServer()">Delete</button>
@@ -1277,7 +1280,26 @@ function openEdit(name){
     // Diagnose a failing server straight away. An asleep one is not failing: nothing to repair.
     if(!s.disabled)setTimeout(()=>repairServer(),200);
   }
+  loadPermissions(name);
   document.getElementById('edit-modal').classList.remove('hidden');
+}
+// Permissions of an isolated server: files it may read, apps McpHub opens for it. An agent asks
+// for a new one and you approve it in a McpHub window; here you take one back with a click.
+async function loadPermissions(name){
+  const box=document.getElementById('perm-section');box.innerHTML='';
+  let p;try{p=await api('GET','/api/servers/'+encodeURIComponent(name)+'/permissions')}catch(e){return}
+  if(!p||editingServerName!==name)return;
+  if(!p.sandbox){box.innerHTML='<div class="panel quiet"><div class="panel-title">Not isolated</div><div class="panel-text">This server runs without the McpHub sandbox.</div></div>';return}
+  const rows=[];
+  for(const [id,e] of Object.entries(p.launch||{}))rows.push({kind:'launch',key:id,label:'Opens '+(e.app||id)+((e.args||[]).length?' with '+(e.args||[]).join(' '):'')});
+  for(const f of (p.allowRead||[]))rows.push({kind:'read',key:f,label:'Reads '+f});
+  const list=rows.length?rows.map((r,i)=>`<li class="perm-row"><span>${esc(r.label)}</span><label class="switch" title="Allowed"><input type="checkbox" checked aria-label="${esc(r.label)}" data-perm="${i}"><i></i></label></li>`).join(''):'<li class="perm-row"><span>No extra permission.</span></li>';
+  box.innerHTML=`<div class="panel quiet"><div class="panel-title">Permissions (sandbox ${esc(p.sandbox)}${p.inherited?', from the global setting':''})</div><div class="panel-text">An agent asks for a new one and you approve it in a McpHub window. Switch one off to take it back.</div><ul class="perm-list">${list}</ul></div>`;
+  box.querySelectorAll('input[data-perm]').forEach(inp=>inp.addEventListener('change',async()=>{
+    const r=rows[Number(inp.dataset.perm)];inp.disabled=true;
+    try{await api('POST','/api/servers/'+encodeURIComponent(name)+'/permissions/revoke',{[r.kind]:r.key});loadPermissions(name)}
+    catch(e){inp.checked=true;inp.disabled=false;notify(e.message,'danger')}
+  }));
 }
 function hideEditModal(){document.getElementById('edit-modal').classList.add('hidden');editingServerName=null}
 function cachedToolsBox(s){

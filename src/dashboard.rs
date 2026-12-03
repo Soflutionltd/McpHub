@@ -2662,7 +2662,19 @@ async fn route(
                 };
             }
             if let Some(rest) = path.strip_prefix("/api/servers/") {
-                if (rest.ends_with("/toggle") || rest.ends_with("/repair")) && req.method != "POST" {
+                if let Some(name) = rest.strip_suffix("/permissions") {
+                    let decoded = urldecode(name);
+                    match &req.method[..] {
+                        "GET" => handle_server_permissions(&decoded).await,
+                        _ => json_err(405, "Method not allowed"),
+                    }
+                } else if let Some(name) = rest.strip_suffix("/permissions/revoke") {
+                    let decoded = urldecode(name);
+                    match &req.method[..] {
+                        "POST" => handle_revoke_permission(&decoded, &req.body).await,
+                        _ => json_err(405, "Method not allowed"),
+                    }
+                } else if (rest.ends_with("/toggle") || rest.ends_with("/repair")) && req.method != "POST" {
                     json_err(405, "Method not allowed")
                 } else if let Some(name) = rest.strip_suffix("/toggle") {
                     let decoded = urldecode(name);
@@ -2682,6 +2694,40 @@ async fn route(
                 json_err(404, "Not found")
             }
         }
+    }
+}
+
+/// `GET /api/servers/<name>/permissions` : fichiers lisibles et applications que McpHub ouvre
+/// pour ce serveur. Un agent en demande une nouvelle par `permission_request` (fenêtre macOS).
+async fn handle_server_permissions(name: &str) -> Vec<u8> {
+    let name = name.to_string();
+    let listed = tokio::task::spawn_blocking(move || {
+        crate::server_permissions::list(&crate::config::dedicated_config_path(), Some(&name))
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match listed {
+        Ok(v) => json_ok(v["servers"].get(0).cloned().unwrap_or(Value::Null)),
+        Err(e) => json_err(400, &e),
+    }
+}
+
+/// `POST /api/servers/<name>/permissions/revoke` : {read} ou {launch}. Retirer ne fait que
+/// restreindre ; le démon relance le serveur en voyant la config changer.
+async fn handle_revoke_permission(name: &str, body: &str) -> Vec<u8> {
+    let mut args = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+    if !args.is_object() {
+        return json_err(400, "JSON body expected: {read} or {launch}");
+    }
+    args["server"] = json!(name);
+    let revoked = tokio::task::spawn_blocking(move || {
+        crate::server_permissions::revoke(&crate::config::dedicated_config_path(), &args)
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.to_string()));
+    match revoked {
+        Ok(v) => json_ok(v),
+        Err(e) => json_err(400, &e),
     }
 }
 
