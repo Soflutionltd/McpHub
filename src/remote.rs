@@ -207,6 +207,13 @@ impl RemoteClient {
 const MAX_SSE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Lit un flux SSE jusqu'au message JSON-RPC portant l'identifiant attendu.
+/// Vrai si ce message est la réponse à notre requête `id`. Une requête que le serveur nous adresse
+/// peut porter le même identifiant : elle n'a ni `result` ni `error`.
+fn is_reply_to(message: &Value, id: u64) -> bool {
+    message.get("id").and_then(|x| x.as_u64()) == Some(id)
+        && (message.get("result").is_some() || message.get("error").is_some())
+}
+
 async fn read_sse_response(mut resp: reqwest::Response, id: u64) -> Result<Value, String> {
     // Octets bruts : un caractère UTF-8 peut être coupé entre deux morceaux réseau, on ne
     // décode donc que des lignes complètes.
@@ -229,7 +236,7 @@ async fn read_sse_response(mut resp: reqwest::Response, id: u64) -> Result<Value
                 }
             }
             if let Ok(v) = serde_json::from_str::<Value>(&data) {
-                if v.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                if is_reply_to(&v, id) {
                     return Ok(v);
                 }
             }
@@ -247,9 +254,7 @@ async fn read_sse_response(mut resp: reqwest::Response, id: u64) -> Result<Value
             if line.is_empty() {
                 if !data.is_empty() {
                     if let Ok(v) = serde_json::from_str::<Value>(&data) {
-                        if v.get("id").and_then(|x| x.as_u64()) == Some(id)
-                            && (v.get("result").is_some() || v.get("error").is_some())
-                        {
+                        if is_reply_to(&v, id) {
                             return Ok(v);
                         }
                     }
@@ -328,6 +333,56 @@ mod tests {
                 .unwrap();
         });
         url
+    }
+
+    /// Faux serveur qui envoie `events` tel quel en flux, puis ferme la connexion.
+    async fn raw_stream_server(events: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            while !buf.windows(2).any(|w| w == b"{}") {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            stream.write_all(head.as_bytes()).await.unwrap();
+            stream.write_all(events.as_bytes()).await.unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn une_requete_du_serveur_en_fin_de_flux_n_est_pas_la_reponse() {
+        // Le flux se ferme sur une requête du serveur qui porte notre identifiant (1), sans ligne
+        // vide finale : ce n'est pas une réponse.
+        let url = raw_stream_server(
+            ": keepalive\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n",
+        )
+        .await;
+        let client = RemoteClient::new("flux", &url, &HashMap::new(), false);
+        let error = client
+            .request("tools/call", serde_json::json!({}))
+            .await
+            .unwrap_err();
+        assert!(error.contains("flux SSE termine sans reponse"), "{}", error);
+    }
+
+    #[tokio::test]
+    async fn une_reponse_en_fin_de_flux_sans_ligne_vide_est_rendue() {
+        let url = raw_stream_server(
+            ": keepalive\n\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}\n",
+        )
+        .await;
+        let client = RemoteClient::new("flux", &url, &HashMap::new(), false);
+        let result = client
+            .request("tools/call", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["ok"], true);
     }
 
     #[tokio::test]
