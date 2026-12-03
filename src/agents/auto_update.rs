@@ -1,8 +1,8 @@
 //! Mises à jour sans surveillance des skills et plugins de tiers que l'utilisateur a adoptés
 //! (`agents/vendor/*/skill.source.json`, `agents/plugins/*/plugin.source.json`).
 //!
-//! Éteintes tant que `config/agents-updates.json` (voir `layout.rs`) ne contient pas
-//! `{"auto": true}` (ou `MCPHUB_AGENTS_AUTO_UPDATE=1`). `due()` dit alors, une fois par jour
+//! Allumées par défaut : `{"auto": false}` dans `config/agents-updates.json` (voir
+//! `layout.rs`), ou `MCPHUB_AGENTS_AUTO_UPDATE=0`, les éteint. `due()` dit, une fois par jour
 //! au plus, qu'une passe `McpHub agents auto-update` est à lancer en arrière-plan. Personne ne
 //! lit de diff, trois règles tiennent donc lieu de lecteur :
 //!
@@ -253,7 +253,25 @@ fn pinned_origins(
     pinned
 }
 
+/// `auto` tel que le fichier de réglages le dit. Sans fichier, ou sans la clé, les mises à
+/// jour sont allumées : c'est le réglage par défaut. Un fichier illisible ou une valeur qui
+/// n'est pas un booléen les éteint : l'utilisateur a écrit quelque chose que rien ne permet
+/// de lire comme un accord.
+fn auto_from_file(file: Option<&str>) -> bool {
+    let Some(text) = file else {
+        return true;
+    };
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(fields)) => match fields.get("auto") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(written) => written.as_bool().unwrap_or(false),
+        },
+        _ => false,
+    }
+}
+
 fn parse_settings(file: Option<&str>, variable: Option<&str>) -> Settings {
+    let auto_in_file = auto_from_file(file);
     let file: serde_json::Value = file
         .and_then(|text| serde_json::from_str(text).ok())
         .unwrap_or_default();
@@ -275,7 +293,7 @@ fn parse_settings(file: Option<&str>, variable: Option<&str>) -> Settings {
     };
     let trusted_origins: BTreeMap<String, Origin> = origins.unwrap_or_default();
     Settings {
-        auto: from_variable.unwrap_or_else(|| file["auto"].as_bool().unwrap_or(false)),
+        auto: from_variable.unwrap_or(auto_in_file),
         delay_days: file["delay_days"].as_u64().unwrap_or(DEFAULT_DELAY_DAYS),
         trusted: trusted_names
             .into_iter()
@@ -286,9 +304,23 @@ fn parse_settings(file: Option<&str>, variable: Option<&str>) -> Settings {
     }
 }
 
+/// Le texte du fichier de réglages. `None` seulement quand il n'existe pas : c'est le cas où
+/// le réglage par défaut s'applique. Un fichier présent que rien ne peut lire (droits, octets
+/// qui ne sont pas du texte), ou un emplacement introuvable, rend un texte vide, que
+/// `parse_settings` lit comme un fichier illisible.
+fn settings_text(path: Option<PathBuf>) -> Option<String> {
+    let Some(path) = path else {
+        return Some(String::new());
+    };
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(String::new()),
+    }
+}
+
 pub fn settings() -> Settings {
-    let file = layout::path(Area::Config, SETTINGS_FILE)
-        .and_then(|path| std::fs::read_to_string(path).ok());
+    let file = settings_text(layout::path(Area::Config, SETTINGS_FILE));
     let variable = SETTING_VARIABLES
         .into_iter()
         .find_map(|key| std::env::var(key).ok());
@@ -1821,16 +1853,37 @@ mod tests {
     }
 
     #[test]
-    fn les_mises_a_jour_automatiques_sont_eteintes_sauf_demande() {
+    fn les_mises_a_jour_automatiques_sont_allumees_sauf_refus() {
         assert_eq!(
             parse_settings(None, None),
             Settings {
-                auto: false,
+                auto: true,
                 delay_days: 3,
                 trusted: vec![],
                 trusted_origins: BTreeMap::new(),
             }
         );
+        // Un fichier qui ne parle pas de `auto` (délai seul, par exemple) les laisse allumées.
+        assert!(parse_settings(Some(r#"{"delay_days": 7}"#), None).auto);
+        assert!(parse_settings(Some(r#"{"auto": null}"#), None).auto);
+        // Le refus écrit, ou celui de la variable, les éteint.
+        assert!(!parse_settings(Some(r#"{"auto": false}"#), None).auto);
+        assert!(!parse_settings(None, Some("0")).auto);
+        // Ce qui ne se lit pas comme un accord les éteint aussi.
+        assert!(!parse_settings(Some("not json"), None).auto);
+        assert!(!parse_settings(Some(r#"["auto"]"#), None).auto);
+        assert!(!parse_settings(Some(r#"{"auto": "yes"}"#), None).auto);
+        // Un fichier absent n'est pas un fichier illisible : seul le premier laisse le défaut.
+        let dir = temp_dir("settings-text");
+        assert_eq!(settings_text(Some(dir.0.join("absent.json"))), None);
+        assert_eq!(settings_text(Some(dir.0.clone())), Some(String::new()));
+        std::fs::write(dir.0.join("octets.json"), [0xff, 0xfe]).unwrap();
+        assert_eq!(
+            settings_text(Some(dir.0.join("octets.json"))),
+            Some(String::new())
+        );
+        assert_eq!(settings_text(None), Some(String::new()));
+        assert!(!parse_settings(Some(""), None).auto);
         assert_eq!(
             parse_settings(
                 Some(r#"{"auto": true, "delay_days": 7, "trusted": ["kit", 3]}"#),
