@@ -306,7 +306,7 @@ Each release ships the client as a single file, `mcphub-client.mjs`, installed i
 }
 ```
 
-- `McpHub client migrate` rewrites the McpHub entry of Claude Code, Cursor and Claude Desktop that still runs `node /path/to/client/index.js` or `node …/mcphub-client.mjs` (a client inside a clone changes whenever someone switches branch there). It only touches that entry, keeps its `env`, leaves a backup next to each file, and `--dry-run` shows what it would do. `McpHub doctor` reports the configs left to migrate.
+- `McpHub client migrate` rewrites the McpHub entry of Claude Code, Cursor, Claude Desktop and Cursor's local plugins (`~/.cursor/plugins/local/<plugin>/mcp.json`) that still runs `node /path/to/client/index.js` or `node …/mcphub-client.mjs` (a client inside a clone changes whenever someone switches branch there). It only touches that entry, keeps its `env`, leaves a backup next to each file, and `--dry-run` shows what it would do. `McpHub doctor` reports the configs left to migrate.
 - Node is looked up in `MCPHUB_NODE`, the `PATH`, then nvm, Volta, fnm, mise, asdf and the usual install folders. An agent picks up a new client the next time it starts the server.
 - From a clone: `make install` builds the client and installs it in the same place. To run a client under development, set `MCPHUB_CLIENT_ENTRY=/path/to/McpHub/client/index.js` in the entry's `env` (after `cd client && npm ci`).
 

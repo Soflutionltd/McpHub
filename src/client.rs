@@ -208,6 +208,36 @@ fn agent_configs() -> Vec<AgentConfig> {
     configs
 }
 
+/// Les `mcp.json` des plugins locaux de Cursor (`~/.cursor/plugins/local/<plugin>/mcp.json`) : un
+/// plugin peut y lancer le client McpHub, comme une config d'agent.
+fn cursor_plugin_configs(home: &Path) -> Vec<AgentConfig> {
+    let Ok(plugins) = std::fs::read_dir(home.join(".cursor").join("plugins").join("local")) else {
+        return Vec::new();
+    };
+    let mut configs: Vec<AgentConfig> = plugins
+        .flatten()
+        .map(|plugin| plugin.path().join("mcp.json"))
+        .filter(|path| path.is_file())
+        .map(|path| AgentConfig {
+            agent: "Cursor plugin",
+            path,
+        })
+        .collect();
+    configs.sort_by(|a, b| a.path.cmp(&b.path));
+    configs
+}
+
+/// Toutes les configs qui peuvent lancer le client : celles des agents, et les plugins locaux de
+/// Cursor. `McpHub setup` n'écrit que dans celles des agents ; `client migrate` et `doctor` lisent
+/// aussi les plugins, où une entrée `node <fichier>` casse de la même façon.
+fn client_configs() -> Vec<AgentConfig> {
+    let mut configs = agent_configs();
+    if let Some(home) = dirs::home_dir() {
+        configs.extend(cursor_plugin_configs(&home));
+    }
+    configs
+}
+
 fn file_stem_is(path: &str, expected: &str) -> bool {
     // Les deux séparateurs : une config Windows peut être lue telle quelle.
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -507,7 +537,7 @@ fn migrate(dry_run: bool) -> i32 {
     };
     let mut failed = false;
     let mut migrated = 0;
-    for config in agent_configs() {
+    for config in client_configs() {
         let text = match std::fs::read_to_string(&config.path) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -913,7 +943,11 @@ pub fn setup(args: &[String]) -> i32 {
 
 /// Pour `McpHub doctor` : les configs d'agents qui lancent encore le client par `node <fichier>`.
 pub fn legacy_configs() -> Vec<String> {
-    agent_configs()
+    legacy_among(client_configs())
+}
+
+fn legacy_among(configs: Vec<AgentConfig>) -> Vec<String> {
+    configs
         .into_iter()
         .filter_map(|config| {
             let text = std::fs::read_to_string(&config.path).ok()?;
@@ -1229,5 +1263,57 @@ mod tests {
                 text
             );
         }
+    }
+    #[test]
+    fn un_plugin_local_de_cursor_qui_lance_le_client_par_node_est_signale() {
+        let home =
+            std::env::temp_dir().join(format!("mcphub-client-cursor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let local = home.join(".cursor").join("plugins").join("local");
+        let write = |plugin: &str, config: Value| {
+            let dir = local.join(plugin);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("mcp.json"), config.to_string()).unwrap();
+        };
+        // Sans dossier de plugins : rien, et pas d'erreur.
+        assert!(cursor_plugin_configs(&home).is_empty());
+        write(
+            "ancien",
+            json!({"mcpServers": {"McpHub": {
+                "command": "/usr/local/bin/node",
+                "args": ["/nulle/part/McpHub/client/index.js"]
+            }}}),
+        );
+        write(
+            "a-jour",
+            json!({"mcpServers": {"McpHub": {"command": HUB, "args": ["client"]}}}),
+        );
+        write(
+            "autre",
+            json!({"mcpServers": {"x": {"command": "node", "args": ["/nulle/part/autre/index.js"]}}}),
+        );
+        // Un plugin sans mcp.json n'est pas une config.
+        std::fs::create_dir_all(local.join("sans-serveur")).unwrap();
+
+        let configs = cursor_plugin_configs(&home);
+        assert_eq!(configs.len(), 3);
+        let legacy = legacy_among(configs);
+        assert_eq!(legacy.len(), 1, "{:?}", legacy);
+        assert!(legacy[0].starts_with("Cursor plugin ("), "{}", legacy[0]);
+        assert!(
+            legacy[0].contains(&format!("ancien{}mcp.json", std::path::MAIN_SEPARATOR)),
+            "{}",
+            legacy[0]
+        );
+
+        // La même réécriture que pour une config d'agent répare le plugin.
+        let text = std::fs::read_to_string(local.join("ancien").join("mcp.json")).unwrap();
+        let rewrite = rewrite_config(&text, HUB).unwrap();
+        let repaired: Value = serde_json::from_str(&rewrite.text.unwrap()).unwrap();
+        assert_eq!(
+            entry_kind(&repaired["mcpServers"]["McpHub"]),
+            EntryKind::Current
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
