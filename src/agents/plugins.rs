@@ -222,6 +222,11 @@ fn claude_bin(home: &Path) -> Option<PathBuf> {
 }
 
 pub fn claude_cli(home: &Path, args: &[&str]) -> Result<(), String> {
+    claude_cli_output(home, args).map(|_| ())
+}
+
+/// `claude_cli`, et ce que la commande a écrit sur sa sortie standard.
+pub fn claude_cli_output(home: &Path, args: &[&str]) -> Result<String, String> {
     let bin = claude_bin(home).ok_or("claude command not found (set MCPHUB_CLAUDE_BIN)")?;
     let out = std::process::Command::new(&bin)
         .args(args)
@@ -229,7 +234,7 @@ pub fn claude_cli(home: &Path, args: &[&str]) -> Result<(), String> {
         .output()
         .map_err(|e| format!("claude {}: {}", args.join(" "), e))?;
     if out.status.success() {
-        return Ok(());
+        return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
     }
     let mut msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if msg.is_empty() {
@@ -240,6 +245,23 @@ pub fn claude_cli(home: &Path, args: &[&str]) -> Result<(), String> {
         args.join(" "),
         msg.chars().take(300).collect::<String>()
     ))
+}
+
+/// `claude plugin update --json` a-t-il répondu que le plugin était déjà à jour ? Claude Code
+/// ne recopie un plugin que si sa version change : un contenu modifié à version égale reste
+/// alors l'ancien dans son cache. Une réponse illisible n'est pas « à jour ».
+pub fn update_was_noop(output: &str) -> bool {
+    output.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .is_ok_and(|v| v["updateOutcome"] == "up_to_date")
+    })
+}
+
+/// Le plugin a-t-il été désactivé dans Claude Code (`enabledPlugins` à `false`) ?
+pub fn plugin_disabled(claude_dir: &Path, name: &str) -> bool {
+    read_json(&claude_dir.join("settings.json")).is_some_and(|v| {
+        v["enabledPlugins"][format!("{}@{}", name, MARKETPLACE)] == serde_json::json!(false)
+    })
 }
 
 /// La place de marché `memorypilot` est-elle enregistrée dans Claude Code ?

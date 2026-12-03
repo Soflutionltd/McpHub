@@ -1241,7 +1241,7 @@ fn les_plugins_s_installent_dans_claude_code_une_fois_pour_cursor_et_se_mettent_
         claude_calls(&home)[3..],
         [
             "plugin marketplace update memorypilot".to_string(),
-            "plugin update kit@memorypilot --scope user".to_string()
+            "plugin update kit@memorypilot --scope user --json".to_string()
         ]
     );
 

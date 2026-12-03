@@ -179,6 +179,8 @@ case "$1 $2 $3" in
 esac
 case "$1 $2" in
   "plugin install") echo "$3" >> "$P/installed.list" ;;
+  "plugin uninstall") grep -vx "$3" "$P/installed.list" > "$P/installed.tmp"; mv "$P/installed.tmp" "$P/installed.list" ;;
+  "plugin update") [ -f "$HOME/same-version" ] && echo '{"command":"update","updateOutcome":"up_to_date"}' ;;
 esac
 { printf '{"plugins":{'; sep=""; while read -r id; do printf '%s"%s":[{}]' "$sep" "$id"; sep=","; done < "$P/installed.list"; printf '}}'; } > "$P/installed_plugins.json" 2>/dev/null
 exit 0
@@ -2471,6 +2473,56 @@ fn les_serveurs_distants_d_un_plugin_passent_par_le_hub() {
     let (code, out, err) = sandbox.cli(&["sync"]);
     assert_eq!(code, 0, "{}{}", out, err);
     assert_eq!(sandbox.read("home/claude-calls.log"), calls);
+
+    // Même version, autre contenu : Claude Code répond « déjà à jour » et garde son ancienne
+    // copie. Le plug-in est alors réinstallé.
+    sandbox.write("home/same-version", "");
+    sandbox.write_agents(
+        "plugins/kit/skills/audit/SKILL.md",
+        &skill_md("audit", "Audit a page.", "Look at it twice."),
+    );
+    let before = sandbox.read("home/claude-calls.log");
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    let calls = sandbox.read("home/claude-calls.log");
+    let added = &calls[before.len()..];
+    assert!(
+        added.contains("plugin update kit@memorypilot --scope user --json"),
+        "{}",
+        added
+    );
+    assert!(
+        added.contains("plugin uninstall kit@memorypilot"),
+        "{}",
+        added
+    );
+    assert!(
+        added.contains("plugin install kit@memorypilot"),
+        "{}",
+        added
+    );
+    assert!(!added.contains("plugin disable"), "{}", added);
+
+    // Un plug-in que l'utilisateur avait désactivé le reste après la réinstallation.
+    sandbox.write(
+        "home/.claude/settings.json",
+        r#"{"enabledPlugins":{"kit@memorypilot":false}}"#,
+    );
+    sandbox.write_agents(
+        "plugins/kit/skills/audit/SKILL.md",
+        &skill_md("audit", "Audit a page.", "Look at it three times."),
+    );
+    let before = sandbox.read("home/claude-calls.log");
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{}{}", out, err);
+    let calls = sandbox.read("home/claude-calls.log");
+    assert!(
+        calls[before.len()..].contains("plugin disable kit@memorypilot --scope user"),
+        "{}",
+        &calls[before.len()..]
+    );
+    std::fs::remove_file(sandbox.p("home/same-version")).unwrap();
+    let calls = sandbox.read("home/claude-calls.log");
 
     // Réglage coupé : le plug-in est livré depuis son dossier d'origine, serveur compris.
     let mut config: Value = serde_json::from_str(&sandbox.read("hub/config.json")).unwrap();

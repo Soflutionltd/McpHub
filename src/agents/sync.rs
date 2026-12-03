@@ -1418,7 +1418,7 @@ impl Ctx<'_> {
                 } else if changed {
                     vec![
                         vec!["plugin", "marketplace", "update", plugins::MARKETPLACE],
-                        vec!["plugin", "update", &id, "--scope", "user"],
+                        vec!["plugin", "update", &id, "--scope", "user", "--json"],
                     ]
                 } else {
                     return Some(Entry::ClaudePlugin {
@@ -1434,12 +1434,38 @@ impl Ctx<'_> {
                     format!("install Claude Code plugin {}", id)
                 };
                 if !self.dry_run {
+                    let disabled = plugins::plugin_disabled(&claude, &name);
+                    let mut refreshed = false;
                     for step in &steps {
-                        if let Err(e) = plugins::claude_cli(&home, step) {
-                            self.fail(e);
-                            // Garder l'empreinte précédente pour que la synchronisation suivante réessaie.
-                            return old.cloned().filter(|_| installed);
+                        match plugins::claude_cli_output(&home, step) {
+                            Ok(out) => refreshed |= plugins::update_was_noop(&out),
+                            Err(e) => {
+                                self.fail(e);
+                                // Garder l'empreinte précédente pour que la synchronisation suivante réessaie.
+                                return old.cloned().filter(|_| installed);
+                            }
                         }
+                    }
+                    // Même version, autre contenu : Claude Code garde l'ancienne copie. Le plugin
+                    // est réinstallé, et laissé désactivé s'il l'était.
+                    if refreshed {
+                        let mut again: Vec<Vec<&str>> = vec![
+                            vec!["plugin", "uninstall", &id, "--scope", "user"],
+                            vec!["plugin", "install", &id, "--scope", "user"],
+                        ];
+                        if disabled {
+                            again.push(vec!["plugin", "disable", &id, "--scope", "user"]);
+                        }
+                        for step in &again {
+                            if let Err(e) = plugins::claude_cli(&home, step) {
+                                self.fail(e);
+                                return old.cloned().filter(|_| installed);
+                            }
+                        }
+                        self.did(format!(
+                            "reinstall Claude Code plugin {} (same version, new content)",
+                            id
+                        ));
                     }
                 }
                 self.did(what);
