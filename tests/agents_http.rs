@@ -84,6 +84,22 @@ impl Sandbox {
         std::fs::read_to_string(self.p(rel)).unwrap_or_else(|e| panic!("{}: {}", rel, e))
     }
 
+    /// Le journal d'audit, une fois que chaque texte de `expected` y figure. Le démon écrit le
+    /// journal après avoir répondu : le lire aussitôt la réponse reçue peut le trouver incomplet.
+    /// Passé cinq secondes, rend le journal tel qu'il est : c'est l'assertion de l'appelant qui dit
+    /// ce qui manque.
+    fn audit<S: AsRef<str>>(&self, expected: &[S]) -> String {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let audit = std::fs::read_to_string(self.p("hub/audit.jsonl")).unwrap_or_default();
+            let complete = expected.iter().all(|text| audit.contains(text.as_ref()));
+            if complete || std::time::Instant::now() >= deadline {
+                return audit;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+
     fn executable(&self, rel: &str, script: &str) {
         self.write(rel, script);
         std::fs::set_permissions(self.p(rel), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -735,8 +751,7 @@ fn les_ecritures_sont_reservees_a_la_page() {
         .collect();
     assert_eq!(wired, ["claude"]);
     // Chaque refus est au journal d'audit.
-    let audit = sandbox.read("hub/audit.jsonl");
-    for action in [
+    let actions = [
         "agents.sync",
         "agents.updates.check",
         "agents.updates.apply",
@@ -754,7 +769,9 @@ fn les_ecritures_sont_reservees_a_la_page() {
         "agents.profiles.preview",
         "agents.profiles.apply",
         "agents.profiles.clear",
-    ] {
+    ];
+    let audit = sandbox.audit(&actions);
+    for action in actions {
         assert!(
             audit
                 .lines()
@@ -859,7 +876,7 @@ fn la_page_synchronise_et_change_les_reglages() {
     assert_eq!(file["delay_days"], 0, "un refus n'écrit rien");
     assert_eq!(file["trusted"], json!(["demo"]));
 
-    let audit = sandbox.read("hub/audit.jsonl");
+    let audit = sandbox.audit(&["\"agents.sync\"", "agents.settings:auto,delay_days,trusted"]);
     assert!(
         audit
             .lines()
@@ -1009,13 +1026,14 @@ fn la_page_impose_et_retire_un_outil_refuse() {
     );
 
     // Au journal d'audit : l'action et la règle validée.
-    let audit = sandbox.read("hub/audit.jsonl");
-    for action in [
+    let actions = [
         "agents.enforced.deny.add:WebSearch",
         "agents.enforced.deny.add:mcp__Example_Server",
         "agents.enforced.deny.remove:WebSearch",
         "agents.enforced.deny.remove:mcp__Example_Server",
-    ] {
+    ];
+    let audit = sandbox.audit(&actions);
+    for action in actions {
         assert!(audit.contains(action), "{} absent :\n{}", action, audit);
     }
     assert!(
@@ -1261,13 +1279,14 @@ fn la_page_coupe_et_retablit_un_serveur_un_outil_et_un_plugin_de_codex() {
     );
 
     // Au journal d'audit : l'action et le réglage validé.
-    let audit = sandbox.read("hub/audit.jsonl");
-    for action in [
+    let actions = [
         "agents.enforced.codex.add:server example",
         "agents.enforced.codex.add:tool example delete_item",
         "agents.enforced.codex.add:plugin example-plugin@example-market",
         "agents.enforced.codex.remove:server already-off",
-    ] {
+    ];
+    let audit = sandbox.audit(&actions);
+    for action in actions {
         assert!(audit.contains(action), "{} absent :\n{}", action, audit);
     }
     assert!(
@@ -1493,14 +1512,15 @@ fn un_skill_de_tiers_s_ajoute_se_met_a_jour_et_s_annule_depuis_la_page() {
     assert_eq!(status, 409, "plus rien à annuler : {}", refused);
     assert_eq!(refused["code"], "no_backup");
 
-    let audit = sandbox.read("hub/audit.jsonl");
-    for action in [
+    let actions = [
         format!("agents.skills.stage:{}", UPSTREAM),
         "agents.skills.apply:alpha".to_string(),
         "agents.updates.check".to_string(),
         "agents.updates.apply:skill/alpha".to_string(),
         "agents.rollback:alpha".to_string(),
-    ] {
+    ];
+    let audit = sandbox.audit(&actions);
+    for action in actions {
         assert!(
             audit
                 .lines()
@@ -1979,13 +1999,14 @@ fn la_page_branche_et_debranche_un_outil_sur_une_machine_vierge() {
     assert!(tool_states(&state).iter().all(|(_, wired, _)| !wired));
 
     // Chaque branchement est au journal d'audit, avec l'outil.
-    let audit = sandbox.read("hub/audit.jsonl");
-    for action in [
+    let actions = [
         "agents.tools.connect:codex",
         "agents.tools.connect:gemini",
         "agents.tools.disconnect:codex",
         "agents.tools.disconnect:gemini",
-    ] {
+    ];
+    let audit = sandbox.audit(&actions);
+    for action in actions {
         assert!(
             audit
                 .lines()
@@ -2318,15 +2339,16 @@ fn la_page_gere_les_familles_et_applique_les_skills_par_projet() {
     assert_eq!(view["folder_problems"], json!([]));
 
     // Chaque écriture est au journal d'audit, avec ce sur quoi elle a porté.
-    let audit = sandbox.read("hub/audit.jsonl");
-    for action in [
+    let actions = [
         "agents.profiles.edit:family_save:mobile",
         "agents.profiles.edit:family_add:web/review",
         "agents.profiles.edit:core_add:review",
         "agents.profiles.preview",
         "agents.profiles.apply",
         "agents.profiles.clear",
-    ] {
+    ];
+    let audit = sandbox.audit(&actions);
+    for action in actions {
         assert!(audit.contains(action), "{} absent :\n{}", action, audit);
     }
 }
