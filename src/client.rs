@@ -208,6 +208,17 @@ fn agent_configs() -> Vec<AgentConfig> {
     configs
 }
 
+const CURSOR_PLUGIN: &str = "Cursor plugin";
+
+/// Vrai quand le `mcp.json` d'un plugin, ou le dossier du plugin, est un lien symbolique : le
+/// fichier vit alors ailleurs (souvent dans un dépôt cloné), et le réécrire modifierait ce dépôt.
+fn reached_through_link(path: &Path) -> bool {
+    let is_link = |path: &Path| {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_symlink())
+    };
+    is_link(path) || path.parent().is_some_and(is_link)
+}
+
 /// Les `mcp.json` des plugins locaux de Cursor (`~/.cursor/plugins/local/<plugin>/mcp.json`) : un
 /// plugin peut y lancer le client McpHub, comme une config d'agent.
 fn cursor_plugin_configs(home: &Path) -> Vec<AgentConfig> {
@@ -219,7 +230,7 @@ fn cursor_plugin_configs(home: &Path) -> Vec<AgentConfig> {
         .map(|plugin| plugin.path().join("mcp.json"))
         .filter(|path| path.is_file())
         .map(|path| AgentConfig {
-            agent: "Cursor plugin",
+            agent: CURSOR_PLUGIN,
             path,
         })
         .collect();
@@ -568,6 +579,17 @@ fn migrate(dry_run: bool) -> i32 {
             }
             continue;
         };
+        if config.agent == CURSOR_PLUGIN && reached_through_link(&config.path) {
+            eprintln!(
+                "✗ {} ({}): {} still runs `node <file>`, but this plugin is a symbolic link and McpHub does not rewrite a file that lives in another folder. Change it there to run `{} client`.",
+                config.agent,
+                config.path.display(),
+                rewrite.migrated.join(", "),
+                hub_binary
+            );
+            failed = true;
+            continue;
+        }
         if dry_run {
             for entry in &rewrite.migrated {
                 println!(
@@ -1305,6 +1327,27 @@ mod tests {
             "{}",
             legacy[0]
         );
+
+        // Un plugin vrai dossier se réécrit ; un plugin lié (dossier ou fichier) non.
+        assert!(!reached_through_link(
+            &local.join("ancien").join("mcp.json")
+        ));
+        #[cfg(unix)]
+        {
+            let elsewhere = home.join("clone");
+            std::fs::create_dir_all(&elsewhere).unwrap();
+            std::fs::write(elsewhere.join("mcp.json"), "{}").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, local.join("lie")).unwrap();
+            assert!(reached_through_link(&local.join("lie").join("mcp.json")));
+            std::os::unix::fs::symlink(
+                elsewhere.join("mcp.json"),
+                local.join("sans-serveur").join("mcp.json"),
+            )
+            .unwrap();
+            assert!(reached_through_link(
+                &local.join("sans-serveur").join("mcp.json")
+            ));
+        }
 
         // La même réécriture que pour une config d'agent répare le plugin.
         let text = std::fs::read_to_string(local.join("ancien").join("mcp.json")).unwrap();
