@@ -530,7 +530,8 @@ enum Check {
 
 async fn check_one(scope: &Scope, w: &Watched) -> (Option<String>, Check) {
     if w.name.starts_with(crate::oauth::VAULT_PREFIX) {
-        // Connexion OAuth : seule une connexion expirée sans jeton de renouvellement est à refaire.
+        // Connexion OAuth : à refaire quand le serveur a refusé son jeton de renouvellement, ou
+        // quand elle a expiré sans en avoir.
         let instance = match scope {
             Scope::Hub => w.var.clone(),
             Scope::Tenant(id) => crate::tenant::instance_name(&w.var, id),
@@ -540,7 +541,8 @@ async fn check_one(scope: &Scope, w: &Watched) -> (Option<String>, Check) {
             .ok()
             .flatten();
         let dead = stored.and_then(|s| s.tokens).is_some_and(|t| {
-            t.refresh_token.is_none() && t.expires_at.is_some_and(|e| e <= now_ms())
+            t.refresh_refused.is_some()
+                || (t.refresh_token.is_none() && t.expires_at.is_some_and(|e| e <= now_ms()))
         });
         return (
             Some("oauth".into()),

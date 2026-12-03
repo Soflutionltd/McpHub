@@ -2491,7 +2491,7 @@ registerHubTool(
       if (all) return textResult({ ...status, settings });
       return textResult({
         ...status,
-        omitted: `${hidden ? `${hidden} disabled servers and ` : ''}the hub settings; pass all: true to include them.`
+        omitted: `${hidden ? `${hidden} disabled server${hidden === 1 ? '' : 's'} and ` : ''}the hub settings; pass all: true to include them.`
       });
     } catch (error) {
       return textResult(errorMessage(error), true);

@@ -1097,8 +1097,9 @@ pub fn is_permanent_start_error(error: &str) -> bool {
     let e = error.to_lowercase();
     // « jeton refuse (503 ...) » ou (429) est un incident du serveur d'autorisation, passager :
     // seuls les refus du jeton lui-même (400, 401, invalid_grant) sont définitifs.
-    const AUTH: [&str; 8] = [
+    const AUTH: [&str; 9] = [
         "authentification refusee (401)",
+        "(deja refuse :",
         "jeton refuse (400",
         "jeton refuse (401",
         "invalid_grant",
@@ -2537,6 +2538,7 @@ done
             "aqara : authentification refusee (401). Verifier le jeton dans headers.",
             r#"jeton refuse (400 Bad Request) : {"error":"invalid_grant","error_description":"refresh token expired"}"#,
             "docix : connexion requise. Lancer : McpHub oauth login docix",
+            "jeton refuse (deja refuse : unauthorized_client) : connexion a refaire, McpHub oauth login pay",
             r#"MCP error: {"code":-32001,"message":"Not authenticated - your API key is missing"}"#,
             "Failed to spawn desktop-commander: No such file or directory (os error 2)",
             "Failed to spawn outil: Permission denied (os error 13)",

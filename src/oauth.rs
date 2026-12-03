@@ -586,18 +586,23 @@ fn login_command(server: &str) -> String {
     }
 }
 
-/// Refus du jeton lui-même (400, 401) : définitif. Un 429, un 5xx ou une panne réseau passent.
+/// Codes OAuth d'un refus du jeton ou du client lui-même (RFC 6749, section 5.2).
+const DEFINITIVE_REFUSALS: [&str; 3] = ["invalid_grant", "invalid_client", "unauthorized_client"];
+
+/// Refus du jeton lui-même : un 400 ou 401 qui le dit par son code. Un autre 400
+/// (`invalid_request`, `invalid_scope`), un 429, un 5xx ou une panne réseau passent.
 fn refusal_is_definitive(error: &str) -> bool {
-    error.starts_with("jeton refuse (400") || error.starts_with("jeton refuse (401")
+    (error.starts_with("jeton refuse (400") || error.starts_with("jeton refuse (401"))
+        && DEFINITIVE_REFUSALS.iter().any(|code| error.contains(code))
 }
 
 /// Motif court d'un refus (`invalid_grant`), sans le corps de la réponse.
 fn refusal_reason(error: &str) -> String {
-    ["invalid_grant", "invalid_client", "unauthorized_client"]
+    DEFINITIVE_REFUSALS
         .into_iter()
         .find(|code| error.contains(code))
-        .map(String::from)
-        .unwrap_or_else(|| error.chars().take(40).collect())
+        .unwrap_or("refus")
+        .to_string()
 }
 
 async fn token_request(
@@ -1743,6 +1748,9 @@ mod tests {
         ));
         assert!(!refusal_is_definitive(
             "serveur de jetons : connexion refusee"
+        ));
+        assert!(!refusal_is_definitive(
+            "jeton refuse (400 Bad Request) : {\"error\":\"invalid_scope\"}"
         ));
         assert_eq!(
             refusal_reason("jeton refuse (400 Bad Request) : invalid_grant, Invalid refresh token"),

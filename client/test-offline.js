@@ -556,7 +556,7 @@ try {
     ['db']
   );
   assert.equal(brief.settings, undefined);
-  assert.match(brief.omitted, /^1 disabled servers and the hub settings; pass all: true/);
+  assert.match(brief.omitted, /^1 disabled server and the hub settings; pass all: true/);
   const everything = await statusOf({ all: true });
   assert.deepEqual(
     everything.servers.map(({ name, disabled }) => ({ name, disabled })),

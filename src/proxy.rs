@@ -4785,23 +4785,27 @@ async fn watch_tools_changed(
         for name in &names {
             last_refresh.insert(name.clone(), now);
         }
-        let mut cache = match crate::cache::load_cache() {
-            Some(c) => c,
-            None => continue,
-        };
-        let mut changed = false;
+        // Les outils sont relus d'abord (réseau), puis appliqués au catalogue relu juste avant de
+        // l'écrire : une copie lue avant l'attente effacerait ce qu'une reconstruction y a mis.
+        let mut refreshed = Vec::new();
         for name in names {
             match manager.refresh_tools(&name).await {
-                Some(Ok(tools)) => {
-                    if apply_refreshed_tools(&mut cache, &name, tools) {
-                        changed = true;
-                    }
-                }
+                Some(Ok(tools)) => refreshed.push((name, tools)),
                 Some(Err(e)) => eprintln!(
                     "[McpHub][WARN] {} : relecture des outils impossible : {}",
                     name, e
                 ),
                 None => {}
+            }
+        }
+        let mut cache = match crate::cache::load_cache() {
+            Some(c) => c,
+            None => continue,
+        };
+        let mut changed = false;
+        for (name, tools) in refreshed {
+            if apply_refreshed_tools(&mut cache, &name, tools) {
+                changed = true;
             }
         }
         if changed {
@@ -4922,7 +4926,16 @@ async fn rebuild_catalog(
         server_hashes: HashMap::new(),
     });
     cache.version = env!("CARGO_PKG_VERSION").to_string();
-    apply_rebuild(&mut cache, removed_names, outcomes, &server_hashes);
+    // Un échec obtenu au début de la reconstruction est périmé si le serveur tourne maintenant
+    // (démarré entre-temps par un appel) : son erreur n'est pas réécrite.
+    let mut current = Vec::with_capacity(outcomes.len());
+    for (name, outcome) in outcomes {
+        if outcome.is_err() && manager.is_running(&name).await {
+            continue;
+        }
+        current.push((name, outcome));
+    }
+    apply_rebuild(&mut cache, removed_names, current, &server_hashes);
 
     // Build search index
     let all_tools = indexed_tools_from_servers(&cache.servers);
