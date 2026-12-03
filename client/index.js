@@ -1892,6 +1892,7 @@ async function readDaemonStatus() {
     securityAlerts: payload.securityAlerts ?? [],
     servers: (payload.servers ?? []).map((server) => ({
       name: server.name,
+      ...(server.disabled ? { disabled: true } : {}),
       status: server.status,
       tools: server.tools,
       auth:
@@ -2456,21 +2457,30 @@ registerHubTool(
   'mcphub_status',
   {
     description:
-      'Show redacted child-server health, authentication state, the active hub transport and securityAlerts (tools the guard blocked, with the reason). Never returns commands, arguments, environment variables, or secrets.',
+      'Show redacted child-server health, authentication state, the active hub transport and securityAlerts (tools the guard blocked, with the reason). Disabled servers and hub settings are left out unless all is true. Never returns commands, arguments, environment variables, or secrets.',
     inputSchema: {
       server: z.string().optional(),
+      all: z.boolean().optional(),
       working_dir: projectFields.working_dir
     }
   },
-  async ({ server: serverFilter, working_dir }) => {
+  async ({ server: serverFilter, all = false, working_dir }) => {
     try {
-      const status = await readDaemonStatus();
-      status.servers = status.servers.filter(
+      const { settings, ...status } = await readDaemonStatus();
+      const visible = status.servers.filter(
         (child) =>
           (!serverFilter || child.name === serverFilter) &&
           ownerAllows(child.name, working_dir)
       );
-      return textResult(status);
+      // A disabled server has no tools and nothing to report: it is listed only on request, or
+      // when it is the server asked for.
+      status.servers = visible.filter((child) => all || serverFilter || !child.disabled);
+      const hidden = visible.length - status.servers.length;
+      if (all) return textResult({ ...status, settings });
+      return textResult({
+        ...status,
+        omitted: `${hidden ? `${hidden} disabled servers and ` : ''}the hub settings; pass all: true to include them.`
+      });
     } catch (error) {
       return textResult(errorMessage(error), true);
     }

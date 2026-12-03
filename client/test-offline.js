@@ -140,7 +140,17 @@ const http = createServer(async (req, res) => {
     return;
   }
   if (url.pathname === '/api/servers') {
-    res.writeHead(200, { 'Content-Type': 'application/json' }).end('{"servers":[]}');
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(
+      JSON.stringify({
+        servers: [
+          { name: 'db', status: 'cached', tools: 2, error: '' },
+          { name: 'archive', disabled: true, status: 'uncached', tools: 0, error: '' }
+        ],
+        settings: { preload: 'none' },
+        totalTools: 2,
+        cacheExists: true
+      })
+    );
   } else if (url.pathname === '/sse') {
     const transport = new SSEServerTransport('/message', res);
     transports.set(transport.sessionId, transport);
@@ -525,6 +535,31 @@ try {
   const run = (extra = {}) => client.callTool({ name: 'mcphub_run', arguments: { code: 'return 42;', ...extra } });
   assert.equal(JSON.parse(text(await run())).result, 42);
   assert.deepEqual(runs.at(-1).policy, { denied_servers: ['acme-crm'] });
+
+  // mcphub_status leaves out disabled servers and the settings block unless asked.
+  const statusOf = async (args) =>
+    JSON.parse(text(await client.callTool({ name: 'mcphub_status', arguments: args })));
+  const brief = await statusOf({});
+  assert.deepEqual(
+    brief.servers.map((server) => server.name),
+    ['db']
+  );
+  assert.equal(brief.settings, undefined);
+  assert.match(brief.omitted, /^1 disabled servers and the hub settings; pass all: true/);
+  const everything = await statusOf({ all: true });
+  assert.deepEqual(
+    everything.servers.map(({ name, disabled }) => ({ name, disabled })),
+    [
+      { name: 'db', disabled: undefined },
+      { name: 'archive', disabled: true }
+    ]
+  );
+  assert.deepEqual(everything.settings, { preload: 'none' });
+  assert.equal(everything.omitted, undefined);
+  // A disabled server asked for by name is shown.
+  const asked = await statusOf({ server: 'archive' });
+  assert.deepEqual(asked.servers.map((server) => server.name), ['archive']);
+  assert.match(asked.omitted, /^the hub settings/);
 
   // Each run counts once, with the tool calls its script made: the round trips it saved.
   const savingsReport = JSON.parse(text(await client.callTool({ name: 'mcphub_savings', arguments: {} })));

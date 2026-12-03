@@ -354,7 +354,7 @@ try {
   // The 7 tools still answer, and the hub learns who calls from the request envelope.
   const modernTools = await modern.request('tools/list');
   assert.deepEqual(modernTools.result.tools.map((tool) => tool.name).sort(), hubToolNames);
-  const status = await modern.request('tools/call', { name: 'mcphub_status', arguments: {} });
+  const status = await modern.request('tools/call', { name: 'mcphub_status', arguments: { all: true } });
   assert.equal(status.result.isError, undefined);
   assert.equal(JSON.parse(status.result.content[0].text).settings.mode, 'discover');
   const savings = await modern.request('tools/call', { name: 'mcphub_savings', arguments: {} });
