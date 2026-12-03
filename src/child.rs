@@ -1088,7 +1088,15 @@ pub struct ChildManager {
     epoch: AtomicU64,
     /// Serveurs préchauffés, épargnés par l'arrêt d'inactivité (voir `set_keep_warm`).
     keep_warm: std::sync::RwLock<HashSet<String>>,
+    /// Serveurs dont la config a changé pendant qu'ils gardaient un état ou répondaient à un
+    /// appel, avec l'instant du changement : relancés dès qu'ils l'ont rendu (voir
+    /// `restart_deferred`), au plus tard après `CONFIG_DEFER_MAX`.
+    deferred: std::sync::Mutex<HashMap<String, Instant>>,
 }
+
+/// Attente maximale avant d'appliquer la nouvelle config d'un serveur qui garde un état : un
+/// serveur qui ne le rend jamais ne garde pas une ancienne config (bac à sable, secrets) indéfiniment.
+const CONFIG_DEFER_MAX: Duration = Duration::from_secs(30 * 60);
 
 /// Erreur de démarrage qui ne disparaît pas en réessayant : authentification refusée ou à
 /// refaire, programme introuvable ou non exécutable. Tout le reste (connexion coupée, délai
@@ -1129,6 +1137,7 @@ impl ChildManager {
             request_timeout_secs: request_timeout_secs.max(1),
             epoch: AtomicU64::new(0),
             keep_warm: std::sync::RwLock::new(HashSet::new()),
+            deferred: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
@@ -1152,6 +1161,55 @@ impl ChildManager {
             changed
         };
         for name in to_stop {
+            // Un serveur qui garde un état (les onglets d'un navigateur) ou répond à un appel n'est
+            // pas coupé en plein travail : il garde l'ancienne config jusqu'à ce qu'il l'ait rendu.
+            if let Some(pool) = self.pool(&name).await {
+                if pool.holds_state() || pool.busy() {
+                    self.deferred
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .entry(name.clone())
+                        .or_insert_with(Instant::now);
+                    eprintln!(
+                        "[McpHub][INFO] {} : config changee, relance reportee jusqu'a ce qu'il rende son etat (30 min au plus)",
+                        name
+                    );
+                    continue;
+                }
+            }
+            self.deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&name);
+            self.stop_server(&name).await;
+        }
+    }
+
+    /// Relance (arrête : le prochain appel le redémarre avec la nouvelle config) les serveurs dont
+    /// la relance a été reportée, dès qu'ils ne gardent plus d'état ni d'appel en cours, ou une fois
+    /// `CONFIG_DEFER_MAX` passé. Un serveur arrêté entre-temps n'attend plus rien.
+    pub async fn restart_deferred(&self) {
+        let waiting: Vec<(String, Instant)> = self
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|(name, since)| (name.clone(), *since))
+            .collect();
+        for (name, since) in waiting {
+            let due = match self.pool(&name).await {
+                None => true,
+                Some(pool) => {
+                    since.elapsed() >= CONFIG_DEFER_MAX || !(pool.holds_state() || pool.busy())
+                }
+            };
+            if !due {
+                continue;
+            }
+            self.deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&name);
             self.stop_server(&name).await;
         }
     }
@@ -1794,6 +1852,7 @@ impl ChildManager {
     /// d'inactivité) n'est jamais considéré comme inactif ; un serveur gardé au chaud, un serveur
     /// qui déclare garder un état et un serveur réglé sur `idleTimeout: false` non plus.
     pub async fn reap_idle(&self) {
+        self.restart_deferred().await;
         for (name, pool) in self.snapshot().await {
             let timeout = match pool.idle_timeout {
                 Some(crate::config::IdleTimeout::AfterSecs(secs)) => Duration::from_secs(secs),
@@ -2849,6 +2908,41 @@ done
         assert_eq!(manager.kept_alive_reason("etat").await, None);
         tokio::time::sleep(Duration::from_millis(20)).await;
         manager.reap_idle().await;
+        assert!(manager.pool("etat").await.is_none());
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn config_changee_pendant_un_etat_relance_reportee() {
+        let dir = fake_dir("etat-config");
+        let mut configs = HashMap::new();
+        configs.insert("etat".to_string(), fake_config(&dir, &[], 10));
+        let manager = ChildManager::new(configs.clone(), 300_000, 10);
+        manager.start_server("etat").await.unwrap();
+        manager
+            .call_tool("etat", "hold", serde_json::json!({}))
+            .await
+            .unwrap();
+        let first = manager.pool("etat").await.unwrap();
+        // Sa config change pendant qu'il garde un état : il n'est pas coupé.
+        let mut changed = configs.clone();
+        changed.insert("etat".to_string(), fake_config(&dir, &[("AUTRE", "1")], 10));
+        manager.update_configs(changed.clone()).await;
+        manager.restart_deferred().await;
+        assert!(
+            Arc::ptr_eq(&manager.pool("etat").await.unwrap(), &first),
+            "un serveur qui garde un etat a ete relance en plein travail"
+        );
+        // Il rend son état : la nouvelle config s'applique, l'appel suivant le relance avec elle.
+        manager
+            .call_tool("etat", "release", serde_json::json!({}))
+            .await
+            .unwrap();
+        manager.restart_deferred().await;
+        assert!(manager.pool("etat").await.is_none());
+        // Un serveur libre est relancé tout de suite, comme avant.
+        manager.start_server("etat").await.unwrap();
+        manager.update_configs(configs).await;
         assert!(manager.pool("etat").await.is_none());
         manager.stop_all().await;
     }
