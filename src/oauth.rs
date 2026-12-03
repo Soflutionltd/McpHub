@@ -880,30 +880,145 @@ pub struct PreparedLogin {
     _login: LoginGuard,
 }
 
-/// Les arguments de `open` pour la page de connexion : `-g` l'ouvre sans faire passer le navigateur
-/// devant, pour ne pas prendre l'ecran de la personne en plein travail. Elle va sur l'onglet quand elle veut.
-#[cfg(any(target_os = "macos", test))]
-fn background_open_args(auth_url: &str) -> [&str; 2] {
-    ["-g", auth_url]
+/// Navigateur où s'ouvrent les pages de connexion (`settings.oauthBrowser`) : sans réglage, le
+/// navigateur par défaut, qui choisit lui-même l'instance quand deux tournent (deux Brave, l'un pour
+/// soi, l'autre pour le travail) et peut tomber sur un compte qui n'est pas le bon.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoginBrowser {
+    /// macOS : nom ou chemin de l'application (`open -a`), « Brave Browser ».
+    pub app: String,
+    /// Dossier de profil de l'instance voulue (`--user-data-dir`), None = son dossier par défaut.
+    pub data_dir: Option<String>,
 }
 
-pub async fn interactive_login(
+impl LoginBrowser {
+    pub fn from_json(v: &Value) -> Result<Self, String> {
+        let app = v
+            .get("app")
+            .and_then(|a| a.as_str())
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .ok_or("settings.oauthBrowser.app : nom de l'application requis (\"Brave Browser\")")?;
+        let data_dir = match v.get("dataDir") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(d)) if !d.trim().is_empty() => Some(expand_home(d.trim())),
+            Some(_) => {
+                return Err("settings.oauthBrowser.dataDir doit etre un chemin de dossier".into())
+            }
+        };
+        Ok(Self {
+            app: app.to_string(),
+            data_dir,
+        })
+    }
+
+    /// Pour les messages : « Brave Browser » ou « Brave Browser (/chemin/du/profil) ».
+    pub fn label(&self) -> String {
+        match &self.data_dir {
+            Some(d) => format!("{} ({})", self.app, d),
+            None => self.app.clone(),
+        }
+    }
+}
+
+fn expand_home(path: &str) -> String {
+    match (path.strip_prefix("~/"), dirs::home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest).to_string_lossy().into_owned(),
+        _ => path.to_string(),
+    }
+}
+
+/// Les arguments de `open` pour la page de connexion : `-g` l'ouvre sans faire passer le navigateur
+/// devant, pour ne pas prendre l'ecran de la personne en plein travail. Elle va sur l'onglet quand elle veut.
+/// Avec un navigateur choisi, `-n` lance un second processus de l'application sur le dossier de
+/// profil voulu : Chromium passe la page à l'instance qui tient déjà ce dossier, puis ce processus
+/// s'arrête (ou devient cette instance si elle ne tournait pas).
+#[cfg(any(target_os = "macos", test))]
+fn background_open_args(auth_url: &str, browser: Option<&LoginBrowser>) -> Vec<String> {
+    let Some(b) = browser else {
+        return vec!["-g".into(), auth_url.into()];
+    };
+    let mut args: Vec<String> = vec![
+        "-g".into(),
+        "-n".into(),
+        "-a".into(),
+        b.app.clone(),
+        "--args".into(),
+    ];
+    if let Some(d) = &b.data_dir {
+        args.push(format!("--user-data-dir={}", d));
+    }
+    args.push(auth_url.into());
+    args
+}
+
+/// Le navigateur réglé pour les connexions, relu dans `config.json` à chaque connexion (ce seul
+/// réglage). Un réglage illisible est une erreur : retomber sur le navigateur par défaut ouvrirait
+/// la page dans l'instance qu'on voulait justement éviter.
+pub fn login_browser() -> Result<Option<LoginBrowser>, String> {
+    let path = crate::config::dedicated_config_path();
+    let raw = crate::config::read_raw(&path)
+        .map_err(|e| format!("config illisible, navigateur de connexion inconnu : {}", e))?;
+    match raw
+        .as_ref()
+        .and_then(|r| r.get("settings"))
+        .and_then(|s| s.get("oauthBrowser"))
+    {
+        None | Some(Value::Null) => Ok(None),
+        Some(b) => LoginBrowser::from_json(b).map(Some),
+    }
+}
+
+/// Où la page de connexion a été ouverte, pour les messages.
+pub fn login_browser_label(browser: Option<&LoginBrowser>) -> String {
+    browser
+        .map(LoginBrowser::label)
+        .unwrap_or_else(|| "le navigateur par defaut".into())
+}
+
+/// Ouvre la page de connexion en arrière-plan, dans le navigateur réglé.
+fn open_login_page(server: &str, auth_url: &str, browser: Option<&LoginBrowser>) {
+    eprintln!(
+        "[McpHub][OAUTH] {} : connexion ouverte en arriere-plan dans {}",
+        server,
+        login_browser_label(browser)
+    );
+    #[cfg(target_os = "macos")]
+    if let Err(e) = std::process::Command::new("/usr/bin/open")
+        .args(background_open_args(auth_url, browser))
+        .spawn()
+    {
+        eprintln!("[McpHub][OAUTH] {} : navigateur non ouvert : {}", server, e);
+    }
+    #[cfg(not(target_os = "macos"))]
+    eprintln!("[McpHub][OAUTH] Ouvrir : {}", auth_url);
+}
+
+/// Connexion lancée : l'adresse de la page (pour l'ouvrir ailleurs si besoin) et l'attente du
+/// retour, à lancer en tâche de fond.
+pub struct StartedLogin {
+    pub auth_url: String,
+    /// Le navigateur réglé où la page a été ouverte, None = celui par défaut.
+    pub opened_in: Option<String>,
+    pub done: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send>>,
+}
+
+/// Prépare la connexion, ouvre la page dans le navigateur réglé et rend son adresse aussitôt.
+pub async fn start_login(
     server: &str,
     url: &str,
     www_authenticate: Option<&str>,
-) -> Result<(), String> {
+) -> Result<StartedLogin, String> {
+    let browser = tokio::task::spawn_blocking(login_browser)
+        .await
+        .map_err(|e| e.to_string())??;
     let prepared = prepare_login(server, url, www_authenticate).await?;
-    eprintln!(
-        "[McpHub][OAUTH] {} : connexion ouverte dans un onglet du navigateur, en arriere-plan",
-        server
-    );
-    #[cfg(target_os = "macos")]
-    let _ = std::process::Command::new("open")
-        .args(background_open_args(&prepared.auth_url))
-        .spawn();
-    #[cfg(not(target_os = "macos"))]
-    eprintln!("[McpHub][OAUTH] Ouvrir : {}", prepared.auth_url);
-    finish_login(prepared).await
+    open_login_page(server, &prepared.auth_url, browser.as_ref());
+    Ok(StartedLogin {
+        auth_url: prepared.auth_url.clone(),
+        opened_in: browser.as_ref().map(LoginBrowser::label),
+        done: Box::pin(finish_login(prepared)),
+    })
 }
 
 /// Prépare la connexion sans ouvrir de navigateur (tenants : la page doit s'ouvrir dans le
@@ -1329,10 +1444,21 @@ async fn login_one(server: &str) -> i32 {
         .await;
     match r {
         Ok(r) if r.status().is_success() => {
+            let started = r.json::<Value>().await.unwrap_or(Value::Null);
+            let opened_in = started
+                .get("openedIn")
+                .and_then(|v| v.as_str())
+                .unwrap_or("le navigateur par defaut");
             println!(
-                "Connexion ouverte dans un onglet du navigateur, en arriere-plan, pour {}. En attente (5 min max)...",
-                server
+                "Connexion ouverte en arriere-plan dans {} pour {}. En attente (5 min max)...",
+                opened_in, server
             );
+            if let Some(page) = started.get("url").and_then(|v| v.as_str()) {
+                println!(
+                    "Pour l'ouvrir dans un autre navigateur ou un autre compte : {}",
+                    page
+                );
+            }
             let before = load(server).and_then(|s| s.tokens).map(|t| t.access_token);
             for _ in 0..150 {
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -1670,9 +1796,51 @@ mod tests {
     #[test]
     fn test_the_login_page_opens_behind_the_window_the_person_works_in() {
         assert_eq!(
-            background_open_args("https://example.com/authorize?x=1"),
+            background_open_args("https://example.com/authorize?x=1", None),
             ["-g", "https://example.com/authorize?x=1"]
         );
+    }
+
+    #[test]
+    fn the_login_page_goes_to_the_browser_instance_the_setting_names() {
+        let url = "https://example.com/authorize?x=1";
+        let main = LoginBrowser::from_json(&serde_json::json!({ "app": "Brave Browser" })).unwrap();
+        assert_eq!(
+            background_open_args(url, Some(&main)),
+            ["-g", "-n", "-a", "Brave Browser", "--args", url]
+        );
+        let work = LoginBrowser::from_json(&serde_json::json!({
+            "app": "Brave Browser",
+            "dataDir": "/Users/a/Browsers/brave/Work"
+        }))
+        .unwrap();
+        assert_eq!(
+            background_open_args(url, Some(&work)),
+            [
+                "-g",
+                "-n",
+                "-a",
+                "Brave Browser",
+                "--args",
+                "--user-data-dir=/Users/a/Browsers/brave/Work",
+                url
+            ]
+        );
+        assert_eq!(work.label(), "Brave Browser (/Users/a/Browsers/brave/Work)");
+        let home = LoginBrowser::from_json(
+            &serde_json::json!({ "app": "Brave Browser", "dataDir": "~/B" }),
+        )
+        .unwrap();
+        assert_eq!(
+            home.data_dir,
+            dirs::home_dir().map(|h| h.join("B").to_string_lossy().into_owned())
+        );
+        assert!(LoginBrowser::from_json(&serde_json::json!({ "app": " " })).is_err());
+        assert!(LoginBrowser::from_json(
+            &serde_json::json!({ "app": "Brave Browser", "dataDir": 3 })
+        )
+        .is_err());
+        assert_eq!(login_browser_label(None), "le navigateur par defaut");
     }
 
     #[test]

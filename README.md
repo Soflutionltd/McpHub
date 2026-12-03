@@ -655,6 +655,15 @@ McpHub oauth logout sentry
 McpHub oauth migrate --apply   # convert "npx mcp-remote URL" entries, keeping their tokens
 ```
 
+By default the sign-in page opens in the background in your default browser. When two instances of a browser run (one for you, one for work, each signed in to other accounts), macOS picks the instance, which may be signed in to the wrong account. Name the one to use under `settings` in `config.json`:
+
+```json
+"oauthBrowser": { "app": "Brave Browser" }
+"oauthBrowser": { "app": "Brave Browser", "dataDir": "~/Library/Application Support/MyBrowsers/brave/Work" }
+```
+
+Without `dataDir`, the browser's own default profile folder is used; with it, the instance started with that `--user-data-dir`. McpHub starts the app on that folder and Chromium hands the page to the instance already running it. Every sign-in started by the daemon also returns the page's address (`url` in `/api/oauth/login` and in the `ready` tool, printed by `McpHub oauth login`), so an agent can open it in another browser or a given tab instead.
+
 ### Connect a service without hunting for permissions
 
 On the dashboard, every server card (and every client account) shows what is missing:

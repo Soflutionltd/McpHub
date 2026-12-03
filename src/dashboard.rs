@@ -2408,14 +2408,25 @@ async fn route(
                     let cfg = crate::config::auto_detect();
                     match cfg.servers.get(&server).and_then(|s| s.url.clone()) {
                         None => json_err(404, "serveur distant inconnu (pas d'url dans la config)"),
-                        Some(url) => {
-                            tokio::spawn(async move {
-                                if let Err(e) = crate::oauth::interactive_login(&server, &url, None).await {
-                                    eprintln!("[McpHub][OAUTH] {} : echec de connexion : {}", server, e);
-                                }
-                            });
-                            http_response(202, "Accepted", "application/json", "{\"ok\":true}")
-                        }
+                        // La page s'ouvre dans le navigateur réglé et son adresse est rendue : un
+                        // agent peut l'ouvrir dans un autre navigateur ou un onglet précis.
+                        Some(url) => match crate::oauth::start_login(&server, &url, None).await {
+                            Ok(started) => {
+                                let body = serde_json::json!({
+                                    "ok": true,
+                                    "url": started.auth_url,
+                                    "openedIn": started.opened_in,
+                                });
+                                tokio::spawn(async move {
+                                    if let Err(e) = started.done.await {
+                                        eprintln!("[McpHub][OAUTH] {} : echec de connexion : {}", server, e);
+                                    }
+                                });
+                                http_response(202, "Accepted", "application/json", &body.to_string())
+                            }
+                            Err(e) if e.contains("deja en cours") => json_err(409, &e),
+                            Err(e) => json_err(502, &e),
+                        },
                     }
                 }
             }

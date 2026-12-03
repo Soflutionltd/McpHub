@@ -3103,7 +3103,7 @@ async function libInstall(){
   }catch(e){showError('lib-m-error',e.message)}
   finally{idle(btn,d.installed?'Update in McpHub':'Add to McpHub')}
 }
-async function libOauth(server){try{await fetch('/api/oauth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({server})});notify('Sign-in page opened in your browser')}catch(e){notify(e.message,'danger')}}
+async function libOauth(server){try{const d=await api('POST','/api/oauth/login',{server});notify('Sign-in page opened in '+(d.openedIn||'your browser'))}catch(e){notify(e.message,'danger')}}
 
 fetchServers();
 fetchStats();
@@ -3415,7 +3415,7 @@ function hubKeyOpen(name,v){
   if(k)keyOpen({tenant:null,name:k.var,present:k.present,connector:k.connector});
 }
 async function hubOauth(name){
-  try{await api('POST','/api/oauth/login',{server:name});notify('Sign-in page opened in your browser: approve, then come back')}
+  try{const d=await api('POST','/api/oauth/login',{server:name});notify('Sign-in page opened in '+(d.openedIn||'your browser')+': approve, then come back')}
   catch(e){notify(e.message,'danger');return}
   const started=Date.now();
   clearInterval(hubOauthPoll);
