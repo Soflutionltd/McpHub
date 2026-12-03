@@ -266,3 +266,92 @@ async fn read_sse_response(mut resp: reqwest::Response, id: u64) -> Result<Value
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Faux serveur distant qui répond en flux : deux `notifications/progress`, espacées, puis la
+    /// réponse. Renvoie son adresse.
+    async fn streaming_server() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf: Vec<u8> = Vec::new();
+            let body = loop {
+                let mut chunk = [0u8; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap();
+                if buf.len() >= end + 4 + length {
+                    break buf[end + 4..end + 4 + length].to_vec();
+                }
+            };
+            let request: Value = serde_json::from_slice(&body).unwrap();
+            let token = request["params"]["_meta"]["progressToken"].clone();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            for step in 1..=2 {
+                let progress = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": { "progressToken": token, "progress": step, "message": "en cours" }
+                });
+                stream
+                    .write_all(format!("event: message\ndata: {}\n\n", progress).as_bytes())
+                    .await
+                    .unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            }
+            let reply = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": { "content": [{ "type": "text", "text": format!("jeton {}", token) }] }
+            });
+            stream
+                .write_all(format!("event: message\ndata: {}\n\n", reply).as_bytes())
+                .await
+                .unwrap();
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn une_reponse_en_flux_avec_progression_rend_le_resultat() {
+        let url = streaming_server().await;
+        let client = RemoteClient::new("flux", &url, &HashMap::new(), false);
+        let began = std::time::Instant::now();
+        let result = client
+            .request(
+                "tools/call",
+                serde_json::json!({
+                    "name": "long",
+                    "arguments": {},
+                    "_meta": { "progressToken": 7 }
+                }),
+            )
+            .await
+            .unwrap();
+        // Les messages d'avancement sont écartés : seul le résultat revient, après eux.
+        assert_eq!(result["content"][0]["text"], "jeton 7");
+        assert!(
+            began.elapsed() >= std::time::Duration::from_millis(300),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+}

@@ -98,12 +98,23 @@ fn leaves_this_machine(url: Option<&str>) -> bool {
     !address.is_some_and(|address| address.is_loopback())
 }
 
-/// Le `_meta` d'un `tools/call` : le dossier et la conversation de l'appel en cours, s'ils sont connus.
-/// Jamais pour un serveur distant : le chemin d'un dossier de cette machine (nom d'utilisateur, nom du
-/// projet) et un identifiant de conversation ne sortent pas vers le service d'un tiers.
+/// Compteur des jetons de progression : un jeton par appel, jamais réutilisé tant que McpHub tourne.
+static NEXT_PROGRESS_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Le `_meta` d'un `tools/call`.
+///
+/// Serveur de cette machine : le dossier et la conversation de l'appel en cours, s'ils sont connus.
+///
+/// Serveur distant : jamais ces deux-là (le chemin d'un dossier de cette machine et un identifiant
+/// de conversation ne sortent pas vers le service d'un tiers), mais un `progressToken`. Sans lui, un
+/// serveur répond en un seul bloc à la fin de l'appel : la connexion reste muette pendant tout le
+/// travail et une passerelle placée devant lui la ferme (504 après 30 s chez certains hébergeurs).
+/// Avec lui, un serveur qui sait le faire répond en flux et envoie des `notifications/progress`,
+/// que `RemoteClient` lit et écarte jusqu'à la réponse. Le jeton est un simple compteur.
 fn call_meta(remote: bool) -> Option<serde_json::Value> {
     if remote {
-        return None;
+        let token = NEXT_PROGRESS_TOKEN.fetch_add(1, Ordering::Relaxed);
+        return Some(serde_json::json!({ "progressToken": token }));
     }
     let mut meta = serde_json::Map::new();
     if let Some(root) = call_root() {
@@ -3246,7 +3257,14 @@ done
                 |meta| meta.get(ROOTS_META).is_some() && meta.get(SESSION_META).is_some()
             )
         );
-        assert_eq!(distant, None);
+        // Il reçoit un jeton de progression, et rien d'autre.
+        let distant = distant.expect("un serveur distant recoit un jeton de progression");
+        let fields = distant.as_object().unwrap();
+        assert_eq!(fields.len(), 1, "{}", distant);
+        let first = fields["progressToken"].as_u64().unwrap();
+        // Un jeton neuf à chaque appel.
+        let next = call_meta(true).unwrap()["progressToken"].as_u64().unwrap();
+        assert!(next > first, "{} puis {}", first, next);
         // Seule une adresse de bouclage écrite en chiffres reste sur cette machine.
         for local in [
             None,
