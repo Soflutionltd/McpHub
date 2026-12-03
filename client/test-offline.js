@@ -1252,6 +1252,12 @@ try {
     // The same answer twelve times: the bytes add up exactly.
     assert.ok(shared.resultBytes > 0 && shared.resultBytes % 12 === 0, String(shared.resultBytes));
     assert.ok(reports.every((report) => report.perServer.servers.some((entry) => entry.server === 'windows')));
+    // The same calls, by day: what the Statistics tab of the dashboard reads.
+    const stored = JSON.parse(await readFile(join(home, 'client-usage-stats.json'), 'utf8'));
+    const today = stored.byDay[new Date().toISOString().slice(0, 10)];
+    assert.equal(today.servers.windows.calls, 12);
+    assert.ok(today.servers.windows.tokens > 0);
+    assert.ok(today.servers.windows.rawTokens >= today.servers.windows.tokens);
   } finally {
     await Promise.all(windows.map((window) => window.close()));
   }

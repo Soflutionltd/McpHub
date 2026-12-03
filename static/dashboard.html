@@ -228,6 +228,22 @@
   .stats dt { font-size: 0.8125rem; color: var(--ink-muted); }
   .stats dd { margin-top: 2px; font-size: 1.0625rem; font-weight: 600; letter-spacing: -0.01em; }
   .stats dd small { font-size: 0.8125rem; font-weight: 400; color: var(--ink-muted); }
+  .stats.stats-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  @media (max-width: 640px) { .stats.stats-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .stats-price { display: inline-flex; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--ink-muted); }
+  .stats-price input.inp { width: 88px; }
+  #view-stats h3 { margin: 28px 0 0; font-size: 0.9375rem; font-weight: 600; }
+  .chart { margin-top: 24px; }
+  .chart-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
+  .chart-head h2 { margin: 0; }
+  .bars { display: flex; align-items: flex-end; justify-content: space-between; gap: 2px; height: 132px; margin-top: 12px; border-bottom: 1px solid var(--hairline); }
+  .bars i { flex: 1 1 0; min-width: 2px; max-width: 40px; border-radius: 3px 3px 0 0; background: var(--accent); opacity: 0.85; transition: opacity 160ms var(--ease); }
+  .bars i.zero { height: 1px; background: var(--hairline-strong); }
+  .bars i:hover { opacity: 1; }
+  .bars-axis { display: flex; justify-content: space-between; margin-top: 6px; font-size: 0.75rem; color: var(--ink-muted); }
+  th button.sort { border: 0; background: none; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+  th button.sort[aria-pressed="true"] { color: var(--ink); font-weight: 600; }
+  @media (prefers-reduced-motion: reduce) { .bars i { transition: none; } }
 
   /* Notices */
   .panel { margin-top: 16px; padding: 12px 14px; border: 1px solid var(--hairline-strong); border-radius: var(--radius); font-size: 0.875rem; }
@@ -554,7 +570,7 @@
     <button type="button" data-view="plugins" onclick="switchView('plugins')">Plugins</button>
     <button type="button" data-view="enforced" onclick="switchView('enforced')">Enforced settings</button>
     <button type="button" data-view="clients" onclick="switchView('clients')">Client accounts</button>
-    <button type="button" data-view="metrics" onclick="switchView('metrics')">Metrics</button>
+    <button type="button" data-view="stats" onclick="switchView('stats')">Statistics</button>
     <button type="button" data-view="logs" onclick="switchView('logs')">Logs</button>
     <button type="button" data-view="settings" onclick="switchView('settings')">Settings</button>
   </nav>
@@ -723,18 +739,35 @@
     <div id="clients-list"></div>
   </section>
 
-  <!-- Metrics -->
-  <section id="view-metrics" class="hidden">
-    <h1>Metrics</h1>
-    <p class="lede">Calls that went through McpHub since it started.</p>
+  <!-- Statistics -->
+  <section id="view-stats" class="hidden">
+    <h1>Statistics</h1>
+    <p class="lede">What your agents used through McpHub, per day and per server: calls, the tokens their results put in the context, what that costs at the input price of your model, and what McpHub kept out of it.</p>
+    <div class="controls">
+      <div class="segmented" role="group" aria-label="Period">
+        <button type="button" data-period="7" aria-checked="false" onclick="statsSetPeriod(7)">7 days</button>
+        <button type="button" data-period="30" aria-checked="true" onclick="statsSetPeriod(30)">30 days</button>
+        <button type="button" data-period="90" aria-checked="false" onclick="statsSetPeriod(90)">90 days</button>
+        <button type="button" data-period="all" aria-checked="false" onclick="statsSetPeriod('all')">All</button>
+      </div>
+      <label class="stats-price">Model
+        <select id="stats-model" class="inp sm" onchange="statsPickModel(this.value)"></select>
+      </label>
+      <label class="stats-price">$ per million input tokens
+        <input id="stats-price" class="inp sm" type="number" min="0" max="1000" step="0.01" inputmode="decimal" onchange="statsTypePrice(this)">
+      </label>
+    </div>
+    <div id="stats-body"></div>
+    <h2>Since McpHub started</h2>
+    <p class="note">Live counters of the running daemon, reset when it restarts.</p>
     <dl class="stats">
       <div><dt>Total requests</dt><dd id="metric-total-req">0</dd></div>
       <div><dt>Active sessions</dt><dd id="metric-sessions">0</dd></div>
       <div><dt>Uptime</dt><dd id="metric-uptime">0s</dd></div>
     </dl>
-    <h2>Servers</h2>
+    <h3>Servers</h3>
     <div id="metrics-grid"></div>
-    <h2>Tools</h2>
+    <h3>Tools</h3>
     <div id="tool-metrics"></div>
   </section>
 
@@ -1036,7 +1069,7 @@ function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" ari
 function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
 function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
-const VIEWS=['servers','library','tools','skills','rules','plugins','enforced','clients','metrics','logs','settings'];
+const VIEWS=['servers','library','tools','skills','rules','plugins','enforced','clients','stats','logs','settings'];
 // Skills, Rules, Plugins et Enforced settings partagent une section : la vue choisit le genre
 // qu'elle liste.
 const AGENT_VIEWS={skills:'skill',rules:'rule',plugins:'plugin',enforced:'enforced'};
@@ -1047,7 +1080,7 @@ function switchView(view){
   const shown=sectionOf(view);
   [...new Set(VIEWS.map(sectionOf))].forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==shown));
   if(view==='tools')renderTools();
-  if(view==='metrics')fetchMetrics();
+  if(view==='stats'){fetchStats();fetchMetrics()}
   if(view==='clients')fetchClients();
   if(view==='library'&&!libLoaded)libSearch();
   if(view==='settings')fetchSettings();
@@ -1111,7 +1144,7 @@ function activeRow(s){
     ${mark(s.name)}
     <div class="what">
       <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button><span class="by">${esc(cat(s.name))}</span></div>
-      ${ok?`<div class="meta"><span class="num">${plural(s.tools,'tool')}</span></div>`
+      ${ok?`<div class="meta"><span class="num">${plural(s.tools,'tool')}</span>${statsServerLine(s.name)}</div>`
         :`<div class="problem" title="${esc(s.error||'')}">${IC.alert}<span>${esc(err.length>180?err.slice(0,177)+'...':err)}</span></div>`}
       ${connLine(s,ok?'':'<button type="button" class="link" onclick="openEdit(serverName(this))">Diagnose</button>')}
     </div>
@@ -2623,6 +2656,154 @@ async function fetchMetrics(){
   }
 }
 
+// ─── Statistics ───
+// Prix d'entrée en dollars par million de jetons, lus le 2026-12-03 sur
+// platform.claude.com/docs/en/about-claude/pricing. Le prix enregistré fait foi, pas cette liste.
+const STATS_MODELS=[['Claude Fable 5.2',8],['Claude Opus 5.5',4],['Claude Sonnet 5.5',2],['Claude Haiku 5.5',0.1]];
+const STATS_RUN='mcphub_run';
+let statsData=null,statsError=null,statsPriceError=null,statsPeriod=30,statsChart='calls',statsSort='tokens',statsPrice=null,statsModel=null;
+const statsNum=v=>Number(v)||0;
+function compact(n){n=statsNum(n);return n>=1e9?(n/1e9).toFixed(2)+'<small> B</small>':n>=1e6?(n/1e6).toFixed(2)+'<small> M</small>':n>=1e4?Math.round(n/1e3)+'<small> k</small>':count(Math.round(n))}
+function money(tokens){
+  if(statsPrice===null)return '<span class="muted">-</span>';
+  const v=statsNum(tokens)*statsPrice/1e6;
+  return v>=100?'$'+count(Math.round(v)):v>=0.005||v===0?'$'+v.toFixed(2):'&lt;$0.01';
+}
+// Jetons que le catalogue complet coûterait à chaque conversation, contre les outils de McpHub.
+function statsCatalogSaved(){
+  if((settings.mode||'discover')!=='discover')return 0;
+  const cost=servers.filter(s=>!s.disabled).reduce((a,s)=>a+(s.schemaTokens||s.tools*80),0);
+  return Math.max(0,cost-920);
+}
+function statsDays(period){
+  if(!statsData)return [];
+  const known=Object.keys(statsData.days).sort();
+  if(period==='all')return known;
+  const end=Date.parse(statsData.today+'T00:00:00Z'),days=[];
+  for(let i=period-1;i>=0;i--)days.push(new Date(end-i*864e5).toISOString().slice(0,10));
+  return days;
+}
+function statsDay(day){
+  const d=statsData.days[day]||{},t={calls:0,errors:0,tokens:0,raw:0,conversations:statsNum(d.conversations)};
+  for(const s of Object.values(d.servers||{})){t.calls+=statsNum(s.calls);t.errors+=statsNum(s.errors);t.tokens+=statsNum(s.tokens);t.raw+=statsNum(s.rawTokens)}
+  return t;
+}
+function statsByServer(days){
+  const by={};
+  for(const day of days)for(const [name,s] of Object.entries((statsData.days[day]||{}).servers||{})){
+    const t=by[name]||(by[name]={name,calls:0,errors:0,cacheHits:0,blocked:0,durationMs:0,tokens:0,raw:0,measured:0});
+    t.calls+=statsNum(s.calls);t.errors+=statsNum(s.errors);t.cacheHits+=statsNum(s.cacheHits);t.blocked+=statsNum(s.blocked);
+    t.durationMs+=statsNum(s.durationMs);t.tokens+=statsNum(s.tokens);t.raw+=statsNum(s.rawTokens);t.measured+=statsNum(s.measuredCalls);
+  }
+  return Object.values(by);
+}
+// Sous le nom d'un serveur actif : ses appels et leur coût sur 30 jours.
+function statsServerLine(name){
+  if(!statsData)return '';
+  const key=name.toLowerCase(),row=statsByServer(statsDays(30)).find(r=>r.name.toLowerCase()===key);
+  if(!row||!row.calls)return '';
+  return `<span class="num" title="Through McpHub, last 30 days">${plural(row.calls,'call')}${statsPrice!==null&&row.tokens?', '+money(row.tokens):''} in 30 days</span>`;
+}
+function statsControls(){
+  const sel=document.getElementById('stats-model'),inp=document.getElementById('stats-price');
+  const preset=STATS_MODELS.find(m=>m[0]===statsModel&&m[1]===statsPrice);
+  sel.innerHTML=(statsPrice===null?'<option value="" selected>Choose a model</option>':'')
+    +STATS_MODELS.map(m=>`<option value="${esc(m[0])}"${preset===m?' selected':''}>${esc(m[0])}</option>`).join('')
+    +`<option value="custom"${statsPrice!==null&&!preset?' selected':''}>Another model</option>`;
+  if(document.activeElement!==inp)inp.value=statsPrice===null?'':statsPrice;
+  document.querySelectorAll('#view-stats [data-period]').forEach(b=>b.setAttribute('aria-checked',String(b.dataset.period===String(statsPeriod))));
+}
+async function statsSavePrice(model,price){
+  try{
+    await api('PUT','/api/settings',{stats:{model,inputPricePerMTok:price}});
+    statsModel=model;statsPrice=price;notify('Saved');
+  }catch(e){notify(e.message,'danger')}
+  renderStats();renderGrid();
+}
+function statsPickModel(name){
+  const preset=STATS_MODELS.find(m=>m[0]===name);
+  if(preset)return statsSavePrice(preset[0],preset[1]);
+  if(name==='custom'){const inp=document.getElementById('stats-price');inp.focus();inp.select()}
+}
+function statsTypePrice(input){
+  const n=Number(input.value);
+  if(input.value===''||!Number.isFinite(n)||n<0||n>1000){notify('A price between 0 and 1000','danger');input.blur();statsControls();return}
+  const preset=STATS_MODELS.find(m=>m[1]===n&&m[0]===statsModel);
+  statsSavePrice(preset?preset[0]:'Another model',n);
+}
+function statsSetPeriod(p){statsPeriod=p;renderStats()}
+function statsSetChart(c){statsChart=c;renderStats()}
+function statsSetSort(k){statsSort=k;renderStats()}
+async function fetchStats(){
+  try{
+    const [r,v]=await Promise.all([fetch('/api/stats'),fetch('/api/settings/view')]);
+    const d=await r.json(),view=await v.json();
+    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    statsData=d;statsError=null;
+    statsPriceError=v.ok?null:(view.error||('HTTP '+v.status));
+    const price=v.ok&&view.stats?view.stats.inputPricePerMTok:null;
+    statsPrice=typeof price==='number'?price:null;statsModel=v.ok&&view.stats?view.stats.model:null;
+  }catch(e){statsError=e.message}
+  renderStats();renderGrid();
+}
+function renderStats(){
+  const box=document.getElementById('stats-body');
+  statsControls();
+  if(statsError&&!statsData){box.innerHTML=problemPanel('Statistics unavailable',statsError);return}
+  if(!statsData){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
+  const days=statsDays(statsPeriod),perDay=days.map(statsDay),rows=statsByServer(days);
+  const sum=k=>perDay.reduce((a,d)=>a+d[k],0);
+  const calls=sum('calls'),errors=sum('errors'),tokens=sum('tokens'),shaped=Math.max(0,sum('raw')-tokens),conversations=sum('conversations');
+  const catalog=conversations*statsCatalogSaved(),kept=shaped+catalog;
+  const used=rows.filter(r=>r.name!==STATS_RUN&&r.calls>0).length,enabled=servers.filter(s=>!s.disabled).length;
+  const priced=statsPrice!==null;
+  const tiles=`<dl class="stats stats-4">
+    <div><dt>Calls</dt><dd>${compact(calls)}</dd></div>
+    <div><dt>Errors</dt><dd${errors>0?' class="is-bad"':''}>${count(errors)}<small> ${calls?(errors/calls*100).toFixed(1):'0'} %</small></dd></div>
+    <div><dt>Servers used</dt><dd>${count(used)}<small> ${count(enabled)} active now</small></dd></div>
+    <div><dt>Conversations</dt><dd>${compact(conversations)}</dd></div>
+    <div><dt>Tokens in context</dt><dd>${compact(tokens)}</dd></div>
+    <div><dt>Estimated cost</dt><dd>${priced?money(tokens):'<small>choose a model</small>'}</dd></div>
+    <div><dt>Tokens kept out</dt><dd>${compact(kept)}</dd></div>
+    <div><dt>Estimated saving</dt><dd>${priced?money(kept):'<small>choose a model</small>'}</dd></div>
+  </dl>`;
+  const key=statsChart,peak=Math.max(1,...perDay.map(d=>d[key]));
+  const unit=key==='calls'?'call':'token';
+  const bars=perDay.map((d,i)=>`<i${d[key]?` style="height:${Math.max(2,d[key]/peak*100)}%"`:' class="zero"'} title="${esc(days[i])}: ${plural(Math.round(d[key]),unit)}"></i>`).join('');
+  const chart=days.length?`<div class="chart">
+    <div class="chart-head"><h2>Per day</h2>
+      <div class="segmented" role="group" aria-label="Chart">
+        <button type="button" aria-checked="${key==='calls'}" onclick="statsSetChart('calls')">Calls</button>
+        <button type="button" aria-checked="${key==='tokens'}" onclick="statsSetChart('tokens')">Tokens in context</button>
+      </div></div>
+    <div class="bars" role="img" aria-label="${esc(plural(Math.round(sum(key)),unit))} from ${esc(days[0])} to ${esc(days[days.length-1])}, at most ${esc(plural(Math.round(peak),unit))} in a day">${bars}</div>
+    <div class="bars-axis"><span>${esc(days[0])}</span><span>${esc(days[days.length-1])} (UTC)</span></div>
+  </div>`:'';
+  const sorters={tokens:r=>r.tokens,calls:r=>r.calls,errors:r=>r.errors,latency:r=>r.calls?r.durationMs/r.calls:0,kept:r=>r.raw-r.tokens};
+  rows.sort((a,b)=>sorters[statsSort](b)-sorters[statsSort](a)||b.calls-a.calls||a.name.localeCompare(b.name));
+  const th=(k,label)=>`<th scope="col" class="r"><button type="button" class="sort" aria-pressed="${statsSort===k}" onclick="statsSetSort('${k}')">${label}</button></th>`;
+  const none='<span class="muted">-</span>';
+  const table=rows.length?`<div class="tbl-wrap"><table>
+      <thead><tr><th scope="col">Server</th>${th('calls','Calls')}${th('errors','Errors')}${th('latency','Average')}${th('tokens','Tokens in context')}<th scope="col" class="r">Cost</th>${th('kept','Kept out')}<th scope="col" class="r">Saving</th></tr></thead>
+      <tbody>${rows.map(r=>{
+        const k=splitTenant(r.name),keptOut=Math.max(0,r.raw-r.tokens),measured=r.measured>0,run=r.name===STATS_RUN;
+        const label=run?'Scripts <span class="muted">what mcphub_run returned</span>':esc(k.name)+(k.tenant?` <span class="muted">${esc(k.tenant)}</span>`:'');
+        return `<tr><td>${label}</td><td class="r">${count(run?r.measured:r.calls)}</td><td class="r${r.errors>0?' is-bad':''}">${run?none:count(r.errors)}</td><td class="r">${r.calls?count(Math.round(r.durationMs/r.calls))+' ms':none}</td><td class="r">${measured?count(Math.round(r.tokens)):none}</td><td class="r">${measured?money(r.tokens):none}</td><td class="r">${measured?count(Math.round(keptOut)):none}</td><td class="r">${measured?money(keptOut):none}</td></tr>`;
+      }).join('')}</tbody>
+    </table></div>`
+    :`<p class="note" style="margin-top:12px">No call in this period.</p>`;
+  const notes=[];
+  if(statsPriceError)notes.push('The saved price could not be read, so nothing is shown in dollars: '+esc(statsPriceError));
+  if(!statsData.auditEnabled)notes.push('The audit log is off (Settings): calls are not counted per day while it is.');
+  notes.push(statsData.tokensSince?`Tokens are counted since ${esc(statsData.tokensSince)}${statsData.firstDay&&statsData.firstDay<statsData.tokensSince?`; calls go back to ${esc(statsData.firstDay)}`:''}.`
+    :'Tokens are counted from the first call made with this version of the McpHub client; calls come from the audit log.');
+  notes.push('Tokens in context: what the results put in the conversation, after McpHub reduced them. Tokens are estimated ('+esc(statsData.tokenMethod)+').');
+  notes.push('Cost counts each result once, at the input price. A result stays in the conversation and is read again at each turn, so the real cost is higher. McpHub does not see the rest of the conversation.');
+  notes.push(`Kept out: ${count(Math.round(shaped))} tokens cut from results, and ${count(Math.round(catalog))} for the tool catalog your agents did not load (${plural(conversations,'conversation')}, at today's catalog size).`);
+  notes.push('Calls made inside a script are counted under their server; only what the script returns reaches the context.');
+  box.innerHTML=tiles+chart+'<h2>Servers</h2>'+table+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+}
+
 let logsSource=null;
 function logLine(html,cls){
   const box=document.getElementById('live-logs');
@@ -2903,6 +3084,7 @@ async function libInstall(){
 async function libOauth(server){try{await fetch('/api/oauth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({server})});notify('Sign-in page opened in your browser')}catch(e){notify(e.message,'danger')}}
 
 fetchServers();
+fetchStats();
 checkWelcome();
 renderGrid();
 libControls();

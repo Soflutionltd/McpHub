@@ -189,8 +189,29 @@ function emptyUsage() {
   return {
     ...Object.fromEntries(usageCounters.map((counter) => [counter, 0])),
     // Sans prototype : un nom de serveur vient de l'agent et sert de clé.
-    byServer: Object.create(null)
+    byServer: Object.create(null),
+    // Par jour (UTC) puis par serveur : ce que l'onglet Statistiques du tableau de bord trace.
+    byDay: Object.create(null)
   };
+}
+
+// Jours gardés dans client-usage-stats.json : au-delà, les plus anciens sortent du fichier.
+const usageDaysKept = 400;
+// Ce qu'un script mcphub_run rend à l'agent : compté à part, ses appels ne sont pas dans le contexte.
+const runUsageKey = 'mcphub_run';
+
+const usageDay = () => new Date().toISOString().slice(0, 10);
+
+/** Le jour courant dans `target.byDay`, créé au besoin. */
+function dayUsage(target, day) {
+  return (target.byDay[day] ??= { conversations: 0, servers: Object.create(null) });
+}
+
+function recordDayUsage(server, tokens, rawTokens) {
+  const entry = (dayUsage(usage, usageDay()).servers[server] ??= { calls: 0, tokens: 0, rawTokens: 0 });
+  entry.calls += 1;
+  entry.tokens += tokens;
+  entry.rawTokens += rawTokens;
 }
 
 const countOf = (value) => (Number.isFinite(value) && value > 0 ? value : 0);
@@ -225,7 +246,25 @@ function addUsage(target, added) {
     total.tokens = countOf(total.tokens) + countOf(entry?.tokens);
     total.tokenBytes = countOf(total.tokenBytes) + countOf(entry?.tokenBytes);
   }
+  for (const [day, addedDay] of Object.entries(added?.byDay ?? {})) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
+    const total = dayUsage(target, day);
+    total.conversations += countOf(addedDay?.conversations);
+    for (const [server, entry] of Object.entries(addedDay?.servers ?? {})) {
+      const sum = (total.servers[server] ??= { calls: 0, tokens: 0, rawTokens: 0 });
+      sum.calls += countOf(entry?.calls);
+      sum.tokens += countOf(entry?.tokens);
+      sum.rawTokens += countOf(entry?.rawTokens);
+    }
+  }
   return target;
+}
+
+/** Ne garde que les `usageDaysKept` jours les plus récents. */
+function pruneUsageDays(totals) {
+  const days = Object.keys(totals.byDay).sort();
+  for (const day of days.slice(0, Math.max(0, days.length - usageDaysKept))) delete totals.byDay[day];
+  return totals;
 }
 
 async function readUsageTotals() {
@@ -444,10 +483,12 @@ function recordServerUsage(server, raw, delivered) {
   const deliveredBytes = Buffer.byteLength(JSON.stringify(delivered) ?? '');
   entry.calls += 1;
   entry.resultBytes += deliveredBytes;
-  entry.tokens = countOf(entry.tokens) + resultTokens(delivered);
+  const deliveredTokens = resultTokens(delivered);
+  entry.tokens = countOf(entry.tokens) + deliveredTokens;
   entry.tokenBytes = countOf(entry.tokenBytes) + deliveredBytes;
   entry.rawBytes += Buffer.byteLength(JSON.stringify(raw) ?? '');
   entry.measuredBytes += deliveredBytes;
+  recordDayUsage(server, deliveredTokens, Math.max(deliveredTokens, resultTokens(raw)));
   markUsageDirty();
 }
 
@@ -483,7 +524,7 @@ async function mergeUsageIntoFile() {
   usage = emptyUsage();
   try {
     await withUsageLock(async () => {
-      const totals = addUsage(await readUsageTotals(), counted);
+      const totals = pruneUsageDays(addUsage(await readUsageTotals(), counted));
       const temporaryPath = `${usagePath}.${process.pid}.tmp`;
       try {
         await writeFile(temporaryPath, `${JSON.stringify(totals, null, 2)}\n`, { mode: 0o600 });
@@ -2116,6 +2157,7 @@ registerHubTool(
       );
     }
     usage.bootstrapCalls += 1;
+    dayUsage(usage, usageDay()).conversations += 1;
     markUsageDirty();
     const [context, securityAlerts, skills] = await Promise.all([
       bootstrapMemory(projectName, workspace, hints),
@@ -2399,7 +2441,11 @@ registerHubTool(
           true
         );
       }
-      return shapeChildResult(result, { max_chars }, hubLocalServer).result;
+      const shaped = shapeChildResult(result, { max_chars }, hubLocalServer).result;
+      const runTokens = resultTokens(shaped);
+      recordDayUsage(runUsageKey, runTokens, Math.max(runTokens, resultTokens(result)));
+      markUsageDirty();
+      return shaped;
     } catch (error) {
       return errorToResult(error);
     }

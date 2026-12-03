@@ -669,7 +669,7 @@ Run `McpHub dashboard` (a one-time link opens your browser).
     <td width="50%"><img src="docs/assets/dashboard-tools.png" alt="Tools"/><p align="center"><sub>Every indexed tool, searchable</sub></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/assets/dashboard-metrics.png" alt="Metrics"/><p align="center"><sub>Calls, errors and latency per server</sub></p></td>
+    <td width="50%"><img src="docs/assets/dashboard-metrics.png" alt="Live counters"/><p align="center"><sub>Live calls, errors and latency per server, now at the bottom of the Statistics tab</sub></p></td>
     <td width="50%" valign="top">
       <ul>
         <li>Add, edit, enable and disable servers</li>
@@ -681,6 +681,19 @@ Run `McpHub dashboard` (a one-time link opens your browser).
     </td>
   </tr>
 </table>
+
+### Statistics
+
+The **Statistics** tab shows what your agents used through McpHub over 7, 30 or 90 days, or since the start: calls, errors, servers used, conversations, the tokens tool results put in the context, what McpHub kept out of it, and both in dollars once you choose a model. A chart per day (calls or tokens) and a table per server (calls, errors, average duration, tokens, cost, tokens kept out, saving), sortable. Under each active server, the Servers tab adds its calls and cost over the last 30 days. Below, the live counters of the running daemon (requests, sessions, latency per server and per tool), which used to be the Metrics tab.
+
+Where the figures come from, and what they are worth:
+
+- **Calls** come from the audit log (`audit.jsonl` and its rotated files), one line per call from every McpHub process. What has been read is kept per day in `~/.McpHub/usage-daily.json` (400 days), so history survives the rotation of the log: the tab reads it each time it opens, and lines the rotation drops before any reading are not counted. With the audit log off, calls are not counted per day.
+- **Tokens** are counted by the McpHub client for `mcphub_call`, `mcphub_batch` and what `mcphub_run` returns, per day in `client-usage-stats.json`. They start with this version: older days show calls only. An agent connected to the daemon without the bundled client is counted in calls, not in tokens. Text is estimated at 4 UTF-8 bytes per token and images by their pixels, likely 15% to 50% under the real count on Claude models.
+- **Cost** is each result counted once at the input price you chose (`settings.stats.inputPricePerMTok`, dollars per million tokens; the list in the page holds prices read on Anthropic's pricing page when this version was written, and you can type another price). A result stays in the conversation and is read again at each turn, and McpHub does not see the rest of the conversation: the real cost is higher. Nothing is shown in dollars until you choose.
+- **Kept out** is what McpHub cut from results before the agent saw them, plus the tool catalog the agent did not load, per conversation (counted at each `mcphub_bootstrap`) and at today's catalog size.
+
+`GET /api/stats` returns the same data per day and per server.
 
 ---
 

@@ -165,6 +165,20 @@ fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
             "pluginServersThroughHub" => Some(boolean("agents.pluginServersThroughHub", field)),
             _ => None,
         }),
+        "stats" => object(key, value, |name, field| match name {
+            // Le modèle n'est qu'un libellé choisi dans la page : le prix fait foi.
+            "model" => Some(match field.as_str() {
+                Some(text) if text.chars().count() <= 80 => Ok(()),
+                _ => Err(invalid("stats.model must be a short text")),
+            }),
+            "inputPricePerMTok" => Some(match field.as_f64() {
+                Some(price) if (0.0..=1_000.0).contains(&price) => Ok(()),
+                _ => Err(invalid(
+                    "stats.inputPricePerMTok must be a number between 0 and 1000",
+                )),
+            }),
+            _ => None,
+        }),
         "registry" => object(key, value, |name, field| match name {
             "agentInstall" => Some(one_of(
                 "registry.agentInstall",
@@ -344,6 +358,9 @@ pub fn view(config: &Value) -> Result<Value, String> {
     if let Some(agents) = settings.get("agents") {
         validate("agents", agents).map_err(|refusal| refusal.message)?;
     }
+    if let Some(stats) = settings.get("stats") {
+        validate("stats", stats).map_err(|refusal| refusal.message)?;
+    }
     let serve_skills = settings.pointer("/agents/serveSkills") == Some(&json!(true));
     let auto_sync = settings.pointer("/agents/autoSync") != Some(&json!(false));
     let project_skills = settings.pointer("/agents/projectSkills") == Some(&json!(true));
@@ -439,6 +456,12 @@ pub fn view(config: &Value) -> Result<Value, String> {
             "logArguments": parsed.audit.log_arguments,
             "maxSizeMb": parsed.audit.max_size_bytes / (1024 * 1024),
             "keepFiles": parsed.audit.keep_files,
+        },
+        // Prix d'entrée du modèle, en dollars par million de jetons : absent tant que
+        // l'utilisateur n'a pas choisi, et l'onglet Statistiques ne chiffre alors rien en argent.
+        "stats": {
+            "model": settings.pointer("/stats/model"),
+            "inputPricePerMTok": settings.pointer("/stats/inputPricePerMTok"),
         },
         "securityKeys": SECURITY_KEYS,
     }))
@@ -680,6 +703,28 @@ mod tests {
         let shown = view(&cfg).unwrap();
         assert_eq!(shown["confirmations"][0]["state"], "deny");
         assert_eq!(shown["confirmations"][0]["editable"], false);
+    }
+
+    #[test]
+    fn le_prix_des_statistiques_est_un_reglage_ordinaire_sans_valeur_par_defaut() {
+        let mut cfg = config(json!({}));
+        assert_eq!(
+            view(&cfg).unwrap()["stats"],
+            json!({"model": null, "inputPricePerMTok": null})
+        );
+        assert!(!SECURITY_KEYS.contains(&"stats"));
+        let patch = json!({"stats": {"model": "Claude Sonnet 5.5", "inputPricePerMTok": 2.5}});
+        assert_eq!(apply(&mut cfg, &patch, false).unwrap(), ["stats"]);
+        assert_eq!(view(&cfg).unwrap()["stats"], patch["stats"]);
+        for patch in [
+            json!({"stats": {"inputPricePerMTok": -1}}),
+            json!({"stats": {"inputPricePerMTok": 1001}}),
+            json!({"stats": {"inputPricePerMTok": "2"}}),
+            json!({"stats": {"model": 3}}),
+            json!({"stats": {"currency": "EUR"}}),
+        ] {
+            assert_eq!(apply(&mut cfg, &patch, false).unwrap_err().status, 400);
+        }
     }
 
     #[test]

@@ -809,6 +809,21 @@ fn from_dashboard_page(req: &HttpRequest) -> bool {
     crate::http_guard::bearer_token(&req.headers).is_some_and(crate::http_guard::session_matches)
 }
 
+/// Statistiques par jour et par serveur. La lecture du journal d'audit peut prendre du temps
+/// (jusqu'à plusieurs dizaines de Mo) : hors du fil des requêtes.
+async fn handle_get_stats() -> Vec<u8> {
+    let config = match read_config() {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let audit_enabled = config.pointer("/settings/audit/enabled") != Some(&json!(false));
+    let hub_dir = crate::instance::hub_dir();
+    match tokio::task::spawn_blocking(move || crate::stats::report(&hub_dir, audit_enabled)).await {
+        Ok(report) => json_ok(report),
+        Err(e) => json_err(500, &format!("statistics could not be read: {}", e)),
+    }
+}
+
 /// Valeurs effectives des réglages et état des confirmations, pour la vue Settings.
 fn handle_settings_view() -> Vec<u8> {
     let config = match read_config() {
@@ -2606,6 +2621,7 @@ async fn route(
         ("POST", "/api/servers") => handle_add_server(&req.body),
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
+        ("GET", "/api/stats") => handle_get_stats().await,
         ("GET", "/api/settings/view") => handle_settings_view(),
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
         ("GET", "/api/agents/profiles") => agents_reply(crate::agents_api::profiles()),

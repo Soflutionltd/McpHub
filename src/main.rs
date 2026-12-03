@@ -36,6 +36,7 @@ mod server_admin;
 mod settings;
 mod skills;
 mod sse;
+mod stats;
 mod sync;
 mod tenant;
 mod token_watch;
