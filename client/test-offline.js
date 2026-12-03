@@ -322,6 +322,17 @@ try {
     });
   assert.equal(text(await fixed('{"a":1e400,"b":null}')), '{"a":1e400,"b":null}');
 
+  // An ordinary decimal with many digits after the point is not an identifier: the result is
+  // still shaped. More than 17 significant digits would change, and is left as it is.
+  const scored = await fixed('{"score":0.29741863075196406,"results":[{"id":"a","content":"long"}]}', {
+    fields: ['id']
+  });
+  assert.equal(text(scored), '{"score":0.29741863075196406,"results":[{"id":"a"}]}');
+  assert.equal(
+    text(await fixed('{"amount":1234.12345678901234567,"note":null}')),
+    '{"amount":1234.12345678901234567,"note":null}'
+  );
+
   // A __proto__ key is data like any other.
   assert.equal(text(await fixed('{"__proto__":{"x":1},"b":2,"c":null}')), '{"__proto__":{"x":1},"b":2}');
 

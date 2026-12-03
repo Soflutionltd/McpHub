@@ -714,13 +714,18 @@ function shapeRows(value, { fields, max_rows }, notes) {
   );
 }
 
-// Un nombre de 16 chiffres ou plus (identifiant X, TikTok, Stripe) perd sa
-// précision dans un aller-retour JSON.parse / JSON.stringify, et un exposant
-// hors plage (1e400) y devient null : le résultat qui en contient un n'est pas
-// réécrit.
+// Un entier de 16 chiffres ou plus (identifiant X, TikTok, Stripe) perd sa
+// précision dans un aller-retour JSON.parse / JSON.stringify, un décimal de plus
+// de 17 chiffres significatifs aussi, et un exposant hors plage (1e400) y devient
+// null : le résultat qui en contient un n'est pas réécrit. Les chiffres après la
+// virgule d'un décimal ordinaire (un score 0.29741863075196406) ne comptent pas
+// comme ceux d'un identifiant.
 function hasUnsafeNumber(text) {
   let inString = false;
-  let digits = 0;
+  let inNumber = false;
+  let integerDigits = 0;
+  let significant = 0;
+  let inFraction = false;
   for (let index = 0; index < text.length; index += 1) {
     const code = text.charCodeAt(index);
     if (inString) {
@@ -728,16 +733,23 @@ function hasUnsafeNumber(text) {
       else if (code === 0x22) inString = false;
       continue;
     }
-    if (code === 0x22) {
-      inString = true;
-      digits = 0;
-    } else if (code >= 0x30 && code <= 0x39) {
-      digits += 1;
-      if (digits >= 16) return true;
-    } else if ((code === 0x65 || code === 0x45) && digits > 0) {
+    if (code >= 0x30 && code <= 0x39) {
+      if (!inNumber) {
+        inNumber = true;
+        integerDigits = 0;
+        significant = 0;
+        inFraction = false;
+      }
+      if (!inFraction) integerDigits += 1;
+      if (significant > 0 || code !== 0x30) significant += 1;
+      if (integerDigits >= 16 || significant > 17) return true;
+    } else if (code === 0x2e && inNumber && !inFraction) {
+      inFraction = true;
+    } else if ((code === 0x65 || code === 0x45) && inNumber) {
       return true;
-    } else if (code !== 0x2e) {
-      digits = 0;
+    } else {
+      inNumber = false;
+      if (code === 0x22) inString = true;
     }
   }
   return false;
