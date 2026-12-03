@@ -5705,6 +5705,7 @@ done
             tenant: None,
             idle_timeout: None,
             launch: Default::default(),
+            vault_write: Vec::new(),
         };
         let mut servers: HashMap<String, crate::config::ServerConfig> = names
             .iter()

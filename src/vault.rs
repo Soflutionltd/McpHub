@@ -761,6 +761,19 @@ fn cli_status() {
 }
 
 fn cli_list(scope: &Scope) {
+    // Un index illisible (bac à sable, droits) n'est pas un coffre vide : celui qui lit la liste
+    // pour vérifier une écriture doit voir l'échec.
+    let listed = if is_available() {
+        scope.index_path()
+    } else {
+        scope.secrets_env_path()
+    };
+    if let Err(e) = fs::read_to_string(&listed) {
+        if e.kind() != io::ErrorKind::NotFound {
+            eprintln!("Lecture impossible de {} : {}", listed.display(), e);
+            std::process::exit(1);
+        }
+    }
     let names = list_names_in(scope);
     if names.is_empty() {
         match scope {
@@ -783,13 +796,13 @@ fn cli_list(scope: &Scope) {
 fn cli_set(scope: &Scope, name: &str) {
     if !is_valid_name(name) {
         eprintln!("Nom invalide : lettres, chiffres et _ uniquement (ex. GITHUB_TOKEN).");
-        return;
+        std::process::exit(2);
     }
     let value = match read_secret_from_stdin(name) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("Annule : {}", e);
-            return;
+            std::process::exit(1);
         }
     };
     match set_in(scope, name, &value) {
@@ -799,7 +812,10 @@ fn cli_set(scope: &Scope, name: &str) {
             scope.label(),
             mask(&value)
         ),
-        Err(e) => eprintln!("Erreur : {}", e),
+        Err(e) => {
+            eprintln!("Erreur : {}", e);
+            std::process::exit(1);
+        }
     }
 }
 
@@ -807,8 +823,14 @@ fn cli_get(scope: &Scope, name: &str, reveal: bool) {
     match get_in(scope, name) {
         Ok(Some(v)) if reveal => println!("{}", v),
         Ok(Some(v)) => println!("{} = {}", name, mask(&v)),
-        Ok(None) => eprintln!("{} introuvable dans le Trousseau.", name),
-        Err(e) => eprintln!("Erreur : {}", e),
+        Ok(None) => {
+            eprintln!("{} introuvable dans le Trousseau.", name);
+            std::process::exit(1);
+        }
+        Err(e) => {
+            eprintln!("Erreur : {}", e);
+            std::process::exit(1);
+        }
     }
 }
 
@@ -819,7 +841,10 @@ fn cli_rm(scope: &Scope, name: &str) {
             "{} n'etait pas dans le Trousseau (retire de l'index).",
             name
         ),
-        Err(e) => eprintln!("Erreur : {}", e),
+        Err(e) => {
+            eprintln!("Erreur : {}", e);
+            std::process::exit(1);
+        }
     }
 }
 

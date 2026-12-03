@@ -46,6 +46,7 @@ mod untrusted;
 mod update;
 mod util;
 mod vault;
+mod vault_bridge;
 
 use config::auto_detect;
 use mcp_hub::instance;
