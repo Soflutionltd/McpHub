@@ -27,6 +27,14 @@ tokio::task_local! {
     static CODE_RUN: std::sync::Arc<std::sync::atomic::AtomicUsize>;
     /// Tenant de l'appel en cours : noté dans chaque entrée du journal d'audit.
     static CALL_TENANT: Option<String>;
+    /// Application à l'origine de l'appel en cours (déclarée par le client McpHub) : notée dans
+    /// chaque entrée du journal d'audit.
+    static CALL_AGENT: Option<String>;
+}
+
+/// L'application qui a fait l'appel en cours, si son client McpHub l'a déclarée.
+fn call_agent() -> Option<String> {
+    CALL_AGENT.try_with(|a| a.clone()).ok().flatten()
 }
 
 /// Le dossier de la session d'un appel : son `working_dir`, sinon le dossier du client McpHub.
@@ -425,6 +433,9 @@ impl ProxyServer {
     async fn record_audit(&self, mut entry: AuditEntry) {
         if entry.tenant.is_none() {
             entry.tenant = CALL_TENANT.try_with(|t| t.clone()).ok().flatten();
+        }
+        if entry.agent.is_none() {
+            entry.agent = call_agent();
         }
         let cfg = self.audit_config().await;
         self.audit.record(&cfg, entry);
@@ -1503,7 +1514,26 @@ impl ProxyServer {
             let config = self.config.lock().await;
             config.mode.clone()
         };
+        // L'application déclarée par l'appel ; un appel du code mode garde celle de son `mcphub_run`.
+        let agent = CallOrigin::from_args(&arguments)
+            .session
+            .and_then(|session| session.client)
+            .or_else(call_agent);
+        CALL_AGENT
+            .scope(
+                agent,
+                Box::pin(self.dispatch_tools_call(id, mode, tool_name, arguments)),
+            )
+            .await
+    }
 
+    async fn dispatch_tools_call(
+        &self,
+        id: Option<serde_json::Value>,
+        mode: Mode,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> JsonRpcResponse {
         match mode {
             Mode::Discover => match tool_name {
                 "mcphub_search" | "discover" => self.handle_discover(id, arguments).await,
@@ -2301,6 +2331,7 @@ impl ProxyServer {
             arguments: Some(serde_json::json!({ "code": code, "calls": calls })),
             error: outcome.as_ref().err().cloned(),
             tenant: None,
+            agent: None,
         })
         .await;
         let mut payload = crate::codemode::run_payload(calls, elapsed, logs, policy.is_some());
@@ -2862,6 +2893,7 @@ impl ProxyServer {
                 arguments: Some(crate::audit::safe_arguments(&arguments)),
                 error: outcome.as_ref().err().cloned(),
                 tenant: None,
+                agent: None,
             })
             .await;
         }
@@ -2947,6 +2979,7 @@ impl ProxyServer {
             arguments: Some(crate::audit::safe_arguments(&arguments)),
             error: outcome.as_ref().err().cloned(),
             tenant: None,
+            agent: None,
         })
         .await;
         let (payload, is_error) = match outcome {
@@ -3052,6 +3085,7 @@ impl ProxyServer {
             arguments: Some(crate::audit::safe_arguments(&arguments)),
             error: outcome.as_ref().err().cloned(),
             tenant: None,
+            agent: None,
         })
         .await;
         let (payload, is_error) = match outcome {
@@ -3169,6 +3203,7 @@ impl ProxyServer {
             arguments: Some(crate::audit::safe_arguments(&args)),
             error: outcome.as_ref().err().cloned(),
             tenant: None,
+            agent: None,
         })
         .await;
         match outcome {
@@ -3492,6 +3527,7 @@ impl ProxyServer {
             decision: gate_decision,
             policy: gate_policy,
             arguments: Some(arguments.clone()),
+            agent: call_agent(),
             ..Default::default()
         };
 
@@ -3763,6 +3799,7 @@ impl ProxyServer {
             arguments: Some(audit_arguments),
             error: audit_error(&res),
             tenant: None,
+            agent: None,
         })
         .await;
 

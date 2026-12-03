@@ -1,6 +1,7 @@
 //! What McpHub reports about a server must follow what really happens: an error recorded at
 //! start-up disappears once the server works, and a refresh token the authorization server
-//! refused is reported as such. The real binary, a temporary hub folder and a file vault:
+//! refused is reported as such, and the audit log names the application that made each call.
+//! The real binary, a temporary hub folder and a file vault:
 //! never the user's config or Keychain.
 #![cfg(unix)]
 
@@ -510,4 +511,61 @@ fn login_expired_lists_only_dead_connections_and_tries_a_refresh_first() {
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     assert!(dry_run().contains("1 connexion(s) a refaire"));
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// An audit line names the application the McpHub client declared with the call; a call that
+/// declares none is logged without a name.
+#[test]
+fn the_audit_log_names_the_calling_agent() {
+    let ready =
+        std::env::temp_dir().join(format!("server-state-agent-ready-{}", std::process::id()));
+    std::fs::write(&ready, "").unwrap();
+    let script_dir =
+        std::env::temp_dir().join(format!("server-state-agent-script-{}", std::process::id()));
+    std::fs::create_dir_all(&script_dir).unwrap();
+    let script = script_dir.join("flaky.sh");
+    std::fs::write(&script, FLAKY_SERVER).unwrap();
+    let fx = Fixture::new(
+        "agent",
+        json!({
+            "flaky": {
+                "command": "/bin/sh",
+                "args": [script.to_string_lossy()],
+                "env": { "READY": ready.to_string_lossy(), "PATH": "/usr/bin:/bin" },
+                "sandbox": false
+            }
+        }),
+    );
+    let mut hub = fx.start();
+    let answer = hub.request(
+        "tools/call",
+        json!({ "name": "mcphub_call", "arguments": {
+            "server": "flaky", "tool": "ping_me", "arguments": {},
+            "_mcphub_context": { "session": "conv-1", "client": "cursor" }
+        } }),
+    );
+    assert_eq!(answer["result"]["content"][0]["text"], "pong", "{}", answer);
+    assert_eq!(hub.call("flaky", "ping_me").as_deref(), Ok("pong"));
+
+    let audit = fx.hub.join("audit.jsonl");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let lines = loop {
+        let lines: Vec<Value> = std::fs::read_to_string(&audit)
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        if lines.iter().filter(|l| l["tool"] == "ping_me").count() >= 2 {
+            break lines;
+        }
+        assert!(Instant::now() < deadline, "audit lines: {:?}", lines);
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let calls: Vec<&Value> = lines.iter().filter(|l| l["tool"] == "ping_me").collect();
+    assert_eq!(calls[0]["agent"], "cursor", "{}", calls[0]);
+    assert!(calls[1].get("agent").is_none(), "{}", calls[1]);
+
+    drop(hub);
+    let _ = std::fs::remove_file(&ready);
+    let _ = std::fs::remove_dir_all(&script_dir);
 }

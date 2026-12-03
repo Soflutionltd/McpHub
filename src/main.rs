@@ -82,7 +82,7 @@ USAGE:
                       --tenant ID: the isolated vault of a tenant (client accounts)
   McpHub tenant       Client accounts isolated from yours: add ID --dir DIR, list, check ID, rm ID
   McpHub policy       Show tool permissions; 'policy test SERVER TOOL' to check one
-  McpHub audit        Show the audit log (--tail N, --server S, --tool T, --decision D, --json)
+  McpHub audit        Show the audit log (--tail N, --server S, --tool T, --decision D, --tenant ID, --agent A, --json)
   McpHub sandbox      Server isolation (macOS sandbox): list, or 'sandbox show SERVER'
   McpHub oauth        Remote servers: status, login SERVER, logout SERVER, migrate [--apply] (from mcp-remote)
                       --tenant ID: tokens of a tenant (login prints the URL, never opens your browser)

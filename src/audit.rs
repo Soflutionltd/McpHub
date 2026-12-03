@@ -1,7 +1,8 @@
 //! Journal d'audit : une ligne JSON par appel d'outil dans `~/.McpHub/audit.jsonl`.
 //!
 //! Chaque ligne : date, serveur, outil, décision de permission, statut, durée,
-//! arguments masqués (secrets retirés) et erreur éventuelle. Rotation automatique.
+//! arguments masqués (secrets retirés), erreur éventuelle et application appelante
+//! (déclarée par le client McpHub, sans valeur de preuve). Rotation automatique.
 //!
 //! Configuration (`settings.audit` dans config.json) :
 //! `{ "enabled": true, "logArguments": true, "maxSizeMb": 10, "keepFiles": 5 }`
@@ -70,6 +71,9 @@ pub struct AuditEntry {
     pub error: Option<String>,
     /// Tenant (compte client) à l'origine de l'appel ; absent = comptes McpHub.
     pub tenant: Option<String>,
+    /// Application qui a fait l'appel (`clientInfo.name` vu par le client McpHub, ex. `cursor`).
+    /// Déclarée par l'appelant : elle sert à tracer, jamais à autoriser.
+    pub agent: Option<String>,
 }
 
 pub struct AuditLogger {
@@ -132,6 +136,9 @@ pub fn format_entry(cfg: &AuditConfig, e: &AuditEntry) -> String {
     }
     if let Some(t) = &e.tenant {
         obj["tenant"] = json!(t);
+    }
+    if let Some(a) = &e.agent {
+        obj["agent"] = json!(a);
     }
     if cfg.log_arguments {
         if let Some(args) = &e.arguments {
@@ -263,13 +270,14 @@ pub fn iso_utc(secs: u64, millis: u32) -> String {
     )
 }
 
-/// `McpHub audit [--tail N] [--server S] [--tool T] [--decision D] [--tenant ID] [--json]`
+/// `McpHub audit [--tail N] [--server S] [--tool T] [--decision D] [--tenant ID] [--agent A] [--json]`
 pub fn run_cli(args: &[String]) {
     let mut tail = 30usize;
     let mut server: Option<String> = None;
     let mut tool: Option<String> = None;
     let mut decision: Option<String> = None;
     let mut tenant: Option<String> = None;
+    let mut agent: Option<String> = None;
     let mut raw = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -281,6 +289,7 @@ pub fn run_cli(args: &[String]) {
             "--tool" => tool = it.next().cloned(),
             "--decision" => decision = it.next().cloned(),
             "--tenant" => tenant = it.next().cloned(),
+            "--agent" => agent = it.next().cloned(),
             "--json" => raw = true,
             _ => {}
         }
@@ -309,6 +318,7 @@ pub fn run_cli(args: &[String]) {
                 && matches(v, "tool", &tool)
                 && matches(v, "decision", &decision)
                 && matches(v, "tenant", &tenant)
+                && matches(v, "agent", &agent)
         })
         .collect();
     let start = rows.len().saturating_sub(tail);
@@ -333,12 +343,18 @@ pub fn run_cli(args: &[String]) {
             .and_then(|x| x.as_str())
             .map(|t| format!("[{}] ", t))
             .unwrap_or_default();
+        let agent = v
+            .get("agent")
+            .and_then(|x| x.as_str())
+            .map(|a| format!("{} > ", a))
+            .unwrap_or_default();
         println!(
-            "{}  {:<9} {:<18} {}{}/{}{}{}",
+            "{}  {:<9} {:<18} {}{}{}/{}{}{}",
             s("ts"),
             s("status"),
             s("decision"),
             tenant,
+            agent,
             s("server"),
             s("tool"),
             dur,
@@ -353,6 +369,22 @@ pub fn run_cli(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_calling_agent_is_logged_when_known() {
+        let cfg = AuditConfig::default();
+        let mut entry = AuditEntry {
+            server: "flaky".into(),
+            tool: "ping_me".into(),
+            agent: Some("cursor".into()),
+            ..Default::default()
+        };
+        let line: Value = serde_json::from_str(&format_entry(&cfg, &entry)).unwrap();
+        assert_eq!(line["agent"], "cursor");
+        entry.agent = None;
+        let line: Value = serde_json::from_str(&format_entry(&cfg, &entry)).unwrap();
+        assert!(line.get("agent").is_none());
+    }
 
     #[test]
     fn iso_dates() {
