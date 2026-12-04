@@ -382,6 +382,46 @@ pub fn load_from(path: &Path) -> Result<Tenants, String> {
     }
 }
 
+/// Les secrets rangés dans le coffre d'un tenant (`stored`) qu'aucun serveur de son projet ne
+/// reçoit par `credentials`. Un jeton rangé mais relié à rien ne sert à aucun outil : sans ce
+/// relevé, rien ne le dit et un agent conclut que l'accès manque.
+pub fn unused_secrets(def: &TenantDef, stored: &[String]) -> Vec<String> {
+    let used: BTreeSet<&str> = def
+        .credentials
+        .values()
+        .flat_map(|vars| vars.values().map(String::as_str))
+        .collect();
+    stored
+        .iter()
+        .filter(|name| !used.contains(name.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// Pour chaque tenant de `projects.json` qui en a : les noms (jamais les valeurs) de ses
+/// secrets rangés mais reliés à aucun serveur.
+pub fn unused_secrets_report() -> Vec<Value> {
+    let Ok(tenants) = load_from(&projects_path()) else {
+        return Vec::new();
+    };
+    tenants
+        .tenants
+        .iter()
+        .filter_map(|def| {
+            let stored = crate::vault::list_names_in(&Scope::Tenant(def.id.clone()));
+            let unused = unused_secrets(def, &stored);
+            (!unused.is_empty()).then(|| {
+                json!({
+                    "tenant": def.id,
+                    "project": def.project,
+                    "secrets": unused,
+                    "hint": "Stored in this tenant's vault but given to no server: link it under \"credentials\" in projects.json, or use it from the vault before concluding that an access is missing.",
+                })
+            })
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Contexte d'un appel et routage
 // ---------------------------------------------------------------------------
@@ -2011,6 +2051,22 @@ mod tests {
         std::fs::write(&projects, "{\"projects\": {}}").unwrap();
         assert_eq!(orphan_tenants(&projects, &root), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn un_secret_range_mais_relie_a_aucun_serveur_est_releve() {
+        let tenants = parse_projects(&projects()).unwrap();
+        let acme = tenants.get("acme").unwrap();
+        let stored = [
+            "CF_TOKEN".to_string(),
+            "GITHUB_PERSONAL_ACCESS_TOKEN".to_string(),
+            "SUPABASE_ACCESS_TOKEN".to_string(),
+        ];
+        assert_eq!(
+            unused_secrets(acme, &stored),
+            vec!["GITHUB_PERSONAL_ACCESS_TOKEN".to_string()]
+        );
+        assert!(unused_secrets(acme, &stored[..1]).is_empty());
     }
 
     fn projects() -> Value {

@@ -168,6 +168,22 @@ fn collect() -> Report {
         });
     }
 
+    for unused in crate::tenant::unused_secrets_report() {
+        let names: Vec<&str> = unused["secrets"]
+            .as_array()
+            .map(|names| names.iter().filter_map(|name| name.as_str()).collect())
+            .unwrap_or_default();
+        checks.push(Check {
+            name: "tenant secrets",
+            status: "warn",
+            detail: format!(
+                "tenant {}: {} stored in its vault but given to no server (link under \"credentials\" in projects.json)",
+                unused["tenant"].as_str().unwrap_or_default(),
+                names.join(", ")
+            ),
+        });
+    }
+
     let mut servers: Vec<ServerCheck> = config
         .map(|c| {
             c.servers

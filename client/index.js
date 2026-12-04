@@ -2049,6 +2049,7 @@ async function readDaemonStatus() {
     totalTools: payload.totalTools,
     settings: payload.settings,
     securityAlerts: payload.securityAlerts ?? [],
+    ...(payload.unusedTenantSecrets?.length ? { unusedTenantSecrets: payload.unusedTenantSecrets } : {}),
     servers: (payload.servers ?? []).map((server) => ({
       name: server.name,
       ...(server.disabled ? { disabled: true } : {}),
