@@ -530,7 +530,9 @@ pub fn strictly_read_only(tool: &str, def: Option<&ToolDef>) -> bool {
         return false;
     };
     STRICT_READ_VERBS.contains(&first.as_str())
-        && !words.iter().any(|w| STRICT_WRITE_WORDS.contains(&w.as_str()))
+        && !words
+            .iter()
+            .any(|w| STRICT_WRITE_WORDS.contains(&w.as_str()))
 }
 
 // ─── Détection d'empoisonnement ──────────────────────────────
