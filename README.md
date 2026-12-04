@@ -953,6 +953,7 @@ To choose what to list, look at the figures: `GET /api/metrics` returns, under `
 | `url`, `headers`, `auth` | remote server over HTTP (`auth`: `"oauth"` or `"none"`) |
 | `intent` | one line that says what the server is for, given to agents before their first call |
 | `searchAliases` | search words added to a tool whose name and description do not say what it can do |
+| `routes` | agent tools (Bash commands, WebFetch, another browser…) the route guard sends to this server instead |
 
 ### Telling agents what a server is for
 
@@ -974,6 +975,42 @@ Behind McpHub an agent sees a handful of generic tools. Nothing in its context s
 - `searchAliases` adds search words to a tool, for a generic one (`api_request`, `run`) that neither its name nor its description brings up: the words are indexed with the tool and never shown.
 
 A server without `intent` is still named in the table. The daemon applies both fields when the file changes, without restarting any server; the client reads `intent` when it starts, so the table changes with the next conversation.
+
+### Route guard
+
+A hint is something the model may or may not read. The route guard is not: it is a Claude Code `PreToolUse` hook, served by the McpHub binary, that refuses a call one of your servers is meant to handle and tells the agent exactly what to call instead. Declare `routes` on the server's entry:
+
+```json
+"mcpServers": {
+  "cf-orchestrator": {
+    "command": "cf-orchestrator",
+    "routes": [
+      { "tool": "Bash", "match": "wrangler\\s+(deploy|pages)", "use": "deploy", "why": "Deploys are isolated per project." }
+    ]
+  },
+  "depsonar": {
+    "command": "depsonar",
+    "routes": [{ "tool": "Bash", "match": "(npm|pnpm)\\s+(outdated|audit)", "use": "depsonar_check" }]
+  },
+  "rocketwright": {
+    "command": "rocketwright",
+    "routes": [
+      { "tool": "mcp__claude-in-chrome__*", "use": "fl_open", "why": "Your signed-in browser." },
+      { "tool": "mcp__McpHub__mcphub_call", "match": "^chrome-research/", "use": "fl_open" }
+    ]
+  }
+}
+```
+
+Then install the hook once: `McpHub hook install` (it writes `~/.claude/settings.json`; `--settings FILE` for another file). On a match the agent reads, for example: `[McpHub route] Use the McpHub server cf-orchestrator for this: mcphub_call {"server":"cf-orchestrator","tool":"deploy"}. Deploys are isolated per project. If that server returned an error, report the error to the user and fix it; do not work around it with another tool.`
+
+- `tool` is a Claude Code tool name; `*` stands for any characters (`mcp__claude-in-chrome__*`). Required.
+- `match` is a regular expression in the syntax of the Rust [`regex`](https://docs.rs/regex/latest/regex/#syntax) crate: no lookaround and no backreferences, `(?i)` for case-insensitive. Optional: a route without `match` refuses every call of that tool.
+- `use` is the tool of this server to call instead (optional: without it the agent is told to search the server); `why` is one more line for the agent (200 characters at most).
+- What `match` reads depends on the tool. **Bash**: each command of the line, split on `&&`, `||`, `;`, `|`, `&` and new lines outside quotes, read **from its start**: the expression must match at the beginning of the command, after `VAR=x` assignments and the prefixes `env`, `sudo`, `time`, `npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`, `npm exec` (and their options), with the program's path reduced to its name. So `cd site && npx wrangler deploy` is caught, while `git commit -m "wrangler deploy"` and `echo "wrangler deploy"` are not; `which X`, `command -v X` and `type X` never match. A command run through `bash -c "..."` or `eval` is not looked into. **WebFetch**: the URL. **WebSearch**: the query. **Agent** (subagents): `subagent_type`, to catch a `web-fetch` subagent. **`mcp__McpHub__mcphub_call`**: `server/tool`; `mcphub_batch`: each `server/tool` of `calls`; `mcphub_run`: each `call('server', 'tool'` written literally in the script; a call to the route's own server is never refused. **Any other tool**: its `url` field, otherwise its input as compact JSON.
+- A disabled server never triggers, nor one the project of the agent's folder cannot see (`projects.json`: `allowedServers`, `ownedServers`, client accounts).
+- The hook reads `config.json` itself (no daemon round trip): about 4 ms per call, process start included. A config it cannot read, or any other error, never blocks the agent: the call goes through and one line goes to stderr. A rule with an invalid expression is refused when the config loads, with the server named. Set `MCPHUB_ROUTE_GUARD=0` in the environment to turn the guard off.
+- `McpHub hook status` says whether it is installed and lists the active routes; `McpHub hook uninstall` removes only its own entry; `McpHub doctor` checks it. Installing merges with your other hooks, keeps the order of your settings, saves a copy next to the file first (`settings.json.avant-mcphub-hook-*`) and does nothing the second time. The hook runs for `Bash`, `WebFetch`, `WebSearch`, `Agent`, McpHub's `mcphub_call`, `mcphub_batch` and `mcphub_run`, and the `claude-in-chrome`, `Claude_Browser` and `computer-use` tools; routes decide, no route means the call goes through.
 
 ### Profiles per client
 
@@ -1008,6 +1045,7 @@ McpHub pins ...           # tool pinning: status, approve, reset, scan
 McpHub sandbox [show S]   # server isolation
 McpHub policy test S T    # which permission applies
 McpHub audit --tail 50    # recent calls (--tenant ID, --agent NAME)
+McpHub hook ...           # route guard for Claude Code: install, uninstall, status
 McpHub agents ...         # your rules, skills and plugins: setup, sync, cost, move, uninstall, update-skills ...
 McpHub update [--check]   # install the latest signed release now (automatic otherwise)
 McpHub version | help
