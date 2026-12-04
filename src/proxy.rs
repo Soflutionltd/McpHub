@@ -1883,6 +1883,17 @@ impl ProxyServer {
             // Les serveurs qui répondent à la demande, avec à quoi ils servent et le nom de tous
             // leurs outils : sur la première page d'une demande, sauf quand elle est le nom même
             // du premier outil rendu (l'agent sait déjà ce qu'il cherche).
+            // Un outil que le profil laisse trouver à l'appelant.
+            let findable = |tool: &IndexedTool| {
+                profile.is_none()
+                    || crate::toolguard::block_reason(
+                        &tool.server_name,
+                        &tool.original_name,
+                        Some(&tool.tool_def),
+                        profile.as_deref(),
+                    )
+                    .is_none()
+            };
             let servers_json = if offset == 0 && !asked_by_name && !query.trim().is_empty() {
                 let intents: Vec<(String, String)> = visible_server_names
                     .iter()
@@ -1897,16 +1908,7 @@ impl ProxyServer {
                     .as_deref()
                     .or(seen_servers.first().map(String::as_str))
                     .filter(|server| visible_server_names.iter().any(|name| name == server));
-                search_server_entries(&engine, query, aimed, &intents, &|tool| {
-                    profile.is_none()
-                        || crate::toolguard::block_reason(
-                            &tool.server_name,
-                            &tool.original_name,
-                            Some(&tool.tool_def),
-                            profile.as_deref(),
-                        )
-                        .is_none()
-                })
+                search_server_entries(&engine, query, aimed, &intents, &findable)
             } else {
                 Vec::new()
             };
@@ -1918,12 +1920,10 @@ impl ProxyServer {
             });
             let tools_json: Vec<serde_json::Value> =
                 skill_tools.into_iter().chain(tools_json).collect();
-            // Les outils des serveurs que l'appelant voit : le total de l'index commun dirait à un
-            // profil ou à un compte client combien d'outils ont les serveurs qui lui sont fermés.
-            let total_indexed: usize = visible_server_names
-                .iter()
-                .map(|name| engine.tools_on_server(name).len())
-                .sum();
+            // Ce que l'appelant peut trouver, que la recherche vise un serveur ou non : le total
+            // de l'index commun dirait à un profil ou à un compte client combien d'outils ont les
+            // serveurs qui lui sont fermés, et combien son profil en masque sur les autres.
+            let total_indexed = findable_tool_count(&engine, &all_server_names, &findable);
             let mut payload = serde_json::json!({
                 "query": query,
                 "server_filter": effective_server_filter,
@@ -4830,6 +4830,24 @@ const SEARCH_HINT_SERVERS_ONLY: &str = "No tool matches by name or description, 
 /// Place, en caractères, des noms d'outils d'un serveur décrit avec une recherche.
 const SERVER_TOOL_NAMES_CHARS: usize = 900;
 
+/// Le nombre d'outils indexés des serveurs `servers` que `findable` laisse passer.
+fn findable_tool_count(
+    engine: &SearchEngine,
+    servers: &[String],
+    findable: &dyn Fn(&IndexedTool) -> bool,
+) -> usize {
+    servers
+        .iter()
+        .map(|server| {
+            engine
+                .tools_on_server(server)
+                .into_iter()
+                .filter(|tool| findable(tool))
+                .count()
+        })
+        .sum()
+}
+
 /// Ce que `mcphub_search` dit des serveurs qui répondent à la demande, deux au plus : celui
 /// dont l'`intent` (ce à quoi il sert, d'après la config) répond le mieux, et celui que la
 /// recherche vise (`aimed` : son filtre, sinon le serveur du premier outil rendu). Chacun avec
@@ -7182,6 +7200,31 @@ done
     }
 
     #[tokio::test]
+    async fn le_total_compte_ce_que_l_appelant_peut_trouver() {
+        let hub = routed_hub().await;
+        let engine = hub.search_engine.lock().await;
+        let servers =
+            |names: &[&str]| -> Vec<String> { names.iter().map(|name| name.to_string()).collect() };
+        let everything = servers(&["files", "store"]);
+
+        assert_eq!(findable_tool_count(&engine, &everything, &|_| true), 3);
+        // Un serveur fermé à l'appelant n'est pas compté.
+        assert_eq!(
+            findable_tool_count(&engine, &servers(&["files"]), &|_| true),
+            1
+        );
+        // Ni un outil que son profil masque sur un serveur qui lui est ouvert.
+        assert_eq!(
+            findable_tool_count(&engine, &everything, &|tool| tool.original_name
+                != "api_request"),
+            2
+        );
+        assert_eq!(findable_tool_count(&engine, &[], &|_| true), 0);
+        drop(engine);
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn mcphub_search_ne_dit_rien_d_un_serveur_ferme_au_compte_client() {
         let dir = std::env::temp_dir().join(format!("mcphub-search-tenant-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("dossier temporaire");
@@ -7215,6 +7258,18 @@ done
         assert_eq!(payload["total_indexed"], json!(1));
         let open = search_payload(&hub, json!({ "query": "send a file to a bucket" })).await;
         assert_eq!(open["total_indexed"], json!(3));
+        // Viser un serveur ne change pas ce total : il dit ce que l'appelant peut trouver, pas
+        // ce que cette recherche a parcouru (`total_servers`).
+        for aimed in [
+            json!({ "query": "send a file", "server": "store" }),
+            json!({ "query": "api_request" }),
+            json!({ "query": "store listing" }),
+        ] {
+            let payload = search_payload(&hub, aimed.clone()).await;
+            assert_eq!(payload["server_filter"], json!("store"), "{}", aimed);
+            assert_eq!(payload["total_servers"], json!(1), "{}", aimed);
+            assert_eq!(payload["total_indexed"], json!(3), "{}", aimed);
+        }
 
         // `store` ne lui est pas ouvert : ni le nom exact d'un de ses outils, ni les mots de
         // son `intent` ou de ses mots de recherche ne font sortir ce serveur, ce à quoi il sert
