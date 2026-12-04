@@ -5385,20 +5385,13 @@ const ARGUMENT_FAMILIES: &[&[&str]] = &[
     &["id", "identifier", "key", "name"],
 ];
 
-/// Les arguments acceptés qu'un agent voulait sans doute écrire à la place de `name` : le seul
-/// qui en est à une ou deux fautes de frappe, sinon ceux de la même famille de noms (`path` →
-/// `directory` et `project`), sinon toutes les fautes de frappe possibles. Vide : rien à
-/// proposer (l'agent lit la liste des arguments acceptés). Plusieurs : ambigu, tous nommés.
+/// Les arguments acceptés qu'un agent voulait sans doute écrire à la place de `name` : d'abord
+/// ceux de la même famille de noms quand `name` en fait partie (`path` → `project`, jamais
+/// `paths` à une lettre près), sinon le seul qui en est à une ou deux fautes de frappe, sinon
+/// toutes les fautes de frappe possibles. Vide : rien à proposer (l'agent lit la liste des
+/// arguments acceptés). Plusieurs : ambigu, tous nommés.
 fn closest_argument(name: &str, accepted: &[String]) -> Vec<String> {
     let lower = name.to_lowercase();
-    let typo: Vec<String> = accepted
-        .iter()
-        .filter(|candidate| crate::child::edit_distance(&candidate.to_lowercase(), &lower) <= 2)
-        .cloned()
-        .collect();
-    if typo.len() == 1 {
-        return typo;
-    }
     let family: Vec<String> = ARGUMENT_FAMILIES
         .iter()
         .find(|family| family.contains(&lower.as_str()))
@@ -5410,11 +5403,14 @@ fn closest_argument(name: &str, accepted: &[String]) -> Vec<String> {
                 .collect()
         })
         .unwrap_or_default();
-    if family.is_empty() {
-        typo
-    } else {
-        family
+    if !family.is_empty() {
+        return family;
     }
+    accepted
+        .iter()
+        .filter(|candidate| crate::child::edit_distance(&candidate.to_lowercase(), &lower) <= 2)
+        .cloned()
+        .collect()
 }
 
 /// Forme de comparaison d'un nom d'argument, comme le client (`argumentKey`) : lettres et
@@ -6237,10 +6233,20 @@ mod tests {
             closest_argument("colour", &accepted(&["color", "size"])),
             names(&["color"])
         );
-        // Une faute de frappe unique l'emporte sur la famille.
+        // Hors famille, la faute de frappe.
         assert_eq!(
             closest_argument("projet", &accepted(&["directory", "project"])),
             names(&["project"])
+        );
+        // Dans une famille, le synonyme l'emporte sur un nom à une lettre près.
+        assert_eq!(
+            closest_argument("path", &accepted(&["paths", "project"])),
+            names(&["project"])
+        );
+        // Sans synonyme accepté, la faute de frappe reste proposée.
+        assert_eq!(
+            closest_argument("path", &accepted(&["paths", "limit"])),
+            names(&["paths"])
         );
         // Deux fautes de frappe possibles, pas de famille : les deux.
         assert_eq!(
