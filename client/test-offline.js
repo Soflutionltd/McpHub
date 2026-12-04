@@ -1089,6 +1089,11 @@ try {
   const cut = await client.callTool(call('big_text', { max_chars: 1000 }));
   assert.equal(text(cut), 'a'.repeat(1000));
   const handle = /"handle":"(r\d+)","offset":1000/.exec(cut.content[1].text)?.[1];
+  // A cut below the minimum is raised to it, with a note, instead of refusing the call.
+  const raised = await client.callTool(call('big_text', { max_chars: 300 }));
+  assert.notEqual(raised.isError, true);
+  assert.equal(text(raised), 'a'.repeat(1000));
+  assert.match(raised.content[1].text, /max_chars 300 raised to 1000, its minimum\./);
   assert.ok(handle, cut.content[1].text);
   const readResult = (args) =>
     client.callTool({ name: 'mcphub_call', arguments: { server: 'mcphub', tool: 'read_result', arguments: args } });

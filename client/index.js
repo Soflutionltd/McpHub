@@ -94,6 +94,8 @@ const usageLockStaleMs = 5_000;
 const unknownSuggestionCount = 5;
 // Au-delà, le texte d'un résultat est coupé et le reste se lit par poignée.
 const defaultResultMaxChars = Number(process.env.MCPHUB_RESULT_MAX_CHARS ?? 60_000);
+// Plus petite coupe d'un résultat : en dessous, la note qui dit comment lire la suite prendrait plus de place que le texte gardé.
+const resultMaxCharsFloor = 1_000;
 if (!Number.isInteger(defaultResultMaxChars) || defaultResultMaxChars < 1_000) {
   throw new Error(
     `MCPHUB_RESULT_MAX_CHARS="${process.env.MCPHUB_RESULT_MAX_CHARS}" is invalid: use an integer of at least 1000.`
@@ -657,15 +659,13 @@ const shapingFields = {
   max_rows: z
     .number()
     .int()
-    .min(1)
     .optional()
-    .describe('Keep only the first rows of each JSON array of the result.'),
+    .describe('Keep only the first rows of each JSON array of the result (at least 1).'),
   max_chars: z
     .number()
     .int()
-    .min(1_000)
     .optional()
-    .describe('Cut the result text beyond this size; the rest stays readable by handle.'),
+    .describe(`Cut the result text beyond this size; the rest stays readable by handle (at least ${resultMaxCharsFloor}).`),
   format: z
     .enum(['json', 'toon', 'csv'])
     .optional()
@@ -675,6 +675,14 @@ const shapingFields = {
     .optional()
     .describe('Return the child result untouched (no pruning, no cut).')
 };
+
+// Un réglage de réponse hors limites est ramené à la limite, avec une note : refuser tout
+// l'appel pour un réglage qui ne sert qu'à réduire la réponse coûtait un aller-retour.
+function boundedShaping(value, floor, name, notes) {
+  if (value === undefined || value >= floor) return value;
+  notes.push(`${name} ${value} raised to ${floor}, its minimum.`);
+  return floor;
+}
 
 function pickShaping({ fields, max_rows, max_chars, format, raw }) {
   return { fields, max_rows, max_chars, format, raw };
@@ -821,7 +829,9 @@ function shapeText(text, shaping, notes, server) {
   let json = parseJsonContainer(text);
   if (json !== undefined) {
     json = pruneEmpty(json);
-    if (shaping.fields || shaping.max_rows) json = shapeRows(json, shaping, notes);
+    if (shaping.fields || shaping.max_rows !== undefined) {
+      json = shapeRows(json, { ...shaping, max_rows: boundedShaping(shaping.max_rows, 1, 'max_rows', notes) }, notes);
+    }
     shaped = JSON.stringify(json);
     const rows = shaping.fields || shaping.max_rows ? 0 : countRows(json);
     if (rows > 1 && shaped.length >= shapingHintMinChars) {
@@ -854,7 +864,7 @@ function shapeText(text, shaping, notes, server) {
       shaped = quiet;
     }
   }
-  const limit = shaping.max_chars ?? defaultResultMaxChars;
+  const limit = boundedShaping(shaping.max_chars, resultMaxCharsFloor, 'max_chars', notes) ?? defaultResultMaxChars;
   if (shaped.length <= limit) return { text: shaped, json };
 
   const handle = storeFullResult(shaped, server);
@@ -2440,7 +2450,7 @@ registerHubTool(
       query: z.string(),
       server: z.string().optional(),
       expand: z.boolean().optional().default(false),
-      top_k: z.number().int().min(1).max(50).optional(),
+      top_k: z.number().int().optional().describe('Results per page, 1 to 50 (a value outside is brought back into that range).'),
       offset: z.number().int().min(0).optional(),
       debug: z
         .boolean()
@@ -2471,6 +2481,7 @@ registerHubTool(
     markUsageDirty();
     try {
       await assertTenantSupport(working_dir);
+      if (args.top_k !== undefined) args.top_k = Math.min(50, Math.max(1, args.top_k));
       const result = await callHubTool('mcphub_search', { ...args, ...hubContext(working_dir) }, { replaySafe: true });
       return filterSearchResult(result, projectName, projectConfig, working_dir);
     } catch (error) {
