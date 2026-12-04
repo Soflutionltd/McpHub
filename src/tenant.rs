@@ -415,7 +415,7 @@ pub fn unused_secrets_report() -> Vec<Value> {
                     "tenant": def.id,
                     "project": def.project,
                     "secrets": unused,
-                    "hint": "Stored in this tenant's vault but given to no server: link it under \"credentials\" in projects.json, or use it from the vault before concluding that an access is missing.",
+                    "hint": format!("Stored in this tenant's vault but given to no server: link it under \"credentials\" in projects.json. {} serves git once `McpHub git-credential install` has run in the repository. Check here before concluding that an access is missing.", crate::git_credential::TOKEN_NAME),
                 })
             })
         })

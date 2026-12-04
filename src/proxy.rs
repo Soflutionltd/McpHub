@@ -5411,6 +5411,15 @@ async fn take_refresh_turn(in_progress: &AtomicBool) {
     }
 }
 
+/// Le tour pris par un rafraîchissement, rendu quand il se termine.
+struct RefreshTurn(Arc<AtomicBool>);
+
+impl Drop for RefreshTurn {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 fn spawn_catalog_refresh(
     reason: String,
     manager: Arc<ChildManager>,
@@ -5438,6 +5447,8 @@ fn spawn_catalog_refresh(
             );
         }
         take_refresh_turn(&in_progress).await;
+        // Rend la main même si la reconstruction panique : sinon les suivants attendraient sans fin.
+        let _turn = RefreshTurn(in_progress);
         eprintln!(
             "[McpHub][INFO] Rebuilding catalog in background: {}",
             reason
@@ -5451,7 +5462,6 @@ fn spawn_catalog_refresh(
             delay_ms,
         )
         .await;
-        in_progress.store(false, Ordering::SeqCst);
     });
 }
 

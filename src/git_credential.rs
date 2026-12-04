@@ -91,7 +91,11 @@ fn install() -> Result<(), String> {
         ));
     }
     let exe = std::env::current_exe().map_err(|e| format!("cannot find McpHub: {}", e))?;
-    let helper = format!("!'{}' git-credential", exe.display());
+    // Entre apostrophes pour le shell de git, une apostrophe du chemin échappée.
+    let helper = format!(
+        "!'{}' git-credential",
+        exe.display().to_string().replace('\'', "'\\''")
+    );
     // Une valeur vide d'abord : git oublie les helpers hérités (trousseau de la machine) pour
     // github.com dans ce dépôt, puis n'interroge que celui-ci.
     git_config(&["--replace-all", HELPER_KEY, ""])?;

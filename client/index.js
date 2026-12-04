@@ -2730,6 +2730,12 @@ registerHubTool(
           (!serverFilter || child.name === serverFilter) &&
           ownerAllows(child.name, working_dir)
       );
+      // Les secrets non reliés d'un client ne se disent que depuis le dossier de ce client :
+      // ailleurs, même leurs noms et celui du projet restent tus.
+      const project = working_dir ? resolveProject(undefined, working_dir)[0] : undefined;
+      const unused = (status.unusedTenantSecrets ?? []).filter((entry) => project && entry.project === project);
+      if (unused.length > 0) status.unusedTenantSecrets = unused;
+      else delete status.unusedTenantSecrets;
       // A disabled server has no tools and nothing to report: it is listed only on request, or
       // when it is the server asked for.
       status.servers = visible.filter((child) => all || serverFilter || !child.disabled);
