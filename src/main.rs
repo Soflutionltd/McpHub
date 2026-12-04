@@ -15,6 +15,7 @@ mod dashboard;
 mod description_compressor;
 mod doctor;
 mod export;
+mod git_credential;
 mod health;
 mod http_guard;
 mod install;
@@ -85,6 +86,7 @@ USAGE:
   McpHub vault        Secrets in the macOS Keychain (status, list, set, get, rm, migrate)
                       --tenant ID: the isolated vault of a tenant (client accounts)
   McpHub tenant       Client accounts isolated from yours: add ID --dir DIR, list, check ID, rm ID
+  McpHub git-credential install   Inside a client repository: git uses the GitHub token of its tenant
   McpHub policy       Show tool permissions; 'policy test SERVER TOOL' to check one
   McpHub audit        Show the audit log (--tail N, --server S, --tool T, --decision D, --tenant ID, --agent A, --json)
   McpHub sandbox      Server isolation (macOS sandbox): list, or 'sandbox show SERVER'
@@ -413,6 +415,7 @@ async fn main() {
             cmd_search(query);
         }
         Some("vault") => vault::run_cli(&args[2..]),
+        Some("git-credential") => std::process::exit(git_credential::run_cli(&args[2..])),
         Some("tenant") | Some("tenants") => std::process::exit(tenant::run_cli(&args[2..])),
         Some("policy") => {
             let config = auto_detect();

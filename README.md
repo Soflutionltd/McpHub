@@ -352,6 +352,7 @@ McpHub vault set --tenant acme SUPABASE_ACCESS_TOKEN         # Keychain service 
 McpHub vault set --tenant acme CLOUDFLARE_MCP_TOKEN
 McpHub oauth login --tenant acme stripe                      # prints the URL, never opens your browser
 McpHub tenant check acme                                     # can every instance start?
+McpHub git-credential install                                # inside a client repository: git uses that client's GitHub token
 ```
 
 ```json
