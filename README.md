@@ -16,6 +16,7 @@
   <img src="https://img.shields.io/badge/written%20in-Rust-B7410E?logo=rust&logoColor=white" alt="Rust"/>
   <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-0F172A?logo=apple" alt="macOS and Linux"/>
   <img src="https://img.shields.io/badge/license-MIT-16A34A" alt="MIT"/>
+  <a href="https://glama.ai/mcp/servers/Soflutionltd/McpHub"><img src="https://glama.ai/mcp/servers/Soflutionltd/McpHub/badges/score.svg" alt="Soflutionltd/McpHub MCP server on Glama"/></a>
 </p>
 
 <p align="center">
