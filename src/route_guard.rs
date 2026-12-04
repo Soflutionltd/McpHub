@@ -6,12 +6,15 @@
 //! sur une règle qui correspond, l'appel est refusé et la raison dit à l'agent quoi appeler à
 //! la place. Rien ne passe par le démon : config.json et projects.json sont lus directement.
 //!
-//! Ce que `match` lit, selon l'outil : Bash, chaque commande de la ligne (découpée sur `&&`,
-//! `||`, `;`, `|`, `&` et les retours à la ligne hors guillemets), lue depuis son début après
-//! les préfixes `VAR=x`, `env`, `sudo`, `time`, `npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`,
-//! `npm exec` (le motif doit reconnaître le début de la commande : un texte entre guillemets
-//! d'un `echo` ou d'un `git commit -m` n'est jamais lu comme une commande) ; `which X`,
-//! `command -v X` et `type X` ne correspondent jamais. WebFetch : l'URL. WebSearch : la
+//! Ce que `match` lit, selon l'outil : Bash, Monitor et PowerShell, chaque commande de la
+//! ligne (découpée sur `&&`, `||`, `;`, `|`, `&` et les retours à la ligne hors guillemets, corps
+//! des here-documents sautés), lue depuis son début après les préfixes `VAR=x`, `env`, `sudo`,
+//! `time`, `timeout N`, `nice`, `nohup`, `command`, `exec`, `npx`, `bunx`, `pnpx`, `pnpm dlx`,
+//! `pnpm exec`, `yarn dlx`, `npm exec`, `bun x` et les mots-clés `then`, `do`, `else`, `elif`,
+//! `!`, `{`, `(` (le motif doit reconnaître le début de la commande : un texte entre guillemets
+//! d'un `echo` ou d'un `git commit -m` n'est jamais lu comme une commande) ; le texte de
+//! `bash -c`, `sh -c`, `zsh -c`, `eval`, `$(…)` et des accents graves est lu comme une ligne ;
+//! `which X`, `command -v X` et `type X` ne correspondent jamais. WebFetch : l'URL. WebSearch : la
 //! requête. Agent : `subagent_type`. `mcp__McpHub__mcphub_call` : `serveur/outil` ;
 //! `mcphub_batch` : chaque `serveur/outil` de `calls` ; `mcphub_run` : chaque
 //! `call('serveur', 'outil'` du script. Tout autre outil : son champ `url`, sinon son
@@ -29,7 +32,7 @@ use serde_json::Value;
 use crate::routing::{Route, ServerRouting};
 
 /// Outils de Claude Code pour lesquels le hook est lancé (les règles décident ensuite).
-pub const HOOK_MATCHER: &str = "^(Bash|WebFetch|WebSearch|Agent|mcp__McpHub__mcphub_call|mcp__McpHub__mcphub_batch|mcp__McpHub__mcphub_run|mcp__claude-in-chrome__.*|mcp__Claude_Browser__.*|mcp__computer-use__.*)$";
+pub const HOOK_MATCHER: &str = "^(Bash|Monitor|PowerShell|WebFetch|WebSearch|Agent|mcp__McpHub__mcphub_call|mcp__McpHub__mcphub_batch|mcp__McpHub__mcphub_run|mcp__claude-in-chrome__.*|mcp__Claude_Browser__.*|mcp__computer-use__.*)$";
 /// Délai donné au hook par Claude Code, en secondes.
 const HOOK_TIMEOUT_SECS: u64 = 5;
 /// Sous-commande lancée par Claude Code.
@@ -244,11 +247,23 @@ impl Subject {
     fn of(tool: &str, input: &Value) -> Self {
         let field = |key: &str| input.get(key).and_then(Value::as_str).map(String::from);
         match tool {
-            "Bash" => Subject::Commands(
+            "Bash" | "PowerShell" => Subject::Commands(
                 field("command")
                     .map(|c| bash_commands(&c))
                     .unwrap_or_default(),
             ),
+            // Monitor lance une commande comme Bash, ou ouvre un WebSocket (`ws.url`).
+            "Monitor" => match field("command") {
+                Some(command) => Subject::Commands(bash_commands(&command)),
+                None => Subject::Text(
+                    input
+                        .get("ws")
+                        .and_then(|ws| ws.get("url"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                ),
+            },
             "WebFetch" => Subject::Text(field("url").unwrap_or_default()),
             "WebSearch" => Subject::Text(field("query").unwrap_or_default()),
             "Agent" | "Task" => Subject::Text(field("subagent_type").unwrap_or_default()),
@@ -311,21 +326,43 @@ fn run_calls(code: &str) -> Vec<(String, String)> {
 
 // ─── Lecture d'une ligne Bash ────────────────────────────────────────────
 
+/// Profondeur maximale de lecture des commandes imbriquées (`bash -c`, `eval`, `$(…)`).
+const MAX_NESTING: usize = 3;
+
 /// Les commandes d'une ligne Bash, chacune lue depuis son début, préfixes retirés et chemin
 /// du programme réduit à son nom (`/usr/local/bin/wrangler deploy` → `wrangler deploy`). Les
-/// recherches (`which`, `command -v`, `type`) sont écartées.
+/// recherches (`which`, `command -v`, `type`) sont écartées. Le texte de `bash -c "…"`,
+/// `sh -c`, `zsh -c`, `eval …`, `$(…)` et des accents graves est lu à son tour comme une ligne.
 pub fn bash_commands(line: &str) -> Vec<String> {
-    split_commands(line)
-        .into_iter()
-        .filter_map(command_subject)
-        .collect()
+    let mut out = Vec::new();
+    collect_commands(line, 0, &mut out);
+    out
+}
+
+fn collect_commands(line: &str, depth: usize, out: &mut Vec<String>) {
+    let (segments, substitutions) = scan_line(line);
+    let mut inner = substitutions;
+    for segment in segments {
+        if let Some(subject) = command_subject(segment, &mut inner) {
+            out.push(subject);
+        }
+    }
+    if depth < MAX_NESTING {
+        for text in inner {
+            collect_commands(&text, depth + 1, out);
+        }
+    }
 }
 
 /// Découpe sur `&&`, `||`, `;`, `|`, `&` et les retours à la ligne, hors guillemets. Le corps
 /// d'un here-document (`<<EOF`, `<<'EOF'`, `<<"EOF"`, `<<-EOF`) est du texte, pas des
 /// commandes : il est sauté jusqu'à sa ligne de fin.
-fn split_commands(line: &str) -> Vec<&str> {
+///
+/// Rend aussi le texte des substitutions `$(…)` et `` `…` `` rencontrées (hors guillemets
+/// simples), lues ensuite comme des lignes.
+fn scan_line(line: &str) -> (Vec<&str>, Vec<String>) {
     let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut substitutions = Vec::new();
     let at = |i: usize| chars.get(i).map(|&(_, c)| c);
     let offset = |i: usize| chars.get(i).map_or(line.len(), |&(o, _)| o);
     let mut parts = Vec::new();
@@ -337,6 +374,18 @@ fn split_commands(line: &str) -> Vec<&str> {
             single = c != '\'';
         } else if c == '\\' {
             i += 1;
+        } else if c == '$' && at(i + 1) == Some('(') && at(i + 2) != Some('(') {
+            let close = closing_paren(&chars, i + 2);
+            substitutions.push(text_between(&chars, i + 2, close));
+            i = close + 1;
+            continue;
+        } else if c == '`' {
+            let close = (i + 1..chars.len())
+                .find(|&j| chars[j].1 == '`' && chars[j - 1].1 != '\\')
+                .unwrap_or(chars.len());
+            substitutions.push(text_between(&chars, i + 1, close));
+            i = close + 1;
+            continue;
         } else if double {
             double = c != '"';
         } else if c == '\'' {
@@ -369,11 +418,65 @@ fn split_commands(line: &str) -> Vec<&str> {
         i += 1;
     }
     parts.push(&line[offset(start).min(line.len())..]);
-    parts
+    let parts = parts
         .into_iter()
         .map(str::trim)
         .filter(|p| !p.is_empty())
+        .collect();
+    (parts, substitutions)
+}
+
+fn text_between(chars: &[(usize, char)], from: usize, to: usize) -> String {
+    chars[from.min(chars.len())..to.min(chars.len())]
+        .iter()
+        .map(|&(_, c)| c)
         .collect()
+}
+
+/// Position de la `)` qui ferme une substitution ouverte juste avant `i` (guillemets,
+/// échappements, parenthèses imbriquées et corps de here-documents pris en compte), ou la fin.
+fn closing_paren(chars: &[(usize, char)], mut i: usize) -> usize {
+    let at = |i: usize| chars.get(i).map(|&(_, c)| c);
+    let mut depth = 1;
+    let (mut single, mut double) = (false, false);
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
+    while let Some(c) = at(i) {
+        if single {
+            single = c != '\'';
+        } else if c == '\\' {
+            i += 1;
+        } else if double {
+            double = c != '"';
+        } else {
+            match c {
+                '\'' => single = true,
+                '"' => double = true,
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                }
+                '<' if at(i + 1) == Some('<') && at(i + 2) == Some('<') => i += 2,
+                '<' if at(i + 1) == Some('<') => {
+                    let (delimiter, strip_tabs, next) = heredoc_delimiter(chars, i + 2);
+                    if let Some(delimiter) = delimiter {
+                        heredocs.push((delimiter, strip_tabs));
+                    }
+                    i = next;
+                    continue;
+                }
+                '\n' if !heredocs.is_empty() => {
+                    i = skip_heredoc_bodies(chars, i + 1, std::mem::take(&mut heredocs));
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    chars.len()
 }
 
 /// Fin d'un here-document qui commence à `i` (juste après `<<`) : son délimiteur sans
@@ -495,37 +598,87 @@ fn is_assignment(word: &str) -> bool {
     })
 }
 
+/// Préfixes qui lancent la commande qui les suit : (options qui prennent une valeur, nombre
+/// d'arguments avant la commande). `None` : pas un préfixe.
+fn prefix(word: &str, next: Option<&str>) -> Option<(usize, &'static [&'static str], usize)> {
+    // (mots du préfixe, options à valeur, arguments avant la commande)
+    Some(match (word, next) {
+        // Mots-clés du shell en tête de commande.
+        ("then" | "do" | "else" | "elif" | "if" | "while" | "until" | "!" | "{" | "(", _) => {
+            (1, &[], 0)
+        }
+        ("sudo" | "doas", _) => (
+            1,
+            &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"],
+            0,
+        ),
+        ("env", _) => (1, &["-u", "-C", "-S", "--unset", "--chdir"], 0),
+        ("time", _) => (1, &["-f", "-o"], 0),
+        ("nice", _) => (1, &["-n", "--adjustment"], 0),
+        ("timeout", _) => (1, &["-s", "-k", "--signal", "--kill-after"], 1),
+        ("nohup" | "exec", _) => (1, &["-a"], 0),
+        ("command", next) if !matches!(next, Some("-v" | "-V")) => (1, &[], 0),
+        ("npx" | "bunx" | "pnpx", _) => (1, &["-p", "--package", "-c", "--call"], 0),
+        ("pnpm" | "yarn", Some("dlx" | "exec")) | ("npm", Some("exec")) | ("bun", Some("x")) => {
+            (2, &["-p", "--package"], 0)
+        }
+        _ => return None,
+    })
+}
+
 /// La commande lue depuis son programme : préfixes retirés, chemin réduit au nom. `None` pour
-/// une recherche (`which`, `command -v`, `type`) ou une commande vide.
-fn command_subject(command: &str) -> Option<String> {
+/// une recherche (`which`, `command -v`, `type`) ou une commande vide. Le texte d'un
+/// `bash -c`, `sh -c`, `zsh -c` ou `eval` est ajouté à `inner`, pour être lu comme une ligne.
+fn command_subject(command: &str, inner: &mut Vec<String>) -> Option<String> {
     let command = command.trim_start_matches(['(', '{', ' ', '\t']);
     let words = words(command);
     let text = |at: usize| words.get(at).map(|w| w.text.as_str());
     let mut at = 0;
     loop {
         let word = text(at)?;
-        let next = text(at + 1);
-        let skip = match word {
-            w if is_assignment(w) => 1,
-            "sudo" | "time" | "env" | "npx" | "bunx" | "pnpx" | "exec" | "nohup" => 1,
-            "pnpm" | "yarn" if next == Some("dlx") => 2,
-            "npm" if next == Some("exec") => 2,
-            // Options d'un préfixe déjà retiré (`npx -y`, `sudo -E`, `env -i`, `--`).
-            w if at > 0 && w.starts_with('-') => 1,
-            _ => 0,
-        };
-        if skip == 0 {
-            break;
+        if is_assignment(word) {
+            at += 1;
+            continue;
         }
-        at += skip;
+        let Some((length, valued, positional)) = prefix(word, text(at + 1)) else {
+            break;
+        };
+        at += length;
+        // Options du préfixe (`npx -y`, `sudo -u root`, `nice -n 10`, `--`).
+        while let Some(option) = text(at).filter(|w| w.starts_with('-') && w.len() > 1) {
+            at += if valued.contains(&option) { 2 } else { 1 };
+            if option == "--" {
+                break;
+            }
+        }
+        at += positional;
     }
     let program = &words[at];
-    match program.text.as_str() {
+    let name = program.text.rsplit('/').next().unwrap_or(&program.text);
+    match name {
         "which" | "type" => return None,
-        "command" if matches!(text(at + 1), Some("-v" | "-V")) => return None,
+        "command" => return None,
+        "eval" => inner.push(
+            words[at + 1..]
+                .iter()
+                .map(|w| w.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" "),
+        ),
+        "bash" | "sh" | "zsh" | "dash" | "ksh" => {
+            // `-c`, `-lc`, `-ec` : le mot qui suit est une ligne de commandes.
+            let flag = words[at + 1..].iter().position(|w| {
+                w.text.starts_with('-')
+                    && !w.text.starts_with("--")
+                    && w.text[1..].chars().all(|c| c.is_ascii_alphabetic())
+                    && w.text.contains('c')
+            });
+            if let Some(script) = flag.and_then(|f| words.get(at + 1 + f + 1)) {
+                inner.push(script.text.clone());
+            }
+        }
         _ => {}
     }
-    let name = program.text.rsplit('/').next().unwrap_or(&program.text);
     Some(format!("{}{}", name, &command[program.end..]))
 }
 
@@ -1093,10 +1246,12 @@ mod tests {
     fn sample() -> HashMap<String, ServerRouting> {
         routing(json!({
             "cf-orchestrator": { "command": "x", "routes": [
-                { "tool": "Bash", "match": "wrangler\\s+(deploy|pages)", "use": "deploy", "why": "Deploys are isolated per project." }
+                { "tool": "Bash", "match": "wrangler\\s+(deploy|pages)", "use": "deploy", "why": "Deploys are isolated per project." },
+                { "tool": "Monitor", "match": "wrangler\\s+(deploy|pages)", "use": "deploy" }
             ]},
             "depsonar": { "command": "x", "routes": [
-                { "tool": "Bash", "match": "npm\\s+(outdated|audit)", "use": "depsonar_check" }
+                { "tool": "Bash", "match": "npm\\s+(outdated|audit)", "use": "depsonar_check" },
+                { "tool": "PowerShell", "match": "npm\\s+(outdated|audit)" }
             ]},
             "phonesimulator": { "command": "x", "routes": [
                 { "tool": "Bash", "match": "xcrun\\s+simctl" }
@@ -1175,6 +1330,81 @@ mod tests {
         assert!(bash("type npm").is_empty());
         assert!(bash("wrangler whoami").is_empty());
         assert!(bash("pnpm install").is_empty());
+    }
+
+    #[test]
+    fn enveloppes_et_mots_cles_du_shell() {
+        for line in [
+            "pnpm exec wrangler deploy",
+            "pnpm dlx wrangler deploy",
+            "yarn dlx wrangler deploy",
+            "yarn exec wrangler deploy",
+            "bun x wrangler deploy",
+            "timeout 120 wrangler deploy",
+            "timeout -s KILL 5m npx wrangler deploy",
+            "command wrangler deploy",
+            "nohup wrangler deploy &",
+            "nice -n 10 wrangler deploy",
+            "sudo -u deploy wrangler deploy",
+            "if true; then wrangler deploy; fi",
+            "for d in a b; do wrangler deploy; done",
+            "if false; then :; else wrangler deploy; fi",
+            "if a; then b; elif wrangler deploy; then c; fi",
+            "! wrangler deploy",
+            "{ wrangler deploy; }",
+            "( wrangler deploy )",
+            "while wrangler deploy; do sleep 1; done",
+        ] {
+            assert_eq!(bash(line), ["cf-orchestrator"], "{}", line);
+        }
+        assert!(bash("command -v wrangler").is_empty());
+        assert!(bash("timeout 5 ls").is_empty());
+    }
+
+    #[test]
+    fn lignes_imbriquees_lues_a_leur_tour() {
+        for line in [
+            "bash -c \"cd site && wrangler deploy\"",
+            "sh -c 'npx wrangler deploy'",
+            "zsh -lc 'wrangler deploy'",
+            "/bin/bash -ec \"wrangler pages deploy dist\"",
+            "eval \"wrangler deploy\"",
+            "eval wrangler deploy",
+            "out=$(wrangler deploy 2>&1)",
+            "echo \"$(npx wrangler deploy)\"",
+            "echo `wrangler deploy`",
+            "x=$(echo $(wrangler deploy))",
+        ] {
+            assert_eq!(bash(line), ["cf-orchestrator"], "{}", line);
+        }
+        // Le message d'un commit passé par $(cat <<'EOF' … EOF) reste du texte, même avec une
+        // apostrophe ou une parenthèse seule.
+        assert!(bash(
+            "git commit -m \"$(cat <<'EOF'\nfix(x): don't wrangler deploy (1\nnpm audit\nEOF\n)\""
+        )
+        .is_empty());
+        // Entre guillemets simples, `$(…)` n'est pas exécuté.
+        assert!(bash("echo '$(wrangler deploy)'").is_empty());
+        // `$((…))` est un calcul.
+        assert!(bash("echo $((1 + 2))").is_empty());
+        assert!(bash("bash -c 'ls -la'").is_empty());
+    }
+
+    #[test]
+    fn monitor_et_powershell_lus_comme_bash() {
+        assert_eq!(
+            routed("Monitor", json!({ "command": "cd x && wrangler deploy" })),
+            ["cf-orchestrator"]
+        );
+        assert_eq!(
+            routed(
+                "PowerShell",
+                json!({ "command": "npm audit; Get-ChildItem" })
+            ),
+            ["depsonar"]
+        );
+        assert!(routed("Monitor", json!({ "ws": { "url": "wss://x" } })).is_empty());
+        assert!(HOOK_MATCHER.contains("Monitor|PowerShell"));
     }
 
     #[test]
