@@ -25,6 +25,10 @@
   and your servers run <b>once, sandboxed</b>, shared by Cursor, Claude, Windsurf and VS Code.
 </p>
 
+<p align="center">
+  <img src="docs/assets/demo.gif" alt="McpHub demo: 7 MCP servers and 127 tools behind 3 tools; the agent searches, finds github/list_issues and calls it; the dashboard shows 97% of the context saved" width="100%"/>
+</p>
+
 **Quick start** (macOS and Linux): install the binary, then connect Claude Code, Cursor and the Claude desktop app in one step.
 
 ```bash
