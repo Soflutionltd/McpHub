@@ -321,34 +321,54 @@ pub fn bash_commands(line: &str) -> Vec<String> {
         .collect()
 }
 
-/// Découpe sur `&&`, `||`, `;`, `|`, `&` et les retours à la ligne, hors guillemets.
+/// Découpe sur `&&`, `||`, `;`, `|`, `&` et les retours à la ligne, hors guillemets. Le corps
+/// d'un here-document (`<<EOF`, `<<'EOF'`, `<<"EOF"`, `<<-EOF`) est du texte, pas des
+/// commandes : il est sauté jusqu'à sa ligne de fin.
 fn split_commands(line: &str) -> Vec<&str> {
-    let bytes = line.as_bytes();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let at = |i: usize| chars.get(i).map(|&(_, c)| c);
+    let offset = |i: usize| chars.get(i).map_or(line.len(), |&(o, _)| o);
     let mut parts = Vec::new();
+    let mut heredocs: Vec<(String, bool)> = Vec::new();
     let (mut start, mut i) = (0, 0);
     let (mut single, mut double) = (false, false);
-    while i < bytes.len() {
-        let c = bytes[i];
+    while let Some(c) = at(i) {
         if single {
-            single = c != b'\'';
-        } else if c == b'\\' {
+            single = c != '\'';
+        } else if c == '\\' {
             i += 1;
         } else if double {
-            double = c != b'"';
-        } else if c == b'\'' {
+            double = c != '"';
+        } else if c == '\'' {
             single = true;
-        } else if c == b'"' {
+        } else if c == '"' {
             double = true;
-        } else if matches!(c, b';' | b'|' | b'&' | b'\n') && !is_redirection(bytes, i) {
-            parts.push(&line[start..i]);
-            if i + 1 < bytes.len() && matches!((c, bytes[i + 1]), (b'&', b'&') | (b'|', b'|')) {
+        } else if c == '<' && at(i + 1) == Some('<') && at(i + 2) == Some('<') {
+            // `<<<` : une chaîne sur la même ligne, pas un here-document.
+            i += 3;
+            continue;
+        } else if c == '<' && at(i + 1) == Some('<') {
+            let (delimiter, strip_tabs, next) = heredoc_delimiter(&chars, i + 2);
+            if let Some(delimiter) = delimiter {
+                heredocs.push((delimiter, strip_tabs));
+            }
+            i = next;
+            continue;
+        } else if matches!(c, ';' | '|' | '&' | '\n') && !is_redirection(&chars, i) {
+            parts.push(&line[offset(start)..offset(i)]);
+            if matches!((c, at(i + 1)), ('&', Some('&')) | ('|', Some('|'))) {
                 i += 1;
+            }
+            if c == '\n' && !heredocs.is_empty() {
+                i = skip_heredoc_bodies(&chars, i + 1, std::mem::take(&mut heredocs));
+                start = i;
+                continue;
             }
             start = i + 1;
         }
         i += 1;
     }
-    parts.push(&line[start.min(line.len())..]);
+    parts.push(&line[offset(start).min(line.len())..]);
     parts
         .into_iter()
         .map(str::trim)
@@ -356,12 +376,71 @@ fn split_commands(line: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Fin d'un here-document qui commence à `i` (juste après `<<`) : son délimiteur sans
+/// guillemets, s'il retire les tabulations (`<<-`), et la position après le délimiteur.
+fn heredoc_delimiter(chars: &[(usize, char)], mut i: usize) -> (Option<String>, bool, usize) {
+    let at = |i: usize| chars.get(i).map(|&(_, c)| c);
+    let strip_tabs = at(i) == Some('-');
+    if strip_tabs {
+        i += 1;
+    }
+    while matches!(at(i), Some(' ' | '\t')) {
+        i += 1;
+    }
+    let mut delimiter = String::new();
+    let mut quote: Option<char> = None;
+    while let Some(c) = at(i) {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), c) => delimiter.push(c),
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => {
+                if let Some(escaped) = at(i + 1) {
+                    delimiter.push(escaped);
+                    i += 1;
+                }
+            }
+            (None, c) if c.is_whitespace() || ";|&<>()".contains(c) => break,
+            (None, c) => delimiter.push(c),
+        }
+        i += 1;
+    }
+    ((!delimiter.is_empty()).then_some(delimiter), strip_tabs, i)
+}
+
+/// Saute, à partir du début de ligne `i`, les corps des here-documents en attente, chacun
+/// jusqu'à la ligne qui ne contient que son délimiteur. Rend la position qui suit.
+fn skip_heredoc_bodies(
+    chars: &[(usize, char)],
+    mut i: usize,
+    heredocs: Vec<(String, bool)>,
+) -> usize {
+    for (delimiter, strip_tabs) in heredocs {
+        while i < chars.len() {
+            let end = (i..chars.len())
+                .find(|&j| chars[j].1 == '\n')
+                .unwrap_or(chars.len());
+            let text: String = chars[i..end].iter().map(|&(_, c)| c).collect();
+            let text = if strip_tabs {
+                text.trim_start_matches('\t')
+            } else {
+                text.as_str()
+            };
+            i = end + 1;
+            if text.trim_end() == delimiter {
+                break;
+            }
+        }
+    }
+    i.min(chars.len())
+}
+
 /// `&` ou `|` d'une redirection (`2>&1`, `&>fichier`, `>|fichier`) : pas un séparateur.
-fn is_redirection(bytes: &[u8], i: usize) -> bool {
-    let previous = i.checked_sub(1).map(|p| bytes[p]);
-    let next = bytes.get(i + 1).copied();
-    matches!(bytes[i], b'&' | b'|') && matches!(previous, Some(b'>' | b'<'))
-        || bytes[i] == b'&' && next == Some(b'>')
+fn is_redirection(chars: &[(usize, char)], i: usize) -> bool {
+    let at = |i: usize| chars.get(i).map(|&(_, c)| c);
+    let previous = i.checked_sub(1).and_then(at);
+    matches!(at(i), Some('&' | '|')) && matches!(previous, Some('>' | '<'))
+        || at(i) == Some('&') && at(i + 1) == Some('>')
 }
 
 /// Un mot d'une commande : sa fin dans le texte (octets, toujours sur une limite de
@@ -1096,6 +1175,29 @@ mod tests {
         assert!(bash("type npm").is_empty());
         assert!(bash("wrangler whoami").is_empty());
         assert!(bash("pnpm install").is_empty());
+    }
+
+    #[test]
+    fn corps_de_here_document_jamais_lu_comme_des_commandes() {
+        assert!(bash("cat > f <<'EOF'\nwrangler deploy docs\nEOF").is_empty());
+        assert!(bash("git commit -F - <<'EOF'\nnpm audit fix notes\nEOF").is_empty());
+        assert!(bash("cat <<EOF > notes\nxcrun simctl list\nEOF\n").is_empty());
+        assert!(bash("cat <<\"END\"\nnpm outdated\nEND").is_empty());
+        assert!(bash("cat <<-EOF\n\twrangler deploy\n\tEOF").is_empty());
+        assert!(bash("cat <<\\EOF\nwrangler deploy\nEOF").is_empty());
+        // Ce qui suit la ligne de fin est de nouveau lu.
+        assert_eq!(
+            bash("cat > f <<'EOF'\nwrangler deploy\nEOF\nwrangler deploy"),
+            ["cf-orchestrator"]
+        );
+        assert_eq!(
+            bash("cat <<A <<B\nnpm audit\nA\nwrangler deploy\nB\nnpm audit"),
+            ["depsonar"]
+        );
+        // `<<<` est une chaîne, pas un here-document ; la commande suivante est lue.
+        assert_eq!(bash("grep x <<< \"y\"\nnpm audit"), ["depsonar"]);
+        // Délimiteur jamais trouvé : tout le reste est du texte.
+        assert!(bash("cat <<EOF\nwrangler deploy").is_empty());
     }
 
     #[test]
