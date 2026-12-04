@@ -665,6 +665,8 @@ struct Instance {
     in_flight: AtomicUsize,
     /// Le serveur a demandé à l'`initialize` d'être prévenu des conversations terminées.
     session_events: AtomicBool,
+    /// Le serveur a déclaré l'extension des skills, et sa configuration permet de les relayer.
+    offers_skills: AtomicBool,
 }
 
 /// Compte un appel en cours, y compris si son futur est abandonné (délai dépassé).
@@ -689,6 +691,7 @@ impl Instance {
             link,
             in_flight: AtomicUsize::new(0),
             session_events: AtomicBool::new(false),
+            offers_skills: AtomicBool::new(false),
         }
     }
 
@@ -1631,6 +1634,38 @@ impl ChildManager {
         }
     }
 
+    /// Serveurs dont la configuration permet de relayer les skills (`serveSkills`), triés. Les
+    /// instances de tenant n'en font pas partie : leurs consignes ne vont qu'au tenant.
+    pub async fn skill_servers(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .configs
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, config)| config.serve_skills && config.tenant.is_none())
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Démarre le serveur s'il ne tourne pas et dit s'il a déclaré l'extension des skills.
+    pub async fn offers_skills(&self, server_name: &str) -> Result<bool, String> {
+        self.start_server(server_name).await?;
+        let resolved = self
+            .resolve_internal(server_name)
+            .await
+            .ok_or_else(|| format!("Unknown server: {}", server_name))?;
+        let pool = self
+            .pool(&resolved)
+            .await
+            .ok_or_else(|| format!("Server not running: {}", server_name))?;
+        Ok(pool
+            .procs
+            .iter()
+            .any(|p| p.offers_skills.load(Ordering::SeqCst)))
+    }
+
     /// Méthodes de lecture (prompts/get, resources/read, ping) : un nouvel essai après une
     /// coupure est sans effet de bord.
     pub async fn call_method(
@@ -2109,7 +2144,22 @@ fn client_capabilities(config: &ServerConfig) -> serde_json::Value {
         }
         capabilities["experimental"] = experimental;
     }
+    if config.serve_skills {
+        // Avant la révision 2026-07-28, une extension se négocie par ce champ de l'`initialize`.
+        capabilities["extensions"] = serde_json::json!({ SKILLS_EXTENSION: {} });
+    }
     capabilities
+}
+
+/// Extension MCP des skills (SEP-2640) : `skills/list`, puis `resources/read` sur leurs fichiers.
+pub const SKILLS_EXTENSION: &str = "io.modelcontextprotocol/skills";
+
+/// Le serveur annonce l'extension des skills dans sa réponse à l'`initialize`.
+fn declares_skills(init_result: &serde_json::Value) -> bool {
+    init_result
+        .pointer("/capabilities/extensions")
+        .and_then(|extensions| extensions.get(SKILLS_EXTENSION))
+        .is_some_and(|value| !value.is_null() && value.as_bool() != Some(false))
 }
 
 async fn initialize(
@@ -2156,6 +2206,10 @@ async fn initialize(
             .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
     proc.session_events
         .store(wants_session_events, Ordering::SeqCst);
+    proc.offers_skills.store(
+        config.serve_skills && declares_skills(&init_result),
+        Ordering::SeqCst,
+    );
 
     proc.notify("notifications/initialized", serde_json::json!({}))
         .await?;
@@ -2441,6 +2495,7 @@ done
             idle_timeout: None,
             launch: Default::default(),
             vault_write: Vec::new(),
+            serve_skills: false,
         }
     }
 
@@ -2569,6 +2624,7 @@ done
             idle_timeout: None,
             launch: Default::default(),
             vault_write: Vec::new(),
+            serve_skills: false,
         }
     }
 
@@ -2774,6 +2830,25 @@ done
         manager.reap_idle().await;
         assert!(manager.pool("warm").await.is_none());
         manager.stop_all().await;
+    }
+
+    #[test]
+    fn skills_negociees_seulement_avec_serve_skills() {
+        let dir = fake_dir("skills-annonce");
+        let without = client_capabilities(&fake_config(&dir, &[], 10));
+        assert!(without.get("extensions").is_none());
+        let with = client_capabilities(&ServerConfig {
+            serve_skills: true,
+            ..fake_config(&dir, &[], 10)
+        });
+        assert!(with["extensions"].get(SKILLS_EXTENSION).is_some());
+
+        let offered = serde_json::json!({"capabilities": {"extensions": {SKILLS_EXTENSION: {}}}});
+        assert!(declares_skills(&offered));
+        assert!(!declares_skills(&serde_json::json!({"capabilities": {}})));
+        assert!(!declares_skills(
+            &serde_json::json!({"capabilities": {"extensions": {SKILLS_EXTENSION: false}}})
+        ));
     }
 
     #[test]

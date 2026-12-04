@@ -2809,6 +2809,23 @@ async fn route(
                 Err(e) => json_err(500, &e),
             },
         },
+        // Les skills que les serveurs livrent (`serveSkills`), relayées aux agents par le client.
+        ("GET", "/api/server-skills") => match proxy {
+            Some(p) => json_ok(p.relayed_skills().await),
+            None => json_ok(json!({"servers": [], "errors": []})),
+        },
+        ("GET", "/api/server-skills/file") => {
+            match (proxy, query_param(&req.path, "server"), query_param(&req.path, "uri")) {
+                (Some(p), Some(server), Some(uri)) => {
+                    match p.read_relayed_skill_file(&server, &uri).await {
+                        Ok(read) => json_ok(read),
+                        Err(e) => json_err(502, &e),
+                    }
+                }
+                (None, _, _) => json_err(503, "the hub is not running its servers"),
+                _ => json_err(400, "server and uri are required"),
+            }
+        }
         ("PUT", "/api/settings") => {
             handle_update_settings(proxy, &req.body, from_dashboard_page(req)).await
         }

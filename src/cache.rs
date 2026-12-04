@@ -137,6 +137,7 @@ mod tests {
             idle_timeout: None,
             launch: Default::default(),
             vault_write: Vec::new(),
+            serve_skills: false,
         }
     }
 
