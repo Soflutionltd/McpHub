@@ -9,6 +9,10 @@ use crate::protocol::ToolDef;
 use crate::untrusted;
 
 const K1: f64 = 1.2;
+/// Share of the best relevance a tool must reach for its usage to count in its rank.
+const USAGE_BAND: f64 = 0.5;
+/// Share of the best relevance a server's tool must reach to count as tied with it.
+const TIE_BAND: f64 = 0.9;
 const B: f64 = 0.75;
 
 #[derive(Debug, Clone)]
@@ -227,6 +231,8 @@ impl SearchEngine {
         }
 
         let mut scores: Vec<(f64, usize)> = Vec::with_capacity(self.docs.len());
+        // Relevance alone (no usage), by tool index: what decides which servers are tied.
+        let mut relevance: HashMap<usize, f64> = HashMap::new();
         let query_lower = query.to_lowercase();
 
         for doc in &self.docs {
@@ -263,24 +269,79 @@ impl SearchEngine {
                 score += 5.0;
             }
 
-            // Usage-based boost: tools called frequently rank higher (within their relevance band).
-            if score > 0.0 && !usage_boost.is_empty() {
-                let key = &self.tools[doc.tool_idx].name;
-                if let Some(&calls) = usage_boost.get(key) {
+            if score > 0.0 {
+                relevance.insert(doc.tool_idx, score);
+                scores.push((score, doc.tool_idx));
+            }
+        }
+
+        // Usage-based boost: tools called frequently rank higher, within their relevance band
+        // only. A much-used tool that barely answers the query (a memory `recall` for "web
+        // search") gets nothing, or its thousands of calls would put it ahead of the tool asked
+        // for.
+        if !usage_boost.is_empty() {
+            let top = scores.iter().map(|(score, _)| *score).fold(0.0, f64::max);
+            for (score, idx) in scores.iter_mut() {
+                if *score < top * USAGE_BAND {
+                    continue;
+                }
+                if let Some(&calls) = usage_boost.get(&self.tools[*idx].name) {
                     if calls > 0 {
-                        score += 1.5 * ((calls + 1) as f64).ln();
+                        *score += 1.5 * ((calls + 1) as f64).ln();
                     }
                 }
-            }
-
-            if score > 0.0 {
-                scores.push((score, doc.tool_idx));
             }
         }
 
         scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
 
+        self.lead_with_the_server_in_use(&mut scores, &relevance, usage_boost);
         scores
+    }
+
+    /// When several servers answer the query about as well as each other (two servers doing the
+    /// same job), the one whose calls have succeeded most often leads: what the user actually
+    /// relies on, rather than whichever describes itself with more of the query's words. Only
+    /// the tools of that tie move; every other result keeps its place.
+    fn lead_with_the_server_in_use(
+        &self,
+        scores: &mut Vec<(f64, usize)>,
+        relevance: &HashMap<usize, f64>,
+        successful_calls: &HashMap<String, u64>,
+    ) {
+        let Some(top) = relevance.values().copied().reduce(f64::max) else {
+            return;
+        };
+        let tied = |idx: &usize| relevance.get(idx).is_some_and(|r| *r >= top * TIE_BAND);
+        let mut successes: HashMap<&str, u64> = HashMap::new();
+        for (_, idx) in scores.iter().filter(|(_, idx)| tied(idx)) {
+            successes
+                .entry(self.tools[*idx].server_name.as_str())
+                .or_default();
+        }
+        if successes.len() < 2 {
+            return;
+        }
+        for tool in &self.tools {
+            if let Some(count) = successes.get_mut(tool.server_name.as_str()) {
+                *count += successful_calls.get(&tool.name).copied().unwrap_or(0);
+            }
+        }
+        // The first result's server wins a tie in successes, so nothing moves without a reason.
+        let first = self.tools[scores[0].1].server_name.as_str();
+        let leader = successes
+            .iter()
+            .max_by_key(|(server, count)| (**count, **server == first, std::cmp::Reverse(**server)))
+            .map(|(server, _)| server.to_string())
+            .expect("two servers at least");
+        if leader == first {
+            return;
+        }
+        let (mut front, back): (Vec<_>, Vec<_>) = scores
+            .drain(..)
+            .partition(|(_, idx)| tied(idx) && self.tools[*idx].server_name == leader);
+        front.extend(back);
+        *scores = front;
     }
 
     /// Return all indexed tools belonging to a specific server.
@@ -453,6 +514,98 @@ static STOPWORDS: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLo
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn tool_on(server: &str, name: &str, description: &str) -> IndexedTool {
+        IndexedTool {
+            name: format!("{}__{}", server, name),
+            original_name: name.to_string(),
+            server_name: server.to_string(),
+            description: description.to_string(),
+            tool_def: ToolDef {
+                name: name.to_string(),
+                description: description.to_string(),
+                input_schema: json!({"type": "object"}),
+                ..Default::default()
+            },
+            untrusted_output: false,
+        }
+    }
+
+    fn first_server(engine: &SearchEngine, query: &str, usage: &HashMap<String, u64>) -> String {
+        engine.search_scored(query, None, usage)[0]
+            .1
+            .server_name
+            .clone()
+    }
+
+    #[test]
+    fn a_server_intent_finds_tools_that_do_not_say_it() {
+        let tools = || {
+            vec![
+                tool_on("phone", "sim_screenshot", "A JPEG of the screen"),
+                tool_on("xcode", "screenshot", "Capture a simulator screenshot"),
+            ]
+        };
+        let mut engine = SearchEngine::new();
+        engine.build_index(tools());
+        let none = HashMap::new();
+        assert_eq!(
+            first_server(&engine, "iOS simulator screenshot", &none),
+            "xcode"
+        );
+
+        engine.set_intents(HashMap::from([(
+            "phone".to_string(),
+            "iOS Simulator, iPhone, Android: tap, screenshot, record".to_string(),
+        )]));
+        engine.build_index(tools());
+        assert_eq!(
+            first_server(&engine, "iOS simulator screenshot", &none),
+            "phone"
+        );
+        // Indexed, never shown.
+        let shown = engine
+            .find_tool("phone", "sim_screenshot")
+            .expect("indexed");
+        assert!(!shown.description.contains("iPhone"));
+    }
+
+    #[test]
+    fn the_server_in_use_leads_a_tie_and_only_a_tie() {
+        let mut engine = SearchEngine::new();
+        engine.build_index(vec![
+            tool_on("searcher", "web_search", "Search the web"),
+            tool_on("crawler", "crawl_search", "Search the web and read pages"),
+            tool_on("memory", "recall", "Recall saved notes about the web"),
+        ]);
+        let none = HashMap::new();
+        let leader = first_server(&engine, "web search", &none);
+        let other = if leader == "searcher" {
+            "crawler"
+        } else {
+            "searcher"
+        };
+
+        // Two servers doing the same job: the one whose calls succeed leads.
+        let used = HashMap::from([(
+            format!(
+                "{other}__{}",
+                if other == "searcher" {
+                    "web_search"
+                } else {
+                    "crawl_search"
+                }
+            ),
+            40,
+        )]);
+        assert_eq!(first_server(&engine, "web search", &used), other);
+
+        // A much-used server that answers the query far less well does not jump ahead.
+        let memory = HashMap::from([("memory__recall".to_string(), 5000)]);
+        let ranked = engine.search_scored("web search", None, &memory);
+        let position = ranked.iter().position(|(_, t)| t.server_name == "memory");
+        assert!(position.is_none_or(|p| p > 0), "{ranked:?}");
+    }
 
     fn mock_tool(name: &str, desc: &str) -> IndexedTool {
         IndexedTool {
