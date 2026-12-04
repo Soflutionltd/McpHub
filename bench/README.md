@@ -45,3 +45,14 @@ Options : `--tasks 1-lookup,4-big-filter`, `--modes direct,mcphub`, `--effort me
 - Les deux modes utilisent le cache de prompt de l'API, comme les clients courants.
 - Les résultats varient d'une exécution à l'autre : d'où les répétitions, et la publication des
   résultats bruts dans `results/`.
+
+## Dans Claude Code
+
+`claude_code.py` mesure Claude Code lui-même (`claude -p`, comptes de tokens rendus par Claude Code) :
+sans serveur MCP, serveurs branchés en direct avec et sans la recherche d'outils de Claude Code, puis
+McpHub. La tâche (lister un dossier de 7 fichiers par un outil MCP) a une réponse vérifiée. Résultats
+publiés dans le README principal (section *Token savings*).
+
+```bash
+python3 bench/claude_code.py --direct direct.json --hub hub.json --reps 5
+```

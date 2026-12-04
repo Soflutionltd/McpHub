@@ -432,7 +432,17 @@ A named instance never imports the servers declared in your editors, refuses the
 
 In a client that loads every tool schema into every conversation, dozens of MCP servers cost a lot: on the setup above (35 servers, 928 tools) the definitions alone are over a million tokens, more than any context window. McpHub replaces them with three small tools and loads a schema only when the agent actually needs it.
 
-**What that figure is, and is not.** It is the size of the tool definitions, measured on the author's own setup, compared with loading all of them. It is not what you save in every client: [Claude Code](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search) and [Cursor](https://cursor.com/blog/dynamic-context-discovery) now defer MCP tool definitions themselves, so there the token saving is small. The `mcphub_savings` tool reports the comparison for your own servers.
+**What that figure is, and is not.** It is the size of the tool definitions, measured on the author's own setup, compared with loading all of them. It is not what you save in every client: [Claude Code](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search) and [Cursor](https://cursor.com/blog/dynamic-context-discovery) now defer MCP tool definitions themselves, so there the saving is smaller (measured below). The `mcphub_savings` tool reports the comparison for your own servers.
+
+**Measured in Claude Code, which defers tool definitions.** Claude Code 2.1.334 (Opus 5.5), 14 local MCP servers (254 tools) plugged in directly, against the same machine with McpHub (45 servers behind it). Token counts are the ones Claude Code reports itself (`claude -p --output-format json`), 5 fresh sessions per case, median; every run of a case gave the same count within 0.02 %.
+
+| Input tokens | No MCP server | Direct, with tool search (default) | Direct, without tool search | McpHub |
+|---|---:|---:|---:|---:|
+| First message, no tool called | 62,439 | 72,452 | 192,729 | **63,392** |
+| Cost of the servers in that message | | +10,013 | +130,290 | **+953** |
+| A task through an MCP tool (list a folder, 2 to 3 turns, input summed over the turns) | fails: no tool | 219,547 | 385,770 | **192,181** |
+
+Even with Claude Code's own deferral, the servers cost 10× fewer tokens per message through McpHub, and the task 12 % fewer; against a client that loads every definition, 137× and 50 %. The answer was right in 5 of 5 runs of every case with an MCP server. The baseline (62,439) is the author's own Claude Code setup (rules, skills, plugins): yours differs, the differences do not. Reproduce it with `bench/claude_code.py`.
 
 What McpHub adds in every client, deferred definitions or not: each server runs once for all your apps instead of once per app, its secrets leave your settings files for the system keychain, it runs in a sandbox, a tool whose definition changes is quarantined, and every call is recorded.
 
