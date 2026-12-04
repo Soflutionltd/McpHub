@@ -295,12 +295,12 @@ impl Subject {
             "WebFetch" => Subject::Text(field("url").unwrap_or_default()),
             "WebSearch" => Subject::Text(field("query").unwrap_or_default()),
             "Agent" | "Task" => Subject::Text(field("subagent_type").unwrap_or_default()),
-            "mcp__McpHub__mcphub_call" => Subject::HubCalls(hub_call(input).into_iter().collect()),
+            "mcp__McpHub__mcphub_call" => Subject::HubCalls(hub_call(input)),
             "mcp__McpHub__mcphub_batch" => Subject::HubCalls(
                 input
                     .get("calls")
                     .and_then(Value::as_array)
-                    .map(|calls| calls.iter().filter_map(hub_call).collect())
+                    .map(|calls| calls.iter().flat_map(hub_call).collect())
                     .unwrap_or_default(),
             ),
             "mcp__McpHub__mcphub_run" => {
@@ -341,11 +341,25 @@ impl Subject {
     }
 }
 
-/// `{ server, tool }` d'un appel McpHub → (serveur, `serveur/outil`).
-fn hub_call(call: &Value) -> Option<(String, String)> {
-    let server = call.get("server")?.as_str()?;
-    let tool = call.get("tool").and_then(Value::as_str).unwrap_or("");
-    Some((server.to_string(), format!("{}/{}", server, tool)))
+/// `{ server, tool }` d'un appel McpHub → (serveur, `serveur/outil`), comme McpHub le lira :
+/// `tool` écrit `serveur.outil` sans `server`, et l'outil aussi sous son nom en minuscules avec
+/// `_` pour `-` (McpHub appelle l'outil qui ne diffère que par la casse ou les tirets), pour
+/// qu'une route écrite sur le vrai nom le voie.
+fn hub_call(call: &Value) -> Vec<(String, String)> {
+    let named = call.get("tool").and_then(Value::as_str).unwrap_or("");
+    let (server, tool) = match call.get("server").and_then(Value::as_str) {
+        Some(server) => (server, named),
+        None => match crate::signature::split_qualified(named) {
+            Some(split) => split,
+            None => return Vec::new(),
+        },
+    };
+    let mut calls = vec![(server.to_string(), format!("{}/{}", server, tool))];
+    let folded = tool.to_lowercase().replace('-', "_");
+    if folded != tool {
+        calls.push((server.to_string(), format!("{}/{}", server, folded)));
+    }
+    calls
 }
 
 /// Appels `call('serveur', 'outil'` d'un script `mcphub_run` (au mieux : textes littéraux).
@@ -1636,6 +1650,22 @@ mod tests {
             json!({ "server": "rocketwright", "tool": "fl_open" })
         )
         .is_empty());
+        // `serveur.outil` sans `server`, et un outil écrit avec d'autres tirets ou casse : la
+        // route voit l'appel que McpHub fera.
+        for tool in ["chrome-research.click", "chrome-research/click"] {
+            assert_eq!(
+                routed("mcp__McpHub__mcphub_call", json!({ "tool": tool })),
+                ["rocketwright"]
+            );
+        }
+        assert_eq!(
+            routed(
+                "mcp__McpHub__mcphub_call",
+                json!({ "server": "supabase", "tool": "FL-Open" })
+            ),
+            ["rocketwright"]
+        );
+        assert!(routed("mcp__McpHub__mcphub_call", json!({ "tool": "click" })).is_empty());
         assert_eq!(
             routed(
                 "mcp__McpHub__mcphub_batch",
