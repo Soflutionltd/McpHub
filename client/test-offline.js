@@ -30,6 +30,45 @@ const unknownServers = new Map();
 const skillsNoticeLine =
   'The user has 3 agent skills (playbooks) this app does not load by itself. List them: mcphub_call server "mcphub", tool "skills_list". Before a task one of them covers, read it: tool "skill_read", arguments {"name":"<skill>"}.';
 
+// The arguments of db/read_row as the schema cache holds them, with what a server writes around
+// them, and those of a tool with nested fields, as the daemon joins them to a refused call.
+const readRowSchema = {
+  $schema: 'http://json-schema.org/draft-07/schema#',
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    id: { type: 'integer', description: 'Row number.', minimum: -9007199254740991, maximum: 9007199254740991 },
+    columns: { type: 'array', items: { type: 'string', title: 'Column' }, default: [] }
+  },
+  required: ['id']
+};
+const actSchema = {
+  type: 'object',
+  properties: {
+    actions: {
+      type: 'array',
+      description: 'Steps, in order.',
+      items: {
+        type: 'object',
+        properties: {
+          do: { type: 'string', enum: ['click', 'fill'], description: 'What to do.' },
+          title: { type: 'string', description: 'A field named like a schema keyword.' }
+        },
+        required: ['do']
+      }
+    },
+    snapshot: { type: 'boolean', title: 'Snapshot' }
+  },
+  required: ['actions']
+};
+const refusedArgument = {
+  code: -32602,
+  message: "Unknown argument 'steps' for db/act: nothing was executed. Accepted arguments: actions, snapshot.",
+  data: { server: 'db', tool: 'act', unknown_arguments: ['steps'], inputSchema: actSchema }
+};
+const invalidRowId =
+  'MCP error -32602: Input validation error: Invalid arguments for tool read_row: Invalid input: expected number, received string at id';
+
 function fakeHub() {
   const hub = new McpServer({ name: 'fake-hub', version: '1.0.0' });
   hub.registerTool(
@@ -55,6 +94,21 @@ function fakeHub() {
         return { content: [{ type: 'text', text: `Unknown server: ${args.server}` }], isError: true };
       }
       if (args.tool === 'send_email') return new Promise(() => {});
+      // The daemon refuses an argument the tool does not declare: sent as a JSON-RPC error.
+      if (args.tool === 'act' && 'steps' in (args.arguments ?? {})) {
+        return { content: [], _meta: { jsonRpcError: refusedArgument } };
+      }
+      if (args.tool === 'huge' && 'steps' in (args.arguments ?? {})) {
+        const inputSchema = args.arguments.steps;
+        return { content: [], _meta: { jsonRpcError: { ...refusedArgument, data: { inputSchema } } } };
+      }
+      // The server itself refuses a value: a tool error, with nothing joined by the daemon.
+      if (args.tool.toLowerCase() === 'read_row' && typeof args.arguments?.id === 'string') {
+        return { content: [{ type: 'text', text: invalidRowId }], isError: true };
+      }
+      if (args.tool === 'failing_report') {
+        return { content: [{ type: 'text', text: 'upstream answered HTTP 500' }], isError: true };
+      }
       if (args.tool === 'slow_report') {
         await new Promise((resolve) => setTimeout(resolve, 600));
         return { content: [{ type: 'text', text: 'report ready' }] };
@@ -157,6 +211,13 @@ const http = createServer(async (req, res) => {
     );
   } else if (url.pathname === '/sse') {
     const transport = new SSEServerTransport('/message', res);
+    // The daemon answers a call it refuses with a JSON-RPC error that carries data. McpServer
+    // only makes tool results: a result marked for it leaves as that error.
+    const send = transport.send.bind(transport);
+    transport.send = (message, options) => {
+      const error = message.result?._meta?.jsonRpcError;
+      return send(error ? { jsonrpc: '2.0', id: message.id, error } : message, options);
+    };
     transports.set(transport.sessionId, transport);
     await fakeHub().connect(transport);
   } else if (url.pathname === '/message') {
@@ -233,7 +294,9 @@ await mkdir(join(home, 'agents', 'skills', 'draft'));
 await writeFile(join(home, 'agents', '.manifest.json'), JSON.stringify({ tools: ['claude'] }));
 await writeFile(
   join(home, 'schema-cache.json'),
-  JSON.stringify({ servers: { db: [{ name: 'read_row', description: 'Read one row.' }] } })
+  JSON.stringify({
+    servers: { db: [{ name: 'read_row', description: 'Read one row.', inputSchema: readRowSchema }] }
+  })
 );
 
 const client = new Client({ name: 'mcphub-offline-test', version: '1.0.0' });
@@ -520,6 +583,97 @@ try {
     arguments: { server: 'mcphub', tool: 'read_result', arguments: { handle: skillHandle, offset: 1000 } }
   });
   assert.match(text(skillRest), /step step /);
+
+  // An argument error comes back with the tool's input schema, so the next call is the right
+  // one: the schema the daemon joins to a call it refuses, without what does not help to write
+  // a call. A field named like a schema keyword is still a field.
+  const refusedCall = await client.callTool(call('act', { arguments: { steps: [{ click: 'e2' }] } }));
+  assert.equal(refusedCall.isError, true);
+  assert.equal(refusedCall.content[0].text, `MCP error -32602: ${refusedArgument.message}`);
+  assert.equal(
+    refusedCall.content[1].text,
+    `Input schema of db/act: ${JSON.stringify({
+      type: 'object',
+      properties: {
+        actions: {
+          type: 'array',
+          description: 'Steps, in order.',
+          items: {
+            type: 'object',
+            properties: {
+              do: { type: 'string', enum: ['click', 'fill'], description: 'What to do.' },
+              title: { type: 'string', description: 'A field named like a schema keyword.' }
+            },
+            required: ['do']
+          }
+        },
+        snapshot: { type: 'boolean' }
+      },
+      required: ['actions']
+    })}`
+  );
+  // A validation error the server itself returns: the schema of the schema cache, whatever the
+  // spelling of the server and the case of the tool.
+  const leanRowSchema =
+    '{"type":"object","properties":{"id":{"type":"integer","description":"Row number."},"columns":{"type":"array","items":{"type":"string"}}},"required":["id"]}';
+  for (const [server, tool] of [
+    ['db', 'read_row'],
+    ['DB', 'Read_Row']
+  ]) {
+    const invalidValue = await client.callTool({
+      name: 'mcphub_call',
+      arguments: { server, tool, arguments: { id: 'seven' } }
+    });
+    assert.equal(invalidValue.isError, true);
+    assert.deepEqual(
+      invalidValue.content.map((item) => item.text),
+      [invalidRowId, `Input schema of ${server}/${tool}: ${leanRowSchema}`]
+    );
+  }
+  // In a batch, with the error of its call.
+  const batchedError = JSON.parse(
+    text(
+      await client.callTool({
+        name: 'mcphub_batch',
+        arguments: { calls: [{ id: 'row', server: 'db', tool: 'read_row', arguments: { id: 'seven' } }] }
+      })
+    )
+  ).results[0];
+  assert.equal(batchedError.ok, false);
+  assert.equal(batchedError.result, `${invalidRowId}\nInput schema of db/read_row: ${leanRowSchema}`);
+  // Not an argument error, or a tool the cache does not know: the error as it is.
+  const upstream = await client.callTool(call('failing_report'));
+  assert.deepEqual(upstream.content, [{ type: 'text', text: 'upstream answered HTTP 500' }]);
+  const uncached = await client.callTool(call('read_row', { server: 'ledger', arguments: { id: 'seven' } }));
+  assert.deepEqual(uncached.content, [{ type: 'text', text: invalidRowId }]);
+  // A schema too long loses the descriptions of its nested fields, then keeps its arguments only.
+  const nestedField = (description) => ({ type: 'string', description });
+  const longSchema = (propertyCount, nestedDescription) => ({
+    type: 'object',
+    properties: Object.fromEntries(
+      Array.from({ length: propertyCount }, (_, index) => [
+        `field_${index}`,
+        {
+          type: 'object',
+          description: `Field ${index}.`,
+          properties: { value: nestedField(nestedDescription) }
+        }
+      ])
+    ),
+    required: ['field_0']
+  });
+  const schemaOf = async (schema) => {
+    const answer = await client.callTool(call('huge', { arguments: { steps: schema } }));
+    return JSON.parse(answer.content[1].text.replace('Input schema of db/huge: ', ''));
+  };
+  const withoutNested = await schemaOf(longSchema(40, 'x'.repeat(200)));
+  assert.equal(withoutNested.properties.field_0.description, 'Field 0.');
+  assert.deepEqual(withoutNested.properties.field_0.properties.value, { type: 'string' });
+  const argumentsOnly = await schemaOf(longSchema(400, 'x'.repeat(200)));
+  assert.equal(Object.keys(argumentsOnly.arguments).length, 400);
+  assert.equal(argumentsOnly.arguments.field_0, 'object');
+  assert.deepEqual(argumentsOnly.required, ['field_0']);
+  assert.match(argumentsOnly.note, /mcphub_search .* expand=true/);
 
   // format toon writes the rows once under one header line.
   const toon = await client.callTool(call('list_rows', { format: 'toon', fields: ['id', 'name'] }));

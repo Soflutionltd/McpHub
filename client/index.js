@@ -1762,6 +1762,8 @@ async function callChildWithSuggestions({
   workingDirectory
 }) {
   let result;
+  // Le schéma de l'outil, que le démon joint à l'erreur d'un appel qu'il refuse ou qui échoue.
+  let refusedSchema;
   try {
     await assertTenantSupport(workingDirectory);
     result = await callHubTool('mcphub_call', {
@@ -1774,9 +1776,14 @@ async function callChildWithSuggestions({
     });
   } catch (error) {
     if (!(error instanceof ProtocolError)) throw error;
+    refusedSchema = error.data?.inputSchema;
     result = errorToResult(error);
   }
-  return withUnknownSuggestions(result, { server, tool, visible });
+  return withArgumentSchema(await withUnknownSuggestions(result, { server, tool, visible }), {
+    server,
+    tool,
+    refusedSchema
+  });
 }
 
 // Cache de schémas du hub, relu seulement quand le fichier change.
@@ -1916,6 +1923,102 @@ async function withUnknownSuggestions(result, { server, tool, visible }) {
   } catch {
     return result;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Schéma joint aux erreurs d'arguments : un agent appelle un outil sans avoir lu
+// son schéma, et une erreur qui ne nomme que l'argument fautif le laisse deviner
+// le reste (trois essais de suite sur le même outil, constaté le 2026-12-04). Le
+// schéma complet part donc avec la première erreur : celui que le démon joint à
+// ses propres erreurs, sinon celui du cache quand c'est le serveur qui a rendu
+// l'erreur de validation.
+// ---------------------------------------------------------------------------
+
+// Une erreur d'arguments telle que les serveurs la disent : code JSON-RPC -32602, validation du
+// SDK TypeScript (zod), de FastMCP (pydantic) ou d'un schéma JSON.
+const argumentErrorPattern =
+  /-32602\b|\binvalid (?:arguments?|params?|parameters?|input)\b|\bvalidation errors?\b|\bunknown (?:arguments?|keys?|fields?|parameters?)\b|\bunrecognized[_ ]keys?\b|\bmissing (?:required )?(?:argument|parameter|field|property)\b|\brequired (?:argument|parameter|field|property)\b|\bexpected \w+, received \w+\b/i;
+// Au-delà, le schéma part sans les descriptions des champs imbriqués, puis réduit à ses arguments.
+const argumentSchemaMaxChars = 6_000;
+// Ce qui n'aide pas à écrire un appel, comme strip_schema du démon (src/proxy.rs).
+const schemaNoiseKeys = new Set([
+  '$schema',
+  '$id',
+  '$comment',
+  'title',
+  'examples',
+  'default',
+  'additionalProperties',
+  'propertyNames'
+]);
+
+// `depth` compte les niveaux de `properties` traversés : 1 pour les arguments de l'outil.
+function leanSchema(schema, nestedDescriptions, depth = 0) {
+  if (Array.isArray(schema)) return schema.map((item) => leanSchema(item, nestedDescriptions, depth));
+  if (schema === null || typeof schema !== 'object') return schema;
+  const lean = {};
+  for (const [key, value] of Object.entries(schema)) {
+    if (schemaNoiseKeys.has(key)) continue;
+    // Bornes des entiers sûrs, que zod ajoute à chaque entier.
+    if ((key === 'maximum' || key === 'minimum') && Math.abs(value) === Number.MAX_SAFE_INTEGER) continue;
+    if (key === 'description' && !nestedDescriptions && depth > 1) continue;
+    if (key === 'properties' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      lean[key] = Object.fromEntries(
+        Object.entries(value).map(([name, property]) => [name, leanSchema(property, nestedDescriptions, depth + 1)])
+      );
+    } else if (['items', 'anyOf', 'oneOf', 'allOf'].includes(key)) {
+      lean[key] = leanSchema(value, nestedDescriptions, depth);
+    } else {
+      lean[key] = value;
+    }
+  }
+  return lean;
+}
+
+function argumentSchemaText(schema) {
+  const full = JSON.stringify(leanSchema(schema, true));
+  if (full.length <= argumentSchemaMaxChars) return full;
+  const compact = JSON.stringify(leanSchema(schema, false));
+  if (compact.length <= argumentSchemaMaxChars) return compact;
+  const properties = schema.properties ?? {};
+  return JSON.stringify({
+    arguments: Object.fromEntries(
+      Object.entries(properties).map(([name, property]) => [name, property?.type ?? 'any'])
+    ),
+    ...(Array.isArray(schema.required) ? { required: schema.required } : {}),
+    note: 'Schema too large to show here: mcphub_search with this server, the tool name as query and expand=true returns it in full.'
+  });
+}
+
+async function cachedInputSchema(server, tool) {
+  try {
+    const servers = await readSchemaServers();
+    const name = Object.keys(servers).find((candidate) => serverKey(candidate) === serverKey(server));
+    const tools = servers[name] ?? [];
+    const found =
+      tools.find((item) => item.name === tool) ??
+      tools.find((item) => String(item.name).toLowerCase() === String(tool).toLowerCase());
+    return found?.inputSchema;
+  } catch {
+    return undefined;
+  }
+}
+
+async function withArgumentSchema(result, { server, tool, refusedSchema }) {
+  if (!result.isError) return result;
+  const text = extractText(result);
+  if (!argumentErrorPattern.test(text) || unknownToolPattern.test(text) || unknownServerPattern.test(text)) {
+    return result;
+  }
+  const schema = refusedSchema ?? (await cachedInputSchema(server, tool));
+  if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) return result;
+  return {
+    ...result,
+    content: [
+      ...(result.content ?? []),
+      { type: 'text', text: `Input schema of ${server}/${tool}: ${argumentSchemaText(schema)}` }
+    ]
+  };
 }
 
 // ---------------------------------------------------------------------------
