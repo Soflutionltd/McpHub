@@ -15,7 +15,7 @@
 //! Seule une rotation qui jette des lignes avant qu'une lecture les ait vues fait perdre des
 //! appels : la page lit les statistiques à chaque ouverture.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
@@ -59,6 +59,9 @@ impl Calls {
 /// Jour (`AAAA-MM-JJ`, UTC) puis serveur.
 pub type Days = BTreeMap<String, BTreeMap<String, Calls>>;
 
+/// Jour puis applications des agents (`clientInfo.name`) vues ce jour-là dans le journal.
+pub type Agents = BTreeMap<String, BTreeSet<String>>;
+
 #[derive(Deserialize)]
 struct AuditLine {
     ts: String,
@@ -66,6 +69,8 @@ struct AuditLine {
     status: String,
     #[serde(default)]
     duration_ms: Option<u64>,
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 fn is_day(text: &str) -> bool {
@@ -77,7 +82,7 @@ fn is_day(text: &str) -> bool {
         })
 }
 
-fn add_audit_file(path: &Path, days: &mut Days) {
+fn add_audit_file(path: &Path, days: &mut Days, mut agents: Option<&mut Agents>) {
     let Ok(file) = std::fs::File::open(path) else {
         return;
     };
@@ -91,6 +96,12 @@ fn add_audit_file(path: &Path, days: &mut Days) {
         };
         if entry.server.is_empty() {
             continue;
+        }
+        if let (Some(agents), Some(agent)) = (agents.as_deref_mut(), &entry.agent) {
+            agents
+                .entry(day.to_string())
+                .or_default()
+                .insert(agent.clone());
         }
         let counts = days
             .entry(day.to_string())
@@ -127,7 +138,7 @@ fn audit_files(hub_dir: &Path) -> Vec<PathBuf> {
 fn from_audit(hub_dir: &Path) -> Days {
     let mut days = Days::new();
     for file in audit_files(hub_dir) {
-        add_audit_file(&file, &mut days);
+        add_audit_file(&file, &mut days, None);
     }
     days
 }
@@ -176,14 +187,30 @@ fn audit_cached(hub_dir: &Path) -> Days {
 /// Les appels par jour : ce qui est déjà noté, complété par le journal. Réécrit
 /// `usage-daily.json` quand le journal a apporté du neuf.
 pub fn calls_by_day(hub_dir: &Path) -> Days {
-    let path = hub_dir.join(ROLLUP_FILE);
-    let saved = read_rollup(&path);
-    let mut days = saved.clone();
     let logged = if cfg!(test) {
         from_audit(hub_dir)
     } else {
         audit_cached(hub_dir)
     };
+    merge_logged(hub_dir, logged)
+}
+
+/// Comme `calls_by_day`, avec les applications des agents par jour, en une seule lecture du
+/// journal : pour le rapport d'usage quotidien (`telemetry.rs`), hors du chemin des appels.
+pub fn calls_and_agents_by_day(hub_dir: &Path) -> (Days, Agents) {
+    let mut logged = Days::new();
+    let mut agents = Agents::new();
+    for file in audit_files(hub_dir) {
+        add_audit_file(&file, &mut logged, Some(&mut agents));
+    }
+    (merge_logged(hub_dir, logged), agents)
+}
+
+/// Ce qui est noté dans `usage-daily.json`, complété par ce que le journal montre.
+fn merge_logged(hub_dir: &Path, logged: Days) -> Days {
+    let path = hub_dir.join(ROLLUP_FILE);
+    let saved = read_rollup(&path);
+    let mut days = saved.clone();
     let oldest = logged.keys().next().cloned();
     for (day, servers) in logged {
         if Some(&day) == oldest.as_ref() {
@@ -345,6 +372,38 @@ mod tests {
             }
         );
         assert_eq!(days["2026-12-03"]["tracker"].calls, 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn les_applications_des_agents_sont_lues_dans_la_meme_passe() {
+        let dir = temp("agents");
+        let with_agent = |ts: &str, agent: &str| {
+            format!(
+                r#"{{"ts":"{}","server":"notes","tool":"t","mode":"m","decision":"allow","policy":"p","status":"ok","duration_ms":5,"agent":"{}"}}"#,
+                ts, agent
+            )
+        };
+        std::fs::write(
+            dir.join("audit.jsonl"),
+            [
+                with_agent("2026-12-02T10:00:00.000Z", "cursor"),
+                with_agent("2026-12-02T11:00:00.000Z", "claude-code"),
+                line("2026-12-02T12:00:00.000Z", "notes", "ok", 5),
+                with_agent("2026-12-03T10:00:00.000Z", "cursor"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        let (days, agents) = calls_and_agents_by_day(&dir);
+        assert_eq!(days["2026-12-02"]["notes"].calls, 3);
+        assert_eq!(
+            agents["2026-12-02"].iter().collect::<Vec<_>>(),
+            ["claude-code", "cursor"]
+        );
+        assert_eq!(agents["2026-12-03"].len(), 1);
+        // Mêmes appels que la lecture de l'onglet Statistiques.
+        assert_eq!(calls_by_day(&dir), days);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
