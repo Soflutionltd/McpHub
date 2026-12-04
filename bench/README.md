@@ -56,3 +56,16 @@ publiés dans le README principal (section *Token savings*).
 ```bash
 python3 bench/claude_code.py --direct direct.json --hub hub.json --reps 5
 ```
+
+## Le bon serveur du premier coup
+
+`routing.py` mesure si l'agent va d'abord vers un serveur capable de faire le travail : 29 serveurs
+publics (748 outils) rejoués d'après `routing/catalog.json` (ils annoncent leurs vrais outils et
+n'exécutent rien), 20 demandes qui ne nomment aucun outil, des sessions `claude -p` neuves sans
+CLAUDE.md, mémoire ni hooks. Serveurs branchés en direct, puis derrière un ou plusieurs binaires
+McpHub isolés. Résultats publiés dans le README principal (section *Does the agent reach the right
+server?*).
+
+```bash
+python3 bench/routing.py --reps 3 --hub main=~/.local/bin/McpHub --hub branch=target/release/McpHub
+```
