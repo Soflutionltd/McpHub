@@ -28,8 +28,9 @@ const SURE_COVERAGE: f64 = 1.0;
 /// Any other server within this share of the best one's relevance must hold every word too:
 /// otherwise the need's words are common ones and the answer is a guess.
 const CLEAR_LEAD: f64 = 0.7;
-/// Below this share of the need's words, the hub has no answer worth a note.
-const LIKELY_COVERAGE: f64 = 0.5;
+/// A note needs more than half of the need's words: one word of two ("outdated", "PDF") is
+/// found in too many tools that do something else.
+const LIKELY_COVERAGE: f64 = 0.6;
 /// How long the hook waits for the hub: well inside Claude Code's hook timeout.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(300);
 const READ_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -101,7 +102,9 @@ pub fn advise(
 
 fn advice_for(need: &Need, hits: &[ServerHit]) -> Option<Advice> {
     match (verdict(hits), need.reach) {
-        (Verdict::Sure(servers), Reach::Refuse) => Some(Advice::Refuse(refusal(&servers))),
+        (Verdict::Sure(servers), Reach::Refuse) => {
+            Some(Advice::Refuse(refusal(&servers, need.query)))
+        }
         (Verdict::Sure(servers), Reach::Hint) => Some(Advice::Note(note(servers[0]))),
         (Verdict::Likely(hit), _) => Some(Advice::Note(note(hit))),
         (Verdict::Unknown, _) => None,
@@ -132,7 +135,7 @@ fn call_text(hit: &ServerHit) -> String {
     )
 }
 
-fn refusal(servers: &[&ServerHit]) -> String {
+fn refusal(servers: &[&ServerHit], query: &str) -> String {
     let mut reason = format!(
         "{} A connected McpHub server does this: {}.",
         DENY_MARKER,
@@ -141,6 +144,11 @@ fn refusal(servers: &[&ServerHit]) -> String {
     if let Some(other) = servers.get(1) {
         reason.push_str(&format!(" It can also be done with {}.", call_text(other)));
     }
+    // The best tool is the search's guess: the server's other tools are one search away.
+    reason.push_str(&format!(
+        " Other tools of that server: mcphub_search {}.",
+        serde_json::json!({ "server": servers[0].server, "query": query })
+    ));
     reason.push_str(
         " If this command is still what the task needs (a case the server does not cover), \
          run it again unchanged: this note is given once per conversation.",
@@ -266,7 +274,7 @@ mod tests {
         assert_eq!(verdict(&twins), Verdict::Sure(vec![&twins[0], &twins[1]]));
         let common_words = [hit("sim", 10.0, 1.0), hit("noise", 8.0, 0.5)];
         assert_eq!(verdict(&common_words), Verdict::Likely(&common_words[0]));
-        let weak = [hit("sim", 10.0, 0.4)];
+        let weak = [hit("sim", 10.0, 0.5)];
         assert_eq!(verdict(&weak), Verdict::Unknown);
         assert_eq!(verdict(&[]), Verdict::Unknown);
     }
@@ -281,6 +289,9 @@ mod tests {
         assert!(reason.contains(r#"{"server":"sim","tool":"sim_tool"}"#));
         assert!(reason.contains(r#"{"server":"twin","tool":"twin_tool"}"#));
         assert!(reason.contains("run it again unchanged"));
+        assert!(
+            reason.contains(r#"mcphub_search {"query":"iOS simulator screenshot","server":"sim"}"#)
+        );
         // A need the dictionary only lets it mention never refuses.
         assert!(matches!(
             advice_for(&need(Reach::Hint), &twins),
