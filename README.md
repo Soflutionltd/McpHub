@@ -799,6 +799,8 @@ Run `McpHub dashboard` (a one-time link opens your browser).
 
 The **Statistics** tab shows what your agents used through McpHub over 7, 30 or 90 days, or since the start: calls, errors, servers used, conversations, the tokens tool results put in the context, what McpHub kept out of it, and both in dollars once you choose a model. A chart per day (calls or tokens) and a table per server (calls, errors, average duration, tokens, cost, tokens kept out, saving), sortable. Under each active server, the Servers tab adds its calls and cost over the last 30 days. Below, the live counters of the running daemon (requests, sessions, latency per server and per tool), which used to be the Metrics tab.
 
+Two sub-tabs read the audit log on this Mac, for the same periods. **Measures**: how well agents' calls go (the share that worked the first time, the mistakes that cost a round trip, the ones McpHub fixed, call times, searches and their tokens). **Failures**: the well-formed calls that failed on the server's side (an error from the tool, a refused connection, no answer in time), per day, per server and grouped by cause, with the latest message of each cause, so you can see what to fix in McpHub or in a server. Both come from `GET /api/quality?since=YYYY-MM-DD`.
+
 Where the figures come from, and what they are worth:
 
 - **Calls** come from the audit log (`audit.jsonl` and its rotated files), one line per call from every McpHub process. What has been read is kept per day in `~/.McpHub/usage-daily.json` (400 days), so history survives the rotation of the log: the tab reads it each time it opens, and lines the rotation drops before any reading are not counted. With the audit log off, calls are not counted per day.

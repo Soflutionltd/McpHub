@@ -767,6 +767,19 @@
     <div class="segmented stats-tabs" role="tablist" aria-label="Statistics">
       <button type="button" role="tab" id="stats-tab-usage" aria-selected="true" aria-controls="stats-usage" onclick="statsSetTab('usage')">Usage</button>
       <button type="button" role="tab" id="stats-tab-measures" aria-selected="false" aria-controls="stats-measures" onclick="statsSetTab('measures')">Measures</button>
+      <button type="button" role="tab" id="stats-tab-failures" aria-selected="false" aria-controls="stats-failures" onclick="statsSetTab('failures')">Failures</button>
+    </div>
+    <div id="stats-failures" role="tabpanel" aria-labelledby="stats-tab-failures" class="hidden">
+      <p class="lede">Calls that were well formed but failed on the server's side: an error from the tool, a refused connection, or no answer in time. Grouped by server and cause, so you can see what to fix in McpHub or in the server. The agents' own mistakes are in Measures.</p>
+      <div class="controls">
+        <div class="segmented" role="group" aria-label="Period">
+          <button type="button" data-measures-period="7" aria-checked="false" onclick="measuresSetPeriod(7)">7 days</button>
+          <button type="button" data-measures-period="30" aria-checked="true" onclick="measuresSetPeriod(30)">30 days</button>
+          <button type="button" data-measures-period="90" aria-checked="false" onclick="measuresSetPeriod(90)">90 days</button>
+          <button type="button" data-measures-period="all" aria-checked="false" onclick="measuresSetPeriod('all')">All</button>
+        </div>
+      </div>
+      <div id="failures-body"></div>
     </div>
     <div id="stats-measures" role="tabpanel" aria-labelledby="stats-tab-measures" class="hidden">
       <p class="lede">How well your agents' calls go through McpHub: the share that works the first time, the mistakes that cost a round trip, the ones McpHub fixed, how long calls take, and what searches cost. When these numbers stop moving, there is nothing left to gain.</p>
@@ -1141,7 +1154,7 @@ function switchView(view){
   const shown=sectionOf(view);
   [...new Set(VIEWS.map(sectionOf))].forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==shown));
   if(view==='tools')renderTools();
-  if(view==='stats'){fetchStats();fetchMetrics();if(statsTab==='measures')fetchMeasures()}
+  if(view==='stats'){fetchStats();fetchMetrics();if(statsTab!=='usage')fetchMeasures()}
   if(view==='clients')fetchClients();
   if(view==='remote')fetchRemote();
   if(view==='library'&&!libLoaded)libSearch();
@@ -2906,11 +2919,11 @@ function renderStats(){
 let statsTab='usage',measuresPeriod=30,measuresData=null,measuresError=null;
 function statsSetTab(tab){
   statsTab=tab;
-  for(const t of ['usage','measures']){
+  for(const t of ['usage','measures','failures']){
     document.getElementById('stats-tab-'+t).setAttribute('aria-selected',String(t===tab));
     document.getElementById('stats-'+t).classList.toggle('hidden',t!==tab);
   }
-  if(tab==='measures')fetchMeasures();
+  if(tab!=='usage')fetchMeasures();
 }
 function measuresSince(period){
   if(period==='all')return null;
@@ -2923,7 +2936,7 @@ async function fetchMeasures(){
   document.querySelectorAll('[data-measures-period]').forEach(b=>b.setAttribute('aria-checked',String(b.dataset.measuresPeriod===String(measuresPeriod))));
   // Only the last request counts: a slow answer for an earlier period is dropped.
   const request=++measuresRequest;
-  measuresError=null;measuresData=null;renderMeasures();
+  measuresError=null;measuresData=null;renderMeasures();renderFailures();
   const since=measuresSince(measuresPeriod);
   let data=null,error=null;
   try{
@@ -2933,7 +2946,7 @@ async function fetchMeasures(){
     data=d;
   }catch(e){error=e.message}
   if(request!==measuresRequest)return;
-  measuresData=data;measuresError=error;renderMeasures();
+  measuresData=data;measuresError=error;renderMeasures();renderFailures();
 }
 function pct(part,whole){return whole?(part/whole*100).toFixed(1)+'<small> %</small>':'<span class="muted">-</span>'}
 function ms(v){v=statsNum(v);return v>=1e3?(v/1e3).toFixed(1)+'<small> s</small>':count(Math.round(v))+'<small> ms</small>'}
@@ -2977,6 +2990,45 @@ function renderMeasures(){
   notes.push('Searches and their tokens are counted from the first search made with this version of the McpHub client; tokens are estimated the way Usage counts them.');
   if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
   box.innerHTML=tiles+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+}
+
+// ─── Statistics: Failures (same report and period as Measures) ───
+function renderFailures(){
+  const box=document.getElementById('failures-body');
+  if(measuresError){box.innerHTML=problemPanel('Failures unavailable',measuresError);return}
+  if(!measuresData){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
+  const d=measuresData,f=d.failures||{total:0,kinds:{},servers:[],groups:[],hiddenGroups:0},k=f.kinds||{};
+  const attempts=statsNum(d.totals.attempts);
+  const kindLabel={tool:'Tool error',timeout:'No answer in time',connection:'Connection or HTTP error'};
+  const tiles=`<dl class="stats stats-4">
+    <div><dt>Failures</dt><dd${f.total>0?' class="is-bad"':''}>${count(f.total)}<small> ${attempts?(f.total/attempts*100).toFixed(1):'0'} % of ${count(attempts)}</small></dd></div>
+    <div><dt>${kindLabel.tool}</dt><dd>${count(statsNum(k.tool))}</dd></div>
+    <div><dt>${kindLabel.timeout}</dt><dd>${count(statsNum(k.timeout))}</dd></div>
+    <div><dt>${kindLabel.connection}</dt><dd>${count(statsNum(k.connection))}</dd></div>
+  </dl>`;
+  const days=d.days.filter(x=>x.attempts>0);
+  const share=x=>statsNum(x.failures)/x.attempts,peak=Math.max(0.001,...days.map(share));
+  const bars=days.map(x=>{const r=share(x);return `<i${r?` style="height:${Math.max(2,r/peak*100)}%"`:' class="zero"'} title="${esc(x.day)}: ${plural(statsNum(x.failures),'failure')} in ${plural(x.attempts,'call')} (${(r*100).toFixed(1)} %)"></i>`}).join('');
+  const chart=days.length?`<div class="chart">
+    <div class="chart-head"><h2>Failures per day</h2><span class="note">highest: ${(peak*100).toFixed(1)} % of a day's calls</span></div>
+    <div class="bars" role="img" aria-label="Share of calls that failed, from ${esc(days[0].day)} to ${esc(days[days.length-1].day)}, at most ${(peak*100).toFixed(1)} % in a day">${bars}</div>
+    <div class="bars-axis"><span>${esc(days[0].day)}</span><span>${esc(days[days.length-1].day)} (UTC)</span></div>
+  </div>`:'';
+  const servers=f.servers.length?`<div class="tbl-wrap"><table>
+      <thead><tr><th scope="col">Server</th><th scope="col" class="r">Failures</th><th scope="col" class="r">Share of failures</th></tr></thead>
+      <tbody>${f.servers.slice(0,10).map(x=>`<tr><td>${esc(x.server)}</td><td class="r is-bad">${count(x.count)}</td><td class="r">${(x.count/f.total*100).toFixed(1)} %</td></tr>`).join('')}</tbody>
+    </table></div>`:'';
+  const groups=f.groups.length?`<div class="tbl-wrap"><table>
+      <thead><tr><th scope="col">Server</th><th scope="col">Kind</th><th scope="col">Cause and latest message</th><th scope="col">Tools</th><th scope="col" class="r">Count</th><th scope="col">Last</th></tr></thead>
+      <tbody>${f.groups.map(g=>`<tr><td>${esc(g.server)}</td><td>${esc(kindLabel[g.kind]||g.kind)}</td><td><code>${esc(g.cause)}</code>${g.example&&g.example!==g.cause?`<br><span class="note">${esc(g.example)}</span>`:''}</td><td>${esc((g.tools||[]).join(', '))}</td><td class="r is-bad">${count(g.count)}</td><td>${esc(String(g.last||'').slice(0,16).replace('T',' '))}</td></tr>`).join('')}</tbody>
+    </table></div>`:`<p class="note" style="margin-top:12px">No failure in this period.</p>`;
+  const notes=[];
+  if(f.servers.length>10)notes.push(`${plural(f.servers.length-10,'other server')} with fewer failures not listed.`);
+  if(f.hiddenGroups)notes.push(`${plural(f.hiddenGroups,'other cause')} not listed: the table shows the ${f.groups.length} most frequent.`);
+  notes.push('A cause is the error message with its numbers and ids masked, so the same failure on different calls counts once. Messages are kept by the audit log without secrets and cut at 500 characters; they never leave this Mac.');
+  notes.push('Failures logged before McpHub kept the tool\'s error message (28 November 2026) are grouped as "(no message logged)".');
+  if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
+  box.innerHTML=tiles+chart+(servers?'<h2>Servers</h2>'+servers:'')+'<h2>Causes</h2>'+groups+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
 
 let logsSource=null;

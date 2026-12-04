@@ -1,6 +1,7 @@
 //! Call quality for the Measures tab of the dashboard: how often an agent's call works the
 //! first time, the mistakes that cost it a round trip, the ones McpHub fixed for it, how long
-//! calls take, and what searches put in the context.
+//! calls take, and what searches put in the context. Also the Failures tab: the calls that
+//! were well formed but failed on the server's side, grouped by server and cause.
 //!
 //! Read on demand from the audit log (`audit.jsonl` and its rotated files) and from the
 //! client's `client-usage-stats.json` (searches per day). Nothing is written. The audit log
@@ -15,6 +16,18 @@ use serde_json::{json, Value};
 
 /// Tools listed with the mistakes they drew, at most.
 const TOP_TOOLS: usize = 10;
+
+/// Failure groups listed, at most; the report says how many it leaves out.
+const TOP_FAILURES: usize = 15;
+
+/// Characters of an error message that name its cause, once numbers and ids are masked.
+const CAUSE_CHARS: usize = 80;
+
+/// Characters of the example message shown for a failure group.
+const EXAMPLE_CHARS: usize = 200;
+
+/// The cause given to failures logged before McpHub kept the tool's error message.
+const NO_MESSAGE: &str = "(no message logged)";
 
 /// A mistake of the caller that cost a round trip: the call never reached the tool, or the
 /// tool refused its arguments.
@@ -72,6 +85,63 @@ pub fn mistake_of(error: &str) -> Option<Mistake> {
         .then_some(Mistake::Format)
 }
 
+/// How a well-formed call failed.
+fn failure_kind(status: &str, error: &str) -> Option<&'static str> {
+    let lower = error.to_lowercase();
+    let timed_out = ["timeout", "timed out", "did not respond", "délai"]
+        .iter()
+        .any(|needle| lower.contains(needle));
+    match status {
+        "unknown_outcome" | "not_executed" => Some("timeout"),
+        "error" if timed_out => Some("timeout"),
+        "error" => Some("connection"),
+        "tool_error" if timed_out => Some("timeout"),
+        "tool_error" => Some("tool"),
+        _ => None,
+    }
+}
+
+/// What an error message says once the parts that change from one call to the next (numbers,
+/// ids, quoted values) are masked: two failures with the same cause give the same text.
+pub fn cause_of(error: &str) -> String {
+    let mut cause = String::new();
+    for word in error.split_whitespace() {
+        let masked = if word.chars().any(|c| c.is_ascii_digit()) {
+            let kept: String = word
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { '#' } else { c })
+                .collect();
+            // `#` runs collapse: an id and a number read the same.
+            let mut collapsed = String::new();
+            for c in kept.chars() {
+                if !(c == '#' && collapsed.ends_with('#')) {
+                    collapsed.push(c);
+                }
+            }
+            collapsed
+        } else {
+            word.to_string()
+        };
+        if !cause.is_empty() {
+            cause.push(' ');
+        }
+        cause.push_str(&masked);
+        if cause.chars().count() >= CAUSE_CHARS {
+            break;
+        }
+    }
+    cause.chars().take(CAUSE_CHARS).collect()
+}
+
+#[derive(Default)]
+struct FailureGroup {
+    kind: &'static str,
+    count: u64,
+    last: String,
+    tools: std::collections::BTreeSet<String>,
+    example: String,
+}
+
 #[derive(Deserialize)]
 struct Line {
     ts: String,
@@ -94,6 +164,7 @@ struct Line {
 #[derive(Default)]
 struct Day {
     attempts: u64,
+    failures: u64,
     mistakes: BTreeMap<&'static str, u64>,
     renamed: u64,
     coerced: u64,
@@ -111,6 +182,9 @@ struct ToolCount {
 struct Audit {
     days: BTreeMap<String, Day>,
     tools: BTreeMap<String, ToolCount>,
+    /// Keyed by server, kind and cause: the same cause can come back as two kinds (a failure
+    /// logged without its message, for one).
+    failures: BTreeMap<(String, &'static str, String), FailureGroup>,
     first_day: Option<String>,
 }
 
@@ -176,6 +250,30 @@ fn add_line(audit: &mut Audit, line: Line, since: Option<&str>) {
     tool.attempts += 1;
     if mistake.is_some() {
         tool.mistakes += 1;
+        return;
+    }
+    // A well-formed call that failed on the server's side. The message is already redacted
+    // by the audit logger.
+    let message = line.error.as_deref().map(str::trim).unwrap_or("");
+    let Some(kind) = failure_kind(&line.status, message) else {
+        return;
+    };
+    entry.failures += 1;
+    let cause = if message.is_empty() {
+        NO_MESSAGE.to_string()
+    } else {
+        cause_of(message)
+    };
+    let group = audit
+        .failures
+        .entry((line.server.clone(), kind, cause))
+        .or_default();
+    group.kind = kind;
+    group.count += 1;
+    group.tools.insert(line.tool.clone());
+    if line.ts >= group.last {
+        group.last = line.ts.clone();
+        group.example = message.chars().take(EXAMPLE_CHARS).collect();
     }
 }
 
@@ -269,6 +367,7 @@ pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
                 "firstTry": day.attempts - mistakes,
                 "mistakes": mistakes,
                 "fixed": day.renamed + day.coerced,
+                "failures": day.failures,
                 "durations": durations(day.durations.clone()),
                 "searches": search_count,
                 "searchTokens": search_tokens,
@@ -297,6 +396,7 @@ pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
     json!({
         "since": since,
         "auditSince": audit.first_day,
+        "failures": failures_report(&audit.failures),
         "totals": {
             "attempts": attempts,
             "firstTry": attempts - mistakes,
@@ -309,6 +409,45 @@ pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
         },
         "days": days,
         "tools": tools,
+    })
+}
+
+/// Failures per kind and per server, and the most frequent groups (server and cause).
+fn failures_report(groups: &BTreeMap<(String, &'static str, String), FailureGroup>) -> Value {
+    let mut kinds: BTreeMap<&'static str, u64> = BTreeMap::new();
+    let mut servers: BTreeMap<&str, u64> = BTreeMap::new();
+    for ((server, _, _), group) in groups {
+        *kinds.entry(group.kind).or_default() += group.count;
+        *servers.entry(server.as_str()).or_default() += group.count;
+    }
+    let mut servers: Vec<(&str, u64)> = servers.into_iter().collect();
+    servers.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    let mut sorted: Vec<(&(String, &'static str, String), &FailureGroup)> = groups.iter().collect();
+    sorted.sort_by(|a, b| b.1.count.cmp(&a.1.count).then(b.1.last.cmp(&a.1.last)));
+    let listed: Vec<Value> = sorted
+        .iter()
+        .take(TOP_FAILURES)
+        .map(|((server, _, cause), group)| {
+            json!({
+                "server": server,
+                "kind": group.kind,
+                "cause": cause,
+                "count": group.count,
+                "last": group.last,
+                "tools": group.tools,
+                "example": group.example,
+            })
+        })
+        .collect();
+    json!({
+        "total": kinds.values().sum::<u64>(),
+        "kinds": kinds,
+        "servers": servers
+            .into_iter()
+            .map(|(server, count)| json!({"server": server, "count": count}))
+            .collect::<Vec<_>>(),
+        "groups": listed,
+        "hiddenGroups": sorted.len().saturating_sub(TOP_FAILURES),
     })
 }
 
@@ -384,8 +523,63 @@ mod tests {
         assert_eq!(report["tools"][1]["tool"], "db/read");
         assert_eq!(report["tools"][1]["mistakes"], 1);
 
+        // The tool error here is a format mistake: a mistake, not a failure.
+        assert_eq!(report["failures"]["total"], 0);
+        assert_eq!(report["days"][0]["failures"], 0);
+
         let everything = super::report(&dir, None);
         assert_eq!(everything["totals"]["attempts"], 8);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn causes_mask_what_changes_between_calls() {
+        assert_eq!(
+            cause_of("Error: Tab t12 not found: closed, released after 30 min"),
+            cause_of("Error: Tab t7 not found: closed, released after 5 min")
+        );
+        assert_eq!(cause_of("MCP error: HTTP 403 Forbidden de stripe"), "MCP error: HTTP # Forbidden de stripe");
+        assert_ne!(cause_of("HTTP 403 Forbidden"), cause_of("HTTP 422 Unprocessable Entity"));
+        assert!(cause_of(&"word ".repeat(100)).chars().count() <= CAUSE_CHARS);
+    }
+
+    #[test]
+    fn failures_leave_out_mistakes_and_refusals() {
+        let dir = std::env::temp_dir().join(format!("mcphub-failures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = [
+            r#"{"ts":"2026-12-03T10:00:00Z","server":"deps","tool":"audit","status":"unknown_outcome","error":"[issue inconnue] deps/audit : transmise"}"#,
+            r#"{"ts":"2026-12-03T10:00:01Z","server":"deps","tool":"check","status":"not_executed","error":"[non transmis] Timeout after 60s"}"#,
+            r#"{"ts":"2026-12-03T10:00:02Z","server":"web","tool":"open","status":"tool_error","error":"Error: Tab t1 not found"}"#,
+            r#"{"ts":"2026-12-03T10:00:03Z","server":"web","tool":"act","status":"tool_error","error":"Error: Tab t22 not found"}"#,
+            r#"{"ts":"2026-12-03T10:00:04Z","server":"db","tool":"sql","status":"tool_error"}"#,
+            r#"{"ts":"2026-12-03T10:00:04Z","server":"db","tool":"sql","status":"unknown_outcome"}"#,
+            r#"{"ts":"2026-12-03T10:00:05Z","server":"pay","tool":"refund","status":"error","error":"HTTP 403 Forbidden"}"#,
+            r#"{"ts":"2026-12-03T10:00:06Z","server":"pay","tool":"refund","status":"error","error":"Server did not respond within 30s"}"#,
+            r#"{"ts":"2026-12-03T10:00:07Z","server":"web","tool":"act","status":"tool_error","error":"Input validation error: bad"}"#,
+            r#"{"ts":"2026-12-03T10:00:08Z","server":"db","tool":"drop","status":"blocked","error":"refused by rule #2"}"#,
+            r#"{"ts":"2026-12-03T10:00:09Z","server":"db","tool":"sql","status":"ok"}"#,
+        ];
+        std::fs::write(dir.join("audit.jsonl"), lines.join("\n")).unwrap();
+        let failures = report(&dir, None)["failures"].clone();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(failures["total"], 8);
+        assert_eq!(failures["kinds"]["timeout"], 4);
+        assert_eq!(failures["kinds"]["tool"], 3);
+        assert_eq!(failures["kinds"]["connection"], 1);
+        // Two servers with two failures each: the tie goes by name.
+        assert_eq!(failures["servers"][0], json!({"server": "db", "count": 2}));
+        assert_eq!(failures["servers"][1], json!({"server": "deps", "count": 2}));
+        assert_eq!(failures["hiddenGroups"], 0);
+        let groups = failures["groups"].as_array().unwrap();
+        let tabs = groups.iter().find(|g| g["server"] == "web").unwrap();
+        assert_eq!(tabs["count"], 2);
+        assert_eq!(tabs["tools"], json!(["act", "open"]));
+        assert_eq!(tabs["example"], "Error: Tab t22 not found");
+        // Two failures without a message, of two kinds: two groups, each counted in its kind.
+        let silent: Vec<&Value> = groups.iter().filter(|g| g["server"] == "db").collect();
+        assert_eq!(silent.len(), 2);
+        assert!(silent.iter().all(|g| g["cause"] == NO_MESSAGE && g["count"] == 1));
     }
 }
