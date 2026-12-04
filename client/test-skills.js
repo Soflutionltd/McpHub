@@ -31,7 +31,53 @@ const token = 'mcphub_test_token';
 
 // The daemon's HTTP API, as far as mcphub_status reads it. The skills setting itself is read
 // from config.json, never from the daemon.
+// Skills a server ships, as the daemon relays them (GET /api/server-skills and its file reads).
+const shippedSkillMd = skillMarkdown('fill-forms', 'Fill PDF forms with the docs server.');
+const shippedGuideMd = '# Fields\n\nOne per line.\n';
+const tamperedSkillMd = skillMarkdown('tampered', 'Its bytes do not match its digest.');
+const shippedFiles = new Map([
+  ['skill://fill-forms/SKILL.md', shippedSkillMd],
+  ['skill://fill-forms/guide/FIELDS.md', shippedGuideMd],
+  ['skill://tampered/SKILL.md', `${tamperedSkillMd}changed after listing\n`]
+]);
+const serverSkills = {
+  servers: [
+    {
+      server: 'docs',
+      skills: [
+        {
+          uri: 'skill://fill-forms/SKILL.md',
+          frontmatter: { name: 'fill-forms', description: 'Fill PDF forms with the docs server.' },
+          resources: [
+            resourceEntry('skill://fill-forms/SKILL.md', shippedSkillMd),
+            resourceEntry('skill://fill-forms/guide/FIELDS.md', shippedGuideMd)
+          ]
+        },
+        {
+          uri: 'skill://tampered/SKILL.md',
+          frontmatter: { name: 'tampered', description: 'Its bytes do not match its digest.' },
+          resources: [resourceEntry('skill://tampered/SKILL.md', tamperedSkillMd)]
+        }
+      ]
+    }
+  ],
+  errors: []
+};
+
 const daemon = createServer((req, res) => {
+  const url = new URL(req.url, 'http://daemon');
+  if (req.headers.authorization === `Bearer ${token}` && url.pathname === '/api/server-skills') {
+    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(serverSkills));
+    return;
+  }
+  if (req.headers.authorization === `Bearer ${token}` && url.pathname === '/api/server-skills/file') {
+    const uri = url.searchParams.get('uri');
+    const text = url.searchParams.get('server') === 'docs' ? shippedFiles.get(uri) : undefined;
+    res
+      .writeHead(text === undefined ? 502 : 200, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify(text === undefined ? { error: 'unknown file' } : { contents: [{ uri, text }] }));
+    return;
+  }
   if (req.headers.authorization !== `Bearer ${token}` || req.url !== '/api/servers') {
     res.writeHead(req.url === '/api/servers' ? 401 : 404).end();
     return;
@@ -51,8 +97,8 @@ await writeFile(join(hubHome, 'auth-token'), token);
 await writeFile(join(hubHome, 'schema-cache.json'), JSON.stringify({ servers: {} }));
 const hubConfigPath = join(hubHome, 'config.json');
 
-function writeHubConfig(settings) {
-  return writeFile(hubConfigPath, JSON.stringify({ mcpServers: {}, settings }));
+function writeHubConfig(settings, mcpServers = {}) {
+  return writeFile(hubConfigPath, JSON.stringify({ mcpServers, settings }));
 }
 await writeHubConfig({ mode: 'discover', agents: { serveSkills: true } });
 
@@ -889,6 +935,23 @@ try {
       }
     }
   }
+
+  // -------------------------------------------------------------------------
+  // Skills a server ships ("serveSkills": true in its entry), relayed with yours off: the one
+  // whose bytes match its server's digest is served, the tampered one is left out.
+  // -------------------------------------------------------------------------
+  await writeHubConfig(
+    { mode: 'discover', agents: { serveSkills: false } },
+    { docs: { command: 'docs-server', serveSkills: true } }
+  );
+  const relayed = open(ModernConnection, clientEnv(agents));
+  const relayedList = await relayed.request('skills/list');
+  assert.deepEqual(skillNames(relayedList), ['fill-forms'], relayed.stderr);
+  const guide = await relayed.request('resources/read', { uri: 'skill://fill-forms/guide/FIELDS.md' });
+  assert.equal(guide.result.contents[0].text, shippedGuideMd);
+  assert.match(relayed.stderr, /docs:skill:\/\/tampered\/SKILL\.md: .*does not match the digest and size its server announced \(skill skipped\)/);
+  relayed.close();
+  await writeHubConfig({ mode: 'discover', agents: { serveSkills: true } });
 
   process.stdout.write('skills over MCP tests: ok\n');
 } finally {

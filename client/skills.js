@@ -10,6 +10,7 @@
 // moteur (qui admet `_` et les majuscules) : une skill rangée sous un tel nom n'est pas servie.
 // L'aide du SDK fait le reste (empreintes, front matter, lecture vérifiée, pagination,
 // notification des changements).
+import { createHash } from 'node:crypto';
 import { statSync, watch } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, sep } from 'node:path';
@@ -37,6 +38,7 @@ const catalogMethods = new Set([
   'resources/directory/read'
 ]);
 const skillUriPrefix = 'skill://';
+const skillDigestPattern = /^sha256:[0-9a-f]{64}$/;
 // Un enregistrement écrit plusieurs fichiers d'affilée : une seule relecture pour tous.
 const reloadDebounceMs = 300;
 // Sans surveillance de fichiers (dossier absent au démarrage, système qui la refuse), le dossier
@@ -307,6 +309,116 @@ async function findSkillFolders(agentsDirectory, warn) {
   return [...found.values()];
 }
 
+// Une skill que livre un serveur (son skills/list relayé par le démon), vue comme un dossier :
+// ses fichiers par chemin relatif, avec l'adresse, l'empreinte et la taille que le serveur
+// annonce. Sinon undefined, avec la raison dans `warn`.
+function relayedFolder(server, skill, warn) {
+  const uri = typeof skill?.uri === 'string' ? skill.uri : '';
+  const label = `${server}:${uri || '?'}`;
+  if (!uri.endsWith('/SKILL.md')) {
+    warn(label, 'is not the address of a SKILL.md (skill skipped)');
+    return undefined;
+  }
+  const root = uri.slice(0, -'SKILL.md'.length);
+  const name = root.slice(0, -1).split('/').pop() ?? '';
+  if (name.length > skillNameMaxLength || !skillNamePattern.test(name)) {
+    warn(label, 'its name must be 1 to 64 lowercase letters, digits and single hyphens (skill skipped)');
+    return undefined;
+  }
+  if (!Array.isArray(skill.resources)) {
+    warn(label, 'does not list its files in advance (skill skipped)');
+    return undefined;
+  }
+  const files = new Map();
+  let byteCount = 0;
+  for (const resource of skill.resources) {
+    const path = typeof resource?.uri === 'string' && resource.uri.startsWith(root)
+      ? resource.uri.slice(root.length)
+      : '';
+    const segments = path.split('/');
+    if (
+      !path ||
+      segments.some((segment) => segment === '' || segment === '.' || segment === '..') ||
+      !skillDigestPattern.test(resource.digest ?? '') ||
+      !Number.isSafeInteger(resource.size) ||
+      resource.size < 0
+    ) {
+      warn(label, `lists a file outside its folder or without a sha256 digest and size: ${resource?.uri} (skill skipped)`);
+      return undefined;
+    }
+    files.set(path, { uri: resource.uri, digest: resource.digest, size: resource.size });
+    byteCount += resource.size;
+  }
+  if (!files.has('SKILL.md')) {
+    warn(label, 'does not list its SKILL.md among its files (skill skipped)');
+    return undefined;
+  }
+  if (files.size > skillFileLimit || byteCount > skillByteLimit) {
+    warn(label, `has more than ${skillFileLimit} files or weighs more than ${skillByteLimit / (1024 * 1024)} MiB (skill skipped)`);
+    return undefined;
+  }
+  return { name, label, relayed: { server, files } };
+}
+
+// Les skills que livrent les serveurs, après celles du dossier d'agents : une skill du même nom
+// qu'une skill déjà retenue est écartée, la première gardée.
+async function relayedFolders(relay, taken, warn) {
+  let listing;
+  try {
+    listing = await relay.list();
+  } catch (error) {
+    warn('servers', `their skills are not served: ${error instanceof Error ? error.message : String(error)}`);
+    return [];
+  }
+  for (const { server, error } of listing.errors ?? []) warn(server, `skills not served: ${error}`);
+  const folders = [];
+  for (const { server, skills } of listing.servers ?? []) {
+    for (const skill of skills ?? []) {
+      const folder = relayedFolder(server, skill, warn);
+      if (!folder) continue;
+      if (taken.has(folder.name)) {
+        warn(folder.label, `a skill named ${folder.name} is already served (skill skipped)`);
+        continue;
+      }
+      taken.add(folder.name);
+      folders.push(folder);
+    }
+  }
+  return folders;
+}
+
+// Le fichier `path` d'une skill relayée, lu chez son serveur, refusé s'il ne correspond pas à
+// l'empreinte et à la taille que le serveur a annoncées.
+async function readRelayedFile(relay, folder, path) {
+  const file = folder.relayed.files.get(path);
+  if (!file) throw new Error(`${path} is not a file of ${folder.label}`);
+  const read = await relay.readFile(folder.relayed.server, file.uri);
+  const contents = Array.isArray(read?.contents) ? read.contents : [];
+  const content = contents.find((item) => item?.uri === file.uri) ?? contents[0];
+  let bytes;
+  if (typeof content?.blob === 'string') bytes = Buffer.from(content.blob, 'base64');
+  else if (typeof content?.text === 'string') bytes = Buffer.from(content.text, 'utf8');
+  else throw new Error(`${path}: its server returned no content`);
+  const digest = `sha256:${createHash('sha256').update(bytes).digest('hex')}`;
+  if (bytes.length !== file.size || digest !== file.digest) {
+    throw new Error(`${path} does not match the digest and size its server announced`);
+  }
+  return bytes;
+}
+
+// Les fichiers et dossiers directement sous `directory` (chemin relatif, '' pour la racine)
+// d'une skill relayée.
+function relayedChildren(folder, directory) {
+  const prefix = directory ? `${directory}/` : '';
+  const children = new Map();
+  for (const path of folder.relayed.files.keys()) {
+    if (!path.startsWith(prefix)) continue;
+    const [name, ...deeper] = path.slice(prefix.length).split('/');
+    children.set(name, deeper.length > 0 ? 'directory' : 'file');
+  }
+  return [...children].map(([name, kind]) => ({ name, kind }));
+}
+
 // Les dossiers retenus, vus par l'aide du SDK comme un seul dossier de skills.
 function skillFiles(selection, warn) {
   const locate = (path) => {
@@ -317,7 +429,7 @@ function skillFiles(selection, warn) {
     }
     return {
       folder,
-      target: join(folder.directory, ...rest),
+      target: folder.relayed ? undefined : join(folder.directory, ...rest),
       label: [folder.label, ...rest].join('/')
     };
   };
@@ -327,11 +439,17 @@ function skillFiles(selection, warn) {
         return [...selection.served.keys()].map((name) => ({ name, kind: 'directory' }));
       }
       const { folder, target, label } = locate(directory);
+      if (folder.relayed) {
+        return relayedChildren(folder, directory.split('/').slice(1).join('/'));
+      }
       const children = await servedChildren(folder, target, label, warn);
       return children.map(({ name, kind }) => ({ name, kind }));
     },
     async read(path) {
       const { folder, target } = locate(path);
+      if (folder.relayed) {
+        return readRelayedFile(selection.relay, folder, path.split('/').slice(1).join('/'));
+      }
       const file = await regularFileInside(folder.directory, target);
       if (!file || isEngineFile(folder, file)) {
         throw new Error(`${path} is not a served file of its skill folder`);
@@ -370,7 +488,7 @@ function withinLimit(folders, publishedSkills, warn) {
   if (leftOut.length > 0) {
     warn(
       'limit',
-      `only ${servedCount} skills are served, the most a client lists for one server being ${servedSkillLimit} (yours first, then third-party ones, each in alphabetical order); left out: ${leftOut.join(', ')}`
+      `only ${servedCount} skills are served, the most a client lists for one server being ${servedSkillLimit} (yours first, then third-party ones, each in alphabetical order, then those servers ship); left out: ${leftOut.join(', ')}`
     );
   }
   return kept;
@@ -436,9 +554,15 @@ export function holdCatalogRequests(transport, firstRead, waitMs) {
  * Sert les skills de `agentsDirectory` et les garde à jour quand le dossier change. Rend tout de
  * suite un catalogue vide à attacher au serveur MCP ; `firstRead` se termine quand les skills y
  * sont. `log` reçoit une ligne par skill écartée et par dépassement d'une limite.
+ *
+ * `includeAgents` faux : le dossier d'agents n'est ni lu ni surveillé. `relay` ajoute les skills
+ * que livrent les serveurs : `list()` rend `{servers: [{server, skills}], errors}` (le skills/list
+ * de chacun), `readFile(server, uri)` le resources/read d'un de leurs fichiers. Elles sont lues
+ * au démarrage puis à chaque relecture du dossier d'agents, jamais à intervalle : une lecture
+ * démarre les serveurs qui les livrent, qui ne s'arrêteraient alors plus pour inactivité.
  */
-export async function serveAgentSkills(agentsDirectory, log) {
-  const selection = { served: new Map() };
+export async function serveAgentSkills(agentsDirectory, log, { includeAgents = true, relay } = {}) {
+  const selection = { served: new Map(), relay };
   let reading = false;
   // Un problème qui dure n'est signalé qu'une fois : les avertissements d'une lecture sont
   // comparés entre eux et à ceux de la lecture précédente.
@@ -493,7 +617,10 @@ export async function serveAgentSkills(agentsDirectory, log) {
     reading = true;
     currentWarnings = new Set();
     try {
-      const folders = await findSkillFolders(agentsDirectory, warn);
+      const ownFolders = includeAgents ? await findSkillFolders(agentsDirectory, warn) : [];
+      const folders = relay
+        ? [...ownFolders, ...(await relayedFolders(relay, new Set(ownFolders.map(({ name }) => name)), warn))]
+        : ownFolders;
       let served = folders;
       if (folders.length > servedSkillLimit) {
         // Seules les skills valides comptent dans la limite : une première lecture les désigne.
@@ -569,5 +696,10 @@ export async function serveAgentSkills(agentsDirectory, log) {
     if (!hasNativeRecursiveWatch) pollForChanges();
   }
 
-  return { catalog, firstRead: queueRefresh().then(watchForChanges) };
+  return {
+    catalog,
+    firstRead: queueRefresh().then(() => {
+      if (includeAgents) watchForChanges();
+    })
+  };
 }
