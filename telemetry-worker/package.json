@@ -1,0 +1,22 @@
+{
+  "name": "mcphub-telemetry",
+  "private": true,
+  "type": "module",
+  "description": "Receiver of McpHub's anonymous daily usage reports (Cloudflare Worker + D1).",
+  "scripts": {
+    "dev": "wrangler dev",
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261202.1",
+    "typescript": "7.0.2",
+    "wrangler": "4.171.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "esbuild",
+      "workerd"
+    ]
+  }
+}

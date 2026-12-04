@@ -1,0 +1,14 @@
+{
+  // Receiver of McpHub's anonymous usage reports. Deployed with cf-orchestrator, never with
+  // `wrangler deploy` by hand. Before the first deploy: create the D1 database, add its
+  // database_id below and apply schema.sql (see README.md). No account id or secret lives here.
+  "name": "mcphub-telemetry",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "routes": [{ "pattern": "telemetry.soflution.com", "custom_domain": true }],
+  // Off: Workers Logs would keep request metadata (IP, headers) that this Worker never stores.
+  "observability": { "enabled": false },
+  "d1_databases": [{ "binding": "DB", "database_name": "mcphub-telemetry" }],
+  "triggers": { "crons": ["17 3 * * *"] }
+}
