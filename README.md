@@ -444,6 +444,24 @@ In a client that loads every tool schema into every conversation, dozens of MCP 
 
 Even with Claude Code's own deferral, the servers cost 10× fewer tokens per message through McpHub, and the task 12 % fewer; against a client that loads every definition, 137× and 50 %. The answer was right in 5 of 5 runs of every case with an MCP server. The baseline (62,439) is the author's own Claude Code setup (rules, skills, plugins): yours differs, the differences do not. Reproduce it with `bench/claude_code.py`.
 
+### Does the agent reach the right server?
+
+Fewer tokens are worth nothing if the agent then picks the wrong tool. Measured in Claude Code 2.1.336 (Opus 5.5): 29 public MCP servers (748 tools, their real tool lists, replayed: a call is never executed), 20 everyday requests that name no tool ("Show me the five latest Stripe invoices", "Give me the Lighthouse performance score of https://svelte.dev"), the servers able to do each job fixed before any run. 3 fresh sessions per request and setup, with no CLAUDE.md, no memory and no hooks. A run counts when the first tool the agent calls, past looking around, belongs to one of those servers.
+
+| Right server first | Direct (servers plugged into Claude Code) | McpHub 5.20.0 | McpHub, next release |
+|---|---:|---:|---:|
+| All 20 requests | 46 / 60 (77 %) | 58 / 60 (97 %) | **60 / 60 (100 %)** |
+| Read a page | 0 / 3 | 3 / 3 | 3 / 3 |
+| Web search | 0 / 3 | 3 / 3 | 3 / 3 |
+| Lighthouse score | 0 / 3 | 1 / 3 | 3 / 3 |
+| Model search (Hugging Face) | 0 / 3 | 3 / 3 | 3 / 3 |
+| Remember a fact | 1 / 3 | 3 / 3 | 3 / 3 |
+| The 15 other requests | 45 / 45 | 45 / 45 | 45 / 45 |
+
+Plugged in directly, the agent went for its built-in tools first: WebFetch or a fetch subagent for a page, WebSearch, `npx lighthouse` in the terminal, `curl` on the Hugging Face API, an edit of CLAUDE.md instead of the memory server. Through McpHub it is told which servers are connected and what each is for, and it searches them; the next release's search fixes (see the [changelog](CHANGELOG.md)) bring the last Lighthouse runs to the right server.
+
+**Limits.** 3 runs per case: one run is 1.7 points of a column. One model, requests written in English by the author. Each server carries a one-line `intent`, as in a configured McpHub, and no usage history. Only the first choice is judged, not the rest of the task. The route guard was off (no hooks). Reproduce it, raw results included, with `bench/routing.py` (`bench/results/routing-20261204.jsonl`).
+
 What McpHub adds in every client, deferred definitions or not: each server runs once for all your apps instead of once per app, its secrets leave your settings files for the system keychain, it runs in a sandbox, a tool whose definition changes is quarantined, and every call is recorded.
 
 ---

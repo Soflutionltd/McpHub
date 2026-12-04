@@ -2,7 +2,7 @@
 then behind one or more McpHub binaries.
 
 Each run is a fresh `claude -p` session on a need that names no tool ("Show me the five latest
-Stripe invoices"). The servers are the 28 public servers of `routing/catalog.json`, replayed by
+Stripe invoices"). The servers are the 29 public servers of `routing/catalog.json`, replayed by
 `routing/replay_server.py`: they announce their real tool lists and never execute a call. Only
 discovery tools are allowed (reading files, Claude Code's tool search, `mcphub_search`); the first
 other tool the agent calls is its choice, and it counts as a success when it belongs to one of the
