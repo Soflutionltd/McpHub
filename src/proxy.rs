@@ -4677,19 +4677,83 @@ fn resolve_server_name(server_name: &str, candidates: &[String]) -> Option<Strin
         .cloned()
 }
 
-fn infer_server_filter(query: &str, server_names: &[String]) -> Option<String> {
-    if query.trim().is_empty() {
-        return None;
-    }
+/// Longueur, en lettres et chiffres, sous laquelle un nom de serveur ne se lit pas dans une
+/// demande : un nom d'une ou deux lettres (`x`, `db`) y passe pour un mot ordinaire
+/// (« X-Frame-Options », « 5.x »). L'argument `server` le désigne.
+const NAMED_SERVER_MIN_CHARS: usize = 3;
 
-    let query_lower = query.to_lowercase();
-    let query_normalized = normalize_server_key(query);
+/// Les mots d'une demande, en minuscules : suites de lettres et de chiffres.
+fn request_words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Les mots d'un nom de serveur : ceux d'une demande, coupés aussi là où une majuscule suit
+/// une minuscule et entre lettres et chiffres (`MemoryPilot` : memory, pilot ; `ms365` : ms,
+/// 365).
+fn server_name_words(name: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(name.len() + 8);
+    let mut previous: Option<char> = None;
+    for c in name.chars() {
+        if let Some(before) = previous {
+            let case_changes = before.is_lowercase() && c.is_uppercase();
+            let kind_changes = (before.is_alphabetic() && c.is_numeric())
+                || (before.is_numeric() && c.is_alphabetic());
+            if case_changes || kind_changes {
+                spaced.push(' ');
+            }
+        }
+        spaced.push(c);
+        previous = Some(c);
+    }
+    request_words(&spaced)
+}
+
+/// Vrai si des mots de `words` qui se suivent sont tous ceux de `name`, dans l'ordre, chacun
+/// seul ou collé aux suivants (« app store connect », « appstore connect »,
+/// « appstoreconnect »). Un mot de la demande qui ne s'arrête pas à la fin d'un mot du nom ne
+/// compte pas : ni « legitimate » pour `git`, ni « apps to reconnect » pour `app-store-connect`.
+fn words_name(words: &[String], name: &[String]) -> bool {
+    (0..words.len()).any(|start| {
+        let mut named = 0;
+        for word in &words[start..] {
+            let mut rest = word.as_str();
+            while !rest.is_empty() {
+                match name
+                    .get(named)
+                    .and_then(|part| rest.strip_prefix(part.as_str()))
+                {
+                    Some(left) => {
+                        rest = left;
+                        named += 1;
+                    }
+                    None => return false,
+                }
+            }
+            if named == name.len() {
+                return true;
+            }
+        }
+        false
+    })
+}
+
+/// Le serveur que la demande nomme, s'il n'y en a qu'un. Un nom se lit par mots entiers : les
+/// mots du nom, dans l'ordre, séparés ou collés (`app-store-connect` est nommé par « app store
+/// connect » comme par « appstoreconnect »). Jamais par un morceau de mot : « legitimate » ne
+/// nomme pas un serveur `git`, ni « SvelteKit » un serveur `svelte`, sinon la recherche se
+/// limiterait à ce serveur pour une demande qui ne le vise pas.
+fn infer_server_filter(query: &str, server_names: &[String]) -> Option<String> {
+    let words = request_words(query);
     let matches: Vec<String> = server_names
         .iter()
         .filter(|server_name| {
-            let server_lower = server_name.to_lowercase();
-            let server_normalized = normalize_server_key(server_name);
-            query_lower.contains(&server_lower) || query_normalized.contains(&server_normalized)
+            let name = server_name_words(server_name);
+            let chars: usize = name.iter().map(|word| word.chars().count()).sum();
+            chars >= NAMED_SERVER_MIN_CHARS && words_name(&words, &name)
         })
         .cloned()
         .collect();
@@ -6546,6 +6610,79 @@ done
 
         assert_eq!(server_filter, Some("github".to_string()));
         assert_eq!(filter_source, Some(DiscoverFilterSource::ExplicitServer));
+    }
+
+    #[test]
+    fn un_serveur_est_nomme_par_des_mots_entiers_de_la_demande() {
+        let server_names: Vec<String> = [
+            "git",
+            "x",
+            "svelte",
+            "app-store-connect",
+            "MemoryPilot",
+            "ms365",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        let named = |query: &str| infer_server_filter(query, &server_names);
+        let is = |name: &str| Some(name.to_string());
+
+        // Un morceau de mot ne nomme pas un serveur : cette demande se limitait à `git`
+        // (« legitimate »).
+        assert_eq!(named("check that a signature is legitimate"), None);
+        // Ni des lettres à cheval sur deux mots : « big italic » contient « git » sans l'espace.
+        assert_eq!(named("a big italic title"), None);
+        // Ni le début d'un mot plus long : « SvelteKit » n'est pas `svelte`, « GitHub » pas `git`.
+        assert_eq!(named("deploy a SvelteKit app to Cloudflare"), None);
+        assert_eq!(named("open a GitHub issue"), None);
+        assert_eq!(named("gitLog"), None);
+        assert_eq!(named(""), None);
+        assert_eq!(named("   "), None);
+
+        // Le nom en mots entiers, quelle que soit la casse.
+        assert_eq!(named("show the git log of this branch"), is("git"));
+        assert_eq!(named("ask the Svelte docs about runes"), is("svelte"));
+        assert_eq!(named("mcp__git__log"), is("git"));
+
+        // Un nom d'une ou deux lettres passe pour un mot ordinaire : il ne se lit pas dans une
+        // demande. La dernière se limitait à `x` (« extract »).
+        for query in [
+            "post a thread on X",
+            "set the X-Frame-Options header",
+            "upgrade the framework to 5.x",
+            "pull the title and the author out of a page, then extract",
+        ] {
+            assert_eq!(named(query), None, "{}", query);
+        }
+
+        // Un nom en plusieurs mots : séparés, avec ses tirets, collés en partie ou en entier.
+        for query in [
+            "list the builds in App Store Connect",
+            "app-store-connect builds",
+            "appstore connect builds",
+            "appstoreconnect builds",
+            "AppStoreConnect builds",
+            "app_store_connect__list_builds",
+        ] {
+            assert_eq!(named(query), is("app-store-connect"), "{}", query);
+        }
+        // Tous les mots du nom, et alignés sur eux : « apps to reconnect » a les lettres de
+        // « app store connect » sans le nommer.
+        assert_eq!(named("the app store listing"), None);
+        assert_eq!(named("which apps to reconnect"), None);
+        for query in [
+            "memory pilot recall",
+            "MemoryPilot recall",
+            "memorypilot recall",
+            "memory-pilot recall",
+        ] {
+            assert_eq!(named(query), is("MemoryPilot"), "{}", query);
+        }
+        assert_eq!(named("ms 365 calendar"), is("ms365"));
+        assert_eq!(named("ms365 calendar"), is("ms365"));
+        // Deux serveurs nommés : la demande n'en vise pas un seul.
+        assert_eq!(named("copy from git to ms365"), None);
     }
 
     #[test]
