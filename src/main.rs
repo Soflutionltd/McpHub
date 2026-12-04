@@ -41,6 +41,7 @@ mod search;
 mod server_admin;
 mod server_permissions;
 mod settings;
+mod signature;
 mod skills;
 mod sse;
 mod stats;

@@ -1475,7 +1475,7 @@ impl ProxyServer {
         let mut tools = serde_json::json!([
             {
                 "name": "mcphub_search",
-                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default: inputSchema for the top 3 results only — set expand=true to get every inputSchema. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke).",
+                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default: a one-line signature per tool (`?` = optional); expand=true gives the full inputSchema. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1547,7 +1547,7 @@ impl ProxyServer {
                             "description": "Set by the McpHub client (working_dir, cwd): the daemon derives the tenant from it. Never set by hand."
                         }
                     },
-                    "required": ["server", "tool"]
+                    "required": ["tool"]
                 }
             }
         ]);
@@ -1850,8 +1850,7 @@ impl ProxyServer {
             let mut asked_by_name = false;
             let tools_json: Vec<serde_json::Value> = paginated
                 .into_iter()
-                .enumerate()
-                .map(|(rank, hit)| {
+                .map(|hit| {
                     let tool = match hit {
                         SearchHit::Skill(entry) => return entry,
                         SearchHit::Tool(tool) => tool,
@@ -1887,9 +1886,10 @@ impl ProxyServer {
                             "tool": tool.original_name,
                             "description": desc,
                         });
-                        if rank < COMPACT_SCHEMAS {
-                            obj["inputSchema"] = strip_schema(&tool.tool_def.input_schema);
-                        }
+                        obj["signature"] = serde_json::json!(crate::signature::compact(
+                            &tool.original_name,
+                            &tool.tool_def.input_schema
+                        ));
                         if calls > 0 {
                             obj["calls"] = serde_json::json!(calls);
                         }
@@ -3655,14 +3655,24 @@ impl ProxyServer {
         args: serde_json::Value,
         ctx: Context,
     ) -> JsonRpcResponse {
-        let server = match args.get("server").and_then(|v| v.as_str()) {
-            Some(s) => s.to_string(),
-            None => return JsonRpcResponse::error(id, -32602, "Missing 'server' parameter".into()),
-        };
-
-        let tool = match args.get("tool").and_then(|v| v.as_str()) {
+        let named_tool = match args.get("tool").and_then(|v| v.as_str()) {
             Some(s) => s.to_string(),
             None => return JsonRpcResponse::error(id, -32602, "Missing 'tool' parameter".into()),
+        };
+        // `tool` may name its server (`supabase.execute_sql`, `MemoryPilot/recall`) when
+        // `server` is left out.
+        let (server, tool) = match args.get("server").and_then(|v| v.as_str()) {
+            Some(s) => (s.to_string(), named_tool),
+            None => match crate::signature::split_qualified(&named_tool) {
+                Some((server, tool)) => (server.to_string(), tool.to_string()),
+                None => {
+                    return JsonRpcResponse::error(
+                        id,
+                        -32602,
+                        "Missing 'server' parameter (or write tool as 'server.tool')".into(),
+                    )
+                }
+            },
         };
 
         let arguments = args
@@ -3791,6 +3801,19 @@ impl ProxyServer {
                         untrusted,
                         indexed_tool.tool_def.read_only_hint(),
                     )
+                } else if let Some(indexed_tool) = single_same_name(&engine, &indexed_server_name, &tool)
+                {
+                    // The asked name written with other dashes or underscores: the same tool,
+                    // like a different case. Checked again below under its real name.
+                    let schema = indexed_tool.tool_def.input_schema.clone();
+                    let untrusted = indexed_tool.untrusted_output;
+                    (
+                        indexed_tool.original_name.clone(),
+                        ExecuteRouteStrategy::CaseInsensitiveCatalogMatch,
+                        Some(schema),
+                        untrusted,
+                        indexed_tool.tool_def.read_only_hint(),
+                    )
                 } else {
                     if let Some(reason) = crate::toolguard::block_reason(
                         &indexed_server_name,
@@ -3809,27 +3832,66 @@ impl ProxyServer {
                     }
                     self.record_execute_route(ExecuteRouteStrategy::UnknownToolError)
                         .await;
-                    // Help the caller: list available tools on this server.
-                    let suggestions: Vec<String> = engine
+                    // Close names are only suggested, with their signature: never called in place
+                    // of the asked one. None close: a sample of the server's tools.
+                    let profile = current_profile();
+                    let on_server: Vec<&crate::search::IndexedTool> = engine
                         .tools_on_server(&indexed_server_name)
-                        .iter()
-                        .take(10)
-                        .map(|t| t.original_name.clone())
+                        .into_iter()
+                        .filter(|t| {
+                            crate::toolguard::block_reason(
+                                &t.server_name,
+                                &t.original_name,
+                                Some(&t.tool_def),
+                                profile.as_deref(),
+                            )
+                            .is_none()
+                        })
                         .collect();
-                    return JsonRpcResponse::error_with_data(
-                        id,
-                        -32602,
+                    let close = crate::signature::close_names(
+                        &tool,
+                        on_server.iter().map(|t| t.original_name.as_str()),
+                    );
+                    let mut data = serde_json::json!({
+                        "server": indexed_server_name,
+                        "requested_tool": tool,
+                    });
+                    let message = if close.is_empty() {
+                        data["available_tools_sample"] = serde_json::json!(on_server
+                            .iter()
+                            .take(10)
+                            .map(|t| t.original_name.clone())
+                            .collect::<Vec<_>>());
+                        data["hint"] =
+                            serde_json::json!("Use mcphub_search to find the correct tool name.");
                         format!(
                             "Unknown tool '{}' on server '{}'",
                             tool, indexed_server_name
-                        ),
-                        serde_json::json!({
-                            "server": indexed_server_name,
-                            "requested_tool": tool,
-                            "available_tools_sample": suggestions,
-                            "hint": "Use mcphub_search to find the correct tool name."
-                        }),
-                    );
+                        )
+                    } else {
+                        let candidates: Vec<String> = close
+                            .iter()
+                            .take(CLOSE_TOOL_NAMES)
+                            .filter_map(|name| {
+                                on_server.iter().find(|t| t.original_name == *name)
+                            })
+                            .map(|t| {
+                                crate::signature::qualified(
+                                    &t.server_name,
+                                    &t.original_name,
+                                    &t.tool_def.input_schema,
+                                )
+                            })
+                            .collect();
+                        data["did_you_mean"] = serde_json::json!(candidates);
+                        format!(
+                            "Unknown tool '{}' on server '{}': nothing was executed. Did you mean: {}?",
+                            tool,
+                            indexed_server_name,
+                            candidates.join(" | ")
+                        )
+                    };
+                    return JsonRpcResponse::error_with_data(id, -32602, message, data);
                 }
             } else {
                 // Uncatalogued tool: assume untrusted by default to be safe (e.g. a freshly
@@ -3925,13 +3987,20 @@ impl ProxyServer {
                             "server": indexed_server_name,
                             "tool": tool,
                             "unknown_arguments": unknown,
-                            "inputSchema": schema,
+                            "signature": crate::signature::qualified(&indexed_server_name, &tool, &schema),
                         }),
                     );
                 }
             }
         }
         let rename_note = (!renamed.is_empty()).then(|| rename_note(&renamed));
+        // Safe type fixes only (`"15000"` → 15000, `"true"` → true, one value → a list of one),
+        // before any permission, confirmation or audit: they all see the arguments sent.
+        let coerced = match &tool_schema {
+            Some(schema) => crate::signature::coerce(schema, &mut arguments),
+            None => Vec::new(),
+        };
+        let coerce_note = (!coerced.is_empty()).then(|| crate::signature::coerce_note(&coerced));
 
         // Permissions : appliquées avant le cache, pour qu'un outil bloqué le reste même en cache.
         let confirmation_token = args
@@ -4155,7 +4224,12 @@ impl ProxyServer {
                     );
                 }
                 let normalized = present_result(normalized, tool_untrusted, &process_key);
-                JsonRpcResponse::success(id, with_rename_note(normalized, rename_note.as_deref()))
+                let noted = with_note(
+                    normalized,
+                    coerce_note.as_deref(),
+                    "_arguments_coerced",
+                );
+                JsonRpcResponse::success(id, with_rename_note(noted, rename_note.as_deref()))
             }
             Err(mut e) => {
                 let mut data = serde_json::json!({
@@ -4167,11 +4241,19 @@ impl ProxyServer {
                     e = format!("{}\n\n{}", e, note);
                     data["arguments_renamed"] = serde_json::json!(note);
                 }
+                if let Some(note) = &coerce_note {
+                    e = format!("{}\n\n{}", e, note);
+                    data["arguments_coerced"] = serde_json::json!(note);
+                }
                 if failure_status(&e) == "error" {
                     if let Some(schema) = tool_schema {
-                        data["inputSchema"] = schema;
+                        data["signature"] = serde_json::json!(crate::signature::qualified(
+                            &indexed_server_name,
+                            &tool,
+                            &schema
+                        ));
                         data["hint"] = serde_json::json!(
-                            "The tool returned an error. Check `inputSchema` to see required arguments."
+                            "The tool returned an error. Check `signature` (`?` = optional); mcphub_search with expand=true gives the full schema."
                         );
                     }
                 }
@@ -4989,7 +5071,7 @@ fn infer_server_filter(query: &str, server_names: &[String]) -> Option<String> {
     }
 }
 
-const SEARCH_HINT_COMPACT: &str = "Compact mode: inputSchema for the top results only. Call mcphub_call directly; re-call with expand=true only if the tool you need has no inputSchema here.";
+const SEARCH_HINT_COMPACT: &str = "Compact mode: each tool's arguments as a signature (`?` = optional). Call mcphub_call directly; re-call with expand=true only for argument details.";
 const SEARCH_HINT_SERVERS: &str = "`servers` names every tool of the servers that fit the task: for one that results leave out, mcphub_search query=<tool> server=<server> returns its schema.";
 const SEARCH_HINT_SERVERS_ONLY: &str = "No tool matches by name or description, but `servers` gives a connected server that fits the task and names its tools: pick one there, then mcphub_search query=<tool> server=<server> returns its schema.";
 
@@ -5511,7 +5593,12 @@ fn rename_note(renames: &[(String, String)]) -> String {
 }
 
 /// Ajoute l'avertissement de renommage en tête du résultat, et à part (`_arguments_renamed`).
-fn with_rename_note(mut value: serde_json::Value, note: Option<&str>) -> serde_json::Value {
+fn with_rename_note(value: serde_json::Value, note: Option<&str>) -> serde_json::Value {
+    with_note(value, note, "_arguments_renamed")
+}
+
+/// Ajoute un avertissement en tête du résultat, et à part sous `key`.
+fn with_note(mut value: serde_json::Value, note: Option<&str>, key: &str) -> serde_json::Value {
     let Some(note) = note else {
         return value;
     };
@@ -5519,9 +5606,28 @@ fn with_rename_note(mut value: serde_json::Value, note: Option<&str>) -> serde_j
         if let Some(content) = obj.get_mut("content").and_then(|c| c.as_array_mut()) {
             content.insert(0, serde_json::json!({ "type": "text", "text": note }));
         }
-        obj.insert("_arguments_renamed".into(), serde_json::json!(note));
+        obj.insert(key.into(), serde_json::json!(note));
     }
     value
+}
+
+/// Close tool names offered when the asked one is unknown, at most.
+const CLOSE_TOOL_NAMES: usize = 3;
+
+/// The one tool of `server` whose name is `asked` written with another case, dashes or
+/// underscores; `None` when there is none, or more than one.
+fn single_same_name<'a>(
+    engine: &'a crate::search::SearchEngine,
+    server: &str,
+    asked: &str,
+) -> Option<&'a crate::search::IndexedTool> {
+    let tools = engine.tools_on_server(server);
+    match crate::signature::same_name(asked, tools.iter().map(|t| t.original_name.as_str()))
+        .as_slice()
+    {
+        [only] => tools.into_iter().find(|t| t.original_name == *only),
+        _ => None,
+    }
 }
 
 /// « 'a' », « 'a' or 'b' », « 'a', 'b' or 'c' » : les candidats d'une suggestion.
@@ -5565,9 +5671,6 @@ fn unknown_arguments(schema: &serde_json::Value, arguments: &serde_json::Value) 
     unknown.sort();
     unknown
 }
-
-/// Résultats de `mcphub_search` (mode compact) qui portent leur schéma d'arguments.
-const COMPACT_SCHEMAS: usize = 3;
 
 /// Strip noise from inputSchema: remove title, examples, $schema, additionalProperties.
 /// Keeps type, properties, required, description (on root only), items, enum.
