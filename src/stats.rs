@@ -25,7 +25,7 @@ use serde_json::{json, Value};
 /// Jours gardés dans `usage-daily.json`, comme dans le fichier du client.
 const DAYS_KEPT: usize = 400;
 const ROLLUP_FILE: &str = "usage-daily.json";
-const CLIENT_FILE: &str = "client-usage-stats.json";
+pub(crate) const CLIENT_FILE: &str = "client-usage-stats.json";
 const AUDIT_FILE: &str = "audit.jsonl";
 /// Borne haute des fichiers tournés cherchés (`settings.audit.keepFiles` va jusqu'à 50).
 const MAX_ROTATED: usize = 50;
@@ -73,7 +73,7 @@ struct AuditLine {
     agent: Option<String>,
 }
 
-fn is_day(text: &str) -> bool {
+pub(crate) fn is_day(text: &str) -> bool {
     let bytes = text.as_bytes();
     bytes.len() == 10
         && bytes.iter().enumerate().all(|(i, b)| match i {
@@ -109,22 +109,26 @@ fn add_audit_file(path: &Path, days: &mut Days, mut agents: Option<&mut Agents>)
             .entry(entry.server)
             .or_default();
         match entry.status.as_str() {
-            "ok" | "error" => {
+            // Une erreur rendue par l'outil (`tool_error`), un appel parti sans réponse
+            // (`unknown_outcome`) ou jamais parti (`not_executed`) sont des appels en erreur.
+            "ok" | "error" | "tool_error" | "unknown_outcome" | "not_executed" => {
                 counts.calls += 1;
                 counts.duration_ms += entry.duration_ms.unwrap_or(0);
-                if entry.status == "error" {
+                if entry.status != "ok" {
                     counts.errors += 1;
                 }
             }
+            // Mis de côté pour être lu plus tard : un appel, sans durée ni issue connues ici.
+            "deferred" => counts.calls += 1,
             "cache_hit" => counts.cache_hits += 1,
             "blocked" => counts.blocked += 1,
-            // "pending" : l'appel différé écrit sa ligne finale quand il se termine.
+            // "pending" : en attente de confirmation, l'appel écrit sa ligne s'il part.
             _ => {}
         }
     }
 }
 
-fn audit_files(hub_dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn audit_files(hub_dir: &Path) -> Vec<PathBuf> {
     let live = hub_dir.join(AUDIT_FILE);
     let mut files: Vec<PathBuf> = (1..=MAX_ROTATED)
         .map(|n| live.with_extension(format!("{}.jsonl", n)))
@@ -344,6 +348,10 @@ mod tests {
             line("2026-12-02T11:00:01.000Z", "notes", "cache_hit", 0),
             line("2026-12-02T11:00:02.000Z", "notes", "blocked", 0),
             line("2026-12-02T11:00:03.000Z", "notes", "pending", 0),
+            line("2026-12-02T11:00:04.000Z", "notes", "tool_error", 20),
+            line("2026-12-02T11:00:05.000Z", "notes", "unknown_outcome", 30),
+            line("2026-12-02T11:00:06.000Z", "notes", "not_executed", 0),
+            line("2026-12-02T11:00:07.000Z", "notes", "deferred", 9000),
             "{ not json".to_string(),
             line("not-a-date", "notes", "ok", 1),
             line("2026-12-03T00:00:00.000Z", "tracker", "ok", 7),
@@ -364,11 +372,11 @@ mod tests {
         assert_eq!(
             days["2026-12-02"]["notes"],
             Calls {
-                calls: 2,
-                errors: 1,
+                calls: 6,
+                errors: 4,
                 cache_hits: 1,
                 blocked: 1,
-                duration_ms: 150
+                duration_ms: 200
             }
         );
         assert_eq!(days["2026-12-03"]["tracker"].calls, 1);
