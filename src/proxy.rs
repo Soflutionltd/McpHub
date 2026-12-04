@@ -4737,7 +4737,8 @@ fn resolve_server_name(server_name: &str, candidates: &[String]) -> Option<Strin
 
 /// Longueur, en lettres et chiffres, sous laquelle un nom de serveur ne se lit pas dans une
 /// demande : un nom d'une ou deux lettres (`x`, `db`) y passe pour un mot ordinaire
-/// (« X-Frame-Options », « 5.x »). L'argument `server` le désigne.
+/// (« X-Frame-Options », « 5.x »). L'argument `server` le désigne. Même seuil pour un mot de
+/// la demande qui n'écrit qu'un morceau d'un mot du nom (`named_until`).
 const NAMED_SERVER_MIN_CHARS: usize = 3;
 
 /// Les mots d'une demande, en minuscules : suites de lettres et de chiffres.
@@ -4770,56 +4771,90 @@ fn server_name_words(name: &str) -> Vec<String> {
     request_words(&spaced)
 }
 
-/// Vrai si des mots de `words` qui se suivent sont tous ceux de `name`, dans l'ordre, chacun
-/// seul ou collé aux suivants (« app store connect », « appstore connect »,
-/// « appstoreconnect »). Un mot de la demande qui ne s'arrête pas à la fin d'un mot du nom ne
+/// Le dernier des mots de `words` qui, à partir de `start`, écrivent `name` en entier. Chaque
+/// mot de la demande écrit un ou plusieurs mots entiers du nom (« app store connect »,
+/// « appstore connect », « appstoreconnect »), ou bien plusieurs mots de la demande, d'au moins
+/// `NAMED_SERVER_MIN_CHARS` caractères chacun, écrivent ensemble un seul mot du nom (« phone
+/// simulator » pour `phonesimulator`). Un mot de la demande à cheval sur deux mots du nom ne
 /// compte pas : ni « legitimate » pour `git`, ni « apps to reconnect » pour `app-store-connect`.
-fn words_name(words: &[String], name: &[String]) -> bool {
-    (0..words.len()).any(|start| {
-        let mut named = 0;
-        for word in &words[start..] {
+/// Un mot plus court n'écrit pas un morceau de nom : ni « to do » pour `todo`, ni « up date »
+/// pour `update`.
+fn named_until(words: &[String], start: usize, name: &[String]) -> Option<usize> {
+    let mut word_index = start;
+    let mut named = 0;
+    while named < name.len() {
+        let word = words.get(word_index)?;
+        let part = &name[named];
+        if word.len() >= part.len() {
+            // Ce mot de la demande écrit ce mot du nom, et les suivants s'ils y sont collés.
             let mut rest = word.as_str();
             while !rest.is_empty() {
-                match name
-                    .get(named)
-                    .and_then(|part| rest.strip_prefix(part.as_str()))
-                {
-                    Some(left) => {
-                        rest = left;
-                        named += 1;
-                    }
-                    None => return false,
+                rest = rest.strip_prefix(name.get(named)?.as_str())?;
+                named += 1;
+            }
+            word_index += 1;
+        } else {
+            // Ce mot du nom est écrit en plusieurs mots de la demande.
+            let mut rest = part.as_str();
+            while !rest.is_empty() {
+                let piece = words.get(word_index)?;
+                if piece.chars().count() < NAMED_SERVER_MIN_CHARS {
+                    return None;
                 }
+                rest = rest.strip_prefix(piece.as_str())?;
+                word_index += 1;
             }
-            if named == name.len() {
-                return true;
-            }
+            named += 1;
         }
-        false
-    })
+    }
+    word_index.checked_sub(1).filter(|last| *last >= start)
+}
+
+/// Les suites de mots de `words` qui écrivent `name` : (premier mot, dernier mot).
+fn name_spans(words: &[String], name: &[String]) -> Vec<(usize, usize)> {
+    (0..words.len())
+        .filter_map(|start| named_until(words, start, name).map(|last| (start, last)))
+        .collect()
 }
 
 /// Le serveur que la demande nomme, s'il n'y en a qu'un. Un nom se lit par mots entiers : les
 /// mots du nom, dans l'ordre, séparés ou collés (`app-store-connect` est nommé par « app store
-/// connect » comme par « appstoreconnect »). Jamais par un morceau de mot : « legitimate » ne
-/// nomme pas un serveur `git`, ni « SvelteKit » un serveur `svelte`, sinon la recherche se
-/// limiterait à ce serveur pour une demande qui ne le vise pas.
+/// connect » comme par « appstoreconnect », `phonesimulator` par « phone simulator »). Jamais
+/// par un morceau de mot : « legitimate » ne nomme pas un serveur `git`, ni « SvelteKit » un
+/// serveur `svelte`, sinon la recherche se limiterait à ce serveur pour une demande qui ne le
+/// vise pas. Un nom écrit à l'intérieur d'un nom plus long ne compte pas : « git hub » nomme
+/// `git-hub`, pas `git`.
 fn infer_server_filter(query: &str, server_names: &[String]) -> Option<String> {
     let words = request_words(query);
-    let matches: Vec<String> = server_names
+    let named: Vec<(&String, Vec<(usize, usize)>)> = server_names
         .iter()
-        .filter(|server_name| {
+        .filter_map(|server_name| {
             let name = server_name_words(server_name);
             let chars: usize = name.iter().map(|word| word.chars().count()).sum();
-            chars >= NAMED_SERVER_MIN_CHARS && words_name(&words, &name)
+            if chars < NAMED_SERVER_MIN_CHARS {
+                return None;
+            }
+            let spans = name_spans(&words, &name);
+            (!spans.is_empty()).then_some((server_name, spans))
         })
-        .cloned()
         .collect();
+    let inside_another = |server: usize, span: &(usize, usize)| {
+        named.iter().enumerate().any(|(other, (_, spans))| {
+            other != server
+                && spans
+                    .iter()
+                    .any(|outer| outer != span && outer.0 <= span.0 && span.1 <= outer.1)
+        })
+    };
+    let mut standing = named
+        .iter()
+        .enumerate()
+        .filter(|(server, (_, spans))| spans.iter().any(|span| !inside_another(*server, span)))
+        .map(|(_, (server_name, _))| *server_name);
 
-    if matches.len() == 1 {
-        matches.into_iter().next()
-    } else {
-        None
+    match (standing.next(), standing.next()) {
+        (Some(server_name), None) => Some(server_name.clone()),
+        _ => None,
     }
 }
 
@@ -6857,6 +6892,94 @@ done
         assert_eq!(named("ms365 calendar"), is("ms365"));
         // Deux serveurs nommés : la demande n'en vise pas un seul.
         assert_eq!(named("copy from git to ms365"), None);
+        // Le nom collé à un autre mot n'est pas un mot entier.
+        assert_eq!(named("ms365calendar events"), None);
+    }
+
+    #[test]
+    fn un_mot_du_nom_s_ecrit_aussi_en_plusieurs_mots_de_la_demande() {
+        let server_names: Vec<String> = [
+            "phonesimulator",
+            "appstoreconnect",
+            "deepcrawl-pro",
+            "todo",
+            "update",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        let named = |query: &str| infer_server_filter(query, &server_names);
+        let is = |name: &str| Some(name.to_string());
+
+        // Un nom en un seul mot, écrit comme on le prononce : la demande se limitait déjà à ce
+        // serveur quand le nom se lisait par ses lettres.
+        for query in [
+            "phone simulator screenshot",
+            "Phone Simulator: take a screenshot",
+            "phone-simulator tap",
+            "phonesimulator tap",
+        ] {
+            assert_eq!(named(query), is("phonesimulator"), "{}", query);
+        }
+        assert_eq!(named("app store connect builds"), is("appstoreconnect"));
+        // Les deux écritures dans un même nom : un mot en deux, le suivant tel quel.
+        assert_eq!(named("deep crawl pro sitemap"), is("deepcrawl-pro"));
+        assert_eq!(named("deepcrawl pro sitemap"), is("deepcrawl-pro"));
+        assert_eq!(named("deep crawl sitemap"), None);
+
+        // Un mot d'une ou deux lettres n'écrit pas un morceau de nom : ces demandes ne visent
+        // ni `todo`, ni `update`, ni `appstoreconnect`.
+        for query in [
+            "what is left to do here",
+            "look up date formats",
+            "which apps to reconnect",
+        ] {
+            assert_eq!(named(query), None, "{}", query);
+        }
+        // Ni un mot qui déborde sur le suivant.
+        assert_eq!(named("phones simulator"), None);
+        assert_eq!(named("phone simulators"), None);
+    }
+
+    #[test]
+    fn le_nom_le_plus_long_l_emporte_sur_celui_qu_il_contient() {
+        let server_names: Vec<String> = [
+            "git",
+            "git-hub",
+            "stripe",
+            "stripe-test",
+            "store-connect",
+            "app-store-connect",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        let named = |query: &str| infer_server_filter(query, &server_names);
+        let is = |name: &str| Some(name.to_string());
+
+        // Le nom d'un serveur commence celui d'un autre : sans cette règle les deux étaient
+        // nommés, et la demande ne visait plus aucun des deux.
+        for query in ["git hub issues", "git-hub issues", "github issues"] {
+            assert_eq!(named(query), is("git-hub"), "{}", query);
+        }
+        assert_eq!(named("git log"), is("git"));
+        assert_eq!(named("stripe-test customers"), is("stripe-test"));
+        assert_eq!(named("stripe customers"), is("stripe"));
+        // Un nom à la fin d'un autre.
+        assert_eq!(named("app store connect builds"), is("app-store-connect"));
+        assert_eq!(named("store connect builds"), is("store-connect"));
+
+        // Les deux serveurs nommés chacun de son côté : la demande n'en vise pas un seul.
+        assert_eq!(named("use git, then git hub"), None);
+        assert_eq!(named("stripe and stripe-test"), None);
+
+        // Deux serveurs écrits par les mêmes mots : aucun ne l'emporte.
+        let twins: Vec<String> = ["git-hub", "github"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        assert_eq!(infer_server_filter("git hub issues", &twins), None);
+        assert_eq!(infer_server_filter("github issues", &twins), None);
     }
 
     #[test]
