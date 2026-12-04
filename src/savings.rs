@@ -77,26 +77,9 @@ fn read_json(path: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// Written whole then renamed, readable by the user only.
+/// Written whole then renamed, readable by the user only (on every platform).
 fn write_json(path: &Path, value: &Value) -> Result<(), String> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temporary)?;
-        file.write_all(value.to_string().as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&temporary, path)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&temporary);
-        format!("{} could not be written: {}", path.display(), e)
-    })
+    crate::config::write_raw_atomic(path, value)
 }
 
 /// Keeps the `DAYS_KEPT` latest days of a `{day: ...}` map.
