@@ -4220,6 +4220,125 @@ impl ProxyServer {
         .await;
     }
 
+    /// Le serveur, s'il relaie ses skills (`serveSkills`) et passe la politique McpHub, sous son
+    /// nom canonique ; sinon la raison du refus.
+    async fn skill_server_gate(
+        &self,
+        server: &str,
+        method: &'static str,
+    ) -> Result<String, String> {
+        let canonical = self
+            .read_method_gate(&None, server, method)
+            .await
+            .map_err(|response| {
+                response
+                    .error
+                    .map(|error| error.message)
+                    .unwrap_or_else(|| format!("{} refused", method))
+            })?;
+        if !self
+            .child_manager
+            .skill_servers()
+            .await
+            .contains(&canonical)
+        {
+            return Err(format!(
+                "{} does not relay its skills (\"serveSkills\": true in its config.json entry)",
+                canonical
+            ));
+        }
+        Ok(canonical)
+    }
+
+    /// Les skills des serveurs qui les relaient (`serveSkills`), par serveur, telles que leur
+    /// `skills/list` les décrit (adresse, front matter, fichiers avec empreinte et taille). Un
+    /// serveur qui ne déclare pas l'extension, refusé ou en panne, va dans `errors`.
+    pub async fn relayed_skills(&self) -> serde_json::Value {
+        // Un serveur qui pagine sans fin n'est pas lu au-delà.
+        const PAGE_LIMIT: usize = 20;
+        let mut servers = Vec::new();
+        let mut errors = Vec::new();
+        for server in self.child_manager.skill_servers().await {
+            let canonical = match self.skill_server_gate(&server, "skills/list").await {
+                Ok(canonical) => canonical,
+                Err(error) => {
+                    errors.push(serde_json::json!({ "server": server, "error": error }));
+                    continue;
+                }
+            };
+            match self.child_manager.offers_skills(&canonical).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    errors.push(serde_json::json!({
+                        "server": canonical,
+                        "error": format!("does not declare the {} extension", crate::child::SKILLS_EXTENSION),
+                    }));
+                    continue;
+                }
+                Err(error) => {
+                    errors.push(serde_json::json!({ "server": canonical, "error": error }));
+                    continue;
+                }
+            }
+            let started = Instant::now();
+            let mut skills = Vec::new();
+            let mut cursor: Option<String> = None;
+            let mut outcome: Result<serde_json::Value, String> = Ok(serde_json::json!({}));
+            for _ in 0..PAGE_LIMIT {
+                let params = match &cursor {
+                    Some(cursor) => serde_json::json!({ "cursor": cursor }),
+                    None => serde_json::json!({}),
+                };
+                outcome = self
+                    .child_manager
+                    .call_method(&canonical, "skills/list", params)
+                    .await;
+                let Ok(page) = &outcome else { break };
+                if let Some(listed) = page.get("skills").and_then(|v| v.as_array()) {
+                    skills.extend(listed.iter().cloned());
+                }
+                cursor = page
+                    .get("nextCursor")
+                    .and_then(|v| v.as_str())
+                    .filter(|c| !c.is_empty())
+                    .map(String::from);
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            self.audit_read_method(&canonical, "skills/list", started, &outcome)
+                .await;
+            match outcome {
+                Ok(_) => servers.push(serde_json::json!({ "server": canonical, "skills": skills })),
+                Err(error) => {
+                    errors.push(serde_json::json!({ "server": canonical, "error": error }))
+                }
+            }
+        }
+        serde_json::json!({ "servers": servers, "errors": errors })
+    }
+
+    /// Un fichier d'une skill relayée, tel que le `resources/read` du serveur le rend.
+    pub async fn read_relayed_skill_file(
+        &self,
+        server: &str,
+        uri: &str,
+    ) -> Result<serde_json::Value, String> {
+        let canonical = self.skill_server_gate(server, "resources/read").await?;
+        let started = Instant::now();
+        let outcome = self
+            .child_manager
+            .call_method(
+                &canonical,
+                "resources/read",
+                serde_json::json!({ "uri": uri }),
+            )
+            .await;
+        self.audit_read_method(&canonical, "resources/read", started, &outcome)
+            .await;
+        outcome
+    }
+
     async fn handle_prompts_list(&self, id: Option<serde_json::Value>) -> JsonRpcResponse {
         JsonRpcResponse::success(id, serde_json::json!({ "prompts": [] }))
     }
@@ -5920,6 +6039,7 @@ done
             idle_timeout: None,
             launch: Default::default(),
             vault_write: Vec::new(),
+            serve_skills: false,
         };
         let mut servers: HashMap<String, crate::config::ServerConfig> = names
             .iter()

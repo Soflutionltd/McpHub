@@ -2744,14 +2744,64 @@ registerHubTool(
   }
 );
 
+// Le hub relaie les skills d'au moins un serveur (`"serveSkills": true` dans son entrée de
+// config.json), lu sans passer par le démon : aucun, et rien ne change au démarrage.
+async function readRelaysServerSkills() {
+  try {
+    const config = JSON.parse(await readFile(hubConfigPath, 'utf8'));
+    const servers = config?.mcpServers ?? config?.servers ?? {};
+    return Object.values(servers).some((entry) => entry?.serveSkills === true && entry?.disabled !== true);
+  } catch {
+    return false;
+  }
+}
+
+async function daemonJson(path, timeoutMs) {
+  const token = await readAuthToken();
+  const response = await fetch(new URL(path, daemonBaseUrl), {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(timeoutMs)
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(payload?.error ?? `McpHub returned HTTP ${response.status} for ${path}`);
+  }
+  return payload;
+}
+
+// Les skills que livrent les serveurs, lues par le démon : seulement celles des serveurs que le
+// projet du dossier de cette conversation peut appeler. Lister démarre ces serveurs.
+const serverSkillsRelay = {
+  async list() {
+    await refreshProjects();
+    const [, projectConfig] = resolveProject(undefined, process.cwd());
+    const visible = serverVisibility(projectConfig, process.cwd());
+    const listing = await daemonJson('/api/server-skills', 120_000);
+    return {
+      servers: (listing.servers ?? []).filter(({ server }) => visible(server)),
+      errors: (listing.errors ?? []).filter(({ server }) => visible(server))
+    };
+  },
+  readFile(server, uri) {
+    const query = new URLSearchParams({ server, uri });
+    return daemonJson(`/api/server-skills/file?${query}`, 60_000);
+  }
+};
+
 // Mesuré une fois, sur les outils tels que tools/list les décrit.
 const hubCatalog = measureHubCatalog();
 
 // Les skills ne se servent qu'en révision 2026-07-28 chez Claude Code : serveStdio négocie la
 // révision et sert aussi les clients plus anciens. Sans le réglage, rien ne change sur le fil.
-const agentSkills = (await readServeSkillsSetting())
-  ? await serveAgentSkills(agentsDirectory, logLine)
-  : undefined;
+const serveOwnSkills = await readServeSkillsSetting();
+const relayServerSkills = await readRelaysServerSkills();
+const agentSkills =
+  serveOwnSkills || relayServerSkills
+    ? await serveAgentSkills(agentsDirectory, logLine, {
+        includeAgents: serveOwnSkills,
+        relay: relayServerSkills ? serverSkillsRelay : undefined
+      })
+    : undefined;
 if (agentSkills) {
   serveStdio(buildHubServer, {
     transport: holdCatalogRequests(
