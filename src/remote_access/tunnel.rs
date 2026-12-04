@@ -202,6 +202,7 @@ fn unit_path() -> Result<PathBuf, String> {
         .join(unit_name()))
 }
 
+#[cfg(target_os = "macos")]
 fn xml_escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
