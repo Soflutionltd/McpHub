@@ -1043,6 +1043,17 @@ try {
   const otherSite = await pinnedCall('cf-orchestrator', 'add_project', { cf_project_name: 'other-web' });
   assert.equal(otherSite.isError, true);
   assert.match(text(otherSite), /Cloudflare project mismatch for pinned: expected pinned-web\./);
+  // The daemon runs the tool whose name differs only by case or dashes: the pin follows it.
+  for (const spelled of ['add-project', 'Add_Project']) {
+    const respelled = await pinnedCall('cf-orchestrator', spelled, { cf_project_name: 'other-web' });
+    assert.equal(respelled.isError, true, spelled);
+  }
+  // `server.tool` without server: the pin sees the real server too.
+  const qualified = await client.callTool({
+    name: 'mcphub_call',
+    arguments: { tool: 'cf-orchestrator.add_project', arguments: { cf_project_name: 'other-web' }, working_dir: pinnedDir }
+  });
+  assert.equal(qualified.isError, true);
   assert.equal(
     text(await pinnedCall('cf-orchestrator', 'add_project', { cf_project_name: 'pinned-web' })),
     'done add_project'

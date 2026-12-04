@@ -1449,7 +1449,8 @@ function enforceProjectPolicy({ projectName, projectConfig, server, tool, args, 
 
   const securedArgs = { ...args };
   for (const pin of projectPins.get(projectConfig)?.get(serverKey(server))?.pins ?? []) {
-    if (pin.tools && !pin.tools.includes(tool)) continue;
+    // The daemon runs a tool whose name differs only by case, dashes or underscores.
+    if (pin.tools && !pin.tools.some((name) => serverKey(name) === serverKey(tool))) continue;
     const found = pinnedMismatch(securedArgs, pin);
     if (found) throw new Error(pinRefusal(pin, found, server, projectName));
   }
@@ -2059,9 +2060,15 @@ async function cachedInputSchema(server, tool) {
 // `MemoryPilot/recall`) when `server` is left out.
 function splitQualifiedTool(server, tool) {
   if (server) return { server, tool };
-  const match = /^([^/.]+)[/.](.+)$/.exec(tool ?? '');
-  if (!match) throw new Error('Missing server: pass server, or write tool as "server.tool".');
-  return { server: match[1], tool: match[2] };
+  // As the daemon reads it (src/signature.rs, split_qualified): the first `/`, otherwise the
+  // first `.`.
+  const text = String(tool ?? '');
+  const slash = text.indexOf('/');
+  const at = slash >= 0 ? slash : text.indexOf('.');
+  if (at <= 0 || at === text.length - 1) {
+    throw new Error('Missing server: pass server, or write tool as "server.tool".');
+  }
+  return { server: text.slice(0, at), tool: text.slice(at + 1) };
 }
 
 async function withArgumentSchema(result, { server, tool, refusedSchema, refusedSignature }) {
