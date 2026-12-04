@@ -5401,6 +5401,16 @@ struct CatalogChanges {
     server_hashes: HashMap<String, String>,
 }
 
+/// Attend que le rafraîchissement en cours soit fini, puis prend la main (`in_progress` à vrai).
+async fn take_refresh_turn(in_progress: &AtomicBool) {
+    while in_progress
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        tokio::time::sleep(tokio::time::Duration::from_millis(200)).await;
+    }
+}
+
 fn spawn_catalog_refresh(
     reason: String,
     manager: Arc<ChildManager>,
@@ -5418,18 +5428,16 @@ fn spawn_catalog_refresh(
         return;
     }
 
-    if in_progress
-        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        eprintln!(
-            "[McpHub][INFO] Catalog refresh already running, skipping duplicate request: {}",
-            reason
-        );
-        return;
-    }
-
     tokio::spawn(async move {
+        // Un seul rafraîchissement à la fois. Celui qui arrive pendant un autre attend son
+        // tour : l'ignorer laisserait au catalogue les outils d'avant le changement.
+        if in_progress.load(Ordering::SeqCst) {
+            eprintln!(
+                "[McpHub][INFO] Catalog refresh already running, queued: {}",
+                reason
+            );
+        }
+        take_refresh_turn(&in_progress).await;
         eprintln!(
             "[McpHub][INFO] Rebuilding catalog in background: {}",
             reason
@@ -5898,6 +5906,24 @@ async fn config_and_cache_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn un_rafraichissement_arrive_pendant_un_autre_attend_son_tour() {
+        let in_progress = Arc::new(AtomicBool::new(true));
+        let waiting = in_progress.clone();
+        let turn = tokio::spawn(async move { take_refresh_turn(&waiting).await });
+        tokio::time::sleep(tokio::time::Duration::from_millis(450)).await;
+        assert!(
+            !turn.is_finished(),
+            "le premier rafraîchissement tourne encore"
+        );
+        in_progress.store(false, Ordering::SeqCst);
+        tokio::time::timeout(tokio::time::Duration::from_secs(2), turn)
+            .await
+            .expect("le tour est pris une fois le premier fini")
+            .expect("tâche");
+        assert!(in_progress.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn stdio_sans_cache_construit_tout_le_catalogue() {
