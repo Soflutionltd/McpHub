@@ -239,3 +239,33 @@ fn argument_sans_ambiguite_renomme_seulement_sur_un_outil_en_lecture_seule() {
 
     assert_eq!(hub.calls().len(), 1, "seul le premier appel est parti");
 }
+
+#[test]
+fn serveur_mis_a_jour_relu_avant_de_refuser_un_argument() {
+    let mut hub = Hub::start("relu", json!({ "toolSecurity": { "pinning": "off" } }));
+    // Le serveur tourne avec son premier schéma.
+    let first = hub.call("lint", json!({ "project": "/a" }));
+    assert!(first.get("error").is_none(), "{}", first);
+    // Nouvelle version : `path` accepté, sans changement de config.
+    std::fs::write(hub.root.join("updated"), "").unwrap();
+    let response = hub.call("lint", json!({ "path": "/b" }));
+    assert!(response.get("error").is_none(), "{}", response);
+    assert_eq!(response["result"]["content"][0]["text"], "done");
+    assert!(response["result"].get("_arguments_renamed").is_none());
+    assert_eq!(
+        hub.calls().last().unwrap()["params"]["arguments"],
+        json!({ "path": "/b" })
+    );
+}
+
+#[test]
+fn schema_relu_reste_soumis_a_l_epinglage() {
+    // Épinglage par défaut (block) : la définition changée part en quarantaine, jamais exécutée.
+    let mut hub = Hub::start("epingle", json!({}));
+    let first = hub.call("lint", json!({ "project": "/a" }));
+    assert!(first.get("error").is_none(), "{}", first);
+    std::fs::write(hub.root.join("updated"), "").unwrap();
+    let message = error_message(&hub.call("lint", json!({ "path": "/b" })));
+    assert!(message.contains("Bloque par McpHub"), "{}", message);
+    assert_eq!(hub.calls().len(), 1, "rien d'autre n'est parti");
+}

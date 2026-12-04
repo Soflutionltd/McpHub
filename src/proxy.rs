@@ -285,6 +285,8 @@ pub struct ProxyServer {
     in_flight: Arc<AtomicUsize>,
     /// Tenants (projects.json) : contexte de chaque appel et instances `serveur@tenant`.
     tenants: Arc<crate::tenant::Registry>,
+    /// Dernière relecture des outils d'un serveur après un argument inconnu (par serveur).
+    schema_relists: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
 }
 
 struct InFlight(Arc<AtomicUsize>);
@@ -352,6 +354,7 @@ impl ProxyServer {
             audit: Arc::new(AuditLogger::new(crate::audit::default_path())),
             in_flight: Arc::new(AtomicUsize::new(0)),
             tenants: Arc::new(crate::tenant::Registry::new(crate::tenant::projects_path())),
+            schema_relists: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
     }
 
@@ -3831,10 +3834,23 @@ impl ProxyServer {
         // l'argument est alors renommé et l'agent en est averti.
         let mut arguments = arguments;
         let mut renamed: Vec<(String, String)> = Vec::new();
-        if let Some(schema) = &tool_schema {
-            let unknown = unknown_arguments(schema, &arguments);
+        let mut tool_schema = tool_schema;
+        let mut read_only_hint = read_only_hint;
+        if let Some(mut schema) = tool_schema.clone() {
+            let mut unknown = unknown_arguments(&schema, &arguments);
+            // Serveur mis à jour sans changement de config : le catalogue garde son ancien schéma
+            // et refuserait un argument que la nouvelle version accepte. Ses outils sont relus
+            // une fois (au plus une fois par minute et par serveur) avant de répondre.
             if !unknown.is_empty() {
-                let accepted = accepted_arguments(schema);
+                if let Some(fresh) = self.relist_tool(route.key(), &tool).await {
+                    read_only_hint = fresh.read_only_hint();
+                    schema = fresh.input_schema;
+                    tool_schema = Some(schema.clone());
+                    unknown = unknown_arguments(&schema, &arguments);
+                }
+            }
+            if !unknown.is_empty() {
+                let accepted = accepted_arguments(&schema);
                 let candidates: Vec<(String, Vec<String>)> = unknown
                     .iter()
                     .map(|name| (name.clone(), closest_argument(name, &accepted)))
@@ -4144,6 +4160,48 @@ impl ProxyServer {
                 present_error(id, e, data, &process_key)
             }
         }
+    }
+
+    /// Relit les outils d'un serveur démarré après un argument inconnu, et rend la définition
+    /// fraîche de `tool`. Même chemin qu'une annonce `tools/list_changed` : épinglage et
+    /// quarantaine (toolguard) revoient la liste relue, puis le catalogue et l'index sont mis à
+    /// jour ; un outil dont la définition a changé reste soumis au contrôle avant l'appel.
+    /// `None` : serveur arrêté, relu il y a moins d'une minute, ou relecture impossible.
+    async fn relist_tool(&self, process_key: &str, tool: &str) -> Option<ToolDef> {
+        if !self.child_manager.is_running(process_key).await {
+            return None;
+        }
+        let allowed = {
+            let mut relists = self
+                .schema_relists
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            take_relist_turn(&mut relists, process_key, Instant::now())
+        };
+        if !allowed {
+            return None;
+        }
+        let tools = match self.child_manager.refresh_tools(process_key).await? {
+            Ok(tools) => tools,
+            Err(e) => {
+                eprintln!(
+                    "[McpHub][WARN] {} : relecture des outils impossible : {}",
+                    process_key, e
+                );
+                return None;
+            }
+        };
+        let fresh = tools.iter().find(|t| t.name == tool).cloned();
+        if let Some(mut cache) = crate::cache::load_cache() {
+            if apply_refreshed_tools(&mut cache, process_key, tools) {
+                self.search_engine
+                    .lock()
+                    .await
+                    .build_index(indexed_tools_from_servers(&cache.servers));
+                crate::cache::save_cache_state(&cache);
+            }
+        }
+        fresh
     }
 
     async fn handle_passthrough_call(
@@ -5732,6 +5790,20 @@ fn same_tools(known: &[ToolDef], announced: &[ToolDef]) -> bool {
             .all(|(a, b)| serde_json::to_value(a).ok() == serde_json::to_value(b).ok())
 }
 
+/// Intervalle minimal entre deux relectures des outils d'un serveur après un argument inconnu.
+const SCHEMA_RELIST_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Vrai si les outils de `server` peuvent être relus maintenant (pas de relecture depuis
+/// `SCHEMA_RELIST_INTERVAL`) ; la relecture est alors notée.
+fn take_relist_turn(relists: &mut HashMap<String, Instant>, server: &str, now: Instant) -> bool {
+    relists.retain(|_, at| now.saturating_duration_since(*at) < SCHEMA_RELIST_INTERVAL);
+    if relists.contains_key(server) {
+        return false;
+    }
+    relists.insert(server.to_string(), now);
+    true
+}
+
 /// Intervalle minimal entre deux relectures des outils d'un même serveur.
 const TOOLS_REFRESH_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -6240,6 +6312,29 @@ mod tests {
         assert_eq!(noted["content"][0]["text"], "Note: x");
         assert_eq!(noted["content"][1]["text"], "ok");
         assert_eq!(noted["_arguments_renamed"], "Note: x");
+    }
+
+    #[test]
+    fn les_outils_d_un_serveur_sont_relus_au_plus_une_fois_par_minute() {
+        let mut relists = HashMap::new();
+        let start = Instant::now();
+        assert!(take_relist_turn(&mut relists, "deps", start));
+        assert!(!take_relist_turn(
+            &mut relists,
+            "deps",
+            start + std::time::Duration::from_secs(59)
+        ));
+        // Un autre serveur a son propre délai.
+        assert!(take_relist_turn(
+            &mut relists,
+            "other",
+            start + std::time::Duration::from_secs(1)
+        ));
+        assert!(take_relist_turn(
+            &mut relists,
+            "deps",
+            start + SCHEMA_RELIST_INTERVAL
+        ));
     }
 
     #[test]
