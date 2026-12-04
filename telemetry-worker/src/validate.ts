@@ -2,6 +2,8 @@
 // Anything not described here is refused: unknown keys, out-of-range numbers, unknown enum
 // values, oversized bodies. Mirrors src/telemetry.rs in the McpHub repository.
 
+import { BRANDS } from "./brands.ts";
+
 export const MAX_BODY_BYTES = 32 * 1024;
 export const MAX_COUNT = 1_000_000_000;
 const MAX_SERVERS = 200;
@@ -133,6 +135,8 @@ function validate(payload: unknown, now: Date): Report {
   const servers: Record<string, ServerBucket> = {};
   for (const name of names) {
     matching(name, BUCKET, "servers key");
+    // Only public brand names leave a machine; every other server is counted under "other".
+    if (name !== "other" && !BRANDS.has(name)) fail(`servers key ${name} is not a public brand`);
     const bucket = exactKeys(top.servers[name], BUCKET_KEYS, [], `servers.${name}`);
     servers[name] = {
       calls: integer(bucket.calls, 0, MAX_COUNT, `servers.${name}.calls`),

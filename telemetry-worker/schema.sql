@@ -17,6 +17,8 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 
 CREATE INDEX IF NOT EXISTS reports_day ON reports (day);
+-- Global daily cap: the rows received on one day are counted on every report.
+CREATE INDEX IF NOT EXISTS reports_received_day ON reports (received_day);
 
 -- Per-id daily counter for the rate limit; rows older than 2 days are deleted.
 CREATE TABLE IF NOT EXISTS post_counts (

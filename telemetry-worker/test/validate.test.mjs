@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { MAX_BODY_BYTES, validateBody } from "../src/validate.ts";
+import { BRANDS } from "../src/brands.ts";
 
 const NOW = new Date("2026-12-04T12:00:00Z");
 
@@ -104,4 +105,21 @@ test("bodies over 32 KB and non-JSON bodies are refused", () => {
     Array.from({ length: 201 }, (_, i) => [`s${i}`, { calls: 1, errors: 0, cached: 0, denied: 0, avgMs: 0 }]),
   );
   assert.equal(check(report({ servers })).ok, false);
+});
+
+test("server keys must be a public brand from static/brands.js or other", () => {
+  const counts = { calls: 1, errors: 0, cached: 0, denied: 0, avgMs: 0 };
+  assert.equal(check(report({ servers: { supabase: counts, stripe: counts, other: counts } })).ok, true);
+  for (const name of ["acme-internal", "my-client-crm", "githubx"]) {
+    const result = check(report({ servers: { [name]: counts } }));
+    assert.equal(result.ok, false, name);
+    assert.match(result.error, /not a public brand/);
+  }
+});
+
+test("every generated brand is a valid server key", () => {
+  const counts = { calls: 1, errors: 0, cached: 0, denied: 0, avgMs: 0 };
+  for (const name of BRANDS) {
+    assert.equal(check(report({ servers: { [name]: counts } })).ok, true, name);
+  }
 });

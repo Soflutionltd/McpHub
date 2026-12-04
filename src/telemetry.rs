@@ -1128,6 +1128,26 @@ mod tests {
     }
 
     #[test]
+    fn le_recepteur_accepte_exactement_les_memes_marques() {
+        // telemetry-worker/src/brands.ts est généré depuis static/brands.js
+        // (`node telemetry-worker/scripts/brands.mjs`) : une marque en plus ou en moins d'un
+        // côté ferait refuser des rapports, ou laisserait passer un nom privé.
+        let generated = include_str!("../telemetry-worker/src/brands.ts");
+        let list = generated
+            .split_once("new Set([")
+            .and_then(|(_, rest)| rest.split_once("])"))
+            .map(|(list, _)| list)
+            .expect("brands.ts : liste introuvable");
+        let worker: BTreeSet<String> = list
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| serde_json::from_str::<String>(item).expect(item))
+            .collect();
+        assert_eq!(&worker, brand_names());
+    }
+
+    #[test]
     fn le_rapport_ne_contient_que_les_cles_permises() {
         let servers = BTreeMap::from([
             ("GitHub".to_string(), calls(10, 1000)),

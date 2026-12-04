@@ -9,6 +9,11 @@ export interface Env {
 
 /** Reports accepted per id and per day of receipt; more are refused with 429. */
 const MAX_POSTS_PER_DAY = 20;
+/**
+ * Rows received on one day, all ids together, past which new reports are refused with 429: a
+ * flood of made-up ids cannot fill the database. A report replacing its own row still passes.
+ */
+export const MAX_REPORTS_PER_DAY = 50_000;
 const PATH = "/v1/mcphub";
 
 function reply(status: number, error?: string): Response {
@@ -65,6 +70,15 @@ async function handlePost(request: Request, env: Env): Promise<Response> {
     .bind(report.id, today)
     .first<{ posts: number }>();
   if (!counted || counted.posts > MAX_POSTS_PER_DAY) return reply(429, "too many reports today");
+
+  const received = await env.DB.prepare(
+    "SELECT COUNT(*) AS total, EXISTS (SELECT 1 FROM reports WHERE id = ?1 AND day = ?2) AS known FROM reports WHERE received_day = ?3",
+  )
+    .bind(report.id, report.day, today)
+    .first<{ total: number; known: number }>();
+  if (!received || (received.total >= MAX_REPORTS_PER_DAY && !received.known)) {
+    return reply(429, "daily capacity reached");
+  }
 
   await env.DB.prepare(
     `INSERT INTO reports (id, day, version, os, arch, enabled_servers, servers, client, clients, panics, received_day)

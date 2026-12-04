@@ -5,8 +5,9 @@
   "description": "Receiver of McpHub's anonymous daily usage reports (Cloudflare Worker + D1).",
   "scripts": {
     "dev": "wrangler dev",
-    "check": "tsc --noEmit",
-    "test": "node --test test/*.test.mjs"
+    "brands": "node scripts/brands.mjs",
+    "check": "node scripts/brands.mjs --check && tsc --noEmit",
+    "test": "node --disable-warning=ExperimentalWarning --test test/*.test.mjs"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "5.20261202.1",
