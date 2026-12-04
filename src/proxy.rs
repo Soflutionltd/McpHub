@@ -3816,8 +3816,15 @@ impl ProxyServer {
             let unknown = unknown_arguments(schema, &arguments);
             if !unknown.is_empty() {
                 let accepted = accepted_arguments(schema);
+                let guesses: Vec<String> = unknown
+                    .iter()
+                    .filter_map(|name| {
+                        closest_argument(name, &accepted)
+                            .map(|guess| format!("'{}' for '{}'", guess, name))
+                    })
+                    .collect();
                 let message = format!(
-                    "Unknown argument{} {} for {}/{}: nothing was executed. Accepted arguments: {}.",
+                    "Unknown argument{} {} for {}/{}: nothing was executed. Accepted arguments: {}.{}",
                     if unknown.len() > 1 { "s" } else { "" },
                     unknown
                         .iter()
@@ -3827,6 +3834,11 @@ impl ProxyServer {
                     indexed_server_name,
                     tool,
                     accepted.join(", "),
+                    if guesses.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" Did you mean {}?", guesses.join(", "))
+                    },
                 );
                 self.record_audit(AuditEntry {
                     server: indexed_server_name.clone(),
@@ -5240,6 +5252,62 @@ fn accepted_arguments(schema: &serde_json::Value) -> Vec<String> {
     names
 }
 
+/// Noms d'arguments qu'un agent emploie l'un pour l'autre : `path` pour `project`, `url` pour
+/// `uri`, `limit` pour `max_results`.
+const ARGUMENT_FAMILIES: &[&[&str]] = &[
+    &[
+        "path",
+        "dir",
+        "directory",
+        "folder",
+        "project",
+        "cwd",
+        "root",
+        "workspace",
+        "file",
+        "filepath",
+        "file_path",
+    ],
+    &["url", "uri", "link", "href", "address"],
+    &["query", "q", "search", "text", "term", "keywords"],
+    &[
+        "limit",
+        "max",
+        "max_results",
+        "count",
+        "top_k",
+        "n",
+        "size",
+        "page_size",
+        "per_page",
+    ],
+    &["id", "identifier", "key", "name"],
+];
+
+/// L'argument accepté qu'un agent voulait sans doute écrire à la place de `name` : le seul
+/// qui en est à une ou deux fautes de frappe, sinon le seul de la même famille de noms.
+/// Aucun, ou plusieurs : rien n'est proposé (l'agent lit la liste des arguments acceptés).
+fn closest_argument(name: &str, accepted: &[String]) -> Option<String> {
+    let lower = name.to_lowercase();
+    let only = |found: Vec<&String>| (found.len() == 1).then(|| found[0].clone());
+    let typo = accepted
+        .iter()
+        .filter(|candidate| crate::child::edit_distance(&candidate.to_lowercase(), &lower) <= 2)
+        .collect();
+    if let Some(guess) = only(typo) {
+        return Some(guess);
+    }
+    let family = ARGUMENT_FAMILIES
+        .iter()
+        .find(|family| family.contains(&lower.as_str()))?;
+    only(
+        accepted
+            .iter()
+            .filter(|candidate| family.contains(&candidate.to_lowercase().as_str()))
+            .collect(),
+    )
+}
+
 /// Arguments reçus que le schéma de l'outil ne déclare pas. Vide dès que le schéma ne permet
 /// pas de trancher : pas de `properties`, `additionalProperties` ouvert, ou une combinaison
 /// (`anyOf`, `oneOf`, `allOf`, `patternProperties`, `$ref`) qui peut déclarer d'autres clés.
@@ -5916,6 +5984,35 @@ async fn config_and_cache_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn l_argument_le_plus_proche_est_propose() {
+        let accepted = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            closest_argument("path", &accepted(&["project"])),
+            Some("project".into())
+        );
+        assert_eq!(
+            closest_argument("Path", &accepted(&["all", "directory", "project"])),
+            None
+        );
+        assert_eq!(
+            closest_argument("qeury", &accepted(&["query", "limit"])),
+            Some("query".into())
+        );
+        assert_eq!(
+            closest_argument("max_results", &accepted(&["query", "limit"])),
+            Some("limit".into())
+        );
+        assert_eq!(
+            closest_argument("url", &accepted(&["query", "limit"])),
+            None
+        );
+        assert_eq!(
+            closest_argument("colour", &accepted(&["color", "size"])),
+            Some("color".into())
+        );
+    }
 
     #[tokio::test]
     async fn un_rafraichissement_arrive_pendant_un_autre_attend_son_tour() {
