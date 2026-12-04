@@ -4859,7 +4859,13 @@ pub(crate) fn infer_discover_server_filter(
         return (Some(filter), Some(DiscoverFilterSource::ExplicitServer));
     }
 
-    if let Some(filter) = engine.infer_server_from_tool_query(query) {
+    // Le nom d'un outil vise son serveur dans l'index commun, où sont aussi les serveurs fermés
+    // à l'appelant (profil, compte client) : un de ceux-là ne limite pas la recherche, et son
+    // nom ne sort pas.
+    if let Some(filter) = engine
+        .infer_server_from_tool_query(query)
+        .filter(|server| all_server_names.contains(server))
+    {
         return (Some(filter), Some(DiscoverFilterSource::QueryToolName));
     }
 
@@ -6695,6 +6701,40 @@ done
 
         assert!(reason.contains("tool-name"));
         assert!(reason.contains("supabase"));
+    }
+
+    #[test]
+    fn le_nom_d_un_outil_ne_vise_pas_un_serveur_ferme_a_l_appelant() {
+        let mut engine = SearchEngine::new();
+        engine.build_index(vec![IndexedTool {
+            name: "supabase__execute_sql".to_string(),
+            original_name: "execute_sql".to_string(),
+            server_name: "supabase".to_string(),
+            description: "Execute SQL".to_string(),
+            tool_def: ToolDef {
+                name: "execute_sql".to_string(),
+                description: "Execute SQL".to_string(),
+                input_schema: json!({}),
+                ..Default::default()
+            },
+            untrusted_output: false,
+        }]);
+
+        let seen = vec!["supabase".to_string(), "github".to_string()];
+        assert_eq!(
+            infer_discover_server_filter("execute_sql", None, &seen, &engine),
+            (
+                Some("supabase".to_string()),
+                Some(DiscoverFilterSource::QueryToolName)
+            )
+        );
+        // Un profil ou un compte client qui ne voit pas ce serveur : rien n'est visé, la
+        // recherche porte sur ce qu'il voit et le nom du serveur ne sort pas.
+        let closed = vec!["github".to_string()];
+        assert_eq!(
+            infer_discover_server_filter("execute_sql", None, &closed, &engine),
+            (None, None)
+        );
     }
 
     #[test]
