@@ -233,6 +233,7 @@
   .stats-price { display: inline-flex; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--ink-muted); }
   .stats-price input.inp { width: 88px; }
   #view-stats h3 { margin: 28px 0 0; font-size: 0.9375rem; font-weight: 600; }
+  .stats-tabs { margin-top: 16px; }
   .chart { margin-top: 24px; }
   .chart-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
   .chart-head h2 { margin: 0; }
@@ -763,6 +764,23 @@
   <!-- Statistics -->
   <section id="view-stats" class="hidden">
     <h1>Statistics</h1>
+    <div class="segmented stats-tabs" role="tablist" aria-label="Statistics">
+      <button type="button" role="tab" id="stats-tab-usage" aria-selected="true" aria-controls="stats-usage" onclick="statsSetTab('usage')">Usage</button>
+      <button type="button" role="tab" id="stats-tab-measures" aria-selected="false" aria-controls="stats-measures" onclick="statsSetTab('measures')">Measures</button>
+    </div>
+    <div id="stats-measures" role="tabpanel" aria-labelledby="stats-tab-measures" class="hidden">
+      <p class="lede">How well your agents' calls go through McpHub: the share that works the first time, the mistakes that cost a round trip, the ones McpHub fixed, how long calls take, and what searches cost. When these numbers stop moving, there is nothing left to gain.</p>
+      <div class="controls">
+        <div class="segmented" role="group" aria-label="Period">
+          <button type="button" data-measures-period="7" aria-checked="false" onclick="measuresSetPeriod(7)">7 days</button>
+          <button type="button" data-measures-period="30" aria-checked="true" onclick="measuresSetPeriod(30)">30 days</button>
+          <button type="button" data-measures-period="90" aria-checked="false" onclick="measuresSetPeriod(90)">90 days</button>
+          <button type="button" data-measures-period="all" aria-checked="false" onclick="measuresSetPeriod('all')">All</button>
+        </div>
+      </div>
+      <div id="measures-body"></div>
+    </div>
+    <div id="stats-usage" role="tabpanel" aria-labelledby="stats-tab-usage">
     <p class="lede">What your agents used through McpHub, per day and per server: calls, the tokens their results put in the context, what that costs at the input price of your model, and what McpHub kept out of it.</p>
     <div class="controls">
       <div class="segmented" role="group" aria-label="Period">
@@ -790,6 +808,7 @@
     <div id="metrics-grid"></div>
     <h3>Tools</h3>
     <div id="tool-metrics"></div>
+    </div>
   </section>
 
   <!-- Logs -->
@@ -1122,7 +1141,7 @@ function switchView(view){
   const shown=sectionOf(view);
   [...new Set(VIEWS.map(sectionOf))].forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==shown));
   if(view==='tools')renderTools();
-  if(view==='stats'){fetchStats();fetchMetrics()}
+  if(view==='stats'){fetchStats();fetchMetrics();if(statsTab==='measures')fetchMeasures()}
   if(view==='clients')fetchClients();
   if(view==='remote')fetchRemote();
   if(view==='library'&&!libLoaded)libSearch();
@@ -2881,6 +2900,78 @@ function renderStats(){
   notes.push(`Kept out: ${count(Math.round(shaped))} tokens cut from results, and ${count(Math.round(catalog))} for the tool catalog your agents did not load (${plural(conversations,'conversation')}, at today's catalog size).`);
   notes.push('Calls made inside a script are counted under their server; only what the script returns reaches the context.');
   box.innerHTML=tiles+chart+'<h2>Servers</h2>'+table+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+}
+
+// ─── Statistics: Measures ───
+let statsTab='usage',measuresPeriod=30,measuresData=null,measuresError=null,measuresLoading=false;
+function statsSetTab(tab){
+  statsTab=tab;
+  for(const t of ['usage','measures']){
+    document.getElementById('stats-tab-'+t).setAttribute('aria-selected',String(t===tab));
+    document.getElementById('stats-'+t).classList.toggle('hidden',t!==tab);
+  }
+  if(tab==='measures')fetchMeasures();
+}
+function measuresSince(period){
+  if(period==='all')return null;
+  const today=Date.parse(new Date().toISOString().slice(0,10)+'T00:00:00Z');
+  return new Date(today-(period-1)*864e5).toISOString().slice(0,10);
+}
+function measuresSetPeriod(p){measuresPeriod=p;fetchMeasures()}
+async function fetchMeasures(){
+  document.querySelectorAll('[data-measures-period]').forEach(b=>b.setAttribute('aria-checked',String(b.dataset.measuresPeriod===String(measuresPeriod))));
+  measuresLoading=true;renderMeasures();
+  const since=measuresSince(measuresPeriod);
+  try{
+    const r=await fetch('/api/quality'+(since?'?since='+since:''));
+    const d=await r.json();
+    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    measuresData=d;measuresError=null;
+  }catch(e){measuresError=e.message}
+  measuresLoading=false;renderMeasures();
+}
+function pct(part,whole){return whole?(part/whole*100).toFixed(1)+'<small> %</small>':'<span class="muted">-</span>'}
+function ms(v){v=statsNum(v);return v>=1e3?(v/1e3).toFixed(1)+'<small> s</small>':count(Math.round(v))+'<small> ms</small>'}
+function renderMeasures(){
+  const box=document.getElementById('measures-body');
+  if(measuresError&&!measuresData){box.innerHTML=problemPanel('Measures unavailable',measuresError);return}
+  if(!measuresData){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
+  const d=measuresData,t=d.totals,m=t.mistakes||{},mistakes=Object.values(m).reduce((a,n)=>a+statsNum(n),0);
+  const kinds=[['argument','unknown argument'],['format','wrong type or format'],['tool','unknown tool'],['server','unknown server']]
+    .filter(([k])=>statsNum(m[k])>0).map(([k,label])=>`${count(m[k])} ${label}`).join(', ');
+  const perSearch=t.searches?Math.round(t.searchTokens/t.searches):0;
+  const tiles=`<dl class="stats stats-4">
+    <div><dt>Worked the first time</dt><dd>${pct(t.firstTry,t.attempts)}<small> of ${count(t.attempts)}</small></dd></div>
+    <div><dt>Mistakes</dt><dd${mistakes>0?' class="is-bad"':''}>${count(mistakes)}<small> ${t.attempts?(mistakes/t.attempts*100).toFixed(1):'0'} %</small></dd></div>
+    <div><dt>Fixed by McpHub</dt><dd>${count(statsNum(t.renamed)+statsNum(t.coerced))}<small> ${count(t.renamed)} renamed, ${count(t.coerced)} retyped</small></dd></div>
+    <div><dt>Median call</dt><dd>${t.durations.count?ms(t.durations.medianMs):'<span class="muted">-</span>'}<small>${t.durations.count?' 95 % under '+ms(t.durations.p95Ms).replace(/<\/?small>/g,''):''}</small></dd></div>
+    <div><dt>Searches</dt><dd>${compact(t.searches)}</dd></div>
+    <div><dt>Tokens per search</dt><dd>${t.searches?compact(perSearch):'<span class="muted">-</span>'}</dd></div>
+    <div><dt>Average call</dt><dd>${t.durations.count?ms(t.durations.averageMs):'<span class="muted">-</span>'}</dd></div>
+    <div><dt>Days with calls</dt><dd>${count(d.days.filter(x=>x.attempts>0).length)}</dd></div>
+  </dl>`;
+  const days=d.days.filter(x=>x.attempts>0);
+  // The share of mistakes, scaled to the worst day: a share of successes near 100 % every day
+  // would draw bars that all look full.
+  const share=x=>x.mistakes/x.attempts,peak=Math.max(0.001,...days.map(share));
+  const bars=days.map(x=>{const r=share(x);return `<i${r?` style="height:${Math.max(2,r/peak*100)}%"`:' class="zero"'} title="${esc(x.day)}: ${plural(x.mistakes,'mistake')} in ${plural(x.attempts,'call')} (${(r*100).toFixed(1)} %)"></i>`}).join('');
+  const chart=days.length?`<div class="chart">
+    <div class="chart-head"><h2>Mistakes per day</h2><span class="note">highest: ${(peak*100).toFixed(1)} % of a day's calls</span></div>
+    <div class="bars" role="img" aria-label="Share of calls that were mistakes, from ${esc(days[0].day)} to ${esc(days[days.length-1].day)}, at most ${(peak*100).toFixed(1)} % in a day">${bars}</div>
+    <div class="bars-axis"><span>${esc(days[0].day)}</span><span>${esc(days[days.length-1].day)} (UTC)</span></div>
+  </div>`:'';
+  const tools=d.tools.length?`<div class="tbl-wrap"><table>
+      <thead><tr><th scope="col">Tool</th><th scope="col" class="r">Calls</th><th scope="col" class="r">Mistakes</th><th scope="col" class="r">Share</th></tr></thead>
+      <tbody>${d.tools.map(x=>`<tr><td>${esc(x.tool)}</td><td class="r">${count(x.attempts)}</td><td class="r is-bad">${count(x.mistakes)}</td><td class="r">${(x.mistakes/x.attempts*100).toFixed(1)} %</td></tr>`).join('')}</tbody>
+    </table></div>`
+    :`<p class="note" style="margin-top:12px">No mistake in this period.</p>`;
+  const notes=[];
+  if(kinds)notes.push('Mistakes: '+esc(kinds)+'.');
+  notes.push('Worked the first time: calls that reached the tool with names and arguments it accepts, whatever the tool then answered. A mistake is a call refused for an unknown argument, a value of the wrong type or format, or an unknown tool or server: each costs the agent a round trip. Calls refused by your rules are not mistakes; answers from the cache are not counted.');
+  notes.push('Fixed by McpHub: calls that went through because McpHub renamed an argument with only one possible meaning (read-only tools) or read a number, a boolean or a single value in the type the tool declares.');
+  notes.push('Searches and their tokens are counted from the first search made with this version of the McpHub client; tokens are estimated the way Usage counts them.');
+  if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
+  box.innerHTML=(measuresLoading?'<p class="note">Updating…</p>':'')+tiles+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
 
 let logsSource=null;

@@ -224,6 +224,14 @@ function dayUsage(target, day) {
   return (target.byDay[day] ??= { conversations: 0, servers: Object.create(null) });
 }
 
+// What a search put in the agent's context: counted apart from the servers' calls.
+function recordSearchUsage(result) {
+  const day = dayUsage(usage, usageDay());
+  const searches = (day.searches ??= { count: 0, tokens: 0 });
+  searches.count += 1;
+  searches.tokens += resultTokens(result);
+}
+
 function recordDayUsage(server, tokens, rawTokens) {
   const entry = (dayUsage(usage, usageDay()).servers[server] ??= { calls: 0, tokens: 0, rawTokens: 0 });
   entry.calls += 1;
@@ -267,6 +275,11 @@ function addUsage(target, added) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
     const total = dayUsage(target, day);
     total.conversations += countOf(addedDay?.conversations);
+    if (addedDay?.searches) {
+      const searches = (total.searches ??= { count: 0, tokens: 0 });
+      searches.count += countOf(addedDay.searches.count);
+      searches.tokens += countOf(addedDay.searches.tokens);
+    }
     for (const [server, entry] of Object.entries(addedDay?.servers ?? {})) {
       const sum = (total.servers[server] ??= { calls: 0, tokens: 0, rawTokens: 0 });
       sum.calls += countOf(entry?.calls);
@@ -2531,7 +2544,9 @@ registerHubTool(
       await assertTenantSupport(working_dir);
       if (args.top_k !== undefined) args.top_k = Math.min(50, Math.max(1, args.top_k));
       const result = await callHubTool('mcphub_search', { ...args, ...hubContext(working_dir) }, { replaySafe: true });
-      return filterSearchResult(result, projectName, projectConfig, working_dir);
+      const filtered = filterSearchResult(result, projectName, projectConfig, working_dir);
+      recordSearchUsage(filtered);
+      return filtered;
     } catch (error) {
       return textResult(errorMessage(error), true);
     }

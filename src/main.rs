@@ -27,6 +27,7 @@ mod oauth;
 mod permissions;
 mod protocol;
 mod proxy;
+mod quality;
 mod redaction;
 mod registry;
 mod remote;

@@ -151,17 +151,24 @@ fn union(variants: impl Iterator<Item = String>) -> String {
     }
 }
 
+/// One argument fixed by `coerce`: its path (`memories[0].importance`), and what was read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Coerced {
+    pub argument: String,
+    pub detail: String,
+}
+
 /// Fixes the safe type mistakes in `arguments` against the tool's schema, and says which:
 /// a number or a boolean sent as text (`"15000"`, `"true"`), and a single value where the
 /// schema wants a list. Only an argument whose schema names exactly one type is touched;
 /// nothing else is ever converted.
-pub fn coerce(schema: &Value, arguments: &mut Value) -> Vec<String> {
+pub fn coerce(schema: &Value, arguments: &mut Value) -> Vec<Coerced> {
     let mut changes = Vec::new();
     coerce_object(schema, arguments, "", &mut changes);
     changes
 }
 
-fn coerce_object(schema: &Value, value: &mut Value, path: &str, changes: &mut Vec<String>) {
+fn coerce_object(schema: &Value, value: &mut Value, path: &str, changes: &mut Vec<Coerced>) {
     let (Some(properties), Some(object)) = (
         schema.get("properties").and_then(Value::as_object),
         value.as_object_mut(),
@@ -180,14 +187,14 @@ fn coerce_object(schema: &Value, value: &mut Value, path: &str, changes: &mut Ve
     }
 }
 
-fn coerce_value(schema: &Value, value: &mut Value, path: &str, changes: &mut Vec<String>) {
+fn coerce_value(schema: &Value, value: &mut Value, path: &str, changes: &mut Vec<Coerced>) {
     let Some(expected) = single_type(schema) else {
         return;
     };
     match (expected, &*value) {
         ("integer", Value::String(text)) => {
             if let Ok(number) = text.trim().parse::<i64>() {
-                changes.push(format!("'{}' \"{}\" read as {}", path, text, number));
+                changes.push(coerced(path, format!("\"{}\" read as {}", text, number)));
                 *value = Value::from(number);
             }
         }
@@ -199,12 +206,12 @@ fn coerce_value(schema: &Value, value: &mut Value, path: &str, changes: &mut Vec
                     .parse::<i64>()
                     .map(Value::from)
                     .unwrap_or(Value::Number(number));
-                changes.push(format!("'{}' \"{}\" read as {}", path, text, number));
+                changes.push(coerced(path, format!("\"{}\" read as {}", text, number)));
                 *value = number;
             }
         }
         ("boolean", Value::String(text)) if text == "true" || text == "false" => {
-            changes.push(format!("'{}' \"{}\" read as {}", path, text, text));
+            changes.push(coerced(path, format!("\"{}\" read as {}", text, text)));
             *value = Value::Bool(text == "true");
         }
         ("array", Value::Array(_)) => {
@@ -219,7 +226,7 @@ fn coerce_value(schema: &Value, value: &mut Value, path: &str, changes: &mut Vec
         ("array", Value::String(text)) if text.trim_start().starts_with('[') => {}
         ("array", _) => {
             let single = value.take();
-            changes.push(format!("'{}' single value read as a list of one", path));
+            changes.push(coerced(path, "single value read as a list of one".into()));
             let mut element = single;
             if let Some(items) = schema.get("items") {
                 coerce_value(items, &mut element, &format!("{}[0]", path), changes);
@@ -228,6 +235,13 @@ fn coerce_value(schema: &Value, value: &mut Value, path: &str, changes: &mut Vec
         }
         ("object", Value::Object(_)) => coerce_object(schema, value, path, changes),
         _ => {}
+    }
+}
+
+fn coerced(path: &str, detail: String) -> Coerced {
+    Coerced {
+        argument: path.to_string(),
+        detail,
     }
 }
 
@@ -254,10 +268,14 @@ fn single_type(schema: &Value) -> Option<&str> {
 }
 
 /// Note added to a result whose arguments were fixed.
-pub fn coerce_note(changes: &[String]) -> String {
+pub fn coerce_note(changes: &[Coerced]) -> String {
+    let parts: Vec<String> = changes
+        .iter()
+        .map(|change| format!("'{}' {}", change.argument, change.detail))
+        .collect();
     format!(
         "Note: {}. Send the declared types next time.",
-        changes.join("; ")
+        parts.join("; ")
     )
 }
 
@@ -419,7 +437,12 @@ mod tests {
             arguments,
             json!({"memories": [{"content": "x", "importance": 5}], "tags": ["a"]})
         );
-        assert_eq!(changes.len(), 3);
+        let paths: Vec<&str> = changes.iter().map(|c| c.argument.as_str()).collect();
+        assert_eq!(paths, vec!["memories", "memories[0].importance", "tags"]);
+        assert_eq!(
+            coerce_note(&changes[1..2]),
+            "Note: 'memories[0].importance' \"5\" read as 5. Send the declared types next time."
+        );
     }
 
     #[test]

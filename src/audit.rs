@@ -71,6 +71,9 @@ pub struct AuditEntry {
     /// Arguments renommés par McpHub avant l'appel (`path->project`) : noms seulement, jamais
     /// de valeur.
     pub renamed_arguments: Option<Vec<String>>,
+    /// Arguments dont McpHub a corrigé le type avant l'appel (`limit`, `memories[0].importance`) :
+    /// noms seulement, jamais de valeur.
+    pub coerced_arguments: Option<Vec<String>>,
     pub error: Option<String>,
     /// Tenant (compte client) à l'origine de l'appel ; absent = comptes McpHub.
     pub tenant: Option<String>,
@@ -155,6 +158,9 @@ pub fn format_entry(cfg: &AuditConfig, e: &AuditEntry) -> String {
     }
     if let Some(renamed) = &e.renamed_arguments {
         obj["renamed_arguments"] = json!(renamed);
+    }
+    if let Some(coerced) = &e.coerced_arguments {
+        obj["coerced_arguments"] = json!(coerced);
     }
     if let Some(err) = &e.error {
         obj["error"] = json!(truncate(

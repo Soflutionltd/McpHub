@@ -1548,6 +1548,8 @@ try {
   try {
     const windowCall = { name: 'mcphub_call', arguments: { server: 'windows', tool: 'read_row', arguments: { id: 1 } } };
     await Promise.all(windows.flatMap((window) => [1, 2, 3, 4].map(() => window.callTool(windowCall))));
+    // One search per window: counted by day, apart from the servers' calls.
+    await Promise.all(windows.map((window) => window.callTool({ name: 'mcphub_search', arguments: { query: 'rows' } })));
     // Every window writes at the same moment, then any of them reports the total of all.
     const reports = await Promise.all(
       windows.map(async (window) => JSON.parse(text(await window.callTool({ name: 'mcphub_savings', arguments: {} }))))
@@ -1564,6 +1566,9 @@ try {
     assert.equal(today.servers.windows.calls, 12);
     assert.ok(today.servers.windows.tokens > 0);
     assert.ok(today.servers.windows.rawTokens >= today.servers.windows.tokens);
+    // Earlier searches of this run, in the same home, are counted too.
+    assert.ok(today.searches.count >= windows.length, String(today.searches.count));
+    assert.ok(today.searches.tokens > 0);
   } finally {
     await Promise.all(windows.map((window) => window.close()));
   }

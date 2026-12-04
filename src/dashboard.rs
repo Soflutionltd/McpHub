@@ -819,6 +819,23 @@ fn from_dashboard_page(req: &HttpRequest) -> bool {
 
 /// Statistiques par jour et par serveur. La lecture du journal d'audit peut prendre du temps
 /// (jusqu'à plusieurs dizaines de Mo) : hors du fil des requêtes.
+/// Qualité des appels (onglet Statistiques, Mesures) depuis `since` (`YYYY-MM-DD`, inclus),
+/// ou depuis le début du journal d'audit.
+async fn handle_get_quality(since: Option<String>) -> Vec<u8> {
+    if let Some(day) = &since {
+        if !crate::stats::is_day(day) {
+            return json_err(400, "since must be a day written YYYY-MM-DD");
+        }
+    }
+    let hub_dir = crate::instance::hub_dir();
+    match tokio::task::spawn_blocking(move || crate::quality::report(&hub_dir, since.as_deref()))
+        .await
+    {
+        Ok(report) => json_ok(report),
+        Err(e) => json_err(500, &format!("measures could not be read: {}", e)),
+    }
+}
+
 async fn handle_get_stats() -> Vec<u8> {
     let config = match read_config() {
         Ok(c) => c,
@@ -2803,6 +2820,7 @@ async fn route(
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
         ("GET", "/api/stats") => handle_get_stats().await,
+        ("GET", "/api/quality") => handle_get_quality(query_param(&req.path, "since")).await,
         ("GET", "/api/settings/view") => handle_settings_view(),
         ("GET", "/api/telemetry/preview") => handle_telemetry_preview().await,
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),

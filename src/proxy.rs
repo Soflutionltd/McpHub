@@ -2543,6 +2543,7 @@ impl ProxyServer {
         let elapsed = started.elapsed().as_millis() as u64;
         self.record_audit(AuditEntry {
             renamed_arguments: None,
+            coerced_arguments: None,
             server: "mcphub".into(),
             tool: "mcphub_run".into(),
             mode: "code",
@@ -3134,6 +3135,7 @@ impl ProxyServer {
         if crate::registry::is_install_tool(tool) {
             self.record_audit(AuditEntry {
                 renamed_arguments: None,
+                coerced_arguments: None,
                 server: "mcphub".into(),
                 tool: format!("registry/{}", tool),
                 mode: "library",
@@ -3222,6 +3224,7 @@ impl ProxyServer {
         .unwrap_or_else(|e| (Err(format!("erreur interne : {}", e)), Vec::new()));
         self.record_audit(AuditEntry {
             renamed_arguments: None,
+            coerced_arguments: None,
             server: "mcphub".into(),
             tool: format!("skills/{}", tool),
             mode: "skills",
@@ -3302,6 +3305,7 @@ impl ProxyServer {
         }
         self.record_audit(AuditEntry {
             renamed_arguments: None,
+            coerced_arguments: None,
             server: "mcphub".into(),
             tool: format!("permissions/{}", tool),
             mode: "admin",
@@ -3468,6 +3472,7 @@ impl ProxyServer {
         }
         self.record_audit(AuditEntry {
             renamed_arguments: None,
+            coerced_arguments: None,
             server: "mcphub".into(),
             tool: format!("admin/{}", tool),
             mode: "admin",
@@ -3588,6 +3593,7 @@ impl ProxyServer {
         let outcome = crawl::execute_crawl(args.clone()).await;
         self.record_audit(AuditEntry {
             renamed_arguments: None,
+            coerced_arguments: None,
             server: "mcphub".into(),
             tool: "crawl".into(),
             mode: "crawl",
@@ -4042,6 +4048,8 @@ impl ProxyServer {
                     .map(|(from, to)| format!("{}->{}", from, to))
                     .collect()
             }),
+            coerced_arguments: (!coerced.is_empty())
+                .then(|| coerced.iter().map(|c| c.argument.clone()).collect()),
             agent: call_agent(),
             // L'entrée finale est écrite depuis une autre tâche : le client y est noté ici.
             remote_client: remote_client_label(),
@@ -4366,6 +4374,7 @@ impl ProxyServer {
 
         self.record_audit(AuditEntry {
             renamed_arguments: None,
+            coerced_arguments: None,
             server: server.to_string(),
             tool: tool.to_string(),
             mode: "passthrough",
