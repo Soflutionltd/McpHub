@@ -893,31 +893,76 @@ fn read_settings(path: &Path) -> Result<Option<Json>, String> {
     Ok(Some(json))
 }
 
-/// Copie du fichier actuel à côté de lui (`settings.json.avant-mcphub-hook-<secondes>`), puis
-/// écriture complète par renommage.
-fn write_settings(path: &Path, json: &Json) -> Result<Option<PathBuf>, String> {
-    let backup = if path.exists() {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "settings.json".into());
-        let copy = path.with_file_name(format!("{}.avant-mcphub-hook-{}", name, stamp));
-        std::fs::copy(path, &copy).map_err(|e| format!("{} : {}", copy.display(), e))?;
-        Some(copy)
-    } else {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("{} : {}", parent.display(), e))?;
+/// Fichier réel derrière `path` : les liens symboliques sont suivis (au plus 40), même vers un
+/// fichier qui n'existe pas encore. Réglages gérés depuis un dépôt (dotfiles) : le lien reste.
+fn link_target(path: &Path) -> PathBuf {
+    let mut current = path.to_path_buf();
+    for _ in 0..40 {
+        match std::fs::read_link(&current) {
+            Ok(target) if target.is_absolute() => current = target,
+            Ok(target) => {
+                current = current
+                    .parent()
+                    .map(|parent| parent.join(&target))
+                    .unwrap_or(target)
+            }
+            Err(_) => break,
         }
-        None
-    };
+    }
+    current
+}
+
+/// Préfixe des copies gardées avant écriture : `settings.json.avant-mcphub-hook-`.
+fn backup_prefix(file: &Path) -> String {
+    let name = file
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".into());
+    format!("{}.avant-mcphub-hook-", name)
+}
+
+/// Écrit les réglages dans le fichier réel (lien symbolique suivi, jamais remplacé), par
+/// renommage. Avant, une copie du fichier actuel est gardée à côté de lui ; seule la plus
+/// récente reste. Contenu identique : rien n'est écrit ni copié.
+fn write_settings(path: &Path, json: &Json) -> Result<Option<PathBuf>, String> {
+    let file = link_target(path);
     let text = serde_json::to_string_pretty(json).map_err(|e| e.to_string())? + "\n";
-    let tmp = path.with_extension("json.mcphub-tmp");
+    let current = match std::fs::read(&file) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{} illisible : {}", file.display(), e)),
+    };
+    if current.as_deref() == Some(text.as_bytes()) {
+        return Ok(None);
+    }
+    let dir = file
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {}", dir.display(), e))?;
+    let backup = match current {
+        Some(_) => {
+            let prefix = backup_prefix(&file);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let copy = dir.join(format!("{}{}", prefix, stamp));
+            std::fs::copy(&file, &copy).map_err(|e| format!("{} : {}", copy.display(), e))?;
+            for old in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let name = old.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&prefix) && old.path() != copy {
+                    std::fs::remove_file(old.path())
+                        .map_err(|e| format!("{} : {}", old.path().display(), e))?;
+                }
+            }
+            Some(copy)
+        }
+        None => None,
+    };
+    let tmp = file.with_extension("json.mcphub-tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("{} : {}", tmp.display(), e))?;
-    std::fs::rename(&tmp, path).map_err(|e| format!("{} : {}", path.display(), e))?;
+    std::fs::rename(&tmp, &file).map_err(|e| format!("{} : {}", file.display(), e))?;
     Ok(backup)
 }
 
@@ -1763,6 +1808,54 @@ mod tests {
         let twice = uninstall(&path).unwrap();
         assert!(twice.starts_with("Route guard not installed"), "{}", twice);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reglages_en_lien_symbolique_ecrits_dans_leur_cible() {
+        let path = settings_file("lien", None);
+        let dir = path.parent().unwrap().to_path_buf();
+        let real = dir.join("dotfiles").join("claude-settings.json");
+        std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+        std::fs::write(&real, "{ \"model\": \"opus\" }").unwrap();
+        std::os::unix::fs::symlink("dotfiles/claude-settings.json", &path).unwrap();
+        install_command(&path, COMMAND).unwrap();
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert_eq!(written["model"], "opus");
+        assert_eq!(
+            written["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            COMMAND
+        );
+        // Une seule copie, à côté du fichier réel, et la plus récente.
+        let backups = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .contains(".avant-mcphub-hook-")
+                })
+                .count()
+        };
+        assert_eq!(backups(real.parent().unwrap()), 1);
+        assert_eq!(backups(&dir), 0);
+        install_command(&path, "/other/McpHub hook pre-tool-use").unwrap();
+        uninstall(&path).unwrap();
+        assert_eq!(backups(real.parent().unwrap()), 1);
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&real).unwrap()).unwrap();
+        assert_eq!(written, json!({ "model": "opus" }));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
