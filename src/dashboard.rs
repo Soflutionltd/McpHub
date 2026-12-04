@@ -2821,6 +2821,11 @@ async fn route(
             },
         },
         // Les skills que les serveurs livrent (`serveSkills`), relayées aux agents par le client.
+        ("GET", "/api/route-hint") => match (proxy, query_param(&req.path, "q")) {
+            (_, None) => json_err(400, "q requis"),
+            (Some(p), Some(q)) => json_ok(json!({ "hits": p.route_hint(&q).await })),
+            (None, Some(_)) => json_err(503, "moteur de recherche indisponible"),
+        },
         ("GET", "/api/server-skills") => match proxy {
             Some(p) => json_ok(p.relayed_skills().await),
             None => json_ok(json!({"servers": [], "errors": []})),

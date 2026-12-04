@@ -27,6 +27,18 @@ pub struct IndexedTool {
     pub untrusted_output: bool,
 }
 
+/// A server that answers a query, through its best tool (`SearchEngine::server_hits`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ServerHit {
+    pub server: String,
+    pub tool: String,
+    /// BM25 relevance of `tool`, usage left out.
+    pub relevance: f64,
+    /// Share of the query's words found in `tool`'s indexed text (name, description, the
+    /// server's intent and search words), from 0 to 1.
+    pub coverage: f64,
+}
+
 struct DocEntry {
     tool_idx: usize,
     tf: HashMap<String, f64>,
@@ -342,6 +354,45 @@ impl SearchEngine {
             .partition(|(_, idx)| tied(idx) && self.tools[*idx].server_name == leader);
         front.extend(back);
         *scores = front;
+    }
+
+    /// The servers that answer `query`, best first, each with its best tool: that tool's
+    /// relevance (usage left out) and the share of the query's words its indexed text holds.
+    /// What the route guard needs to tell a sure match (every word, well ahead of the next
+    /// server) from a lead worth mentioning only.
+    pub fn server_hits(
+        &self,
+        query: &str,
+        allowed_servers: Option<&HashSet<String>>,
+        successful_calls: &HashMap<String, u64>,
+    ) -> Vec<ServerHit> {
+        let terms: HashSet<String> = tokenize(query).into_iter().collect();
+        if terms.is_empty() {
+            return Vec::new();
+        }
+        let plain = HashMap::new();
+        let relevance: HashMap<usize, f64> = self
+            .ranked(query, allowed_servers, &plain)
+            .into_iter()
+            .map(|(score, idx)| (idx, score))
+            .collect();
+        let mut seen = HashSet::new();
+        self.ranked(query, allowed_servers, successful_calls)
+            .into_iter()
+            .filter(|(_, idx)| seen.insert(self.tools[*idx].server_name.clone()))
+            .map(|(_, idx)| {
+                let held = terms
+                    .iter()
+                    .filter(|term| self.docs[idx].tf.contains_key(*term))
+                    .count();
+                ServerHit {
+                    server: self.tools[idx].server_name.clone(),
+                    tool: self.tools[idx].original_name.clone(),
+                    relevance: relevance.get(&idx).copied().unwrap_or(0.0),
+                    coverage: held as f64 / terms.len() as f64,
+                }
+            })
+            .collect()
     }
 
     /// Return all indexed tools belonging to a specific server.

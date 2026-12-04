@@ -159,7 +159,11 @@ pub fn current_profile() -> Option<String> {
         })
 }
 
+/// Servers the route guard weighs for one need.
+const ROUTE_HINT_SERVERS: usize = 5;
+
 #[derive(Debug, Clone, serde::Serialize, Default)]
+
 pub struct ServerMetrics {
     pub call_count: u64,
     pub error_count: u64,
@@ -1553,6 +1557,19 @@ impl ProxyServer {
             }
         }
         tools
+    }
+
+    /// The best tool of each server for a need, best first, for the route guard: relevance
+    /// without usage, share of the need's words the tool holds, and usage to break ties.
+    pub async fn route_hint(&self, query: &str) -> Vec<crate::search::ServerHit> {
+        let usage = self.metrics.lock().await.tool_calls.clone();
+        let mut hits = self
+            .search_engine
+            .lock()
+            .await
+            .server_hits(query, None, &usage);
+        hits.truncate(ROUTE_HINT_SERVERS);
+        hits
     }
 
     async fn get_passthrough_tools(&self) -> serde_json::Value {
