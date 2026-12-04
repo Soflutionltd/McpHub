@@ -32,6 +32,8 @@ mod registry;
 mod remote;
 mod remote_access;
 mod response_cache;
+mod route_dictionary;
+mod route_engine;
 mod route_guard;
 mod routing;
 mod sandbox;

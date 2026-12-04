@@ -32,6 +32,8 @@ use serde_json::Value;
 use crate::routing::{Route, ServerRouting};
 
 /// Outils de Claude Code pour lesquels le hook est lancé (les règles décident ensuite).
+use crate::route_engine::Advice;
+
 pub const HOOK_MATCHER: &str = "^(Bash|Monitor|PowerShell|WebFetch|WebSearch|Agent|mcp__McpHub__mcphub_call|mcp__McpHub__mcphub_batch|mcp__McpHub__mcphub_run|mcp__claude-in-chrome__.*|mcp__Claude_Browser__.*|mcp__computer-use__.*)$";
 /// Délai donné au hook par Claude Code, en secondes.
 const HOOK_TIMEOUT_SECS: u64 = 5;
@@ -124,7 +126,8 @@ fn pre_tool_use() -> i32 {
         return 0;
     }
     match decide(&input) {
-        Ok(Some(reason)) => println!("{}", deny_output(&reason)),
+        Ok(Some(Advice::Refuse(reason))) => println!("{}", deny_output(&reason)),
+        Ok(Some(Advice::Note(note))) => println!("{}", note_output(&note)),
         Ok(None) => {}
         Err(e) => eprintln!("[McpHub][route guard] {}", e),
     }
@@ -142,8 +145,19 @@ pub fn deny_output(reason: &str) -> Value {
     })
 }
 
-/// La raison du refus pour l'entrée d'un hook, ou `None` si l'appel passe.
-fn decide(input: &str) -> Result<Option<String>, String> {
+/// Sortie qui laisse passer l'appel avec une note pour l'agent.
+pub fn note_output(note: &str) -> Value {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "additionalContext": note,
+        }
+    })
+}
+
+/// Ce que le garde fait d'un appel : les règles de routage d'abord, puis, pour un appel
+/// qu'aucune règle ne vise, la recherche du hub (`route_engine`). `None` : l'appel passe.
+fn decide(input: &str) -> Result<Option<Advice>, String> {
     let input: Value =
         serde_json::from_str(input).map_err(|e| format!("entree JSON invalide : {}", e))?;
     if input
@@ -169,15 +183,29 @@ fn decide(input: &str) -> Result<Option<String>, String> {
     };
     let routing = crate::routing::parse(&config)?;
     let matched = matching_routes(&routing, tool, tool_input);
-    if matched.is_empty() {
+    let engine_need =
+        matched.is_empty() && crate::route_engine::need_of(tool, tool_input).is_some();
+    if matched.is_empty() && !engine_need {
         return Ok(None);
     }
     let projects = crate::config::read_raw(&crate::tenant::projects_path())?;
     let visibility = Visibility::load(cwd.as_deref(), &config, projects.as_ref())?;
-    Ok(matched
+    if let Some((server, route)) = matched
         .into_iter()
         .find(|(server, _)| visibility.allows(server))
-        .map(|(server, route)| deny_reason(server, route)))
+    {
+        return Ok(Some(Advice::Refuse(deny_reason(server, route))));
+    }
+    let session = input
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    Ok(crate::route_engine::advise(
+        tool,
+        tool_input,
+        session,
+        &visibility,
+    ))
 }
 
 /// Règles de tous les serveurs qui refusent cet appel, par ordre de nom de serveur.
@@ -342,7 +370,6 @@ const MAX_NESTING: usize = 3;
 /// du programme réduit à son nom (`/usr/local/bin/wrangler deploy` → `wrangler deploy`). Les
 /// recherches (`which`, `command -v`, `type`) sont écartées. Le texte de `bash -c "…"`,
 /// `sh -c`, `zsh -c`, `eval …`, `$(…)` et des accents graves est lu à son tour comme une ligne.
-#[cfg(test)]
 pub fn bash_commands(line: &str) -> Vec<String> {
     BashLine::read(line).commands
 }
