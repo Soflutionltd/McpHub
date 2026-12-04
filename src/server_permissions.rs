@@ -353,6 +353,18 @@ mod tests {
         }
     }
 
+    /// Une application que `launch` accepte sur ce système : son nom sous macOS, ailleurs le
+    /// chemin absolu d'un programme (`launcher::parse`).
+    fn launchable_app() -> String {
+        if cfg!(target_os = "macos") {
+            return "Google Chrome".to_string();
+        }
+        std::env::current_exe()
+            .expect("programme du test")
+            .to_string_lossy()
+            .to_string()
+    }
+
     fn config_file(content: Value) -> (TempDir, std::path::PathBuf) {
         let dir = TempDir::new();
         let path = dir.path().join("config.json");
@@ -386,21 +398,22 @@ mod tests {
 
     #[test]
     fn lancement_valide_comme_dans_la_config() {
+        let app = launchable_app();
         let ok = parse_grant(
             "rw",
-            &json!({"launch": {"id": "chrome", "app": "Google Chrome", "args": ["--profile-directory=*"]}}),
+            &json!({"launch": {"id": "chrome", "app": app, "args": ["--profile-directory=*"]}}),
         )
         .unwrap();
         assert!(matches!(&ok, Grant::Launch { id, .. } if id == "chrome"));
-        assert!(describe("rw", &ok).contains("Google Chrome"));
+        assert!(describe("rw", &ok).contains(&app));
         assert!(describe("rw", &ok).contains("--profile-directory=*"));
         // Une option qui commence par * laisserait passer n'importe quoi : refusée.
         assert!(parse_grant(
             "rw",
-            &json!({"launch": {"id": "x", "app": "Google Chrome", "args": ["*"]}})
+            &json!({"launch": {"id": "x", "app": app, "args": ["*"]}})
         )
         .is_err());
-        assert!(parse_grant("rw", &json!({"launch": {"app": "Google Chrome"}})).is_err());
+        assert!(parse_grant("rw", &json!({"launch": {"app": app}})).is_err());
     }
 
     #[test]
@@ -464,21 +477,15 @@ mod tests {
     fn accorde_puis_retire_un_lancement() {
         let (_dir, path) =
             config_file(json!({"mcpServers": {"rw": {"command": "node", "sandbox": "shield"}}}));
-        let g = parse_grant(
-            "rw",
-            &json!({"launch": {"id": "chrome", "app": "Google Chrome"}}),
-        )
-        .unwrap();
+        let app = launchable_app();
+        let g = parse_grant("rw", &json!({"launch": {"id": "chrome", "app": app}})).unwrap();
         grant(&path, "rw", &g).unwrap();
         assert_eq!(
             read(&path)["mcpServers"]["rw"]["launch"],
-            json!({"chrome": {"app": "Google Chrome"}})
+            json!({"chrome": {"app": app}})
         );
         let listed = list(&path, Some("rw")).unwrap();
-        assert_eq!(
-            listed["servers"][0]["launch"]["chrome"]["app"],
-            "Google Chrome"
-        );
+        assert_eq!(listed["servers"][0]["launch"]["chrome"]["app"], json!(app));
         assert_eq!(listed["servers"][0]["sandbox"], "shield");
         revoke(&path, &json!({"server": "rw", "launch": "chrome"})).unwrap();
         assert!(read(&path)["mcpServers"]["rw"].get("launch").is_none());
