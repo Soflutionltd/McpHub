@@ -152,7 +152,7 @@ fn normalize(path: &Path) -> PathBuf {
 /// Forme de comparaison d'un dossier : liens symboliques résolus (sur le plus long ancêtre
 /// existant, le dossier pouvant ne pas exister encore) et, sur macOS (APFS insensible à la
 /// casse), en minuscules. Un lien ou une autre casse ne fait pas sortir du dossier d'un tenant.
-fn dir_key(path: &Path) -> PathBuf {
+pub(crate) fn dir_key(path: &Path) -> PathBuf {
     let path = normalize(path);
     let mut existing = path.clone();
     let mut rest: Vec<std::ffi::OsString> = Vec::new();

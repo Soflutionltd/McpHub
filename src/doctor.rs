@@ -168,6 +168,13 @@ fn collect() -> Report {
         });
     }
 
+    let (status, detail) = crate::route_guard::doctor_check();
+    checks.push(Check {
+        name: "route guard",
+        status,
+        detail,
+    });
+
     for unused in crate::tenant::unused_secrets_report() {
         let names: Vec<&str> = unused["secrets"]
             .as_array()

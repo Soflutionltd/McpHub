@@ -1,0 +1,1410 @@
+//! Garde d'aiguillage : un hook `PreToolUse` de Claude Code servi par le binaire McpHub.
+//!
+//! Un serveur de `config.json` déclare dans `routes` les outils de l'agent qui doivent passer
+//! par lui (`wrangler deploy` dans Bash → `cf-orchestrator`, un Chrome sans session →
+//! `rocketwright`). Claude Code lance `McpHub hook pre-tool-use` avant chacun de ces outils ;
+//! sur une règle qui correspond, l'appel est refusé et la raison dit à l'agent quoi appeler à
+//! la place. Rien ne passe par le démon : config.json et projects.json sont lus directement.
+//!
+//! Ce que `match` lit, selon l'outil : Bash, chaque commande de la ligne (découpée sur `&&`,
+//! `||`, `;`, `|`, `&` et les retours à la ligne hors guillemets), lue depuis son début après
+//! les préfixes `VAR=x`, `env`, `sudo`, `time`, `npx`, `bunx`, `pnpx`, `pnpm dlx`, `yarn dlx`,
+//! `npm exec` (le motif doit reconnaître le début de la commande : un texte entre guillemets
+//! d'un `echo` ou d'un `git commit -m` n'est jamais lu comme une commande) ; `which X`,
+//! `command -v X` et `type X` ne correspondent jamais. WebFetch : l'URL. WebSearch : la
+//! requête. Agent : `subagent_type`. `mcp__McpHub__mcphub_call` : `serveur/outil` ;
+//! `mcphub_batch` : chaque `serveur/outil` de `calls` ; `mcphub_run` : chaque
+//! `call('serveur', 'outil'` du script. Tout autre outil : son champ `url`, sinon son
+//! `tool_input` en JSON compact. Sans `match`, tout appel de l'outil.
+//!
+//! Jamais bloquant par erreur : config illisible, JSON invalide ou tout autre incident = aucune
+//! sortie, code 0, une ligne sur stderr. `MCPHUB_ROUTE_GUARD=0` coupe la garde.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::routing::{Route, ServerRouting};
+
+/// Outils de Claude Code pour lesquels le hook est lancé (les règles décident ensuite).
+pub const HOOK_MATCHER: &str = "^(Bash|WebFetch|WebSearch|Agent|mcp__McpHub__mcphub_call|mcp__McpHub__mcphub_batch|mcp__McpHub__mcphub_run|mcp__claude-in-chrome__.*|mcp__Claude_Browser__.*|mcp__computer-use__.*)$";
+/// Délai donné au hook par Claude Code, en secondes.
+const HOOK_TIMEOUT_SECS: u64 = 5;
+/// Sous-commande lancée par Claude Code.
+const HOOK_ARGS: &str = "hook pre-tool-use";
+/// Repère en tête de chaque refus (détecté par les mesures d'aiguillage).
+pub const DENY_MARKER: &str = "[McpHub route]";
+/// Phrase finale de chaque refus : un serveur en erreur se signale, il ne se contourne pas.
+pub const DENY_FOOTER: &str = "If that server returned an error, report the error to the user and fix it; do not work around it with another tool.";
+/// Taille maximale lue sur l'entrée du hook.
+const MAX_INPUT_BYTES: u64 = 4 * 1024 * 1024;
+
+const USAGE: &str = "Usage: McpHub hook pre-tool-use | install [--global] [--settings FILE] | uninstall [--settings FILE] | status [--settings FILE]";
+
+pub fn run_cli(args: &[String]) -> i32 {
+    match args.first().map(String::as_str) {
+        Some("pre-tool-use") => pre_tool_use(),
+        Some(command @ ("install" | "uninstall" | "status")) => {
+            let settings = match settings_arg(&args[1..]) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!("{}\n{}", e, USAGE);
+                    return 2;
+                }
+            };
+            let outcome = match command {
+                "install" => install(&settings),
+                "uninstall" => uninstall(&settings),
+                _ => status(&settings),
+            };
+            match outcome {
+                Ok(text) => {
+                    println!("{}", text);
+                    0
+                }
+                Err(e) => {
+                    eprintln!("[McpHub] {}", e);
+                    1
+                }
+            }
+        }
+        _ => {
+            eprintln!("{}", USAGE);
+            2
+        }
+    }
+}
+
+/// `--settings FILE` (sinon `~/.claude/settings.json`). `--global` désigne ce même fichier, les
+/// réglages utilisateur de Claude Code.
+fn settings_arg(args: &[String]) -> Result<PathBuf, String> {
+    let mut path = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--global" => {}
+            "--settings" => {
+                path = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or("--settings attend un chemin de fichier")?,
+                ))
+            }
+            other => return Err(format!("argument inconnu : {}", other)),
+        }
+    }
+    match path {
+        Some(p) => Ok(p),
+        None => default_settings_path(),
+    }
+}
+
+fn default_settings_path() -> Result<PathBuf, String> {
+    dirs::home_dir()
+        .map(|home| home.join(".claude").join("settings.json"))
+        .ok_or_else(|| "dossier personnel introuvable".to_string())
+}
+
+// ─── Hook ────────────────────────────────────────────────────────────────
+
+fn pre_tool_use() -> i32 {
+    if std::env::var("MCPHUB_ROUTE_GUARD").as_deref() == Ok("0") {
+        return 0;
+    }
+    let mut input = String::new();
+    if let Err(e) = std::io::stdin()
+        .take(MAX_INPUT_BYTES)
+        .read_to_string(&mut input)
+    {
+        eprintln!("[McpHub][route guard] entree illisible : {}", e);
+        return 0;
+    }
+    match decide(&input) {
+        Ok(Some(reason)) => println!("{}", deny_output(&reason)),
+        Ok(None) => {}
+        Err(e) => eprintln!("[McpHub][route guard] {}", e),
+    }
+    0
+}
+
+/// Sortie de refus attendue par Claude Code.
+pub fn deny_output(reason: &str) -> Value {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    })
+}
+
+/// La raison du refus pour l'entrée d'un hook, ou `None` si l'appel passe.
+fn decide(input: &str) -> Result<Option<String>, String> {
+    let input: Value =
+        serde_json::from_str(input).map_err(|e| format!("entree JSON invalide : {}", e))?;
+    if input
+        .get("hook_event_name")
+        .and_then(Value::as_str)
+        .is_some_and(|event| event != "PreToolUse")
+    {
+        return Ok(None);
+    }
+    let tool = input
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .ok_or("tool_name absent")?;
+    let empty = Value::Object(Default::default());
+    let tool_input = input.get("tool_input").unwrap_or(&empty);
+    let cwd = input
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|c| !c.is_empty())
+        .map(PathBuf::from);
+    let Some(config) = crate::config::read_raw(&crate::config::dedicated_config_path())? else {
+        return Ok(None);
+    };
+    let routing = crate::routing::parse(&config)?;
+    let matched = matching_routes(&routing, tool, tool_input);
+    if matched.is_empty() {
+        return Ok(None);
+    }
+    let projects = crate::config::read_raw(&crate::tenant::projects_path())?;
+    let visibility = Visibility::load(cwd.as_deref(), &config, projects.as_ref())?;
+    Ok(matched
+        .into_iter()
+        .find(|(server, _)| visibility.allows(server))
+        .map(|(server, route)| deny_reason(server, route)))
+}
+
+/// Règles de tous les serveurs qui refusent cet appel, par ordre de nom de serveur.
+pub fn matching_routes<'a>(
+    routing: &'a HashMap<String, ServerRouting>,
+    tool: &str,
+    tool_input: &Value,
+) -> Vec<(&'a str, &'a Route)> {
+    let mut servers: Vec<(&String, &ServerRouting)> = routing
+        .iter()
+        .filter(|(_, r)| r.routes.iter().any(|route| route.applies_to(tool)))
+        .collect();
+    if servers.is_empty() {
+        return Vec::new();
+    }
+    servers.sort_by(|a, b| a.0.cmp(b.0));
+    let subject = Subject::of(tool, tool_input);
+    servers
+        .into_iter()
+        .flat_map(|(server, r)| {
+            r.routes
+                .iter()
+                .filter(|route| route.applies_to(tool))
+                .filter(|route| subject.matches(server, route))
+                .map(move |route| (server.as_str(), route))
+        })
+        .collect()
+}
+
+/// Ce que l'agent lit : quoi appeler à la place, puis la consigne en cas d'erreur.
+pub fn deny_reason(server: &str, route: &Route) -> String {
+    let call = match &route.use_tool {
+        Some(tool) => format!(
+            "mcphub_call {}",
+            serde_json::json!({ "server": server, "tool": tool })
+        ),
+        None => format!(
+            "mcphub_search {} to find the tool, then mcphub_call",
+            serde_json::json!({ "server": server, "query": "<what you need>" })
+        ),
+    };
+    let mut reason = format!(
+        "{} Use the McpHub server {} for this: {}.",
+        DENY_MARKER, server, call
+    );
+    if let Some(why) = &route.why {
+        reason.push(' ');
+        reason.push_str(why);
+    }
+    reason.push(' ');
+    reason.push_str(DENY_FOOTER);
+    reason
+}
+
+/// Ce que `match` lit pour un appel.
+#[derive(Debug, PartialEq)]
+enum Subject {
+    /// Commandes d'une ligne Bash, lues depuis leur début (préfixes retirés).
+    Commands(Vec<String>),
+    /// Appels de serveurs McpHub : (serveur, `serveur/outil`).
+    HubCalls(Vec<(String, String)>),
+    /// Un texte lu en entier (URL, requête, type d'agent, JSON).
+    Text(String),
+}
+
+impl Subject {
+    fn of(tool: &str, input: &Value) -> Self {
+        let field = |key: &str| input.get(key).and_then(Value::as_str).map(String::from);
+        match tool {
+            "Bash" => Subject::Commands(
+                field("command")
+                    .map(|c| bash_commands(&c))
+                    .unwrap_or_default(),
+            ),
+            "WebFetch" => Subject::Text(field("url").unwrap_or_default()),
+            "WebSearch" => Subject::Text(field("query").unwrap_or_default()),
+            "Agent" | "Task" => Subject::Text(field("subagent_type").unwrap_or_default()),
+            "mcp__McpHub__mcphub_call" => Subject::HubCalls(hub_call(input).into_iter().collect()),
+            "mcp__McpHub__mcphub_batch" => Subject::HubCalls(
+                input
+                    .get("calls")
+                    .and_then(Value::as_array)
+                    .map(|calls| calls.iter().filter_map(hub_call).collect())
+                    .unwrap_or_default(),
+            ),
+            "mcp__McpHub__mcphub_run" => {
+                Subject::HubCalls(field("code").map(|c| run_calls(&c)).unwrap_or_default())
+            }
+            _ => Subject::Text(field("url").unwrap_or_else(|| input.to_string())),
+        }
+    }
+
+    /// La règle `route` du serveur `server` vise-t-elle cet appel ? Un appel McpHub vers le
+    /// serveur de la règle lui-même n'est jamais refusé.
+    fn matches(&self, server: &str, route: &Route) -> bool {
+        match self {
+            Subject::Commands(commands) => match &route.pattern {
+                None => true,
+                Some(pattern) => commands
+                    .iter()
+                    .any(|c| pattern.find(c).is_some_and(|m| m.start() == 0)),
+            },
+            Subject::HubCalls(calls) => {
+                let own = crate::proxy::normalize_server_key(server);
+                calls
+                    .iter()
+                    .filter(|(target, _)| crate::proxy::normalize_server_key(target) != own)
+                    .any(|(_, call)| route.pattern.as_ref().is_none_or(|p| p.is_match(call)))
+            }
+            Subject::Text(text) => route.pattern.as_ref().is_none_or(|p| p.is_match(text)),
+        }
+    }
+}
+
+/// `{ server, tool }` d'un appel McpHub → (serveur, `serveur/outil`).
+fn hub_call(call: &Value) -> Option<(String, String)> {
+    let server = call.get("server")?.as_str()?;
+    let tool = call.get("tool").and_then(Value::as_str).unwrap_or("");
+    Some((server.to_string(), format!("{}/{}", server, tool)))
+}
+
+/// Appels `call('serveur', 'outil'` d'un script `mcphub_run` (au mieux : textes littéraux).
+fn run_calls(code: &str) -> Vec<(String, String)> {
+    let Ok(pattern) =
+        regex::Regex::new(r#"\bcall\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*['"`]([^'"`]+)['"`]"#)
+    else {
+        return Vec::new();
+    };
+    pattern
+        .captures_iter(code)
+        .map(|c| (c[1].to_string(), format!("{}/{}", &c[1], &c[2])))
+        .collect()
+}
+
+// ─── Lecture d'une ligne Bash ────────────────────────────────────────────
+
+/// Les commandes d'une ligne Bash, chacune lue depuis son début, préfixes retirés et chemin
+/// du programme réduit à son nom (`/usr/local/bin/wrangler deploy` → `wrangler deploy`). Les
+/// recherches (`which`, `command -v`, `type`) sont écartées.
+pub fn bash_commands(line: &str) -> Vec<String> {
+    split_commands(line)
+        .into_iter()
+        .filter_map(command_subject)
+        .collect()
+}
+
+/// Découpe sur `&&`, `||`, `;`, `|`, `&` et les retours à la ligne, hors guillemets.
+fn split_commands(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut parts = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    let (mut single, mut double) = (false, false);
+    while i < bytes.len() {
+        let c = bytes[i];
+        if single {
+            single = c != b'\'';
+        } else if c == b'\\' {
+            i += 1;
+        } else if double {
+            double = c != b'"';
+        } else if c == b'\'' {
+            single = true;
+        } else if c == b'"' {
+            double = true;
+        } else if matches!(c, b';' | b'|' | b'&' | b'\n') && !is_redirection(bytes, i) {
+            parts.push(&line[start..i]);
+            if i + 1 < bytes.len() && matches!((c, bytes[i + 1]), (b'&', b'&') | (b'|', b'|')) {
+                i += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&line[start.min(line.len())..]);
+    parts
+        .into_iter()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+/// `&` ou `|` d'une redirection (`2>&1`, `&>fichier`, `>|fichier`) : pas un séparateur.
+fn is_redirection(bytes: &[u8], i: usize) -> bool {
+    let previous = i.checked_sub(1).map(|p| bytes[p]);
+    let next = bytes.get(i + 1).copied();
+    matches!(bytes[i], b'&' | b'|') && matches!(previous, Some(b'>' | b'<'))
+        || bytes[i] == b'&' && next == Some(b'>')
+}
+
+/// Mots d'une commande (hors guillemets), avec leur position de début.
+fn words(command: &str) -> Vec<(usize, String)> {
+    let bytes = command.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut word = String::new();
+        let (mut single, mut double) = (false, false);
+        while i < bytes.len() && (single || double || !bytes[i].is_ascii_whitespace()) {
+            let c = bytes[i];
+            match c {
+                b'\'' if !double => single = !single,
+                b'"' if !single => double = !double,
+                b'\\' if !single && i + 1 < bytes.len() => {
+                    i += 1;
+                    word.push(bytes[i] as char);
+                }
+                _ => {
+                    let len = utf8_len(c);
+                    word.push_str(&command[i..(i + len).min(bytes.len())]);
+                    i += len - 1;
+                }
+            }
+            i += 1;
+        }
+        out.push((start, word));
+    }
+    out
+}
+
+fn utf8_len(first: u8) -> usize {
+    match first {
+        0xF0..=0xFF => 4,
+        0xE0..=0xEF => 3,
+        0xC0..=0xDF => 2,
+        _ => 1,
+    }
+}
+
+/// `NOM=valeur` en tête de commande.
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// La commande lue depuis son programme : préfixes retirés, chemin réduit au nom. `None` pour
+/// une recherche (`which`, `command -v`, `type`) ou une commande vide.
+fn command_subject(command: &str) -> Option<String> {
+    let command = command.trim_start_matches(['(', '{', ' ', '\t']);
+    let words = words(command);
+    let mut at = 0;
+    loop {
+        let (_, word) = words.get(at)?;
+        let next = words.get(at + 1).map(|(_, w)| w.as_str());
+        let skip = match word.as_str() {
+            w if is_assignment(w) => 1,
+            "sudo" | "time" | "env" | "npx" | "bunx" | "pnpx" | "exec" | "nohup" => 1,
+            "pnpm" | "yarn" if next == Some("dlx") => 2,
+            "npm" if next == Some("exec") => 2,
+            // Options d'un préfixe déjà retiré (`npx -y`, `sudo -E`, `env -i`, `--`).
+            w if at > 0 && w.starts_with('-') => 1,
+            _ => 0,
+        };
+        if skip == 0 {
+            break;
+        }
+        at += skip;
+    }
+    let (start, program) = &words[at];
+    let next = words.get(at + 1).map(|(_, w)| w.as_str());
+    match program.as_str() {
+        "which" | "type" => return None,
+        "command" if matches!(next, Some("-v" | "-V")) => return None,
+        _ => {}
+    }
+    let name = program.rsplit('/').next().unwrap_or(program);
+    let rest = &command[start + raw_word_len(&command[*start..])..];
+    Some(format!("{}{}", name, rest))
+}
+
+/// Longueur, dans le texte d'origine, du mot qui commence `text` (guillemets compris).
+fn raw_word_len(text: &str) -> usize {
+    let bytes = text.as_bytes();
+    let (mut i, mut single, mut double) = (0, false, false);
+    while i < bytes.len() && (single || double || !bytes[i].is_ascii_whitespace()) {
+        match bytes[i] {
+            b'\'' if !double => single = !single,
+            b'"' if !single => double = !double,
+            b'\\' if !single => i += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    i.min(bytes.len())
+}
+
+// ─── Serveurs visibles depuis le dossier ─────────────────────────────────
+
+/// Ce que le projet du dossier de l'agent laisse voir (projects.json), avec les règles du
+/// client et du démon : tenant (ses serveurs, les partagés et les globaux), `allowedServers`
+/// d'un projet (`"*"` : tous), `ownedServers` (seulement depuis le dossier de leur projet).
+pub struct Visibility {
+    tenant: Option<(crate::tenant::Context, crate::tenant::OpenServers)>,
+    /// `None` : tous les serveurs (pas de projet, ou `allowedServers: ["*"]`).
+    allowed: Option<HashSet<String>>,
+    /// Serveur (forme normalisée) → projet qui le possède.
+    owners: HashMap<String, String>,
+    project: Option<String>,
+}
+
+impl Visibility {
+    pub fn load(
+        cwd: Option<&Path>,
+        config: &Value,
+        projects: Option<&Value>,
+    ) -> Result<Self, String> {
+        let mut visibility = Visibility {
+            tenant: None,
+            allowed: None,
+            owners: HashMap::new(),
+            project: None,
+        };
+        let Some(projects) = projects else {
+            return Ok(visibility);
+        };
+        let tenants = crate::tenant::parse_projects(projects)?;
+        let list = projects
+            .get("projects")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        for (name, project) in &list {
+            for server in string_items(project.get("ownedServers")) {
+                visibility
+                    .owners
+                    .insert(crate::proxy::normalize_server_key(&server), name.clone());
+            }
+        }
+        let Some(cwd) = cwd else {
+            return Ok(visibility);
+        };
+        if let Some(tenant) = tenants.for_dir(cwd) {
+            let servers: BTreeMap<String, Value> = config
+                .get("mcpServers")
+                .or_else(|| config.get("servers"))
+                .and_then(Value::as_object)
+                .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                .unwrap_or_default();
+            let open = crate::tenant::open_servers(&servers, &tenants);
+            visibility.project = Some(tenant.project.clone());
+            visibility.tenant = Some((
+                crate::tenant::Context::Tenant(std::sync::Arc::new(tenant.clone())),
+                open,
+            ));
+            return Ok(visibility);
+        }
+        let dir = crate::tenant::dir_key(cwd);
+        let chosen = list
+            .iter()
+            .flat_map(|(name, project)| {
+                string_items(project.get("workspaces"))
+                    .into_iter()
+                    .map(move |w| (name, project, crate::tenant::dir_key(Path::new(&w))))
+            })
+            .filter(|(_, _, workspace)| dir.starts_with(workspace))
+            .max_by_key(|(_, _, workspace)| workspace.components().count());
+        if let Some((name, project, _)) = chosen {
+            visibility.project = Some(name.clone());
+            let allowed = string_items(project.get("allowedServers"));
+            if !allowed.iter().any(|s| s == "*") {
+                visibility.allowed = Some(
+                    allowed
+                        .into_iter()
+                        .chain(string_items(project.get("ownedServers")))
+                        .map(|s| crate::proxy::normalize_server_key(&s))
+                        .collect(),
+                );
+            }
+        }
+        Ok(visibility)
+    }
+
+    pub fn allows(&self, server: &str) -> bool {
+        let key = crate::proxy::normalize_server_key(server);
+        if let Some(owner) = self.owners.get(&key) {
+            if self.project.as_ref() != Some(owner) {
+                return false;
+            }
+        }
+        if let Some((ctx, open)) = &self.tenant {
+            return crate::tenant::visible(ctx, server, open, &Default::default());
+        }
+        self.allowed.as_ref().is_none_or(|set| set.contains(&key))
+    }
+}
+
+fn string_items(value: Option<&Value>) -> Vec<String> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// ─── Installation dans les réglages de Claude Code ───────────────────────
+
+/// Commande du hook pour ce binaire.
+fn hook_command() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("binaire introuvable : {}", e))?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let path = exe.to_string_lossy();
+    let quoted = if path.contains([' ', '\'', '"', '$', '`', '\\']) {
+        format!("'{}'", path.replace('\'', r"'\''"))
+    } else {
+        path.into_owned()
+    };
+    Ok(format!("{} {}", quoted, HOOK_ARGS))
+}
+
+/// Un hook posé par McpHub : sa commande lance un binaire McpHub avec `hook pre-tool-use`.
+fn is_own_hook(hook: &Json) -> bool {
+    hook.get("command")
+        .and_then(Json::as_str)
+        .and_then(|c| c.trim_end().strip_suffix(HOOK_ARGS))
+        .is_some_and(|program| program.contains("McpHub"))
+}
+
+fn own_group(command: &str) -> Json {
+    Json::Object(vec![
+        ("matcher".into(), Json::String(HOOK_MATCHER.into())),
+        (
+            "hooks".into(),
+            Json::Array(vec![Json::Object(vec![
+                ("type".into(), Json::String("command".into())),
+                ("command".into(), Json::String(command.into())),
+                ("timeout".into(), Json::Number(HOOK_TIMEOUT_SECS.into())),
+            ])]),
+        ),
+    ])
+}
+
+fn read_settings(path: &Path) -> Result<Option<Json>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{} illisible : {}", path.display(), e)),
+    };
+    if text.trim().is_empty() {
+        return Ok(None);
+    }
+    let json: Json = serde_json::from_str(&text).map_err(|e| {
+        format!(
+            "{} : JSON invalide ({}), rien n'est modifie",
+            path.display(),
+            e
+        )
+    })?;
+    if !matches!(json, Json::Object(_)) {
+        return Err(format!(
+            "{} : la racine doit etre un objet JSON",
+            path.display()
+        ));
+    }
+    Ok(Some(json))
+}
+
+/// Copie du fichier actuel à côté de lui (`settings.json.avant-mcphub-hook-<secondes>`), puis
+/// écriture complète par renommage.
+fn write_settings(path: &Path, json: &Json) -> Result<Option<PathBuf>, String> {
+    let backup = if path.exists() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "settings.json".into());
+        let copy = path.with_file_name(format!("{}.avant-mcphub-hook-{}", name, stamp));
+        std::fs::copy(path, &copy).map_err(|e| format!("{} : {}", copy.display(), e))?;
+        Some(copy)
+    } else {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{} : {}", parent.display(), e))?;
+        }
+        None
+    };
+    let text = serde_json::to_string_pretty(json).map_err(|e| e.to_string())? + "\n";
+    let tmp = path.with_extension("json.mcphub-tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("{} : {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{} : {}", path.display(), e))?;
+    Ok(backup)
+}
+
+/// Retire les hooks de McpHub de `PreToolUse`, et les groupes qu'il laisse vides. Rend le nombre
+/// de hooks retirés.
+fn remove_own(pre: &mut Vec<Json>) -> usize {
+    let mut removed = 0;
+    pre.retain_mut(|group| {
+        let Some(Json::Array(hooks)) = group.get_mut("hooks") else {
+            return true;
+        };
+        let before = hooks.len();
+        hooks.retain(|h| !is_own_hook(h));
+        let gone = before - hooks.len();
+        removed += gone;
+        !(gone > 0 && hooks.is_empty())
+    });
+    removed
+}
+
+/// Le hook de McpHub, tel qu'il est posé dans `settings` (commande), s'il y est.
+fn installed_command(settings: &Json) -> Option<String> {
+    let Some(Json::Array(pre)) = settings.get("hooks").and_then(|h| h.get("PreToolUse")) else {
+        return None;
+    };
+    pre.iter()
+        .filter_map(|group| match group.get("hooks") {
+            Some(Json::Array(hooks)) => Some(hooks),
+            _ => None,
+        })
+        .flatten()
+        .find(|h| is_own_hook(h))
+        .and_then(|h| h.get("command").and_then(Json::as_str).map(String::from))
+}
+
+pub fn install(path: &Path) -> Result<String, String> {
+    let command = hook_command()?;
+    install_command(path, &command)
+}
+
+fn install_command(path: &Path, command: &str) -> Result<String, String> {
+    let mut settings = read_settings(path)?.unwrap_or(Json::Object(Vec::new()));
+    let wanted = own_group(command);
+    let hooks = settings
+        .entry("hooks", Json::Object(Vec::new()))
+        .ok_or_else(|| format!("{} : la racine doit etre un objet", path.display()))?;
+    if !matches!(hooks, Json::Object(_)) {
+        return Err(format!("{} : \"hooks\" doit etre un objet", path.display()));
+    }
+    let pre = hooks
+        .entry("PreToolUse", Json::Array(Vec::new()))
+        .ok_or("hooks n'est pas un objet")?;
+    let Json::Array(pre) = pre else {
+        return Err(format!(
+            "{} : \"hooks.PreToolUse\" doit etre une liste",
+            path.display()
+        ));
+    };
+    let own: Vec<&Json> = pre
+        .iter()
+        .filter(|group| match group.get("hooks") {
+            Some(Json::Array(hooks)) => hooks.iter().any(is_own_hook),
+            _ => false,
+        })
+        .collect();
+    if own.len() == 1 && own[0] == &wanted {
+        return Ok(format!(
+            "Route guard already installed in {}",
+            path.display()
+        ));
+    }
+    remove_own(pre);
+    pre.push(wanted);
+    let backup = write_settings(path, &settings)?;
+    Ok(format!(
+        "Route guard installed in {}{}",
+        path.display(),
+        backup
+            .map(|b| format!(" (backup: {})", b.display()))
+            .unwrap_or_default()
+    ))
+}
+
+pub fn uninstall(path: &Path) -> Result<String, String> {
+    let Some(mut settings) = read_settings(path)? else {
+        return Ok(format!(
+            "Route guard not installed ({} absent)",
+            path.display()
+        ));
+    };
+    let Some(hooks) = settings.get_mut("hooks") else {
+        return Ok(format!("Route guard not installed in {}", path.display()));
+    };
+    let Some(Json::Array(pre)) = hooks.get_mut("PreToolUse") else {
+        return Ok(format!("Route guard not installed in {}", path.display()));
+    };
+    if remove_own(pre) == 0 {
+        return Ok(format!("Route guard not installed in {}", path.display()));
+    }
+    if pre.is_empty() {
+        hooks.remove("PreToolUse");
+    }
+    if matches!(hooks, Json::Object(members) if members.is_empty()) {
+        settings.remove("hooks");
+    }
+    let backup = write_settings(path, &settings)?;
+    Ok(format!(
+        "Route guard removed from {}{}",
+        path.display(),
+        backup
+            .map(|b| format!(" (backup: {})", b.display()))
+            .unwrap_or_default()
+    ))
+}
+
+/// Règles actives d'une config (serveurs activés), triées par serveur.
+fn active_routes(config: Option<&Value>) -> Result<Vec<(String, Route)>, String> {
+    let Some(config) = config else {
+        return Ok(Vec::new());
+    };
+    let routing = crate::routing::parse(config)?;
+    let mut routes: Vec<(String, Route)> = routing
+        .into_iter()
+        .flat_map(|(server, r)| {
+            r.routes
+                .into_iter()
+                .map(move |route| (server.clone(), route))
+        })
+        .collect();
+    routes.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(routes)
+}
+
+pub fn status(path: &Path) -> Result<String, String> {
+    let installed = read_settings(path)?.as_ref().and_then(installed_command);
+    let config = crate::config::read_raw(&crate::config::dedicated_config_path())?;
+    let routes = active_routes(config.as_ref())?;
+    let mut out = match &installed {
+        Some(command) => format!(
+            "Route guard: installed in {}\n  command: {}",
+            path.display(),
+            command
+        ),
+        None => format!(
+            "Route guard: not installed in {} (McpHub hook install)",
+            path.display()
+        ),
+    };
+    if std::env::var("MCPHUB_ROUTE_GUARD").as_deref() == Ok("0") {
+        out.push_str("\n  disabled by MCPHUB_ROUTE_GUARD=0");
+    }
+    out.push_str(&format!("\nActive routes: {}", routes.len()));
+    for (server, route) in &routes {
+        out.push_str(&format!(
+            "\n  {} <- {}{}{}",
+            server,
+            route.tool,
+            route
+                .pattern
+                .as_ref()
+                .map(|p| format!(" /{}/", p.as_str()))
+                .unwrap_or_default(),
+            route
+                .use_tool
+                .as_ref()
+                .map(|t| format!(" -> {}", t))
+                .unwrap_or_default(),
+        ));
+    }
+    Ok(out)
+}
+
+/// Contrôle de `McpHub doctor` : (statut, détail).
+pub fn doctor_check() -> (&'static str, String) {
+    let config = match crate::config::read_raw(&crate::config::dedicated_config_path()) {
+        Ok(config) => config,
+        Err(e) => return ("warn", format!("config unreadable: {}", e)),
+    };
+    let routes = match active_routes(config.as_ref()) {
+        Ok(routes) => routes.len(),
+        Err(e) => return ("error", format!("invalid routes: {}", e)),
+    };
+    let path = match default_settings_path() {
+        Ok(path) => path,
+        Err(e) => return ("warn", e),
+    };
+    let installed = match read_settings(&path) {
+        Ok(settings) => settings.as_ref().and_then(installed_command),
+        Err(e) => return ("warn", e),
+    };
+    match (installed, routes) {
+        (None, 0) => ("ok", "not installed, no routes declared".into()),
+        (None, n) => (
+            "warn",
+            format!(
+                "not installed: {} route(s) inactive (McpHub hook install)",
+                n
+            ),
+        ),
+        (Some(command), n) => match hook_command() {
+            Ok(current) if current != command => (
+                "warn",
+                format!(
+                    "installed for another binary ({}): run McpHub hook install again",
+                    command
+                ),
+            ),
+            _ => ("ok", format!("installed, {} active route(s)", n)),
+        },
+    }
+}
+
+// ─── JSON qui garde l'ordre des clés ─────────────────────────────────────
+
+/// Valeur JSON dont les objets gardent l'ordre de leurs clés : les réglages de l'utilisateur
+/// sont réécrits sans être réordonnés.
+#[derive(Debug, Clone, PartialEq)]
+enum Json {
+    Null,
+    Bool(bool),
+    Number(serde_json::Number),
+    String(String),
+    Array(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Object(members) => members.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut Json> {
+        match self {
+            Json::Object(members) => members.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    /// La valeur de `key`, ajoutée en fin d'objet si elle manque. `None` si ce n'est pas un objet.
+    fn entry(&mut self, key: &str, default: Json) -> Option<&mut Json> {
+        let Json::Object(members) = self else {
+            return None;
+        };
+        let index = match members.iter().position(|(k, _)| k == key) {
+            Some(i) => i,
+            None => {
+                members.push((key.to_string(), default));
+                members.len() - 1
+            }
+        };
+        Some(&mut members[index].1)
+    }
+
+    fn remove(&mut self, key: &str) {
+        if let Json::Object(members) = self {
+            members.retain(|(k, _)| k != key);
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::String(s) => Some(s),
+            _ => None,
+        }
+    }
+}
+
+impl serde::Serialize for Json {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            Json::Null => serializer.serialize_unit(),
+            Json::Bool(b) => serializer.serialize_bool(*b),
+            Json::Number(n) => n.serialize(serializer),
+            Json::String(s) => serializer.serialize_str(s),
+            Json::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Json::Object(members) => {
+                let mut map = serializer.serialize_map(Some(members.len()))?;
+                for (key, value) in members {
+                    map.serialize_entry(key, value)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Json {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JsonVisitor;
+        impl<'de> serde::de::Visitor<'de> for JsonVisitor {
+            type Value = Json;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a JSON value")
+            }
+            fn visit_unit<E>(self) -> Result<Json, E> {
+                Ok(Json::Null)
+            }
+            fn visit_none<E>(self) -> Result<Json, E> {
+                Ok(Json::Null)
+            }
+            fn visit_some<D: serde::Deserializer<'de>>(self, d: D) -> Result<Json, D::Error> {
+                serde::Deserialize::deserialize(d)
+            }
+            fn visit_bool<E>(self, b: bool) -> Result<Json, E> {
+                Ok(Json::Bool(b))
+            }
+            fn visit_i64<E>(self, n: i64) -> Result<Json, E> {
+                Ok(Json::Number(n.into()))
+            }
+            fn visit_u64<E>(self, n: u64) -> Result<Json, E> {
+                Ok(Json::Number(n.into()))
+            }
+            fn visit_f64<E: serde::de::Error>(self, n: f64) -> Result<Json, E> {
+                serde_json::Number::from_f64(n)
+                    .map(Json::Number)
+                    .ok_or_else(|| E::custom("nombre invalide"))
+            }
+            fn visit_str<E>(self, s: &str) -> Result<Json, E> {
+                Ok(Json::String(s.to_string()))
+            }
+            fn visit_string<E>(self, s: String) -> Result<Json, E> {
+                Ok(Json::String(s))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Json, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(Json::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Json, A::Error> {
+                let mut members = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, Json>()? {
+                    members.push((key, value));
+                }
+                Ok(Json::Object(members))
+            }
+        }
+        deserializer.deserialize_any(JsonVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn routing(config: Value) -> HashMap<String, ServerRouting> {
+        crate::routing::parse(&json!({ "mcpServers": config })).expect("config valide")
+    }
+
+    fn sample() -> HashMap<String, ServerRouting> {
+        routing(json!({
+            "cf-orchestrator": { "command": "x", "routes": [
+                { "tool": "Bash", "match": "wrangler\\s+(deploy|pages)", "use": "deploy", "why": "Deploys are isolated per project." }
+            ]},
+            "depsonar": { "command": "x", "routes": [
+                { "tool": "Bash", "match": "npm\\s+(outdated|audit)", "use": "depsonar_check" }
+            ]},
+            "phonesimulator": { "command": "x", "routes": [
+                { "tool": "Bash", "match": "xcrun\\s+simctl" }
+            ]},
+            "rocketwright": { "command": "x", "routes": [
+                { "tool": "mcp__claude-in-chrome__*" },
+                { "tool": "WebFetch", "match": "^https?://localhost" },
+                { "tool": "Agent", "match": "^web-fetch$", "use": "fl_open" },
+                { "tool": "mcp__McpHub__mcphub_call", "match": "^chrome-research/", "use": "fl_open" },
+                { "tool": "mcp__McpHub__mcphub_batch", "match": "^chrome-research/" },
+                { "tool": "mcp__McpHub__mcphub_run", "match": "^chrome-research/" },
+                { "tool": "mcp__McpHub__mcphub_call", "match": "/fl_" }
+            ]},
+            "search": { "command": "x", "routes": [
+                { "tool": "WebSearch", "match": "(?i)pricing" }
+            ]}
+        }))
+    }
+
+    fn routed(tool: &str, input: Value) -> Vec<String> {
+        let routing = sample();
+        matching_routes(&routing, tool, &input)
+            .into_iter()
+            .map(|(server, _)| server.to_string())
+            .collect()
+    }
+
+    fn bash(command: &str) -> Vec<String> {
+        routed("Bash", json!({ "command": command }))
+    }
+
+    #[test]
+    fn commandes_lues_par_segment_depuis_leur_debut() {
+        assert_eq!(bash("wrangler deploy"), ["cf-orchestrator"]);
+        assert_eq!(
+            bash("cd site && wrangler deploy --env prod"),
+            ["cf-orchestrator"]
+        );
+        assert_eq!(bash("npm ci; npm outdated"), ["depsonar"]);
+        assert_eq!(bash("ls | xcrun simctl list"), ["phonesimulator"]);
+        assert_eq!(bash("true || wrangler pages deploy"), ["cf-orchestrator"]);
+        assert_eq!(bash("echo ok\nnpm audit --json"), ["depsonar"]);
+        // Préfixes : variables, npx, pnpm dlx, bunx, sudo, time, env, chemin du programme.
+        assert_eq!(
+            bash("CLOUDFLARE_ENV=prod FOO=1 wrangler deploy"),
+            ["cf-orchestrator"]
+        );
+        assert_eq!(bash("npx -y wrangler deploy"), ["cf-orchestrator"]);
+        assert_eq!(bash("pnpm dlx wrangler deploy"), ["cf-orchestrator"]);
+        assert_eq!(bash("bunx wrangler pages deploy dist"), ["cf-orchestrator"]);
+        assert_eq!(
+            bash("sudo -E time env A=b npx wrangler deploy"),
+            ["cf-orchestrator"]
+        );
+        assert_eq!(
+            bash("./node_modules/.bin/wrangler deploy"),
+            ["cf-orchestrator"]
+        );
+        assert_eq!(bash("(cd site && wrangler deploy)"), ["cf-orchestrator"]);
+        assert_eq!(bash("wrangler deploy 2>&1 | tail -5"), ["cf-orchestrator"]);
+        assert_eq!(
+            bash_commands("a 2>&1 | b &> log && c >| f"),
+            ["a 2>&1", "b &> log", "c >| f"]
+        );
+    }
+
+    #[test]
+    fn jamais_dans_un_texte_entre_guillemets_ni_une_recherche() {
+        assert!(bash("git commit -m \"fix: wrangler deploy; npm audit\"").is_empty());
+        assert!(bash("git commit -m 'docs: wrangler deploy && xcrun simctl'").is_empty());
+        assert!(bash("echo \"run wrangler deploy\"").is_empty());
+        assert!(bash("grep -r 'wrangler deploy' docs").is_empty());
+        assert!(bash("which wrangler").is_empty());
+        assert!(bash("command -v xcrun simctl").is_empty());
+        assert!(bash("type npm").is_empty());
+        assert!(bash("wrangler whoami").is_empty());
+        assert!(bash("pnpm install").is_empty());
+    }
+
+    #[test]
+    fn sujet_selon_l_outil() {
+        assert_eq!(
+            routed(
+                "WebFetch",
+                json!({ "url": "http://localhost:5173/x", "prompt": "p" })
+            ),
+            ["rocketwright"]
+        );
+        assert!(routed("WebFetch", json!({ "url": "https://example.com" })).is_empty());
+        assert_eq!(
+            routed("WebSearch", json!({ "query": "Stripe PRICING" })),
+            ["search"]
+        );
+        assert_eq!(
+            routed("Agent", json!({ "subagent_type": "web-fetch" })),
+            ["rocketwright"]
+        );
+        assert!(routed("Agent", json!({ "subagent_type": "Explore" })).is_empty());
+        // Sans `match` : tout appel de l'outil.
+        assert_eq!(
+            routed(
+                "mcp__claude-in-chrome__navigate",
+                json!({ "url": "https://x" })
+            ),
+            ["rocketwright"]
+        );
+        assert!(routed(
+            "mcp__Claude_Browser__navigate",
+            json!({ "url": "https://x" })
+        )
+        .is_empty());
+        // Appels McpHub : `serveur/outil`, jamais vers le serveur de la règle lui-même.
+        assert_eq!(
+            routed(
+                "mcp__McpHub__mcphub_call",
+                json!({ "server": "chrome-research", "tool": "click", "arguments": {} })
+            ),
+            ["rocketwright"]
+        );
+        assert!(routed(
+            "mcp__McpHub__mcphub_call",
+            json!({ "server": "rocketwright", "tool": "fl_open" })
+        )
+        .is_empty());
+        assert_eq!(
+            routed(
+                "mcp__McpHub__mcphub_batch",
+                json!({ "calls": [
+                    { "id": "1", "server": "supabase", "tool": "execute_sql" },
+                    { "id": "2", "server": "chrome-research", "tool": "navigate" }
+                ]})
+            ),
+            ["rocketwright"]
+        );
+        assert_eq!(
+            routed(
+                "mcp__McpHub__mcphub_run",
+                json!({ "code": "const p = await mcp.call(\"chrome-research\", 'screenshot', {}); return p;" })
+            ),
+            ["rocketwright"]
+        );
+        assert!(routed(
+            "mcp__McpHub__mcphub_run",
+            json!({ "code": "return await mcp.call('supabase', 'execute_sql', {})" })
+        )
+        .is_empty());
+        // Outil sans règle : rien à faire.
+        assert!(routed("Read", json!({ "file_path": "/x" })).is_empty());
+    }
+
+    #[test]
+    fn la_raison_dit_quoi_appeler_et_finit_par_la_consigne() {
+        let routing = sample();
+        let (server, route) =
+            matching_routes(&routing, "Bash", &json!({ "command": "wrangler deploy" }))[0];
+        let reason = deny_reason(server, route);
+        assert_eq!(
+            reason,
+            format!(
+                "[McpHub route] Use the McpHub server cf-orchestrator for this: mcphub_call {{\"server\":\"cf-orchestrator\",\"tool\":\"deploy\"}}. Deploys are isolated per project. {}",
+                DENY_FOOTER
+            )
+        );
+        let without_use = Route {
+            tool: "Bash".into(),
+            pattern: None,
+            use_tool: None,
+            why: None,
+        };
+        let reason = deny_reason("phonesimulator", &without_use);
+        assert!(
+            reason.starts_with(
+                "[McpHub route] Use the McpHub server phonesimulator for this: mcphub_search"
+            ),
+            "{}",
+            reason
+        );
+        assert!(reason.ends_with(DENY_FOOTER));
+        assert_eq!(
+            deny_output("r"),
+            json!({ "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "r"
+            }})
+        );
+    }
+
+    #[test]
+    fn serveur_desactive_jamais_declenche() {
+        let routing = routing(json!({
+            "cf-orchestrator": { "command": "x", "disabled": true, "routes": [
+                { "tool": "Bash", "match": "wrangler" }
+            ]}
+        }));
+        assert!(
+            matching_routes(&routing, "Bash", &json!({ "command": "wrangler deploy" })).is_empty()
+        );
+    }
+
+    #[test]
+    fn serveur_invisible_depuis_le_projet_jamais_declenche() {
+        let base = std::env::temp_dir().join(format!("route-guard-vis-{}", std::process::id()));
+        let (site, client, other) = (base.join("site"), base.join("client"), base.join("other"));
+        for dir in [&site, &client, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let config = json!({ "mcpServers": {
+            "cf-orchestrator": { "command": "x" },
+            "depsonar": { "command": "x" },
+            "client-db": { "command": "x" },
+            "context7": { "command": "x" }
+        }});
+        let projects = json!({ "projects": {
+            "site": {
+                "workspaces": [site.to_string_lossy()],
+                "allowedServers": ["depsonar"]
+            },
+            "client": {
+                "workspaces": [client.to_string_lossy()],
+                "allowedServers": ["*"],
+                "ownedServers": ["client-db"]
+            }
+        }});
+        let load = |cwd: &Path| Visibility::load(Some(cwd), &config, Some(&projects)).unwrap();
+        let in_site = load(&site.join("sub"));
+        assert!(in_site.allows("depsonar"));
+        assert!(
+            !in_site.allows("cf-orchestrator"),
+            "absent d'allowedServers"
+        );
+        assert!(!in_site.allows("client-db"));
+        let in_client = load(&client);
+        assert!(
+            in_client.allows("cf-orchestrator"),
+            "allowedServers: [\"*\"]"
+        );
+        assert!(in_client.allows("client-db"), "son propriétaire");
+        let elsewhere = load(&other);
+        assert!(elsewhere.allows("cf-orchestrator"), "hors projet : tout");
+        assert!(!elsewhere.allows("client-db"), "serveur d'un autre projet");
+        // Sans projects.json : tout est visible.
+        assert!(Visibility::load(Some(&other), &config, None)
+            .unwrap()
+            .allows("client-db"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn settings_file(tag: &str, content: Option<&str>) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("route-guard-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        if let Some(content) = content {
+            std::fs::write(&path, content).unwrap();
+        }
+        path
+    }
+
+    const COMMAND: &str = "/opt/McpHub/McpHub hook pre-tool-use";
+
+    #[test]
+    fn installation_fusionnee_idempotente_et_desinstallation_propre() {
+        let foreign = r#"{
+  "model": "opus",
+  "hooks": {
+    "PreToolUse": [
+      { "matcher": "Bash", "hooks": [{ "type": "command", "command": "/usr/local/bin/lint-bash" }] }
+    ],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "say done" }] }]
+  },
+  "permissions": { "deny": ["Bash(rm -rf *)"] }
+}"#;
+        let path = settings_file("merge", Some(foreign));
+        let before: Value = serde_json::from_str(foreign).unwrap();
+        let first = install_command(&path, COMMAND).unwrap();
+        assert!(first.starts_with("Route guard installed"), "{}", first);
+        let text = std::fs::read_to_string(&path).unwrap();
+        // Ordre des clés de l'utilisateur gardé.
+        let (model, hooks, permissions) = (
+            text.find("\"model\"").unwrap(),
+            text.find("\"hooks\"").unwrap(),
+            text.find("\"permissions\"").unwrap(),
+        );
+        assert!(model < hooks && hooks < permissions, "{}", text);
+        let after: Value = serde_json::from_str(&text).unwrap();
+        let pre = after["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0], before["hooks"]["PreToolUse"][0]);
+        assert_eq!(
+            pre[1],
+            json!({ "matcher": HOOK_MATCHER, "hooks": [{ "type": "command", "command": COMMAND, "timeout": 5 }] })
+        );
+        assert_eq!(after["hooks"]["Stop"], before["hooks"]["Stop"]);
+        assert_eq!(after["permissions"], before["permissions"]);
+        // Copie de l'original avant écriture.
+        let backups: Vec<_> = std::fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .contains(".avant-mcphub-hook-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), foreign);
+
+        // Idempotent : rien de réécrit, jamais de doublon.
+        let again = install_command(&path, COMMAND).unwrap();
+        assert!(
+            again.starts_with("Route guard already installed"),
+            "{}",
+            again
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        // Binaire déplacé : l'entrée est remplacée, pas doublée.
+        install_command(&path, "/new/McpHub hook pre-tool-use").unwrap();
+        let moved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(moved["hooks"]["PreToolUse"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            installed_command(&serde_json::from_value::<Json>(moved).unwrap()).as_deref(),
+            Some("/new/McpHub hook pre-tool-use")
+        );
+
+        // Désinstallation : seuls les hooks de McpHub partent.
+        let removed = uninstall(&path).unwrap();
+        assert!(removed.starts_with("Route guard removed"), "{}", removed);
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after, before);
+        let twice = uninstall(&path).unwrap();
+        assert!(twice.starts_with("Route guard not installed"), "{}", twice);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn installation_dans_un_fichier_absent_puis_retrait_complet() {
+        let path = settings_file("vide", None);
+        install_command(&path, COMMAND).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            after["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            COMMAND
+        );
+        uninstall(&path).unwrap();
+        let after: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(after, json!({}));
+        // Réglages illisibles : refusés, jamais écrasés.
+        std::fs::write(&path, "{ not json").unwrap();
+        assert!(install_command(&path, COMMAND)
+            .unwrap_err()
+            .contains("JSON invalide"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn un_hook_etranger_n_est_jamais_pris_pour_celui_de_mcphub() {
+        let own = |command: &str| {
+            is_own_hook(&Json::Object(vec![(
+                "command".into(),
+                Json::String(command.into()),
+            )]))
+        };
+        assert!(own("/Users/me/.McpHub/bin/McpHub hook pre-tool-use"));
+        assert!(own("'/Applications/My Tools/McpHub' hook pre-tool-use"));
+        assert!(!own("/usr/local/bin/other hook pre-tool-use"));
+        assert!(!own("/Users/me/.McpHub/bin/McpHub doctor"));
+    }
+}
