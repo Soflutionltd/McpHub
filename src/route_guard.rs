@@ -1126,6 +1126,40 @@ pub fn install_suggestion() -> Option<&'static str> {
     (claude_code_present() && matches!(is_installed(), Ok(false))).then_some(INSTALL_SUGGESTION)
 }
 
+/// État du hook pour le tableau de bord : Claude Code présent, hook posé, règles actives.
+pub fn dashboard_status() -> Value {
+    let routes = crate::config::read_raw(&crate::config::dedicated_config_path())
+        .and_then(|config| active_routes(config.as_ref()));
+    let (routes, error) = match routes {
+        Ok(routes) => (Some(count_by_source(&routes)), None),
+        Err(e) => (None, Some(e)),
+    };
+    let (installed, settings_error) = match is_installed() {
+        Ok(installed) => (installed, None),
+        Err(e) => (false, Some(e)),
+    };
+    serde_json::json!({
+        "claudeCode": claude_code_present(),
+        "installed": installed,
+        "settingsError": settings_error,
+        "routes": routes.map(|(defaults, declared)| serde_json::json!({
+            "default": defaults,
+            "config": declared,
+        })),
+        "routesError": error,
+    })
+}
+
+/// Pose ou retire le hook dans les réglages utilisateur de Claude Code (`~/.claude/settings.json`).
+pub fn set_installed(installed: bool) -> Result<String, String> {
+    let path = default_settings_path()?;
+    if installed {
+        install(&path)
+    } else {
+        uninstall(&path)
+    }
+}
+
 /// Au premier démarrage du démon seulement (repère `route-guard-hint` dans le dossier de
 /// McpHub) : la suggestion d'installer le hook, une ligne dans le journal.
 pub fn first_start_hint(hub_dir: &Path) {

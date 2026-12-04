@@ -2488,10 +2488,29 @@ async function fetchSettings(){
   const box=document.getElementById('settings-body');
   if(!settingsView)box.innerHTML='<ul class="rows">'+skeleton(5)+'</ul>';
   try{
-    const r=await fetch('/api/settings/view');const d=await r.json();
+    const [r,g]=await Promise.all([fetch('/api/settings/view'),fetch('/api/route-guard')]);const d=await r.json();
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    const guard=await g.json().catch(()=>({}));
+    routeGuardView=g.ok?guard:{error:guard.error||('HTTP '+g.status)};
     settingsView=d;renderSettings();fetchCacheUsage();
   }catch(e){settingsView=null;box.innerHTML=problemPanel('Settings unavailable',e.message)}
+}
+// État du hook d'aiguillage de Claude Code (/api/route-guard) : présent, posé, règles actives.
+let routeGuardView=null;
+function sRouteGuard(){
+  const g=routeGuardView||{},title='Route agents to your servers (Claude Code)';
+  const text='Before Claude Code runs wrangler, npm outdated, xcrun simctl or a browser of its own, a hook checks whether one of your servers is meant for it and sends the agent there instead. Turning this on adds the hook to ~/.claude/settings.json (a copy of the file is kept); off removes only that hook.';
+  const counts=g.routes?` <b>${count(g.routes.default)} built-in and ${count(g.routes.config)} written rule(s) active.</b>`:'';
+  const note=g.error||g.settingsError||g.routesError?` <b>${esc(g.error||g.settingsError||g.routesError)}</b>`:!g.claudeCode&&!g.installed?' <b>Claude Code is not installed on this Mac.</b>':counts;
+  return settingRow(title,text+note,`<label class="switch"><input type="checkbox" role="switch" data-path="routeGuard.hook" ${g.installed?'checked':''} ${g.claudeCode||g.installed?'':'disabled'} aria-label="${esc(title)}" onchange="routeGuardSave(this.checked)"><i></i></label>`);
+}
+async function routeGuardSave(installed){
+  try{
+    const d=await api('PUT','/api/route-guard',{installed});
+    notify(d.message||'Saved');
+  }catch(e){notify(e.message,'danger')}
+  await fetchSettings();
+  settingFocus('routeGuard.hook');
 }
 // Usage du cache de réponses (/api/metrics, champ cache) : par outil, les appels envoyés au serveur et ceux
 // servis par le cache, pour choisir la liste « Cached tools ». null tant que rien n'est lu.
@@ -2606,6 +2625,8 @@ function renderSettings(){
       ${v.toolSecurity.newTools==='auto'?sSwitch('toolSecurity.requireSignedCommits','Require signed commits','With Auto, a new tool of a server run from a local git repository is accepted only if its last commit is signed by a trusted key.','sub'):''}
       ${sChoice('registry.agentInstall','Installs asked by an agent','Whether an agent may install a server of the Library. Trusted: only at or above the minimum trust score. Any: whatever the score. Off: only you, from the Library tab.',[['trusted','Trusted'],['any','Any'],['off','Off']])}
       ${v.registry.agentInstall==='trusted'?sNumber('registry.minTrust','Minimum trust score','Below this score an agent cannot install a server.',0,100,'of 100','sub'):''}
+      ${sRouteGuard()}
+      ${sSwitch('routeGuard.defaults','Built-in rules for known servers','Servers McpHub recognises by what they run (Rocketwright, cf-orchestrator, depsonar, Supabase, Stripe…) get routing rules without any config. A server with its own routes in config.json keeps only those. Off: only the routes you write apply.','sub')}
       ${sSwitch('autoUpdate','Automatic updates','Installs signed McpHub releases as they come out. Off: you stay on this version, including when a security fix ships.')}
       ${sSwitch('telemetry','Anonymous usage reports','Once a day, McpHub sends counts for the previous day: calls, errors, cache hits, refusals and average duration per well-known public server (all others pooled as "other"), its version, OS, a random id and where it crashed in its own code. Never arguments, results, prompts, file paths, server, project or tenant names, or error text. Off: nothing is sent. <button type="button" class="link" onclick="telemetryPreview()">See what is sent</button>')}
       ${sSwitch('audit.enabled','Audit log','Every call and every decision is written to the audit log. Off: no trace of what agents did.')}

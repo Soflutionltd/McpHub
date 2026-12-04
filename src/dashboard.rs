@@ -971,6 +971,42 @@ async fn handle_update_settings(
     .await
 }
 
+/// `PUT /api/route-guard` : {installed}. Pose ou retire le hook d'aiguillage dans les réglages
+/// de Claude Code. Depuis la page seulement : il modifie un fichier d'un autre outil, et le
+/// retirer laisse les agents contourner les serveurs ; le jeton des clients MCP est refusé.
+async fn handle_set_route_guard(
+    proxy: Option<Arc<ProxyServer>>,
+    body: &str,
+    from_page: bool,
+) -> Vec<u8> {
+    if !from_page {
+        return json_err(403, crate::settings::NOT_FROM_PAGE);
+    }
+    let Some(installed) = serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|data| data.get("installed").and_then(Value::as_bool))
+    else {
+        return json_err(400, "installed (true or false) is required");
+    };
+    let outcome = tokio::task::spawn_blocking(move || crate::route_guard::set_installed(installed))
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+    let action = format!(
+        "route_guard.{}",
+        if installed { "install" } else { "uninstall" }
+    );
+    let audited = outcome.as_ref().map(|_| ()).map_err(Clone::clone);
+    audit_dashboard_action(&proxy, None, action, &audited).await;
+    match outcome {
+        Ok(message) => json_ok(json!({
+            "ok": true,
+            "message": message,
+            "status": crate::route_guard::dashboard_status(),
+        })),
+        Err(e) => json_err(500, &e),
+    }
+}
+
 /// `PUT /api/settings/confirmation` : {tool, ask}. Pose ou retire la règle qui dispense un outil
 /// d'administration de confirmation.
 async fn handle_set_confirmation(
@@ -2805,6 +2841,12 @@ async fn route(
         ("GET", "/api/stats") => handle_get_stats().await,
         ("GET", "/api/settings/view") => handle_settings_view(),
         ("GET", "/api/telemetry/preview") => handle_telemetry_preview().await,
+        ("GET", "/api/route-guard") => {
+            match tokio::task::spawn_blocking(crate::route_guard::dashboard_status).await {
+                Ok(status) => json_ok(status),
+                Err(e) => json_err(500, &e.to_string()),
+            }
+        }
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
         ("GET", "/api/agents/profiles") => agents_reply(crate::agents_api::profiles()),
         ("GET", "/api/agents/item") => agents_reply(crate::agents_api::item(
@@ -2839,6 +2881,9 @@ async fn route(
         }
         ("PUT", "/api/settings") => {
             handle_update_settings(proxy, &req.body, from_dashboard_page(req)).await
+        }
+        ("PUT", "/api/route-guard") => {
+            handle_set_route_guard(proxy, &req.body, from_dashboard_page(req)).await
         }
         ("PUT", "/api/settings/confirmation") => {
             handle_set_confirmation(proxy, &req.body, from_dashboard_page(req)).await
