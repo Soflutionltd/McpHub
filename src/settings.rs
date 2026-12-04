@@ -15,6 +15,7 @@ pub const SECURITY_KEYS: &[&str] = &[
     "sandbox",
     "registry",
     "autoUpdate",
+    "telemetry",
     "toolSecurity",
     "audit",
 ];
@@ -107,7 +108,7 @@ fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
             }
             other => one_of(key, other, &["none", "auto", "all"]),
         },
-        "keepPreloadedWarm" | "autoUpdate" => boolean(key, value),
+        "keepPreloadedWarm" | "autoUpdate" | "telemetry" => boolean(key, value),
         "preloadAutoCount" => integer(key, value, 1, 50),
         "idleTimeout" => integer(key, value, 30, 86_400),
         "preloadDelayMs" => integer(key, value, 0, 60_000),
@@ -451,6 +452,7 @@ pub fn view(config: &Value) -> Result<Value, String> {
             "pluginServersThroughHub": plugin_servers,
         },
         "autoUpdate": parsed.auto_update,
+        "telemetry": parsed.telemetry,
         "audit": {
             "enabled": parsed.audit.enabled,
             "logArguments": parsed.audit.log_arguments,
@@ -552,6 +554,7 @@ mod tests {
             json!({"sandbox": "off"}),
             json!({"registry": {"agentInstall": "any"}}),
             json!({"autoUpdate": false}),
+            json!({"telemetry": false}),
             json!({"toolSecurity": {"scan": "off"}}),
             json!({"audit": {"enabled": false}}),
         ] {
@@ -589,6 +592,7 @@ mod tests {
             json!({"registry": {"agentInstall": "everyone"}}),
             json!({"registry": {"minTrust": 150}}),
             json!({"autoUpdate": "yes"}),
+            json!({"telemetry": "no"}),
             json!({"toolSecurity": {"pinning": "auto"}}),
             json!({"audit": {"keepFiles": 0}}),
         ] {
@@ -817,6 +821,7 @@ mod tests {
         assert_eq!(shown["preload"], "none");
         assert_eq!(shown["idleTimeout"], 300);
         assert_eq!(shown["autoUpdate"], true);
+        assert_eq!(shown["telemetry"], true);
         assert_eq!(shown["sandbox"]["mode"], "off");
         assert_eq!(shown["permissions"]["confirmVia"], "dialog");
         assert_eq!(shown["permissions"]["autoClassify"], false);
