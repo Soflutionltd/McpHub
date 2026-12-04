@@ -88,7 +88,8 @@ impl Drop for Home {
     }
 }
 
-/// Config d'un utilisateur réaliste : 25 serveurs dont la moitié déclarent des règles.
+/// Config d'un utilisateur réaliste : 25 serveurs dont la moitié déclarent des règles, et des
+/// serveurs connus qui n'en déclarent aucune (règles par défaut).
 fn config() -> Value {
     let mut servers = serde_json::Map::new();
     for i in 0..25 {
@@ -107,6 +108,25 @@ fn config() -> Value {
             { "tool": "Bash", "match": "wrangler\\s+(deploy|pages)", "use": "deploy", "why": "Deploys are isolated per project." }
         ]}),
     );
+    for (name, entry) in [
+        (
+            "deps",
+            json!({ "command": "npx", "args": ["-y", "depsonar@2.1.0"] }),
+        ),
+        (
+            "browser",
+            json!({ "command": "node", "args": ["/opt/rocketwright/dist/cli.js"] }),
+        ),
+        ("db", json!({ "url": "https://mcp.supabase.com/mcp" })),
+        ("pdf", json!({ "command": "alto-mcp" })),
+        (
+            "audit",
+            json!({ "command": "npx", "args": ["chrome-devtools-mcp@latest"] }),
+        ),
+        ("phone", json!({ "command": "phonesimulator" })),
+    ] {
+        servers.insert(name.into(), entry);
+    }
     servers.insert(
         "off".into(),
         json!({ "command": "x", "disabled": true, "routes": [{ "tool": "Bash", "match": "git" }] }),
@@ -213,6 +233,46 @@ fn installation_par_la_ligne_de_commande() {
     );
 }
 
+#[test]
+fn regles_par_defaut_de_bout_en_bout() {
+    let home = Home::new("defauts", &config());
+    let (code, out, err) = home.bash("cd app && npm outdated --json");
+    assert_eq!(code, 0, "{}", err);
+    let output: Value = serde_json::from_str(out.trim()).expect("JSON de refus");
+    let reason = output["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(
+        reason.starts_with("[McpHub route] Use the McpHub server deps for this: mcphub_call {\"server\":\"deps\",\"tool\":\"depsonar_check\"}."),
+        "{}",
+        reason
+    );
+    let status = home.command(&["hook", "status"]).output().unwrap();
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status.contains("deps <- Bash /^(npm|pnpm|yarn|bun)"),
+        "{}",
+        status
+    );
+    assert!(status.contains("[default: depsonar]"), "{}", status);
+    assert!(
+        status.contains("cf-orchestrator <- Bash /wrangler"),
+        "{}",
+        status
+    );
+    assert!(status.contains("[config]"), "{}", status);
+    // Coupées dans les réglages : plus de refus, et `hook status` le dit.
+    let mut off = config();
+    off["settings"] = json!({ "routeGuard": { "defaults": false } });
+    std::fs::write(home.root.join("hub").join("config.json"), off.to_string()).unwrap();
+    let (code, out, _) = home.bash("npm outdated");
+    assert_eq!((code, out.as_str()), (0, ""));
+    let status = home.command(&["hook", "status"]).output().unwrap();
+    let status = String::from_utf8_lossy(&status.stdout);
+    assert!(status.contains("default rules turned off"), "{}", status);
+    assert!(!status.contains("[default:"), "{}", status);
+}
+
 /// Latence du hook, processus compris (ce que Claude Code attend avant chaque outil).
 #[test]
 fn le_hook_repond_bien_sous_50_ms() {
@@ -221,10 +281,10 @@ fn le_hook_repond_bien_sous_50_ms() {
     home.bash("wrangler deploy");
     let mut samples: Vec<Duration> = Vec::new();
     for i in 0..30 {
-        let command = if i % 2 == 0 {
-            "cd site && npx wrangler deploy"
-        } else {
-            "ls -la && git status"
+        let command = match i % 3 {
+            0 => "cd site && npx wrangler deploy",
+            1 => "cd app && npm outdated",
+            _ => "ls -la && git status",
         };
         let start = Instant::now();
         let (code, _, _) = home.bash(command);

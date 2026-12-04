@@ -18,6 +18,7 @@ pub const SECURITY_KEYS: &[&str] = &[
     "telemetry",
     "toolSecurity",
     "audit",
+    "routeGuard",
 ];
 
 /// Outils d'administration qu'un agent peut demander et dont la confirmation se règle ici.
@@ -41,7 +42,7 @@ fn invalid(message: impl Into<String>) -> Refusal {
     refuse(400, message)
 }
 
-const NOT_FROM_PAGE: &str = "Security settings can only be changed from the dashboard page, opened with `McpHub dashboard`. The MCP client token cannot change them.";
+pub const NOT_FROM_PAGE: &str = "Security settings can only be changed from the dashboard page, opened with `McpHub dashboard`. The MCP client token cannot change them.";
 
 fn one_of(key: &str, value: &Value, allowed: &[&str]) -> Result<(), Refusal> {
     match value.as_str() {
@@ -178,6 +179,11 @@ fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
                     "stats.inputPricePerMTok must be a number between 0 and 1000",
                 )),
             }),
+            _ => None,
+        }),
+        // Règles d'aiguillage par défaut (`McpHub hook`) : lues par le hook dans config.json.
+        "routeGuard" => object(key, value, |name, field| match name {
+            "defaults" => Some(boolean("routeGuard.defaults", field)),
             _ => None,
         }),
         "registry" => object(key, value, |name, field| match name {
@@ -362,6 +368,10 @@ pub fn view(config: &Value) -> Result<Value, String> {
     if let Some(stats) = settings.get("stats") {
         validate("stats", stats).map_err(|refusal| refusal.message)?;
     }
+    if let Some(route_guard) = settings.get("routeGuard") {
+        validate("routeGuard", route_guard).map_err(|refusal| refusal.message)?;
+    }
+    let route_defaults = settings.pointer("/routeGuard/defaults") != Some(&json!(false));
     let serve_skills = settings.pointer("/agents/serveSkills") == Some(&json!(true));
     let auto_sync = settings.pointer("/agents/autoSync") != Some(&json!(false));
     let project_skills = settings.pointer("/agents/projectSkills") == Some(&json!(true));
@@ -453,6 +463,7 @@ pub fn view(config: &Value) -> Result<Value, String> {
         },
         "autoUpdate": parsed.auto_update,
         "telemetry": parsed.telemetry,
+        "routeGuard": {"defaults": route_defaults},
         "audit": {
             "enabled": parsed.audit.enabled,
             "logArguments": parsed.audit.log_arguments,
@@ -729,6 +740,30 @@ mod tests {
         ] {
             assert_eq!(apply(&mut cfg, &patch, false).unwrap_err().status, 400);
         }
+    }
+
+    #[test]
+    fn les_regles_d_aiguillage_par_defaut_ne_se_coupent_que_depuis_la_page() {
+        let mut cfg = config(json!({}));
+        assert_eq!(view(&cfg).unwrap()["routeGuard"], json!({"defaults": true}));
+        assert!(SECURITY_KEYS.contains(&"routeGuard"));
+        let patch = json!({"routeGuard": {"defaults": false}});
+        assert_eq!(apply(&mut cfg, &patch, false).unwrap_err().status, 403);
+        assert_eq!(apply(&mut cfg, &patch, true).unwrap(), ["routeGuard"]);
+        assert_eq!(
+            view(&cfg).unwrap()["routeGuard"],
+            json!({"defaults": false})
+        );
+        for invalid in [
+            json!({"routeGuard": {"defaults": "no"}}),
+            json!({"routeGuard": {"rules": []}}),
+            json!({"routeGuard": true}),
+        ] {
+            assert_eq!(apply(&mut cfg, &invalid, true).unwrap_err().status, 400);
+        }
+        // Une valeur invalide écrite à la main se voit dans la page.
+        let broken = config(json!({"routeGuard": {"defaults": 1}}));
+        assert!(view(&broken).is_err());
     }
 
     #[test]

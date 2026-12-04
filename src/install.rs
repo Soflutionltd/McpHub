@@ -22,6 +22,15 @@ fn auth_token_file() -> PathBuf {
 }
 
 pub fn install() {
+    install_service();
+    // Le hook d'aiguillage modifie les réglages de Claude Code : suggéré, jamais posé d'office.
+    if let Some(line) = crate::route_guard::install_suggestion() {
+        println!();
+        println!("  {}", line);
+    }
+}
+
+fn install_service() {
     let binary = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("McpHub"));
     let binary_str = binary.display().to_string();
     let instance = crate::instance::current();

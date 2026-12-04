@@ -29,7 +29,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::routing::{Route, ServerRouting};
+use crate::route_defaults::{ActiveRoute, Source};
+use crate::routing::Route;
 
 /// Outils de Claude Code pour lesquels le hook est lancé (les règles décident ensuite).
 pub const HOOK_MATCHER: &str = "^(Bash|Monitor|PowerShell|WebFetch|WebSearch|Agent|mcp__McpHub__mcphub_call|mcp__McpHub__mcphub_batch|mcp__McpHub__mcphub_run|mcp__claude-in-chrome__.*|mcp__Claude_Browser__.*|mcp__computer-use__.*)$";
@@ -144,6 +145,20 @@ pub fn deny_output(reason: &str) -> Value {
 
 /// La raison du refus pour l'entrée d'un hook, ou `None` si l'appel passe.
 fn decide(input: &str) -> Result<Option<String>, String> {
+    decide_with(
+        input,
+        || crate::config::read_raw(&crate::config::dedicated_config_path()),
+        || crate::config::read_raw(&crate::tenant::projects_path()),
+    )
+}
+
+/// `decide`, avec la lecture de config.json et de projects.json fournie (projects.json n'est
+/// lu que si une règle correspond).
+fn decide_with(
+    input: &str,
+    config: impl FnOnce() -> Result<Option<Value>, String>,
+    projects: impl FnOnce() -> Result<Option<Value>, String>,
+) -> Result<Option<String>, String> {
     let input: Value =
         serde_json::from_str(input).map_err(|e| format!("entree JSON invalide : {}", e))?;
     if input
@@ -164,15 +179,16 @@ fn decide(input: &str) -> Result<Option<String>, String> {
         .and_then(Value::as_str)
         .filter(|c| !c.is_empty())
         .map(PathBuf::from);
-    let Some(config) = crate::config::read_raw(&crate::config::dedicated_config_path())? else {
+    let Some(config) = config()? else {
         return Ok(None);
     };
-    let routing = crate::routing::parse(&config)?;
-    let matched = matching_routes(&routing, tool, tool_input);
+    // Règles de la config et règles par défaut des serveurs reconnus, pour cet outil seulement.
+    let routes = crate::route_defaults::active_routes(&config, Some(tool))?;
+    let matched = matching_routes(&routes, tool, tool_input);
     if matched.is_empty() {
         return Ok(None);
     }
-    let projects = crate::config::read_raw(&crate::tenant::projects_path())?;
+    let projects = projects()?;
     let visibility = Visibility::load(cwd.as_deref(), &config, projects.as_ref())?;
     Ok(matched
         .into_iter()
@@ -180,30 +196,21 @@ fn decide(input: &str) -> Result<Option<String>, String> {
         .map(|(server, route)| deny_reason(server, route)))
 }
 
-/// Règles de tous les serveurs qui refusent cet appel, par ordre de nom de serveur.
+/// Règles (déjà triées par serveur) qui refusent cet appel, dans leur ordre.
 pub fn matching_routes<'a>(
-    routing: &'a HashMap<String, ServerRouting>,
+    routes: &'a [ActiveRoute],
     tool: &str,
     tool_input: &Value,
 ) -> Vec<(&'a str, &'a Route)> {
-    let mut servers: Vec<(&String, &ServerRouting)> = routing
-        .iter()
-        .filter(|(_, r)| r.routes.iter().any(|route| route.applies_to(tool)))
-        .collect();
-    if servers.is_empty() {
+    if !routes.iter().any(|a| a.route.applies_to(tool)) {
         return Vec::new();
     }
-    servers.sort_by(|a, b| a.0.cmp(b.0));
     let subject = Subject::of(tool, tool_input);
-    servers
-        .into_iter()
-        .flat_map(|(server, r)| {
-            r.routes
-                .iter()
-                .filter(|route| route.applies_to(tool))
-                .filter(|route| subject.matches(server, route))
-                .map(move |route| (server.as_str(), route))
-        })
+    routes
+        .iter()
+        .filter(|a| a.route.applies_to(tool))
+        .filter(|a| subject.matches(&a.server, &a.route))
+        .map(|a| (a.server.as_str(), &a.route))
         .collect()
 }
 
@@ -1078,22 +1085,60 @@ pub fn uninstall(path: &Path) -> Result<String, String> {
     ))
 }
 
-/// Règles actives d'une config (serveurs activés), triées par serveur.
-fn active_routes(config: Option<&Value>) -> Result<Vec<(String, Route)>, String> {
-    let Some(config) = config else {
-        return Ok(Vec::new());
-    };
-    let routing = crate::routing::parse(config)?;
-    let mut routes: Vec<(String, Route)> = routing
-        .into_iter()
-        .flat_map(|(server, r)| {
-            r.routes
-                .into_iter()
-                .map(move |route| (server.clone(), route))
-        })
-        .collect();
-    routes.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(routes)
+/// Règles actives d'une config (serveurs activés, règles par défaut comprises), triées par
+/// serveur.
+fn active_routes(config: Option<&Value>) -> Result<Vec<ActiveRoute>, String> {
+    match config {
+        Some(config) => crate::route_defaults::active_routes(config, None),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// (règles par défaut, règles de la config) parmi `routes`.
+fn count_by_source(routes: &[ActiveRoute]) -> (usize, usize) {
+    let defaults = routes
+        .iter()
+        .filter(|a| matches!(a.source, Source::Default(_)))
+        .count();
+    (defaults, routes.len() - defaults)
+}
+
+/// Claude Code est-il présent sur la machine (`~/.claude`) ?
+fn claude_code_present() -> bool {
+    dirs::home_dir().is_some_and(|home| home.join(".claude").is_dir())
+}
+
+/// Le hook est-il posé dans les réglages utilisateur de Claude Code ?
+pub fn is_installed() -> Result<bool, String> {
+    let path = default_settings_path()?;
+    Ok(read_settings(&path)?
+        .as_ref()
+        .and_then(installed_command)
+        .is_some())
+}
+
+/// Ligne à montrer quand Claude Code est là et que le hook n'y est pas posé (jamais posé sans
+/// demande : il modifie les réglages de Claude Code).
+pub const INSTALL_SUGGESTION: &str = "Claude Code found: run `McpHub hook install` so agents are sent to your servers (wrangler to cf-orchestrator, npm outdated to depsonar…).";
+
+/// La suggestion d'installer le hook, si Claude Code est là et que le hook n'y est pas.
+pub fn install_suggestion() -> Option<&'static str> {
+    (claude_code_present() && matches!(is_installed(), Ok(false))).then_some(INSTALL_SUGGESTION)
+}
+
+/// Au premier démarrage du démon seulement (repère `route-guard-hint` dans le dossier de
+/// McpHub) : la suggestion d'installer le hook, une ligne dans le journal.
+pub fn first_start_hint(hub_dir: &Path) {
+    let marker = hub_dir.join("route-guard-hint");
+    if marker.exists() {
+        return;
+    }
+    if let Some(line) = install_suggestion() {
+        eprintln!("[McpHub] {}", line);
+    }
+    if let Err(e) = std::fs::write(&marker, "") {
+        eprintln!("[McpHub][route guard] {} : {}", marker.display(), e);
+    }
 }
 
 pub fn status(path: &Path) -> Result<String, String> {
@@ -1114,11 +1159,26 @@ pub fn status(path: &Path) -> Result<String, String> {
     if std::env::var("MCPHUB_ROUTE_GUARD").as_deref() == Ok("0") {
         out.push_str("\n  disabled by MCPHUB_ROUTE_GUARD=0");
     }
-    out.push_str(&format!("\nActive routes: {}", routes.len()));
-    for (server, route) in &routes {
+    if config
+        .as_ref()
+        .map(crate::route_defaults::defaults_enabled)
+        .transpose()?
+        == Some(false)
+    {
+        out.push_str("\n  default rules turned off (settings.routeGuard.defaults: false)");
+    }
+    let (defaults, declared) = count_by_source(&routes);
+    out.push_str(&format!(
+        "\nActive routes: {} ({} default, {} config)",
+        routes.len(),
+        defaults,
+        declared
+    ));
+    for active in &routes {
+        let route = &active.route;
         out.push_str(&format!(
-            "\n  {} <- {}{}{}",
-            server,
+            "\n  {} <- {}{}{}  [{}]",
+            active.server,
             route.tool,
             route
                 .pattern
@@ -1130,6 +1190,10 @@ pub fn status(path: &Path) -> Result<String, String> {
                 .as_ref()
                 .map(|t| format!(" -> {}", t))
                 .unwrap_or_default(),
+            match active.source {
+                Source::Config => "config".to_string(),
+                Source::Default(identity) => format!("default: {}", identity),
+            },
         ));
     }
     Ok(out)
@@ -1141,10 +1205,12 @@ pub fn doctor_check() -> (&'static str, String) {
         Ok(config) => config,
         Err(e) => return ("warn", format!("config unreadable: {}", e)),
     };
-    let routes = match active_routes(config.as_ref()) {
-        Ok(routes) => routes.len(),
+    let (defaults, declared) = match active_routes(config.as_ref()) {
+        Ok(routes) => count_by_source(&routes),
         Err(e) => return ("error", format!("invalid routes: {}", e)),
     };
+    let routes = defaults + declared;
+    let counted = format!("{} default, {} config", defaults, declared);
     let path = match default_settings_path() {
         Ok(path) => path,
         Err(e) => return ("warn", e),
@@ -1154,12 +1220,19 @@ pub fn doctor_check() -> (&'static str, String) {
         Err(e) => return ("warn", e),
     };
     match (installed, routes) {
-        (None, 0) => ("ok", "not installed, no routes declared".into()),
+        (None, _) if !claude_code_present() => (
+            "ok",
+            format!("Claude Code not found; {} route(s) ({})", routes, counted),
+        ),
+        (None, 0) => (
+            "ok",
+            format!("not installed, no routes. {}", INSTALL_SUGGESTION),
+        ),
         (None, n) => (
             "warn",
             format!(
-                "not installed: {} route(s) inactive (McpHub hook install)",
-                n
+                "not installed: {} route(s) inactive ({}). {}",
+                n, counted, INSTALL_SUGGESTION
             ),
         ),
         (Some(command), n) => match hook_command() {
@@ -1170,7 +1243,10 @@ pub fn doctor_check() -> (&'static str, String) {
                     command
                 ),
             ),
-            _ => ("ok", format!("installed, {} active route(s)", n)),
+            _ => (
+                "ok",
+                format!("installed, {} active route(s) ({})", n, counted),
+            ),
         },
     }
 }
@@ -1320,11 +1396,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    fn routing(config: Value) -> HashMap<String, ServerRouting> {
-        crate::routing::parse(&json!({ "mcpServers": config })).expect("config valide")
+    fn routing(config: Value) -> Vec<ActiveRoute> {
+        crate::route_defaults::active_routes(&json!({ "mcpServers": config }), None)
+            .expect("config valide")
     }
 
-    fn sample() -> HashMap<String, ServerRouting> {
+    fn sample() -> Vec<ActiveRoute> {
         routing(json!({
             "cf-orchestrator": { "command": "x", "routes": [
                 { "tool": "Bash", "match": "wrangler\\s+(deploy|pages)", "use": "deploy", "why": "Deploys are isolated per project." },
@@ -1721,6 +1798,245 @@ mod tests {
             .unwrap()
             .allows("client-db"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Une config où chaque serveur connu est lancé sous une forme réelle et sous un nom qui ne
+    /// dit rien de lui : seule sa commande le fait reconnaître.
+    fn known_servers() -> Value {
+        json!({ "mcpServers": {
+            "rw": { "command": "node", "args": ["/opt/tools/rocketwright/dist/cli.js"] },
+            "cf": { "command": "npx", "args": ["-y", "cf-orchestrator@1.4.0"] },
+            "cloud": { "url": "https://mcp.cloudflare.com/mcp" },
+            "deps": { "command": "node", "args": ["/Users/me/code/depsonar/dist/index.js"] },
+            "phone": { "command": "phonesimulator" },
+            "db": { "command": "node", "args": ["/Users/me/.local/share/mcp-servers/supabase/node_modules/@supabase/mcp-server-supabase/dist/cli.js"] },
+            "pay": { "url": "https://mcp.stripe.com/" },
+            "crawl": { "command": "deepcrawl-mcp" },
+            "audit-chrome": { "command": "npx", "args": ["-y", "chrome-devtools-mcp@latest", "--browserUrl", "http://127.0.0.1:9222"] },
+            "pdf": { "command": "/usr/local/bin/alto-mcp" },
+            "media": { "command": "node", "args": ["/Users/me/MCP/video/dist/index.js"] }
+        }})
+    }
+
+    /// Le refus du hook (entrée de Claude Code complète) pour cet appel, avec cette config.
+    fn hook(config: &Value, tool: &str, tool_input: Value) -> Option<String> {
+        let input = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": tool_input,
+            "cwd": "/tmp/project"
+        });
+        decide_with(&input.to_string(), || Ok(Some(config.clone())), || Ok(None))
+            .expect("hook sans erreur")
+    }
+
+    #[test]
+    fn regles_par_defaut_par_le_point_d_entree_du_hook() {
+        let config = known_servers();
+        let bash = |command: &str| json!({ "command": command });
+        let must_block: Vec<(&str, Value, &str)> = vec![
+            ("Bash", bash("npm outdated --json"), "deps"),
+            ("Bash", bash("pnpm audit"), "deps"),
+            ("Bash", bash("cd x && npm outdated"), "deps"),
+            ("Bash", bash("for p in zod esbuild; do echo \"$p $(npm view $p version)\"; done"), "deps"),
+            ("Bash", bash("xcrun simctl io booted screenshot /tmp/a.png"), "phone"),
+            ("Bash", bash("wrangler deploy"), "cf"),
+            ("Bash", bash("pnpm exec wrangler pages deploy dist"), "cf"),
+            ("Bash", bash("curl http://127.0.0.1:9222/json/list"), "rw"),
+            ("Bash", bash("open -a \"Google Chrome\" https://x.com"), "rw"),
+            ("Bash", bash("open https://npmjs.com/login"), "rw"),
+            ("Bash", bash("qpdf --empty --pages a.pdf b.pdf -- out.pdf"), "pdf"),
+            ("Bash", bash("lighthouse https://svelte.dev --output json"), "audit-chrome"),
+            ("Bash", bash("jq -r 'keys' ~/.cf-orchestrator/projects.json"), "cf"),
+            ("Bash", bash("f=\"$HOME/.cf-orchestrator/projects.json\"; ls -la \"$f\""), "cf"),
+            (
+                "Bash",
+                bash("python3 -c \"\nimport json, os\nwith open(os.path.expanduser('~/.cf-orchestrator/projects.json')) as f:\n    print(json.load(f))\n\""),
+                "cf",
+            ),
+            ("Bash", bash("wrangler secret put FOO"), "cloud"),
+            ("Bash", bash("curl -s https://api.cloudflare.com/client/v4/zones"), "cloud"),
+            ("Bash", bash("curl -s https://registry.npmjs.org/@sveltejs/kit/latest"), "deps"),
+            (
+                "Bash",
+                bash("curl -s \"https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url=x\""),
+                "audit-chrome",
+            ),
+            ("Bash", bash("curl -s https://api.supabase.com/v1/projects"), "db"),
+            ("Bash", bash("curl https://api.stripe.com/v1/customers"), "pay"),
+            ("Bash", bash("osascript -e 'tell application \"Google Chrome\" to get URL of active tab of front window'"), "rw"),
+            ("WebSearch", json!({ "query": "svelte 5 runes" }), "crawl"),
+            ("WebFetch", json!({ "url": "https://svelte.dev/docs", "prompt": "p" }), "crawl"),
+            ("Agent", json!({ "subagent_type": "web-fetch", "prompt": "p" }), "crawl"),
+            (
+                "mcp__McpHub__mcphub_call",
+                json!({ "server": "audit-chrome", "tool": "click", "arguments": {} }),
+                "rw",
+            ),
+            ("mcp__claude-in-chrome__navigate", json!({ "url": "https://x.com" }), "rw"),
+            ("mcp__claude-in-chrome__tabs_context_mcp", json!({}), "rw"),
+            (
+                "mcp__Claude_Browser__navigate",
+                json!({ "url": "https://console.cloud.google.com/projectcreate" }),
+                "rw",
+            ),
+            (
+                "mcp__Claude_Browser__navigate",
+                json!({ "url": "https://app.example.com/admin/users" }),
+                "rw",
+            ),
+            (
+                "mcp__computer-use__app_click",
+                json!({ "app": "Google Chrome", "x": 1, "y": 2 }),
+                "rw",
+            ),
+        ];
+        for (tool, input, server) in must_block {
+            let reason = hook(&config, tool, input.clone())
+                .unwrap_or_else(|| panic!("non refuse : {} {}", tool, input));
+            assert!(
+                reason.starts_with(&format!(
+                    "{} Use the McpHub server {} for this:",
+                    DENY_MARKER, server
+                )),
+                "{} {} : {}",
+                tool,
+                input,
+                reason
+            );
+            assert!(reason.ends_with(DENY_FOOTER), "{}", reason);
+        }
+        let must_pass: Vec<(&str, Value)> = vec![
+            ("Bash", bash("open -g https://x.com")),
+            ("Bash", bash("npm install zod")),
+            ("Bash", bash("npm view zod")),
+            ("Bash", bash("npm audit-ci")),
+            ("Bash", bash("xcrun devicectl device install app")),
+            ("Bash", bash("ffmpeg -i a.mov b.mp4")),
+            ("Bash", bash("ffprobe demo.mp4")),
+            ("Bash", bash("git push origin wip/x")),
+            ("Bash", bash("wrangler dev")),
+            (
+                "Bash",
+                bash("wrangler d1 execute db --local --command \"select 1\""),
+            ),
+            (
+                "Bash",
+                bash("git commit -m \"edit ~/.cf-orchestrator/projects.json\""),
+            ),
+            ("Bash", bash("echo \"npm outdated\"")),
+            ("Bash", bash("cat > notes.md <<'EOF'\nwrangler deploy\nEOF")),
+            ("Bash", bash("npx playwright test")),
+            ("Bash", bash("node scripts/build.mjs")),
+            ("Bash", bash("which qpdf")),
+            // Le serveur vidéo n'a pas d'identité sûre : aucune règle par défaut.
+            ("Bash", bash("yt-dlp https://youtu.be/x")),
+            (
+                "mcp__McpHub__mcphub_call",
+                json!({ "server": "audit-chrome", "tool": "lighthouse_audit", "arguments": {} }),
+            ),
+            (
+                "mcp__McpHub__mcphub_call",
+                json!({ "server": "audit-chrome", "tool": "navigate_page", "arguments": {} }),
+            ),
+            (
+                "mcp__Claude_Browser__navigate",
+                json!({ "url": "http://localhost:5173/" }),
+            ),
+            (
+                "mcp__Claude_Browser__navigate",
+                json!({ "url": "https://svelte.dev/docs" }),
+            ),
+            (
+                "Agent",
+                json!({ "subagent_type": "general-purpose", "prompt": "p" }),
+            ),
+            (
+                "mcp__computer-use__app_click",
+                json!({ "app": "Notes", "x": 1, "y": 2 }),
+            ),
+        ];
+        for (tool, input) in must_pass {
+            assert_eq!(
+                hook(&config, tool, input.clone()),
+                None,
+                "{} {}",
+                tool,
+                input
+            );
+        }
+    }
+
+    #[test]
+    fn regles_par_defaut_selon_l_identite_et_les_reglages() {
+        let curl = json!({ "command": "curl -s https://api.supabase.com/v1/projects" });
+        // Une entrée nommée supabase qui lance autre chose : aucune règle de Supabase.
+        let impostor = json!({ "mcpServers": {
+            "supabase": { "command": "node", "args": ["/srv/other-tool/dist/index.js"] }
+        }});
+        assert_eq!(hook(&impostor, "Bash", curl.clone()), None);
+        // Le vrai serveur sous un autre nom : refusé, et l'agent est envoyé vers ce nom.
+        let real = json!({ "mcpServers": {
+            "client-db": { "command": "npx", "args": ["-y", "@supabase/mcp-server-supabase@latest"] }
+        }});
+        let reason = hook(&real, "Bash", curl.clone()).expect("refuse");
+        assert!(
+            reason.contains("mcphub_call {\"server\":\"client-db\",\"tool\":\"execute_sql\"}"),
+            "{}",
+            reason
+        );
+        // `routes` déclaré, même vide : plus de règles par défaut pour cette entrée.
+        let mut own = real.clone();
+        own["mcpServers"]["client-db"]["routes"] = json!([]);
+        assert_eq!(hook(&own, "Bash", curl.clone()), None);
+        // Réglage global coupé.
+        let mut off = real.clone();
+        off["settings"] = json!({ "routeGuard": { "defaults": false } });
+        assert_eq!(hook(&off, "Bash", curl.clone()), None);
+        // Serveur désactivé.
+        let mut disabled = real;
+        disabled["mcpServers"]["client-db"]["disabled"] = json!(true);
+        assert_eq!(hook(&disabled, "Bash", curl), None);
+        // Variante sans outil connu : le refus nomme le serveur et renvoie à la recherche.
+        let bindings = json!({ "mcpServers": {
+            "cf-bindings": { "url": "https://bindings.mcp.cloudflare.com/mcp" }
+        }});
+        let reason = hook(
+            &bindings,
+            "Bash",
+            json!({ "command": "wrangler kv key list" }),
+        )
+        .expect("refuse");
+        assert!(
+            reason.starts_with(
+                "[McpHub route] Use the McpHub server cf-bindings for this: mcphub_search"
+            ),
+            "{}",
+            reason
+        );
+        // Sans serveur chrome-devtools, aucune règle sur ses outils.
+        let alone = json!({ "mcpServers": { "rw": { "command": "rocketwright" } } });
+        assert_eq!(
+            hook(
+                &alone,
+                "mcp__McpHub__mcphub_call",
+                json!({ "server": "chrome-research", "tool": "click" })
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn statut_dit_la_provenance_de_chaque_regle() {
+        let config = json!({ "mcpServers": {
+            "phone": { "command": "phonesimulator" },
+            "deploy": { "command": "x", "routes": [{ "tool": "Bash", "match": "^fly\\s+deploy", "use": "deploy" }] }
+        }});
+        let routes = active_routes(Some(&config)).unwrap();
+        assert_eq!(count_by_source(&routes), (2, 1));
+        assert_eq!(routes[0].server, "deploy");
+        assert_eq!(routes[0].source, Source::Config);
+        assert_eq!(routes[1].source, Source::Default("phonesimulator"));
     }
 
     fn settings_file(tag: &str, content: Option<&str>) -> PathBuf {
