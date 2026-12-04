@@ -817,8 +817,6 @@ fn from_dashboard_page(req: &HttpRequest) -> bool {
     crate::http_guard::bearer_token(&req.headers).is_some_and(crate::http_guard::session_matches)
 }
 
-/// Statistiques par jour et par serveur. La lecture du journal d'audit peut prendre du temps
-/// (jusqu'à plusieurs dizaines de Mo) : hors du fil des requêtes.
 /// Qualité des appels (onglet Statistiques, Mesures) depuis `since` (`YYYY-MM-DD`, inclus),
 /// ou depuis le début du journal d'audit.
 async fn handle_get_quality(since: Option<String>) -> Vec<u8> {
@@ -836,6 +834,8 @@ async fn handle_get_quality(since: Option<String>) -> Vec<u8> {
     }
 }
 
+/// Statistiques par jour et par serveur. La lecture du journal d'audit peut prendre du temps
+/// (jusqu'à plusieurs dizaines de Mo) : hors du fil des requêtes.
 async fn handle_get_stats() -> Vec<u8> {
     let config = match read_config() {
         Ok(c) => c,

@@ -4113,7 +4113,10 @@ impl ProxyServer {
                     ..audit_base.clone()
                 })
                 .await;
-                return JsonRpcResponse::success(id, value);
+                return JsonRpcResponse::success(
+                    id,
+                    with_argument_notes(value, rename_note.as_deref(), coerce_note.as_deref()),
+                );
             }
         }
 
@@ -4208,7 +4211,11 @@ impl ProxyServer {
                             crate::jobs::running_value(&handle, &server, &tool, defer_after);
                         return JsonRpcResponse::success(
                             id,
-                            serde_json::json!({ "content": [{ "type": "text", "text": reply.to_string() }] }),
+                            with_argument_notes(
+                                serde_json::json!({ "content": [{ "type": "text", "text": reply.to_string() }] }),
+                                rename_note.as_deref(),
+                                coerce_note.as_deref(),
+                            ),
                         );
                     }
                 }
@@ -4232,12 +4239,10 @@ impl ProxyServer {
                     );
                 }
                 let normalized = present_result(normalized, tool_untrusted, &process_key);
-                let noted = with_note(
-                    normalized,
-                    coerce_note.as_deref(),
-                    "_arguments_coerced",
-                );
-                JsonRpcResponse::success(id, with_rename_note(noted, rename_note.as_deref()))
+                JsonRpcResponse::success(
+                    id,
+                    with_argument_notes(normalized, rename_note.as_deref(), coerce_note.as_deref()),
+                )
             }
             Err(mut e) => {
                 let mut data = serde_json::json!({
@@ -5604,6 +5609,15 @@ fn rename_note(renames: &[(String, String)]) -> String {
 /// Ajoute l'avertissement de renommage en tête du résultat, et à part (`_arguments_renamed`).
 fn with_rename_note(value: serde_json::Value, note: Option<&str>) -> serde_json::Value {
     with_note(value, note, "_arguments_renamed")
+}
+
+/// Les avertissements sur les arguments renommés et retypés, en tête du résultat.
+fn with_argument_notes(
+    value: serde_json::Value,
+    renamed: Option<&str>,
+    coerced: Option<&str>,
+) -> serde_json::Value {
+    with_rename_note(with_note(value, coerced, "_arguments_coerced"), renamed)
 }
 
 /// Ajoute un avertissement en tête du résultat, et à part sous `key`.

@@ -2903,7 +2903,7 @@ function renderStats(){
 }
 
 // ─── Statistics: Measures ───
-let statsTab='usage',measuresPeriod=30,measuresData=null,measuresError=null,measuresLoading=false;
+let statsTab='usage',measuresPeriod=30,measuresData=null,measuresError=null;
 function statsSetTab(tab){
   statsTab=tab;
   for(const t of ['usage','measures']){
@@ -2918,23 +2918,28 @@ function measuresSince(period){
   return new Date(today-(period-1)*864e5).toISOString().slice(0,10);
 }
 function measuresSetPeriod(p){measuresPeriod=p;fetchMeasures()}
+let measuresRequest=0;
 async function fetchMeasures(){
   document.querySelectorAll('[data-measures-period]').forEach(b=>b.setAttribute('aria-checked',String(b.dataset.measuresPeriod===String(measuresPeriod))));
-  measuresLoading=true;renderMeasures();
+  // Only the last request counts: a slow answer for an earlier period is dropped.
+  const request=++measuresRequest;
+  measuresError=null;measuresData=null;renderMeasures();
   const since=measuresSince(measuresPeriod);
+  let data=null,error=null;
   try{
     const r=await fetch('/api/quality'+(since?'?since='+since:''));
     const d=await r.json();
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
-    measuresData=d;measuresError=null;
-  }catch(e){measuresError=e.message}
-  measuresLoading=false;renderMeasures();
+    data=d;
+  }catch(e){error=e.message}
+  if(request!==measuresRequest)return;
+  measuresData=data;measuresError=error;renderMeasures();
 }
 function pct(part,whole){return whole?(part/whole*100).toFixed(1)+'<small> %</small>':'<span class="muted">-</span>'}
 function ms(v){v=statsNum(v);return v>=1e3?(v/1e3).toFixed(1)+'<small> s</small>':count(Math.round(v))+'<small> ms</small>'}
 function renderMeasures(){
   const box=document.getElementById('measures-body');
-  if(measuresError&&!measuresData){box.innerHTML=problemPanel('Measures unavailable',measuresError);return}
+  if(measuresError){box.innerHTML=problemPanel('Measures unavailable',measuresError);return}
   if(!measuresData){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
   const d=measuresData,t=d.totals,m=t.mistakes||{},mistakes=Object.values(m).reduce((a,n)=>a+statsNum(n),0);
   const kinds=[['argument','unknown argument'],['format','wrong type or format'],['tool','unknown tool'],['server','unknown server']]
@@ -2971,7 +2976,7 @@ function renderMeasures(){
   notes.push('Fixed by McpHub: calls that went through because McpHub renamed an argument with only one possible meaning (read-only tools) or read a number, a boolean or a single value in the type the tool declares.');
   notes.push('Searches and their tokens are counted from the first search made with this version of the McpHub client; tokens are estimated the way Usage counts them.');
   if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
-  box.innerHTML=(measuresLoading?'<p class="note">Updating…</p>':'')+tiles+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+  box.innerHTML=tiles+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
 
 let logsSource=null;
