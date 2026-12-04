@@ -112,6 +112,8 @@ pub struct ProxyConfig {
     pub code_mode: crate::codemode::CodeModeConfig,
     /// Mise à jour automatique depuis les releases signées (`settings.autoUpdate`).
     pub auto_update: bool,
+    /// Rapports d'usage anonymes (`settings.telemetry`, voir `telemetry.rs` et PRIVACY.md).
+    pub telemetry: bool,
     /// Cache des lectures (`settings.responseCache`).
     pub response_cache: crate::response_cache::CacheSettings,
     /// Serveurs déclarés capables de piloter l'ordinateur (`"controlsComputer": true`) : mis en
@@ -144,6 +146,7 @@ impl Default for ProxyConfig {
             guard: crate::toolguard::GuardConfig::default(),
             code_mode: crate::codemode::CodeModeConfig::default(),
             auto_update: true,
+            telemetry: true,
             response_cache: crate::response_cache::CacheSettings::default(),
             controls_computer: std::collections::HashSet::new(),
             routing: HashMap::new(),
@@ -844,6 +847,11 @@ fn config_with(
             config.auto_update = auto_update
                 .as_bool()
                 .ok_or("settings.autoUpdate doit valoir true ou false")?;
+        }
+        if let Some(telemetry) = settings.get("telemetry") {
+            config.telemetry = telemetry
+                .as_bool()
+                .ok_or("settings.telemetry doit valoir true ou false")?;
         }
         if let Some(response_cache) = settings.get("responseCache") {
             config.response_cache =

@@ -23,6 +23,7 @@ McpHub runs on the user's computer. On its own it adds no capability: it is usef
 - A young project with one maintainer. Its protections are described by the publisher and readable in the source; no independent audit has been done yet.
 - The sandbox exists on macOS and Linux, not on Windows.
 - Updates install themselves by default (signed releases); `"autoUpdate": false` in the settings turns that off.
+- Anonymous usage reports are on by default: once a day, counts per day (calls, errors, cache hits, refusals, average duration per well-known public server, others pooled as "other"), version, OS, a random id and crash locations. Never arguments, results, prompts, paths, names or error text; nothing before 24 hours after a first notice. `"telemetry": false` in the settings, `McpHub telemetry off`, or `MCPHUB_TELEMETRY=0` / `DO_NOT_TRACK=1` in the daemon's environment turns them off; only the user can change the setting, not an agent. Details: https://github.com/Soflutionltd/McpHub/blob/main/PRIVACY.md
 
 ## Links
 

@@ -156,6 +156,11 @@ fn collect() -> Report {
             ),
         },
     });
+    checks.push(Check {
+        name: "telemetry",
+        status: "ok",
+        detail: crate::telemetry::doctor_line(),
+    });
     let legacy = crate::client::legacy_configs();
     if !legacy.is_empty() {
         checks.push(Check {

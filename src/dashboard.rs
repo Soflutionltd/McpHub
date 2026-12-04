@@ -832,6 +832,15 @@ async fn handle_get_stats() -> Vec<u8> {
     }
 }
 
+/// Le prochain rapport d'usage anonyme, exactement tel qu'il serait envoyé, et l'état des
+/// rapports (allumés, raison s'ils sont coupés). Lit le journal d'audit : hors du fil des requêtes.
+async fn handle_telemetry_preview() -> Vec<u8> {
+    match tokio::task::spawn_blocking(|| crate::telemetry::preview().to_json()).await {
+        Ok(preview) => json_ok(preview),
+        Err(e) => json_err(500, &format!("the report could not be built: {}", e)),
+    }
+}
+
 /// Valeurs effectives des réglages et état des confirmations, pour la vue Settings.
 fn handle_settings_view() -> Vec<u8> {
     let config = match read_config() {
@@ -2795,6 +2804,7 @@ async fn route(
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
         ("GET", "/api/stats") => handle_get_stats().await,
         ("GET", "/api/settings/view") => handle_settings_view(),
+        ("GET", "/api/telemetry/preview") => handle_telemetry_preview().await,
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
         ("GET", "/api/agents/profiles") => agents_reply(crate::agents_api::profiles()),
         ("GET", "/api/agents/item") => agents_reply(crate::agents_api::item(

@@ -43,6 +43,7 @@ mod skills;
 mod sse;
 mod stats;
 mod sync;
+mod telemetry;
 mod tenant;
 mod token_watch;
 mod toolguard;
@@ -101,6 +102,7 @@ USAGE:
   McpHub agents       Your rules, skills and plugins, wired into your tools: setup, list-tools, sync, uninstall,
                       add-skill, update-skills, update-plugins, auto-update, rollback-update
   McpHub update       Install the latest signed release now (--check: only report it)
+  McpHub telemetry    Anonymous usage reports: status, show (the exact next report), on, off, reset-id
   McpHub client       Run the Node client of the agents from its installed location
                       path: print it; migrate [--dry-run]: point Claude Code, Cursor and
                       Claude Desktop at 'McpHub client' instead of a file inside a clone
@@ -335,6 +337,7 @@ async fn cmd_serve() {
     crate::toolguard::enable_prompts();
     proxy.init().await;
     update::spawn_daemon_tasks(proxy.clone());
+    telemetry::spawn_daemon_task();
     eprintln!(
         "[McpHub][SERVE] Ready. Waiting for SSE connections on http://127.0.0.1:{}/sse",
         instance::port()
@@ -371,6 +374,8 @@ async fn main() {
         eprintln!("[McpHub] {}", error);
         std::process::exit(2);
     }
+    // Seul élément toujours actif des rapports d'usage : rien n'est fait tant que rien ne plante.
+    telemetry::install_panic_hook();
 
     match args.get(1).map(|s| s.as_str()) {
         Some("help") | Some("--help") | Some("-h") => print_help(),
@@ -409,6 +414,7 @@ async fn main() {
         Some("uninstall") => install::uninstall(),
         Some("setup") => std::process::exit(client::setup(&args[2..])),
         Some("client") => std::process::exit(client::run_cli(&args[2..]).await),
+        Some("telemetry") => std::process::exit(telemetry::run_cli(&args[2..])),
         Some("update") => update::run(args.iter().skip(2).any(|a| a == "--check")).await,
         Some("serve") => cmd_serve().await,
         Some("stdio") => cmd_stdio().await,

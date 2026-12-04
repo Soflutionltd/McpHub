@@ -503,6 +503,7 @@
   .gate-mark { width: 44px; height: 44px; margin-bottom: 14px; }
   .gate .btn { margin-top: 20px; }
   .gate .note { margin-top: 14px; color: var(--ink-muted); font-size: 0.8125rem; }
+  .telemetry-json { margin: 12px 0 0; padding: 12px 14px; max-height: 50vh; overflow: auto; border-radius: var(--radius); background: var(--panel); border: 1px solid var(--hairline); font: 0.75rem/1.5 var(--mono); white-space: pre; }
   .gate pre { margin: 16px 0; padding: 12px 14px; border-radius: var(--radius); background: var(--panel); font: 0.875rem/1.5 var(--mono); }
 
   @media (max-width: 860px) {
@@ -862,6 +863,16 @@
       <button type="button" class="btn" onclick="hideEditModal()">Cancel</button>
       <button type="button" class="btn btn-primary" onclick="updateServer()">Save</button>
     </div>
+  </div>
+</div>
+
+<!-- Anonymous usage report -->
+<div class="overlay hidden" id="telemetry-modal" onclick="telemetryClose()">
+  <div class="modal wide" role="dialog" aria-modal="true" aria-labelledby="telemetry-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="telemetry-title">What is sent</h2><button type="button" class="x" aria-label="Close" onclick="telemetryClose()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <p class="note" id="telemetry-status" role="status"></p>
+    <pre class="telemetry-json scroll" id="telemetry-json" tabindex="0" aria-label="Next report, JSON"></pre>
+    <div class="modal-actions"><button type="button" class="btn" onclick="telemetryClose()">Close</button></div>
   </div>
 </div>
 
@@ -2596,11 +2607,28 @@ function renderSettings(){
       ${sChoice('registry.agentInstall','Installs asked by an agent','Whether an agent may install a server of the Library. Trusted: only at or above the minimum trust score. Any: whatever the score. Off: only you, from the Library tab.',[['trusted','Trusted'],['any','Any'],['off','Off']])}
       ${v.registry.agentInstall==='trusted'?sNumber('registry.minTrust','Minimum trust score','Below this score an agent cannot install a server.',0,100,'of 100','sub'):''}
       ${sSwitch('autoUpdate','Automatic updates','Installs signed McpHub releases as they come out. Off: you stay on this version, including when a security fix ships.')}
+      ${sSwitch('telemetry','Anonymous usage reports','Once a day, McpHub sends counts for the previous day: calls, errors, cache hits, refusals and average duration per well-known public server (all others pooled as "other"), its version, OS, a random id and where it crashed in its own code. Never arguments, results, prompts, file paths, server, project or tenant names, or error text. Off: nothing is sent. <button type="button" class="link" onclick="telemetryPreview()">See what is sent</button>')}
       ${sSwitch('audit.enabled','Audit log','Every call and every decision is written to the audit log. Off: no trace of what agents did.')}
       ${v.audit.enabled?sSwitch('audit.logArguments','Log call arguments','Off: the log keeps which tool was called, not with what.','sub')+sNumber('audit.maxSizeMb','Size of one log file','A new file starts when this size is reached.',1,1024,'MB','sub')+sNumber('audit.keepFiles','Files kept','Older log files are deleted.',1,50,'files','sub'):''}
     </div>`;
   if(settingsFocus){const at=document.getElementById(settingsFocus);settingsFocus=null;if(at){at.scrollIntoView();at.focus()}}
 }
+// Le prochain rapport d'usage, exactement tel qu'il partirait.
+async function telemetryPreview(){
+  const status=document.getElementById('telemetry-status'),box=document.getElementById('telemetry-json');
+  status.textContent='Loading…';box.textContent='';
+  clientShow('telemetry-modal');
+  try{
+    const d=await api('GET','/api/telemetry/preview');
+    const where=d.endpoint?` to ${d.endpoint}`:'';
+    status.textContent=d.enabled
+      ?`On. The next report, sent as one line of JSON${where}${d.firstSendAfter?`, not before ${new Date(d.firstSendAfter).toLocaleString()}`:''}:`
+      :`Off (${d.offReason}): nothing is sent. This is what would be sent if it were on:`;
+    box.textContent=d.payload?JSON.stringify(d.payload,null,2):'No report could be built.';
+    box.focus();
+  }catch(e){status.textContent='The report could not be read: '+e.message}
+}
+function telemetryClose(){clientHide('telemetry-modal')}
 function settingPatch(path,value){return path.split('.').reverse().reduce((inner,key)=>({[key]:inner}),value)}
 function settingFocus(path,value){
   const el=[...document.querySelectorAll('#settings-body [data-path]')].find(e=>e.dataset.path===path&&(e.dataset.value===undefined||e.dataset.value===String(value)));
@@ -2651,7 +2679,7 @@ function checkWelcome(){
 }
 
 // Escape closes the dialog on top, the way its Close button does.
-const DIALOGS={'add-modal':hideAddModal,'edit-modal':hideEditModal,'lib-modal':()=>libClose(),'client-add-modal':()=>clientHide('client-add-modal'),'client-servers-modal':()=>clientHide('client-servers-modal'),'key-modal':()=>keyClose(),'device-modal':()=>deviceClose(),'client-oauth-modal':()=>clientOauthClose(),'agent-modal':()=>agentClose(),'welcome-modal':dismissWelcome};
+const DIALOGS={'telemetry-modal':()=>telemetryClose(),'add-modal':hideAddModal,'edit-modal':hideEditModal,'lib-modal':()=>libClose(),'client-add-modal':()=>clientHide('client-add-modal'),'client-servers-modal':()=>clientHide('client-servers-modal'),'key-modal':()=>keyClose(),'device-modal':()=>deviceClose(),'client-oauth-modal':()=>clientOauthClose(),'agent-modal':()=>agentClose(),'welcome-modal':dismissWelcome};
 document.addEventListener('keydown',e=>{
   if(e.key!=='Escape')return;
   const open=[...document.querySelectorAll('.overlay:not(.hidden)')].pop();

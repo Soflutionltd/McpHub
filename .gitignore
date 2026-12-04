@@ -15,3 +15,5 @@ bench/.venv/
 bench/__pycache__/
 relay/node_modules/
 relay/.wrangler/
+telemetry-worker/node_modules/
+telemetry-worker/.wrangler/
