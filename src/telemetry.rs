@@ -704,7 +704,7 @@ fn reports_for(dir: &Path, id: &str, days: &[String]) -> Vec<(String, Value)> {
         .collect()
 }
 
-/// Identifiant montré dans l'aperçu quand les rapports sont coupés et qu'aucun n'existe.
+/// Identifiant montré dans l'aperçu tant qu'aucun n'existe.
 const PREVIEW_ID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Le prochain rapport : le plus ancien jour en attente, ou hier s'il n'y en a aucun.
@@ -731,29 +731,37 @@ impl Preview {
     }
 }
 
-/// Lecture seule à part l'identifiant, créé s'il manque quand les rapports sont allumés. Lit
-/// le journal : hors du fil des requêtes.
+/// Lecture seule : aucun fichier n'est créé, pas même l'identifiant (sans lui, l'aperçu montre
+/// un identifiant de remplacement ; le vrai n'est créé qu'au premier envoi). Lit le journal :
+/// hors du fil des requêtes.
 pub fn preview() -> Preview {
-    let dir = crate::instance::hub_dir();
-    let now = unix_now();
-    let notice = notice_time(&dir);
+    preview_in(
+        &crate::instance::hub_dir(),
+        state(),
+        endpoint(|key| std::env::var(key).ok()),
+        unix_now(),
+    )
+}
+
+fn preview_in(
+    dir: &Path,
+    state: Result<(), Off>,
+    endpoint: Result<String, String>,
+    now: u64,
+) -> Preview {
+    let notice = notice_time(dir);
     let pending = notice
-        .map(|at| pending_days(now, at, read_state(&dir).sent_through.as_deref()))
+        .map(|at| pending_days(now, at, read_state(dir).sent_through.as_deref()))
         .unwrap_or_default();
     let day = pending
         .first()
         .cloned()
         .unwrap_or_else(|| day_of(now.saturating_sub(DAY_SECS)));
-    let state = state();
-    // Coupé : aucun identifiant n'est créé pour un simple aperçu.
-    let id = match state {
-        Ok(()) => ensure_id(&dir),
-        Err(_) => Some(read_id(&dir).unwrap_or_else(|| PREVIEW_ID.to_string())),
-    };
-    let payload = id.and_then(|id| reports_for(&dir, &id, &[day]).pop().map(|(_, p)| p));
+    let id = read_id(dir).unwrap_or_else(|| PREVIEW_ID.to_string());
+    let payload = reports_for(dir, &id, &[day]).pop().map(|(_, p)| p);
     Preview {
         state,
-        endpoint: endpoint(|key| std::env::var(key).ok()),
+        endpoint,
         notice,
         pending,
         payload,
@@ -1090,6 +1098,22 @@ mod tests {
             blocked: 3,
             duration_ms: ms,
         }
+    }
+
+    #[test]
+    fn l_apercu_ne_cree_jamais_l_identifiant() {
+        let dir = temp("apercu");
+        let preview = preview_in(&dir, Ok(()), Ok("https://x".into()), 1_800_000_000);
+        assert!(
+            !dir.join(ID_FILE).exists(),
+            "aperçu sans effet sur le disque"
+        );
+        assert_eq!(preview.payload.expect("rapport montré")["id"], PREVIEW_ID);
+        // Un identifiant existant est celui montré.
+        let id = write_new_id(&dir).expect("identifiant");
+        let preview = preview_in(&dir, Ok(()), Ok("https://x".into()), 1_800_000_000);
+        assert_eq!(preview.payload.expect("rapport montré")["id"], id.as_str());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
