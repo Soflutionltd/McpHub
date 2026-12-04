@@ -1012,6 +1012,29 @@ Then install the hook once: `McpHub hook install` (it writes `~/.claude/settings
 - The hook reads `config.json` itself (no daemon round trip): about 4 ms per call, process start included. A config it cannot read, or any other error, never blocks the agent: the call goes through and one line goes to stderr. A rule with an invalid expression is refused when the config loads, with the server named. Set `MCPHUB_ROUTE_GUARD=0` in the environment to turn the guard off.
 - `McpHub hook status` says whether it is installed and lists the active routes; `McpHub hook uninstall` removes only its own entry; `McpHub doctor` checks it. Installing merges with your other hooks, keeps the order of your settings, saves a copy next to the file first (`settings.json.avant-mcphub-hook-*`, only the latest one is kept), writes through a symbolic link to its target (the link stays) and does nothing the second time. The hook runs for `Bash`, `Monitor`, `PowerShell`, `WebFetch`, `WebSearch`, `Agent`, McpHub's `mcphub_call`, `mcphub_batch` and `mcphub_run`, and the `claude-in-chrome`, `Claude_Browser` and `computer-use` tools; routes decide, no route means the call goes through.
 
+#### Default rules
+
+A server McpHub recognises gets routes without a line of config. It is recognised by what its entry runs, never by the entry's name: an npm package in `command` or `args` (`npx -y @supabase/mcp-server-supabase@0.5`, a `node_modules/<package>/…` path, a scoped name anywhere in a path), the binary's name, the folder of a known `dist/*.js`, or the host of a remote URL (`url`, or the URL given to `mcp-remote`). An entry named `supabase` that runs something else gets nothing; the real server under any name gets the rules, and the refusal names that entry.
+
+| Identity | Recognised by | Routed to it |
+|---|---|---|
+| Rocketwright | `rocketwright` (binary or package), `…/rocketwright/dist/*.js` | `curl` on port 9222, `research-browser`, CDP scripts (`connectOverCDP`, `:9222`), `open -a <browser>`, `open https://…` (not `open -g`), `osascript` on a browser, every `claude-in-chrome` tool, `computer-use` on a browser, `Claude_Browser` on sign-in, console, admin or dashboard pages, and the click, fill, type… tools of a chrome-devtools server (by its entry's name) |
+| cf-orchestrator | `cf-orchestrator` package, `…/cf-orchestrator/dist/*.js` | `wrangler deploy`, `publish`, `deployments`, `versions`, `rollback`, `pages deploy/project`; `git push` to `cloudflare` or `production`; reading `~/.cf-orchestrator/projects.json` |
+| Cloudflare API | host `mcp.cloudflare.com` (`use: execute`); `bindings.` and `observability.mcp.cloudflare.com`, `@cloudflare/mcp-server-cloudflare` (no `use`: the agent is told to search the server) | `wrangler secret`, `kv`, `r2`, `d1 … --remote`; `curl api.cloudflare.com` |
+| depsonar | `depsonar` package, `…/depsonar/dist/*.js` | `npm`/`pnpm`/`yarn`/`bun` `outdated` and `audit`, `ncu`, `cargo outdated/audit`, `flutter`/`dart pub outdated`, `pip list --outdated`, `gitleaks`, `trufflehog`, `license-checker`, `npm view <pkg> version`, `curl registry.npmjs.org` |
+| phonesimulator | binary `phonesimulator` | `xcrun simctl`, `adb` |
+| Supabase | `@supabase/mcp-server-supabase`, host `mcp.supabase.com` | `curl api.supabase.com` and `*.supabase.co/(rest\|storage\|auth)`, `supabase db/functions/secrets/link/migration/projects` |
+| Stripe | host `mcp.stripe.com` (`use: stripe_api_read`); `@stripe/mcp` (no `use`) | `curl api.stripe.com`, `stripe get/post/delete/customers/…` |
+| deepcrawl | binary `deepcrawl-mcp`, packages `deepcrawl`, `deepcrawl-mcp` | WebSearch, WebFetch, `web-fetch` subagents |
+| chrome-devtools | `chrome-devtools-mcp` | `lighthouse`, `curl` PageSpeed |
+| alto-pdf | binary `alto-mcp`, packages `alto-pdf`, `alto-mcp` | `qpdf`, `pdfunite`, `pdftk`, `mutool`, `pdfseparate`, `pdfjam`, `pdftotext`, `ocrmypdf`, `gs -sDEVICE=pdfwrite` |
+
+- **Per server**: write `routes` on the entry. Even `"routes": []` replaces all of that server's default rules.
+- **Everywhere**: `"settings": { "routeGuard": { "defaults": false } }`, or **Built-in rules for known servers** in the dashboard's Settings. A security setting: only the dashboard page can change it, never an agent.
+- A default rule whose tool and expression are already those of a rule you wrote is left out: one refusal, never two. Disabled servers and servers the project cannot see never trigger, as for your own rules.
+- `McpHub hook status` lists each active route with `[config]` or `[default: <identity>]`; `McpHub doctor` counts both.
+- The hook itself is never installed silently: it edits Claude Code's settings. `McpHub install`, the first daemon start and `McpHub doctor` suggest `McpHub hook install` when `~/.claude` exists and the hook is missing, and **Route agents to your servers (Claude Code)** in the dashboard's Settings installs or removes it (dashboard page only, never with an MCP client token).
+
 ### Profiles per client
 
 Profiles decide what each client may see and call: `servers` and `excludeServers` (globs), `excludeTools` (`"server/tool"` globs) and `readOnly`. Select one with `http://127.0.0.1:24680/mcp/<profile>`, `/sse?profile=<profile>`, or `MCPHUB_PROFILE=<profile>` in stdio mode.
