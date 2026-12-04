@@ -1918,10 +1918,16 @@ impl ProxyServer {
             });
             let tools_json: Vec<serde_json::Value> =
                 skill_tools.into_iter().chain(tools_json).collect();
+            // Les outils des serveurs que l'appelant voit : le total de l'index commun dirait à un
+            // profil ou à un compte client combien d'outils ont les serveurs qui lui sont fermés.
+            let total_indexed: usize = visible_server_names
+                .iter()
+                .map(|name| engine.tools_on_server(name).len())
+                .sum();
             let mut payload = serde_json::json!({
                 "query": query,
                 "server_filter": effective_server_filter,
-                "total_indexed": engine.tool_count(),
+                "total_indexed": total_indexed,
                 "total_servers": visible_server_names.len(),
                 "results": tools_json,
                 "pagination": pagination,
@@ -7205,6 +7211,10 @@ done
         let payload = search_payload(&hub, from_acme("send a file to a bucket")).await;
         assert_eq!(found_tools(&payload), ["files/put_object"]);
         assert_eq!(payload["servers"], json!([files]));
+        // Le total ne compte que ses outils : les deux de `store` n'y sont pas.
+        assert_eq!(payload["total_indexed"], json!(1));
+        let open = search_payload(&hub, json!({ "query": "send a file to a bucket" })).await;
+        assert_eq!(open["total_indexed"], json!(3));
 
         // `store` ne lui est pas ouvert : ni le nom exact d'un de ses outils, ni les mots de
         // son `intent` ou de ses mots de recherche ne font sortir ce serveur, ce à quoi il sert
@@ -7218,6 +7228,7 @@ done
             let payload = search_payload(&hub, from_acme(query)).await;
             assert!(payload["server_filter"].is_null(), "{}: {}", query, payload);
             assert_eq!(payload["total_servers"], json!(1), "{}: {}", query, payload);
+            assert_eq!(payload["total_indexed"], json!(1), "{}: {}", query, payload);
             for tool in found_tools(&payload) {
                 assert!(tool.starts_with("files/"), "{}: {}", query, payload);
             }
