@@ -417,6 +417,24 @@ impl RunPolicy {
     /// Contrôle complet d'un `mcp.call` : `check_call`, puis les arguments sans valeur déclarée
     /// par le projet. Un tel argument, fourni à n'importe quelle profondeur et quelle que soit
     /// son écriture, refuse l'appel avec le message de la règle ; absent ou `null`, il passe.
+    /// Noms des arguments épinglés ou refusés pour ce serveur : McpHub ne renomme jamais un
+    /// argument inconnu vers l'un d'eux (le contrôle ci-dessous porte sur les noms reçus).
+    pub fn pinned_names(&self, server: &str) -> Vec<String> {
+        let key = crate::proxy::normalize_server_key(server);
+        let pinned = self
+            .pinned
+            .get(&key)
+            .into_iter()
+            .flat_map(|m| m.keys().cloned());
+        let refused = self
+            .refused
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .map(|rule| rule.key.clone());
+        pinned.chain(refused).collect()
+    }
+
     pub fn check_tool_call(&self, server: &str, tool: &str, args: &Value) -> Result<(), String> {
         self.check_call(server, args)?;
         let refused = self

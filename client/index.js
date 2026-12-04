@@ -477,6 +477,13 @@ function pinnedMismatch(value, pin) {
   return undefined;
 }
 
+// Formes de comparaison (argumentKey) des arguments épinglés d'un serveur pour ce projet,
+// limités ou non à certains outils.
+function pinnedArgumentKeys(projectConfig, server) {
+  if (!projectConfig) return [];
+  return (projectPins.get(projectConfig)?.get(serverKey(server))?.pins ?? []).map((pin) => pin.key);
+}
+
 function describeValue(value) {
   const text = JSON.stringify(value) ?? String(value);
   const kind = Array.isArray(value) ? 'array' : typeof value;
@@ -1777,15 +1784,21 @@ async function callChildWithSuggestions({
   bypass_cache,
   confirmation_token,
   visible,
-  workingDirectory
+  workingDirectory,
+  projectConfig
 }) {
   let result;
   // Le schéma de l'outil, que le démon joint à l'erreur d'un appel qu'il refuse ou qui échoue.
   let refusedSchema;
   try {
     await assertTenantSupport(workingDirectory);
+    const context = hubContext(workingDirectory);
+    // Arguments épinglés pour ce serveur : le démon ne renomme jamais un argument inconnu vers
+    // l'un d'eux (le contrôle ci-dessus a porté sur les noms reçus).
+    const pinned = pinnedArgumentKeys(projectConfig, server);
+    if (pinned.length) context._mcphub_context.pinned_arguments = pinned;
     result = await callHubTool('mcphub_call', {
-      ...hubContext(workingDirectory),
+      ...context,
       server,
       tool,
       arguments: args,
@@ -2540,7 +2553,8 @@ registerHubTool(
         bypass_cache,
         confirmation_token,
         visible: serverVisibility(projectConfig, working_dir),
-        workingDirectory: working_dir
+        workingDirectory: working_dir,
+        projectConfig
       });
       const shaped = shapeChildResult(result, pickShaping(shaping), childServer).result;
       recordServerUsage(childServer, result, shaped);
@@ -2596,7 +2610,8 @@ registerHubTool(
           args: securedArgs,
           bypass_cache: call.bypass_cache,
           visible: serverVisibility(projectConfig, working_dir),
-          workingDirectory: working_dir
+          workingDirectory: working_dir,
+          projectConfig
         });
         const status = callStatus(result);
         const shaped = shapeChildResult(withStructuredText(result), pickShaping(call), call.server);

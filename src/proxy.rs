@@ -2371,8 +2371,17 @@ impl ProxyServer {
                     }) {
                         serde_json::json!({"id": req_id, "ok": false, "error": refusal})
                     } else {
+                        let mut context = run_origin.clone();
+                        if let (Some(policy), Some(obj)) =
+                            (policy.as_ref(), context.as_object_mut())
+                        {
+                            let pinned = policy.pinned_names(&call_server);
+                            if !pinned.is_empty() {
+                                obj.insert("pinned_arguments".into(), serde_json::json!(pinned));
+                            }
+                        }
                         let call_args = serde_json::json!({
-                            "_mcphub_context": run_origin.clone(),
+                            "_mcphub_context": context,
                             "server": call_server,
                             "tool": msg.get("tool").cloned().unwrap_or_default(),
                             "arguments": msg.get("args").cloned().unwrap_or(serde_json::json!({})),
@@ -2512,6 +2521,7 @@ impl ProxyServer {
         let stderr_text = stderr_task.await.unwrap_or_default();
         let elapsed = started.elapsed().as_millis() as u64;
         self.record_audit(AuditEntry {
+            renamed_arguments: None,
             server: "mcphub".into(),
             tool: "mcphub_run".into(),
             mode: "code",
@@ -3102,6 +3112,7 @@ impl ProxyServer {
         }
         if crate::registry::is_install_tool(tool) {
             self.record_audit(AuditEntry {
+                renamed_arguments: None,
                 server: "mcphub".into(),
                 tool: format!("registry/{}", tool),
                 mode: "library",
@@ -3189,6 +3200,7 @@ impl ProxyServer {
         .await
         .unwrap_or_else(|e| (Err(format!("erreur interne : {}", e)), Vec::new()));
         self.record_audit(AuditEntry {
+            renamed_arguments: None,
             server: "mcphub".into(),
             tool: format!("skills/{}", tool),
             mode: "skills",
@@ -3268,6 +3280,7 @@ impl ProxyServer {
             self.reload_config_now().await;
         }
         self.record_audit(AuditEntry {
+            renamed_arguments: None,
             server: "mcphub".into(),
             tool: format!("permissions/{}", tool),
             mode: "admin",
@@ -3433,6 +3446,7 @@ impl ProxyServer {
             }
         }
         self.record_audit(AuditEntry {
+            renamed_arguments: None,
             server: "mcphub".into(),
             tool: format!("admin/{}", tool),
             mode: "admin",
@@ -3552,6 +3566,7 @@ impl ProxyServer {
         let started = Instant::now();
         let outcome = crawl::execute_crawl(args.clone()).await;
         self.record_audit(AuditEntry {
+            renamed_arguments: None,
             server: "mcphub".into(),
             tool: "crawl".into(),
             mode: "crawl",
@@ -3811,62 +3826,78 @@ impl ProxyServer {
 
         // Un argument absent du schéma serait ignoré en silence par beaucoup de serveurs, et
         // l'outil partirait sur ses valeurs par défaut (`path` au lieu de `project` : audit de
-        // tous les projets au lieu d'un seul). Refusé ici, avant toute confirmation ou exécution.
+        // tous les projets au lieu d'un seul). Refusé ici, avant toute confirmation ou exécution,
+        // sauf sur un outil en lecture seule où chaque nom inconnu n'a qu'un candidat possible :
+        // l'argument est alors renommé et l'agent en est averti.
+        let mut arguments = arguments;
+        let mut renamed: Vec<(String, String)> = Vec::new();
         if let Some(schema) = &tool_schema {
             let unknown = unknown_arguments(schema, &arguments);
             if !unknown.is_empty() {
                 let accepted = accepted_arguments(schema);
-                let guesses: Vec<String> = unknown
+                let candidates: Vec<(String, Vec<String>)> = unknown
                     .iter()
-                    .filter_map(|name| {
-                        let guesses = closest_argument(name, &accepted);
-                        (!guesses.is_empty())
-                            .then(|| format!("{} for '{}'", or_list(&guesses), name))
-                    })
+                    .map(|name| (name.clone(), closest_argument(name, &accepted)))
                     .collect();
-                let message = format!(
-                    "Unknown argument{} {} for {}/{}: nothing was executed. Accepted arguments: {}.{}",
-                    if unknown.len() > 1 { "s" } else { "" },
-                    unknown
+                if let Some(renames) = safe_renames(
+                    &candidates,
+                    &arguments,
+                    read_only_hint,
+                    &pinned_argument_keys(&args),
+                ) {
+                    rename_arguments(&mut arguments, &renames);
+                    renamed = renames;
+                } else {
+                    let guesses: Vec<String> = candidates
                         .iter()
-                        .map(|name| format!("'{}'", name))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    indexed_server_name,
-                    tool,
-                    accepted.join(", "),
-                    if guesses.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" Did you mean {}?", guesses.join(", "))
-                    },
-                );
-                self.record_audit(AuditEntry {
-                    server: indexed_server_name.clone(),
-                    tool: tool.clone(),
-                    mode: "discover",
-                    decision: "deny",
-                    policy: "schema".into(),
-                    status: "blocked",
-                    duration_ms: Some(0),
-                    arguments: Some(crate::audit::safe_arguments(&arguments)),
-                    error: Some(message.clone()),
-                    ..Default::default()
-                })
-                .await;
-                return JsonRpcResponse::error_with_data(
-                    id,
-                    -32602,
-                    message,
-                    serde_json::json!({
-                        "server": indexed_server_name,
-                        "tool": tool,
-                        "unknown_arguments": unknown,
-                        "inputSchema": schema,
-                    }),
-                );
+                        .filter(|(_, guesses)| !guesses.is_empty())
+                        .map(|(name, guesses)| format!("{} for '{}'", or_list(guesses), name))
+                        .collect();
+                    let message = format!(
+                        "Unknown argument{} {} for {}/{}: nothing was executed. Accepted arguments: {}.{}",
+                        if unknown.len() > 1 { "s" } else { "" },
+                        unknown
+                            .iter()
+                            .map(|name| format!("'{}'", name))
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                        indexed_server_name,
+                        tool,
+                        accepted.join(", "),
+                        if guesses.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" Did you mean {}?", guesses.join(", "))
+                        },
+                    );
+                    self.record_audit(AuditEntry {
+                        server: indexed_server_name.clone(),
+                        tool: tool.clone(),
+                        mode: "discover",
+                        decision: "deny",
+                        policy: "schema".into(),
+                        status: "blocked",
+                        duration_ms: Some(0),
+                        arguments: Some(crate::audit::safe_arguments(&arguments)),
+                        error: Some(message.clone()),
+                        ..Default::default()
+                    })
+                    .await;
+                    return JsonRpcResponse::error_with_data(
+                        id,
+                        -32602,
+                        message,
+                        serde_json::json!({
+                            "server": indexed_server_name,
+                            "tool": tool,
+                            "unknown_arguments": unknown,
+                            "inputSchema": schema,
+                        }),
+                    );
+                }
             }
         }
+        let rename_note = (!renamed.is_empty()).then(|| rename_note(&renamed));
 
         // Permissions : appliquées avant le cache, pour qu'un outil bloqué le reste même en cache.
         let confirmation_token = args
@@ -3902,6 +3933,12 @@ impl ProxyServer {
             decision: gate_decision,
             policy: gate_policy,
             arguments: Some(arguments.clone()),
+            renamed_arguments: (!renamed.is_empty()).then(|| {
+                renamed
+                    .iter()
+                    .map(|(from, to)| format!("{}->{}", from, to))
+                    .collect()
+            }),
             agent: call_agent(),
             // L'entrée finale est écrite depuis une autre tâche : le client y est noté ici.
             remote_client: remote_client_label(),
@@ -4084,14 +4121,18 @@ impl ProxyServer {
                     );
                 }
                 let normalized = present_result(normalized, tool_untrusted, &process_key);
-                JsonRpcResponse::success(id, normalized)
+                JsonRpcResponse::success(id, with_rename_note(normalized, rename_note.as_deref()))
             }
-            Err(e) => {
+            Err(mut e) => {
                 let mut data = serde_json::json!({
                     "server": server,
                     "tool": tool,
                     "args_received": arguments,
                 });
+                if let Some(note) = &rename_note {
+                    e = format!("{}\n\n{}", e, note);
+                    data["arguments_renamed"] = serde_json::json!(note);
+                }
                 if failure_status(&e) == "error" {
                     if let Some(schema) = tool_schema {
                         data["inputSchema"] = schema;
@@ -4166,6 +4207,7 @@ impl ProxyServer {
         let elapsed = start_time.elapsed().as_millis() as u64;
 
         self.record_audit(AuditEntry {
+            renamed_arguments: None,
             server: server.to_string(),
             tool: tool.to_string(),
             mode: "passthrough",
@@ -5317,6 +5359,99 @@ fn closest_argument(name: &str, accepted: &[String]) -> Vec<String> {
     }
 }
 
+/// Forme de comparaison d'un nom d'argument, comme le client (`argumentKey`) : lettres et
+/// chiffres seulement, en minuscules (`project_id`, `projectId` et `PROJECT-ID` se valent).
+fn argument_key(name: &str) -> String {
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Arguments épinglés par le projet de l'appelant pour ce serveur, que le client transmet
+/// (`_mcphub_context.pinned_arguments`, formes de comparaison). Le client les vérifie sur les
+/// noms reçus : un renommage vers l'un d'eux contournerait ce contrôle.
+fn pinned_argument_keys(args: &serde_json::Value) -> HashSet<String> {
+    args.get("_mcphub_context")
+        .and_then(|c| c.get("pinned_arguments"))
+        .and_then(|v| v.as_array())
+        .map(|keys| {
+            keys.iter()
+                .filter_map(|k| k.as_str())
+                .map(argument_key)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Renommages sûrs des arguments inconnus (`candidates` : nom reçu → candidats), ou `None`
+/// s'il faut refuser. Sûr : outil déclaré en lecture seule (`readOnlyHint: true`), un seul
+/// candidat par nom inconnu, candidat absent des arguments reçus, jamais deux noms vers le
+/// même candidat, et aucun candidat épinglé par le projet de l'appelant.
+fn safe_renames(
+    candidates: &[(String, Vec<String>)],
+    arguments: &serde_json::Value,
+    read_only_hint: Option<bool>,
+    pinned: &HashSet<String>,
+) -> Option<Vec<(String, String)>> {
+    if read_only_hint != Some(true) || candidates.is_empty() {
+        return None;
+    }
+    let received = arguments.as_object()?;
+    let mut renames: Vec<(String, String)> = Vec::with_capacity(candidates.len());
+    for (name, guesses) in candidates {
+        let [target] = guesses.as_slice() else {
+            return None;
+        };
+        if received.contains_key(target)
+            || renames.iter().any(|(_, taken)| taken == target)
+            || pinned.contains(&argument_key(target))
+        {
+            return None;
+        }
+        renames.push((name.clone(), target.clone()));
+    }
+    Some(renames)
+}
+
+/// Applique les renommages : chaque valeur passe sous le nom que le schéma déclare.
+fn rename_arguments(arguments: &mut serde_json::Value, renames: &[(String, String)]) {
+    let Some(received) = arguments.as_object_mut() else {
+        return;
+    };
+    for (from, to) in renames {
+        if let Some(value) = received.remove(from) {
+            received.insert(to.clone(), value);
+        }
+    }
+}
+
+/// Avertissement donné à l'agent : « Note: argument 'path' was read as 'project'. »
+fn rename_note(renames: &[(String, String)]) -> String {
+    let parts: Vec<String> = renames
+        .iter()
+        .map(|(from, to)| format!("argument '{}' was read as '{}'", from, to))
+        .collect();
+    format!(
+        "Note: {}. Use the declared name next time.",
+        parts.join("; ")
+    )
+}
+
+/// Ajoute l'avertissement de renommage en tête du résultat, et à part (`_arguments_renamed`).
+fn with_rename_note(mut value: serde_json::Value, note: Option<&str>) -> serde_json::Value {
+    let Some(note) = note else {
+        return value;
+    };
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(content) = obj.get_mut("content").and_then(|c| c.as_array_mut()) {
+            content.insert(0, serde_json::json!({ "type": "text", "text": note }));
+        }
+        obj.insert("_arguments_renamed".into(), serde_json::json!(note));
+    }
+    value
+}
+
 /// « 'a' », « 'a' or 'b' », « 'a', 'b' or 'c' » : les candidats d'une suggestion.
 fn or_list(names: &[String]) -> String {
     let quoted: Vec<String> = names.iter().map(|n| format!("'{}'", n)).collect();
@@ -6040,6 +6175,71 @@ mod tests {
             closest_argument("cat", &accepted(&["cap", "car"])),
             names(&["cap", "car"])
         );
+    }
+
+    #[test]
+    fn un_argument_sans_ambiguite_est_renomme_sur_un_outil_en_lecture_seule() {
+        let one = |from: &str, to: &[&str]| {
+            vec![(
+                from.to_string(),
+                to.iter().map(|n| n.to_string()).collect::<Vec<_>>(),
+            )]
+        };
+        let none = HashSet::new();
+        let args = json!({ "path": "/x" });
+        // Lecture seule, un seul candidat absent des arguments : renommé.
+        let renames = safe_renames(&one("path", &["project"]), &args, Some(true), &none)
+            .expect("renommage sur");
+        assert_eq!(renames, vec![("path".to_string(), "project".to_string())]);
+        let mut renamed = args.clone();
+        rename_arguments(&mut renamed, &renames);
+        assert_eq!(renamed, json!({ "project": "/x" }));
+        assert_eq!(
+            rename_note(&renames),
+            "Note: argument 'path' was read as 'project'. Use the declared name next time."
+        );
+        // Pas déclaré en lecture seule (absent ou false) : refusé.
+        for hint in [None, Some(false)] {
+            assert!(safe_renames(&one("path", &["project"]), &args, hint, &none).is_none());
+        }
+        // Ambigu, ou sans candidat : refusé.
+        assert!(safe_renames(
+            &one("path", &["directory", "project"]),
+            &args,
+            Some(true),
+            &none
+        )
+        .is_none());
+        assert!(safe_renames(&one("path", &[]), &args, Some(true), &none).is_none());
+        // Le candidat est déjà fourni : refusé (deux valeurs pour un argument).
+        assert!(safe_renames(
+            &one("path", &["project"]),
+            &json!({ "path": "/x", "project": "/y" }),
+            Some(true),
+            &none
+        )
+        .is_none());
+        // Deux noms vers le même candidat : refusé.
+        let two = vec![
+            ("dir".to_string(), vec!["project".to_string()]),
+            ("path".to_string(), vec!["project".to_string()]),
+        ];
+        assert!(safe_renames(&two, &json!({ "dir": 1, "path": 2 }), Some(true), &none).is_none());
+        // Argument épinglé par le projet de l'appelant : jamais une cible de renommage.
+        let pinned = pinned_argument_keys(
+            &json!({ "_mcphub_context": { "pinned_arguments": ["Project"] } }),
+        );
+        assert!(safe_renames(&one("path", &["project"]), &args, Some(true), &pinned).is_none());
+    }
+
+    #[test]
+    fn l_avertissement_de_renommage_passe_en_tete_du_resultat() {
+        let value = json!({ "content": [{ "type": "text", "text": "ok" }] });
+        assert_eq!(with_rename_note(value.clone(), None), value);
+        let noted = with_rename_note(value, Some("Note: x"));
+        assert_eq!(noted["content"][0]["text"], "Note: x");
+        assert_eq!(noted["content"][1]["text"], "ok");
+        assert_eq!(noted["_arguments_renamed"], "Note: x");
     }
 
     #[test]
