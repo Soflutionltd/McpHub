@@ -1716,6 +1716,7 @@ function filterSearchResult(result, projectName, projectConfig, workingDirectory
   const visible = serverVisibility(projectConfig, workingDirectory);
   payload.results = (payload.results ?? []).filter((item) => visible(item.server));
   if (Array.isArray(payload.available_servers)) payload.available_servers = payload.available_servers.filter(visible);
+  if (Array.isArray(payload.servers)) payload.servers = payload.servers.filter((item) => visible(item?.server));
   if (!projectConfig) return textResult(payload);
   payload.project = {
     name: projectName,
@@ -2379,7 +2380,7 @@ registerHubTool(
   'mcphub_search',
   {
     description:
-      'Search child MCP tools (BM25 over the persistent schema cache). Only needed when the server or tool name is unknown: mcphub_call already returns suggestions on unknown tools and the input schema on argument errors. Project permissions are applied automatically.',
+      'Find the tool for a task across every server connected through McpHub (BM25 over the persistent schema cache). Search before concluding that a capability is missing, and before a built-in tool or a CLI does a connected server\'s job: a tool you cannot name may still exist. Not needed when the server and tool are known: mcphub_call returns suggestions on an unknown tool and the input schema on an argument error. Project permissions are applied automatically.',
     inputSchema: {
       query: z.string(),
       server: z.string().optional(),

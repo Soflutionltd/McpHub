@@ -31,6 +31,7 @@ mod registry;
 mod remote;
 mod remote_access;
 mod response_cache;
+mod routing;
 mod sandbox;
 mod search;
 mod server_admin;
@@ -258,6 +259,18 @@ fn description_preview(description: &str) -> &str {
 fn cmd_search(query: &str) {
     if let Some(cached) = cache::load_cache() {
         let mut engine = SearchEngine::new();
+        // Les mots de recherche de la config comptent ici comme pour un agent. Lus dans le
+        // fichier brut : une recherche ne lit aucun secret.
+        match config::read_raw(&config::dedicated_config_path())
+            .and_then(|json| json.as_ref().map(routing::parse).transpose())
+        {
+            Ok(Some(routing)) => engine.set_aliases(routing::search_aliases(&routing)),
+            Ok(None) => {}
+            Err(error) => eprintln!(
+                "[McpHub][WARN] mots de recherche de la config ignores : {}",
+                error
+            ),
+        }
         let mut all_tools: Vec<IndexedTool> = Vec::new();
         for (server_name, tools) in &cached.servers {
             for tool in tools {

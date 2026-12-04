@@ -34,6 +34,9 @@ pub struct SearchEngine {
     docs: Vec<DocEntry>,
     idf: HashMap<String, f64>,
     avg_doc_length: f64,
+    /// Mots de recherche que la config ajoute à un outil (`searchAliases`), par serveur puis
+    /// par outil : indexés avec son nom et sa description, jamais montrés.
+    aliases: HashMap<String, HashMap<String, String>>,
 }
 
 impl SearchEngine {
@@ -43,7 +46,14 @@ impl SearchEngine {
             docs: Vec::new(),
             idf: HashMap::new(),
             avg_doc_length: 0.0,
+            aliases: HashMap::new(),
         }
+    }
+
+    /// Remplace les mots de recherche de la config (serveur, puis outil). Ils comptent à la
+    /// construction suivante de l'index.
+    pub fn set_aliases(&mut self, aliases: HashMap<String, HashMap<String, String>>) {
+        self.aliases = aliases;
     }
 
     pub fn tool_count(&self) -> usize {
@@ -83,7 +93,15 @@ impl SearchEngine {
         // Phase 1: tokenize and compute term frequencies
         for (idx, tool) in self.tools.iter().enumerate() {
             // Pas de minuscules ici : tokenize découpe le camelCase avant de les appliquer.
-            let text = format!("{} {} {}", tool.original_name, tool.name, tool.description);
+            let aliases = self
+                .aliases
+                .get(&tool.server_name)
+                .and_then(|tools| tools.get(&tool.original_name))
+                .map_or("", String::as_str);
+            let text = format!(
+                "{} {} {} {}",
+                tool.original_name, tool.name, tool.description, aliases
+            );
 
             let terms = tokenize(&text);
             let mut tf: HashMap<String, f64> = HashMap::new();
@@ -523,6 +541,55 @@ mod tests {
             results.first().map(|t| t.original_name.as_str()),
             Some("listOrders")
         );
+    }
+
+    #[test]
+    fn les_mots_de_recherche_font_trouver_un_outil_generique() {
+        let tools = || {
+            vec![
+                mock_tool("api_request", "Send any request to the API"),
+                mock_tool("upload_file", "Upload a file to the storage bucket"),
+            ]
+        };
+        let found = |engine: &SearchEngine| -> Vec<String> {
+            engine
+                .search("upload screenshots and submit for review", 5)
+                .iter()
+                .map(|tool| tool.original_name.clone())
+                .collect()
+        };
+        // Ni son nom ni sa description ne répondent : l'outil générique reste introuvable.
+        let mut engine = SearchEngine::new();
+        engine.build_index(tools());
+        assert_eq!(found(&engine), ["upload_file"]);
+
+        // Avec les mots de la config il sort en tête, sans qu'ils entrent dans sa description.
+        let words = |server: &str| {
+            HashMap::from([(
+                server.to_string(),
+                HashMap::from([(
+                    "api_request".to_string(),
+                    "screenshots upload submit review".to_string(),
+                )]),
+            )])
+        };
+        engine.set_aliases(words("test"));
+        engine.build_index(tools());
+        assert_eq!(found(&engine), ["api_request", "upload_file"]);
+        let generic = engine
+            .find_tool("test", "api_request")
+            .expect("outil indexe");
+        assert!(!generic.description.contains("screenshots"));
+
+        // Les mots d'un autre serveur ne comptent pas, et une config sans mots les retire.
+        engine.set_aliases(words("other"));
+        engine.build_index(tools());
+        assert_eq!(found(&engine), ["upload_file"]);
+        engine.set_aliases(words("test"));
+        engine.build_index(tools());
+        engine.set_aliases(HashMap::new());
+        engine.build_index(tools());
+        assert_eq!(found(&engine), ["upload_file"]);
     }
 
     #[test]

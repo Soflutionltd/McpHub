@@ -327,6 +327,8 @@ enum PolicyGate {
 impl ProxyServer {
     pub fn new(config: ProxyConfig) -> Self {
         crate::toolguard::configure(config.guard.clone());
+        let mut search_engine = SearchEngine::new();
+        search_engine.set_aliases(crate::routing::search_aliases(&config.routing));
         let response_cache = ResponseCache::new();
         response_cache.set_ttl_secs(config.response_cache.ttl_secs);
         let child_manager = Arc::new(ChildManager::new(
@@ -338,7 +340,7 @@ impl ProxyServer {
         Self {
             config: Arc::new(Mutex::new(config)),
             child_manager,
-            search_engine: Arc::new(Mutex::new(SearchEngine::new())),
+            search_engine: Arc::new(Mutex::new(search_engine)),
             metrics: Arc::new(Mutex::new(GlobalMetrics::new())),
             catalog_refresh_in_progress: Arc::new(AtomicBool::new(false)),
             response_cache: Arc::new(response_cache),
@@ -1710,9 +1712,12 @@ impl ProxyServer {
         };
 
         // Always provide the full server list
-        let mut all_server_names: Vec<String> = {
+        let (mut all_server_names, routing) = {
             let config = self.config.lock().await;
-            config.servers.keys().cloned().collect()
+            (
+                config.servers.keys().cloned().collect::<Vec<String>>(),
+                config.routing.clone(),
+            )
         };
         all_server_names.sort();
         let profile = current_profile();
@@ -1821,6 +1826,7 @@ impl ProxyServer {
             let paginated: Vec<SearchHit> = results.into_iter().skip(offset).take(top_k).collect();
 
             let mut seen_servers: Vec<String> = Vec::new();
+            let mut asked_by_name = false;
             let tools_json: Vec<serde_json::Value> = paginated
                 .into_iter()
                 .enumerate()
@@ -1829,6 +1835,9 @@ impl ProxyServer {
                         SearchHit::Skill(entry) => return entry,
                         SearchHit::Tool(tool) => tool,
                     };
+                    if seen_servers.is_empty() {
+                        asked_by_name = tool.original_name.eq_ignore_ascii_case(query.trim());
+                    }
                     if !seen_servers.contains(&tool.server_name) {
                         seen_servers.push(tool.server_name.clone());
                     }
@@ -1871,6 +1880,37 @@ impl ProxyServer {
                 })
                 .collect();
 
+            // Les serveurs qui répondent à la demande, avec à quoi ils servent et le nom de tous
+            // leurs outils : sur la première page d'une demande, sauf quand elle est le nom même
+            // du premier outil rendu (l'agent sait déjà ce qu'il cherche).
+            let servers_json = if offset == 0 && !asked_by_name && !query.trim().is_empty() {
+                let intents: Vec<(String, String)> = visible_server_names
+                    .iter()
+                    .filter_map(|name| {
+                        crate::routing::intent(&routing, name)
+                            .map(|intent| (name.clone(), intent.to_string()))
+                    })
+                    .collect();
+                // Un serveur que l'appelant voit, seulement : le filtre peut venir du nom d'un
+                // outil de l'index commun, où sont aussi les serveurs fermés à ce compte client.
+                let aimed = effective_server_filter
+                    .as_deref()
+                    .or(seen_servers.first().map(String::as_str))
+                    .filter(|server| visible_server_names.iter().any(|name| name == server));
+                search_server_entries(&engine, query, aimed, &intents, &|tool| {
+                    profile.is_none()
+                        || crate::toolguard::block_reason(
+                            &tool.server_name,
+                            &tool.original_name,
+                            Some(&tool.tool_def),
+                            profile.as_deref(),
+                        )
+                        .is_none()
+                })
+            } else {
+                Vec::new()
+            };
+
             let pagination = serde_json::json!({
                 "offset": offset,
                 "returned": tools_json.len(),
@@ -1887,6 +1927,9 @@ impl ProxyServer {
                 "pagination": pagination,
                 "compact": !expand,
             });
+            if !servers_json.is_empty() {
+                payload["servers"] = serde_json::json!(servers_json);
+            }
             // Diagnostic (liste des serveurs, routage) : seulement s'il aide, ou sur demande.
             if debug || tools_json.is_empty() {
                 payload["routing"] = serde_json::json!(DiscoverRoutingInfo {
@@ -1905,16 +1948,25 @@ impl ProxyServer {
                 payload["connectable"] = serde_json::json!(connectable);
             }
             if tools_json.is_empty() {
-                payload["hint"] = serde_json::json!(if connectable.is_empty() {
+                payload["hint"] = serde_json::json!(if !servers_json.is_empty() {
+                    SEARCH_HINT_SERVERS_ONLY
+                } else if connectable.is_empty() {
                     "No tool matches. To find an MCP server to install: mcphub_call server=mcphub tool=registry_search arguments={\"query\": \"...\"}"
                 } else {
                     "No connected tool matches, but a known service in `connectable` does: offer the user to connect it (mcphub_call server=mcphub tool=connect). They only click Authorize; the token never goes through the conversation."
                 });
             }
-            if !expand && !tools_json.is_empty() {
-                payload["hint"] = serde_json::json!(
-                    "Compact mode: inputSchema for the top results only. Call mcphub_call directly; re-call with expand=true only if the tool you need has no inputSchema here."
-                );
+            if !tools_json.is_empty() {
+                let hints: Vec<&str> = [
+                    (!expand).then_some(SEARCH_HINT_COMPACT),
+                    (!servers_json.is_empty()).then_some(SEARCH_HINT_SERVERS),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if !hints.is_empty() {
+                    payload["hint"] = serde_json::json!(hints.join(" "));
+                }
             }
             let text = serde_json::to_string(&payload).unwrap();
 
@@ -4765,6 +4817,96 @@ fn infer_server_filter(query: &str, server_names: &[String]) -> Option<String> {
     }
 }
 
+const SEARCH_HINT_COMPACT: &str = "Compact mode: inputSchema for the top results only. Call mcphub_call directly; re-call with expand=true only if the tool you need has no inputSchema here.";
+const SEARCH_HINT_SERVERS: &str = "`servers` names every tool of the servers that fit the task: for one that results leave out, mcphub_search query=<tool> server=<server> returns its schema.";
+const SEARCH_HINT_SERVERS_ONLY: &str = "No tool matches by name or description, but `servers` gives a connected server that fits the task and names its tools: pick one there, then mcphub_search query=<tool> server=<server> returns its schema.";
+
+/// Place, en caractères, des noms d'outils d'un serveur décrit avec une recherche.
+const SERVER_TOOL_NAMES_CHARS: usize = 900;
+
+/// Ce que `mcphub_search` dit des serveurs qui répondent à la demande, deux au plus : celui
+/// dont l'`intent` (ce à quoi il sert, d'après la config) répond le mieux, et celui que la
+/// recherche vise (`aimed` : son filtre, sinon le serveur du premier outil rendu). Chacun avec
+/// son `intent` et le nom de ses outils, pour qu'un outil que ni son nom ni sa description ne
+/// font remonter reste trouvable sans seconde recherche à l'aveugle. `intents` : les serveurs
+/// visibles qui déclarent un `intent` ; `usable` : les outils que le profil laisse passer.
+fn search_server_entries(
+    engine: &SearchEngine,
+    query: &str,
+    aimed: Option<&str>,
+    intents: &[(String, String)],
+    usable: &dyn Fn(&IndexedTool) -> bool,
+) -> Vec<serde_json::Value> {
+    let mut servers: Vec<&str> = crate::search::rank_documents(intents, query, 1)
+        .first()
+        .map(|(_, best)| intents[*best].0.as_str())
+        .into_iter()
+        .collect();
+    if let Some(aimed) = aimed.filter(|aimed| !servers.contains(aimed)) {
+        servers.push(aimed);
+    }
+    servers
+        .into_iter()
+        .filter_map(|server| {
+            let intent = intents
+                .iter()
+                .find(|(name, _)| name == server)
+                .map(|(_, intent)| intent.as_str());
+            let mut names: Vec<&str> = engine
+                .tools_on_server(server)
+                .into_iter()
+                .filter(|tool| usable(tool))
+                .map(|tool| tool.original_name.as_str())
+                .collect();
+            if names.is_empty() && intent.is_none() {
+                return None;
+            }
+            names.sort_unstable();
+            let mut entry = serde_json::json!({ "server": server });
+            if let Some(intent) = intent {
+                entry["intent"] = serde_json::json!(intent);
+            }
+            // Guillemets et virgule compris, comme la liste est écrite dans la réponse.
+            let size = |name: &str| name.chars().count() + 3;
+            if names.iter().map(|name| size(name)).sum::<usize>() <= SERVER_TOOL_NAMES_CHARS {
+                if !names.is_empty() {
+                    entry["all_tools"] = serde_json::json!(names);
+                }
+                return Some(entry);
+            }
+            // Trop de noms pour la place : ceux qui répondent à la demande d'abord, par score,
+            // puis les autres par ordre alphabétique, et le nombre de ceux qui manquent.
+            let only: HashSet<String> = HashSet::from([server.to_string()]);
+            let mut ordered: Vec<&str> = if query.trim().is_empty() {
+                Vec::new()
+            } else {
+                engine
+                    .search_scored(query, Some(&only), &HashMap::new())
+                    .into_iter()
+                    .filter(|(_, tool)| usable(tool))
+                    .map(|(_, tool)| tool.original_name.as_str())
+                    .collect()
+            };
+            let ranked: HashSet<&str> = ordered.iter().copied().collect();
+            ordered.extend(names.iter().copied().filter(|name| !ranked.contains(name)));
+            let mut room = SERVER_TOOL_NAMES_CHARS;
+            let shown: Vec<&str> = ordered
+                .into_iter()
+                .take_while(|name| {
+                    let fits = size(name) <= room;
+                    if fits {
+                        room -= size(name);
+                    }
+                    fits
+                })
+                .collect();
+            entry["more_tools"] = serde_json::json!(names.len() - shown.len());
+            entry["tools"] = serde_json::json!(shown);
+            Some(entry)
+        })
+        .collect()
+}
+
 /// Coupe un texte à `limit` caractères au plus, sur la dernière limite de mot : un mot n'est
 /// jamais coupé en deux, sauf un mot unique plus long que la limite.
 /// Un résultat de `mcphub_search` : un outil indexé, ou l'entrée d'un skill qui répond à la
@@ -5545,13 +5687,15 @@ async fn apply_config_change(
     }
 
     crate::toolguard::configure(new_config.guard.clone());
+    let search_aliases = crate::routing::search_aliases(&new_config.routing);
     let keep_preloaded_warm = new_config.keep_preloaded_warm;
     let new_preload = new_config.preload.clone();
     {
         let mut cfg = config_store.lock().await;
         *cfg = new_config;
     }
-    // Filtres et descriptions peuvent avoir changé sans redémarrage de serveur.
+    engine.lock().await.set_aliases(search_aliases);
+    // Filtres, descriptions et mots de recherche peuvent avoir changé sans redémarrage de serveur.
     if let Some(cached) = crate::cache::load_cache() {
         let all_tools = indexed_tools_from_servers(&cached.servers);
         engine.lock().await.build_index(all_tools);
@@ -6768,5 +6912,325 @@ done
 
         assert_eq!(server_filter, Some("cloudflare-docs".to_string()));
         assert_eq!(filter_source, Some(DiscoverFilterSource::QueryToolName));
+    }
+
+    fn routed_tool(server: &str, name: &str, description: &str) -> IndexedTool {
+        IndexedTool {
+            name: format!("{}__{}", server, name),
+            original_name: name.to_string(),
+            server_name: server.to_string(),
+            description: description.to_string(),
+            tool_def: ToolDef {
+                name: name.to_string(),
+                description: description.to_string(),
+                input_schema: json!({"type": "object"}),
+                ..Default::default()
+            },
+            untrusted_output: false,
+        }
+    }
+
+    fn store_and_files_tools() -> Vec<IndexedTool> {
+        vec![
+            routed_tool("store", "api_request", "Send any request to the API"),
+            routed_tool("store", "list_apps", "List the apps of the account"),
+            // Un nom sans mot de la demande : sinon la recherche se limiterait à ce serveur
+            // (un seul serveur a un outil dont le nom répond).
+            routed_tool("files", "put_object", "Upload a file to a bucket"),
+        ]
+    }
+
+    const STORE_INTENT: &str = "App Store Connect: listing, screenshots, review";
+
+    #[test]
+    fn la_recherche_decrit_les_serveurs_qui_repondent() {
+        let mut engine = SearchEngine::new();
+        engine.build_index(store_and_files_tools());
+        let intents = vec![("store".to_string(), STORE_INTENT.to_string())];
+        let every = |_: &IndexedTool| true;
+        let store = json!({
+            "server": "store",
+            "intent": STORE_INTENT,
+            "all_tools": ["api_request", "list_apps"],
+        });
+        let files = json!({ "server": "files", "all_tools": ["put_object"] });
+        let asked = "upload screenshots for review";
+
+        // Le serveur dont l'intent répond d'abord, puis celui que la recherche vise.
+        assert_eq!(
+            search_server_entries(&engine, asked, Some("files"), &intents, &every),
+            vec![store.clone(), files.clone()]
+        );
+        // Le même serveur des deux côtés : une seule entrée.
+        assert_eq!(
+            search_server_entries(&engine, asked, Some("store"), &intents, &every),
+            vec![store]
+        );
+        // Aucun intent ne répond : le serveur visé seul. Aucun serveur visé non plus : rien.
+        assert_eq!(
+            search_server_entries(&engine, "bucket", Some("files"), &intents, &every),
+            vec![files]
+        );
+        assert!(search_server_entries(&engine, "bucket", None, &intents, &every).is_empty());
+        assert!(search_server_entries(&engine, "", None, &intents, &every).is_empty());
+        // Un outil que le profil refuse n'est pas nommé.
+        let without_api = |tool: &IndexedTool| tool.original_name != "api_request";
+        assert_eq!(
+            search_server_entries(&engine, "screenshots review", None, &intents, &without_api),
+            vec![json!({ "server": "store", "intent": STORE_INTENT, "all_tools": ["list_apps"] })]
+        );
+        // Un serveur décrit que le catalogue ne connaît pas encore : son intent seul.
+        let unindexed = vec![(
+            "crm".to_string(),
+            "Customers, deals and invoices".to_string(),
+        )];
+        assert_eq!(
+            search_server_entries(&engine, "customers invoices", None, &unindexed, &every),
+            vec![json!({ "server": "crm", "intent": "Customers, deals and invoices" })]
+        );
+        // Un serveur visé sans intent ni outil au catalogue : rien à en dire.
+        assert!(
+            search_server_entries(&engine, "bucket", Some("ghost"), &intents, &every).is_empty()
+        );
+    }
+
+    #[test]
+    fn serveur_aux_outils_trop_nombreux_ceux_qui_repondent_d_abord() {
+        let mut tools: Vec<IndexedTool> = (0..60)
+            .map(|number| {
+                routed_tool(
+                    "ledger",
+                    &format!("long_tool_name_number_{:02}", number),
+                    "Reads one account",
+                )
+            })
+            .collect();
+        tools[57].description = "Export the yearly balance sheet".to_string();
+        let mut engine = SearchEngine::new();
+        engine.build_index(tools);
+        let every = |_: &IndexedTool| true;
+        let shown = |entry: &serde_json::Value| -> Vec<String> {
+            entry["tools"]
+                .as_array()
+                .expect("noms d'outils")
+                .iter()
+                .map(|name| name.as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+
+        let entries =
+            search_server_entries(&engine, "export balance sheet", Some("ledger"), &[], &every);
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].get("all_tools").is_none());
+        let names = shown(&entries[0]);
+        // L'outil qui répond d'abord, puis les autres par ordre alphabétique.
+        assert_eq!(
+            names[..3],
+            [
+                "long_tool_name_number_57",
+                "long_tool_name_number_00",
+                "long_tool_name_number_01"
+            ]
+        );
+        // Dans la place prévue, sans doublon, et le compte de ceux qui manquent est juste.
+        let written = serde_json::to_string(&entries[0]["tools"]).expect("liste");
+        assert!(
+            written.len() <= SERVER_TOOL_NAMES_CHARS + 1,
+            "{}",
+            written.len()
+        );
+        assert_eq!(names.len(), 33);
+        assert_eq!(names.iter().collect::<HashSet<_>>().len(), 33);
+        assert_eq!(entries[0]["more_tools"], json!(27));
+
+        // Sans mot utile dans la demande : l'ordre alphabétique.
+        let entries = search_server_entries(&engine, "", Some("ledger"), &[], &every);
+        assert_eq!(shown(&entries[0])[0], "long_tool_name_number_00");
+        assert_eq!(entries[0]["more_tools"], json!(27));
+    }
+
+    /// Un hub dont la config déclare `store` (avec son aiguillage) et `files`, catalogue en
+    /// place comme après un démarrage.
+    async fn routed_hub() -> ProxyServer {
+        let entry = |name: &str| {
+            crate::config::parse_server_entry(
+                name,
+                &json!({ "command": "/bin/sh" }),
+                None,
+                &|value: &str| Ok(value.to_string()),
+            )
+            .expect("serveur valide")
+        };
+        let hub = ProxyServer::new(ProxyConfig {
+            servers: HashMap::from([
+                ("store".to_string(), entry("store")),
+                ("files".to_string(), entry("files")),
+            ]),
+            routing: HashMap::from([(
+                "store".to_string(),
+                crate::routing::ServerRouting {
+                    intent: Some(STORE_INTENT.to_string()),
+                    search_aliases: HashMap::from([(
+                        "api_request".to_string(),
+                        "screenshots upload submit review".to_string(),
+                    )]),
+                },
+            )]),
+            audit: crate::audit::AuditConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        hub.search_engine
+            .lock()
+            .await
+            .build_index(store_and_files_tools());
+        hub
+    }
+
+    async fn search_payload(hub: &ProxyServer, args: serde_json::Value) -> serde_json::Value {
+        let response = hub.handle_discover(Some(json!(1)), args).await;
+        let result = response.result.expect("resultat de recherche");
+        serde_json::from_str(result["content"][0]["text"].as_str().expect("texte"))
+            .expect("resultat JSON")
+    }
+
+    /// Les outils rendus (les skills de la machine, rangés parmi eux, ne comptent pas).
+    fn found_tools(payload: &serde_json::Value) -> Vec<String> {
+        payload["results"]
+            .as_array()
+            .expect("resultats")
+            .iter()
+            .filter_map(|entry| {
+                Some(format!(
+                    "{}/{}",
+                    entry["server"].as_str()?,
+                    entry["tool"].as_str()?
+                ))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn mcphub_search_rend_les_serveurs_avec_la_premiere_page() {
+        let hub = routed_hub().await;
+        let store = json!({
+            "server": "store",
+            "intent": STORE_INTENT,
+            "all_tools": ["api_request", "list_apps"],
+        });
+
+        // Les mots de recherche de la config font sortir l'outil générique en tête, et la
+        // réponse dit à quoi sert son serveur et le nom de tous ses outils.
+        let payload = search_payload(
+            &hub,
+            json!({ "query": "upload screenshots and submit for review" }),
+        )
+        .await;
+        assert_eq!(
+            found_tools(&payload)[..2],
+            ["store/api_request", "files/put_object"]
+        );
+        assert_eq!(payload["servers"], json!([store]));
+        let hint = payload["hint"].as_str().expect("conseil");
+        assert!(hint.starts_with(SEARCH_HINT_COMPACT), "{}", hint);
+        assert!(hint.ends_with(SEARCH_HINT_SERVERS), "{}", hint);
+
+        // Aucun outil ne répond, mais un serveur visé : ses outils, et le conseil qui va avec.
+        let payload = search_payload(&hub, json!({ "query": "zzzz", "server": "store" })).await;
+        assert!(found_tools(&payload).is_empty());
+        assert_eq!(payload["servers"], json!([store]));
+        assert_eq!(payload["hint"], json!(SEARCH_HINT_SERVERS_ONLY));
+
+        // La demande est le nom même de l'outil : l'agent sait ce qu'il cherche, rien de plus.
+        let payload =
+            search_payload(&hub, json!({ "query": "list_apps", "server": "store" })).await;
+        assert_eq!(found_tools(&payload), ["store/list_apps"]);
+        assert!(payload.get("servers").is_none());
+        assert_eq!(payload["hint"], json!(SEARCH_HINT_COMPACT));
+
+        // Pages suivantes : la première a déjà tout dit.
+        let payload = search_payload(
+            &hub,
+            json!({ "query": "upload screenshots and submit for review", "offset": 1 }),
+        )
+        .await;
+        assert!(payload.get("servers").is_none());
+
+        // Mode détaillé : chaque outil a son schéma, le conseil sur `servers` reste.
+        let payload = search_payload(
+            &hub,
+            json!({ "query": "upload screenshots and submit for review", "expand": true }),
+        )
+        .await;
+        assert_eq!(payload["servers"], json!([store]));
+        assert_eq!(payload["hint"], json!(SEARCH_HINT_SERVERS));
+
+        // Sans demande, la liste des outils n'est la réponse d'aucun serveur à une tâche.
+        let payload = search_payload(&hub, json!({ "query": "", "expand": true })).await;
+        assert_eq!(found_tools(&payload).len(), 3);
+        assert!(payload.get("servers").is_none());
+        assert!(payload.get("hint").is_none());
+        hub.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mcphub_search_ne_dit_rien_d_un_serveur_ferme_au_compte_client() {
+        let dir = std::env::temp_dir().join(format!("mcphub-search-tenant-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dossier temporaire");
+        let projects = dir.join("projects.json");
+        std::fs::write(
+            &projects,
+            json!({"projects": {"acme": {
+                "workspaces": [dir.join("acme").display().to_string()],
+                "tenant": "acme",
+                "credentials": {},
+                "sharedServers": ["files"]
+            }}})
+            .to_string(),
+        )
+        .expect("projects.json");
+        let mut hub = routed_hub().await;
+        hub.tenants = Arc::new(crate::tenant::Registry::new(projects));
+        let from_acme = |query: &str| {
+            json!({
+                "query": query,
+                "_mcphub_context": { "working_dir": dir.join("acme").display().to_string() }
+            })
+        };
+        let files = json!({ "server": "files", "all_tools": ["put_object"] });
+
+        // Le serveur partagé avec ce compte est décrit comme ailleurs.
+        let payload = search_payload(&hub, from_acme("send a file to a bucket")).await;
+        assert_eq!(found_tools(&payload), ["files/put_object"]);
+        assert_eq!(payload["servers"], json!([files]));
+
+        // `store` ne lui est pas ouvert : ni le nom exact d'un de ses outils, ni les mots de
+        // son `intent` ou de ses mots de recherche ne font sortir ce serveur, ce à quoi il sert
+        // ou le nom de ses outils.
+        for query in [
+            "api_request",
+            "list apps",
+            "upload screenshots and submit for review",
+            "App Store Connect listing",
+        ] {
+            let payload = search_payload(&hub, from_acme(query)).await;
+            assert!(payload["server_filter"].is_null(), "{}: {}", query, payload);
+            assert_eq!(payload["total_servers"], json!(1), "{}: {}", query, payload);
+            for tool in found_tools(&payload) {
+                assert!(tool.starts_with("files/"), "{}: {}", query, payload);
+            }
+            if let Some(servers) = payload.get("servers") {
+                assert_eq!(servers, &json!([files]), "{}: {}", query, payload);
+            }
+            if let Some(available) = payload.get("available_servers") {
+                assert_eq!(available, &json!(["files"]), "{}: {}", query, payload);
+            }
+            let reason = payload["routing"]["reason"].as_str().unwrap_or("");
+            assert!(!reason.contains("store"), "{}: {}", query, payload);
+        }
+        hub.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

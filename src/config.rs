@@ -117,6 +117,8 @@ pub struct ProxyConfig {
     /// Serveurs déclarés capables de piloter l'ordinateur (`"controlsComputer": true`) : mis en
     /// pause pendant une fenêtre de confirmation, en plus de ceux reconnus à leur nom.
     pub controls_computer: std::collections::HashSet<String>,
+    /// Ce que chaque serveur déclare pour qu'un agent le trouve (`intent`, `searchAliases`).
+    pub routing: HashMap<String, crate::routing::ServerRouting>,
 }
 
 impl Default for ProxyConfig {
@@ -144,6 +146,7 @@ impl Default for ProxyConfig {
             auto_update: true,
             response_cache: crate::response_cache::CacheSettings::default(),
             controls_computer: std::collections::HashSet::new(),
+            routing: HashMap::new(),
         }
     }
 }
@@ -192,7 +195,7 @@ fn names_mcphub(s: &str) -> bool {
         && dirs[..dirs.len() - 1].iter().any(|d| is_name(d))
 }
 
-fn is_self(name: &str, config: &Value) -> bool {
+pub(crate) fn is_self(name: &str, config: &Value) -> bool {
     let lower = name.to_lowercase();
     if lower == "mcphub" || lower == "mcp-hub" || lower == "mcp-on-demand" {
         return true;
@@ -767,6 +770,7 @@ fn config_with(
         guard: crate::toolguard::parse_guard_config(json),
         code_mode: crate::codemode::parse(json.get("settings")),
         controls_computer: computer_servers(json),
+        routing: crate::routing::parse(json)?,
         ..Default::default()
     };
     if let Some(settings) = json.get("settings") {
@@ -1119,6 +1123,29 @@ mod tests {
             config.controls_computer,
             std::collections::HashSet::from(["robot".to_string()])
         );
+    }
+
+    #[test]
+    fn aiguillage_lu_sans_toucher_aux_serveurs() {
+        let with =
+            |entry: Value| config_from_json(&json!({ "mcpServers": { "web": entry } }), None);
+        let plain = with(json!({ "command": "x" })).expect("config valide");
+        let routed = with(json!({
+            "command": "x",
+            "intent": "web search",
+            "searchAliases": { "fetch": "crawl scrape" }
+        }))
+        .expect("config valide");
+        assert!(plain.routing.is_empty());
+        assert_eq!(routed.routing["web"].intent.as_deref(), Some("web search"));
+        assert_eq!(
+            routed.routing["web"].search_aliases["fetch"],
+            "crawl scrape"
+        );
+        // Même serveur : écrire ou changer son aiguillage ne le redémarre pas.
+        assert_eq!(plain.servers, routed.servers);
+        let error = with(json!({ "command": "x", "intent": 42 })).unwrap_err();
+        assert!(error.contains("web : intent"), "{}", error);
     }
 
     #[test]

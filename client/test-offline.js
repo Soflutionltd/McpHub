@@ -161,6 +161,23 @@ function fakeHub() {
       return { content: [{ type: 'text', text: `done ${args.tool}` }] };
     }
   );
+  // A search answers with tools and with the servers that fit the task, whatever the project.
+  hub.registerTool('mcphub_search', { inputSchema: z.looseObject({ query: z.string() }) }, async (args) => ({
+    content: [
+      {
+        type: 'text',
+        text: JSON.stringify({
+          query: args.query,
+          results: ['db', 'mail', 'acme-crm'].map((server) => ({ server, tool: 'read_row', description: 'Reads a row' })),
+          servers: [
+            { server: 'mail', intent: 'Mailboxes: read and send', all_tools: ['read_row', 'send_email'] },
+            { server: 'acme-crm', intent: 'Customers and deals', all_tools: ['read_row'] },
+            { server: 'db', all_tools: ['act', 'read_row'] }
+          ]
+        })
+      }
+    ]
+  }));
   hub.registerTool(
     'mcphub_run',
     {
@@ -786,6 +803,20 @@ try {
     arguments: { server: 'db', tool: 'read_row', arguments: {}, project: 'acme', working_dir: acme }
   });
   assert.equal(text(same), 'done read_row');
+
+  // A search names tools and servers: both follow the project's rules. Outside any project,
+  // a server owned by a project stays out of sight.
+  const searchFrom = async (working_dir) =>
+    JSON.parse(text(await client.callTool({ name: 'mcphub_search', arguments: { query: 'read a row', working_dir } })));
+  const names = (items) => items.map((item) => item.server);
+  const fromAcme = await searchFrom(acme);
+  assert.deepEqual(names(fromAcme.results), ['db', 'acme-crm']);
+  assert.deepEqual(names(fromAcme.servers), ['acme-crm', 'db']);
+  assert.deepEqual(fromAcme.servers[1], { server: 'db', all_tools: ['act', 'read_row'] });
+  assert.equal(fromAcme.project.policy, 'enforced');
+  const fromElsewhere = await searchFrom(join(home, 'elsewhere'));
+  assert.deepEqual(names(fromElsewhere.results), ['db', 'mail']);
+  assert.deepEqual(names(fromElsewhere.servers), ['mail', 'db']);
 
   // A link to a project folder, or another letter case on macOS, stays in that project.
   await mkdir(acme, { recursive: true });
