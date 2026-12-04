@@ -292,7 +292,13 @@ impl Subject {
                     line.commands
                         .iter()
                         .any(|c| pattern.find(c).is_some_and(|m| m.start() == 0))
-                        || line.assignments.iter().any(|a| pattern.is_match(a))
+                        || line
+                            .assignments
+                            .iter()
+                            // A value with spaces is text (a message, a command kept for later),
+                            // not a path or URL the line works on.
+                            .filter(|a| !a.contains(char::is_whitespace))
+                            .any(|a| pattern.is_match(a))
                 }
             },
             Subject::HubCalls(calls) => {
@@ -1430,6 +1436,10 @@ mod tests {
         // Lu depuis son début dans une commande : `cat` en tête ne correspond pas.
         assert!(!hit("cat ~/.cf-orchestrator/projects.json"));
         assert!(!hit("f=~/notes.json; jq . \"$f\""));
+        // Une valeur avec des espaces est du texte : jamais lue comme un chemin.
+        assert!(!hit(
+            "MSG=\"see ~/.cf-orchestrator/projects.json first\" ./notify.sh \"$MSG\""
+        ));
         let line = BashLine::read("A=1 B=x/y wrangler deploy; C=z");
         assert_eq!(line.commands, ["wrangler deploy"]);
         assert_eq!(
