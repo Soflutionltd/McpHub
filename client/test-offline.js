@@ -98,6 +98,11 @@ function fakeHub() {
       if (args.tool === 'act' && 'steps' in (args.arguments ?? {})) {
         return { content: [], _meta: { jsonRpcError: refusedArgument } };
       }
+      // A daemon that writes signatures joins one to the refusal.
+      if (args.tool === 'act_signed' && 'steps' in (args.arguments ?? {})) {
+        const signature = args.arguments.signature;
+        return { content: [], _meta: { jsonRpcError: { ...refusedArgument, data: { inputSchema: actSchema, signature } } } };
+      }
       if (args.tool === 'huge' && 'steps' in (args.arguments ?? {})) {
         const inputSchema = args.arguments.steps;
         return { content: [], _meta: { jsonRpcError: { ...refusedArgument, data: { inputSchema } } } };
@@ -561,7 +566,7 @@ try {
   // also told in the description of mcphub_call, the tool that lists and reads the skills. Every
   // other tool, and everything for a connected tool, is left as it is.
   const callDescription =
-    'Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the input schema. For a list result, pass fields and max_rows to keep it small.';
+    'Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the tool\'s signature. For a list result, pass fields and max_rows to keep it small.';
   assert.equal(
     skillsToolNote,
     ' Also serves the user\'s agent skills (playbooks, how-tos) this app does not load: server "mcphub", tool "skills_list" lists them, tool "skill_read" with arguments {"name":"<skill>"} reads one before a task it covers.'
@@ -629,6 +634,28 @@ try {
       required: ['actions']
     })}`
   );
+  // A daemon that joins a signature: the signature alone, even when it cut optional arguments.
+  const actSignature = 'db.act_signed(actions: [{do: "click"|"fill", title?: str}], snapshot?: bool)';
+  const signed = await client.callTool(
+    call('act_signed', { arguments: { steps: [], signature: actSignature } })
+  );
+  assert.deepEqual(
+    signed.content.map((item) => item.text),
+    [`MCP error -32602: ${refusedArgument.message}`, `Signature (? = optional): ${actSignature}`]
+  );
+  const cutSignature = await client.callTool(
+    call('act_signed', { arguments: { steps: [], signature: 'db.act_signed(a: str, ...)' } })
+  );
+  assert.equal(cutSignature.content[1].text, 'Signature (? = optional): db.act_signed(a: str, ...)');
+  // `server.tool` or `server/tool` without server: the guards and the call see the real server.
+  for (const named of ['db.read_row', 'db/read_row']) {
+    await client.callTool({ name: 'mcphub_call', arguments: { tool: named, arguments: { id: 7 } } });
+    assert.equal(received.at(-1).server, 'db');
+    assert.equal(received.at(-1).tool, 'read_row');
+  }
+  const unnamed = await client.callTool({ name: 'mcphub_call', arguments: { tool: 'read_row' } });
+  assert.equal(unnamed.isError, true);
+  assert.match(text(unnamed), /Missing server/);
   // A validation error the server itself returns: the schema of the schema cache, whatever the
   // spelling of the server and the case of the tool.
   const leanRowSchema =

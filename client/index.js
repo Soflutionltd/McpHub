@@ -1759,6 +1759,7 @@ function filterSearchResult(result, projectName, projectConfig, workingDirectory
 // Selon le transport, le hub renvoie l'inconnu soit comme résultat isError,
 // soit comme erreur JSON-RPC -32602 préfixée « MCP error -32602: ».
 const unknownToolPattern = /\bUnknown tool '([^']+)' on server '([^']+)'/i;
+const closeToolsNamedPattern = /\bDid you mean: /;
 const unknownServerPattern = /\bUnknown server:? '?([^'\s]+)'?/i;
 
 // État réel d'un appel : ok, error, not_executed, unknown_outcome,
@@ -1790,6 +1791,8 @@ async function callChildWithSuggestions({
   let result;
   // Le schéma de l'outil, que le démon joint à l'erreur d'un appel qu'il refuse ou qui échoue.
   let refusedSchema;
+  // Its one-line signature, joined by daemons that know how to write one.
+  let refusedSignature;
   try {
     await assertTenantSupport(workingDirectory);
     const context = hubContext(workingDirectory);
@@ -1808,12 +1811,14 @@ async function callChildWithSuggestions({
   } catch (error) {
     if (!(error instanceof ProtocolError)) throw error;
     refusedSchema = error.data?.inputSchema;
+    refusedSignature = typeof error.data?.signature === 'string' ? error.data.signature : undefined;
     result = errorToResult(error);
   }
   return withArgumentSchema(await withUnknownSuggestions(result, { server, tool, visible }), {
     server,
     tool,
-    refusedSchema
+    refusedSchema,
+    refusedSignature
   });
 }
 
@@ -1907,6 +1912,8 @@ async function withUnknownSuggestions(result, { server, tool, visible }) {
   const unknownTool = unknownToolPattern.test(text);
   const unknownServer = unknownServerPattern.test(text);
   if (!unknownTool && !unknownServer) return result;
+  // The daemon already named the close tools, with their signatures.
+  if (unknownTool && closeToolsNamedPattern.test(text)) return result;
 
   try {
     const servers = await readSchemaServers();
@@ -2035,11 +2042,31 @@ async function cachedInputSchema(server, tool) {
   }
 }
 
-async function withArgumentSchema(result, { server, tool, refusedSchema }) {
+// `server` and `tool` of a call: `tool` may carry its server (`supabase.execute_sql`,
+// `MemoryPilot/recall`) when `server` is left out.
+function splitQualifiedTool(server, tool) {
+  if (server) return { server, tool };
+  const match = /^([^/.]+)[/.](.+)$/.exec(tool ?? '');
+  if (!match) throw new Error('Missing server: pass server, or write tool as "server.tool".');
+  return { server: match[1], tool: match[2] };
+}
+
+async function withArgumentSchema(result, { server, tool, refusedSchema, refusedSignature }) {
   if (!result.isError) return result;
   const text = extractText(result);
   if (!argumentErrorPattern.test(text) || unknownToolPattern.test(text) || unknownServerPattern.test(text)) {
     return result;
+  }
+  // The signature says every required argument and its type, for a fraction of the schema (it
+  // only ever cuts optional ones, written `...`). The schema stays for older daemons.
+  if (refusedSignature) {
+    return {
+      ...result,
+      content: [
+        ...(result.content ?? []),
+        { type: 'text', text: `Signature (? = optional): ${refusedSignature}` }
+      ]
+    };
   }
   const schema = refusedSchema ?? (await cachedInputSchema(server, tool));
   if (schema === null || typeof schema !== 'object' || Array.isArray(schema)) return result;
@@ -2515,10 +2542,10 @@ registerHubTool(
   'mcphub_call',
   {
     description:
-      'Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the input schema. For a list result, pass fields and max_rows to keep it small.',
+      'Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the tool\'s signature. For a list result, pass fields and max_rows to keep it small.',
     inputSchema: {
-      server: z.string(),
-      tool: z.string(),
+      server: z.string().optional(),
+      tool: z.string().describe('Tool name; "server.tool" when server is left out.'),
       arguments: z.record(z.string(), z.unknown()).optional(),
       bypass_cache: z.boolean().optional(),
       confirmation_token: z
@@ -2530,8 +2557,8 @@ registerHubTool(
     }
   },
   async ({
-    server: childServer,
-    tool,
+    server: namedServer,
+    tool: namedTool,
     arguments: args = {},
     bypass_cache,
     confirmation_token,
@@ -2540,6 +2567,8 @@ registerHubTool(
     ...shaping
   }) => {
     try {
+      // Server and tool are settled first: every guard below checks the server actually called.
+      const { server: childServer, tool } = splitQualifiedTool(namedServer, namedTool);
       if (childServer === hubLocalServer && tool === 'read_result') return readStoredResult(args, working_dir);
       if (childServer === hubLocalServer && tool === 'search_result') return searchStoredResult(args, working_dir);
       if (childServer === hubLocalServer && tool === 'call_result') return await readPendingCall(args);
