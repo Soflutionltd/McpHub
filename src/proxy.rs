@@ -3807,7 +3807,8 @@ impl ProxyServer {
                         untrusted,
                         indexed_tool.tool_def.read_only_hint(),
                     )
-                } else if let Some(indexed_tool) = single_same_name(&engine, &indexed_server_name, &tool)
+                } else if let Some(indexed_tool) =
+                    single_same_name(&engine, &indexed_server_name, &tool)
                 {
                     // The asked name written with other dashes or underscores: the same tool,
                     // like a different case. Checked again below under its real name.
@@ -3878,9 +3879,7 @@ impl ProxyServer {
                         let candidates: Vec<String> = close
                             .iter()
                             .take(CLOSE_TOOL_NAMES)
-                            .filter_map(|name| {
-                                on_server.iter().find(|t| t.original_name == *name)
-                            })
+                            .filter_map(|name| on_server.iter().find(|t| t.original_name == *name))
                             .map(|t| {
                                 crate::signature::qualified(
                                     &t.server_name,

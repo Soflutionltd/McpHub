@@ -393,7 +393,10 @@ mod tests {
         assert!(signature.ends_with(", ...)"));
         assert_eq!(signature.matches("?: str").count(), MAX_ARGUMENTS);
         let required: Vec<String> = (0..15).map(|i| format!("a{:02}", i)).collect();
-        let signature = compact("t", &json!({"properties": properties, "required": required}));
+        let signature = compact(
+            "t",
+            &json!({"properties": properties, "required": required}),
+        );
         assert_eq!(signature.matches(": str").count(), 15);
         assert_eq!(signature.matches("?: str").count(), 0);
         assert!(signature.ends_with("a14: str, ...)"));
@@ -469,8 +472,14 @@ mod tests {
     #[test]
     fn same_name_ignores_case_dashes_and_underscores() {
         let names = ["list_tables", "execute_sql", "list-projects"];
-        assert_eq!(same_name("List-Tables", names.into_iter()), vec!["list_tables"]);
-        assert_eq!(same_name("listprojects", names.into_iter()), vec!["list-projects"]);
+        assert_eq!(
+            same_name("List-Tables", names.into_iter()),
+            vec!["list_tables"]
+        );
+        assert_eq!(
+            same_name("listprojects", names.into_iter()),
+            vec!["list-projects"]
+        );
         assert!(same_name("list_table", names.into_iter()).is_empty());
         let twins = ["get_item", "get-item"];
         assert_eq!(same_name("getitem", twins.into_iter()).len(), 2);
@@ -490,8 +499,14 @@ mod tests {
 
     #[test]
     fn split_qualified_reads_both_separators() {
-        assert_eq!(split_qualified("supabase.execute_sql"), Some(("supabase", "execute_sql")));
-        assert_eq!(split_qualified("MemoryPilot/recall"), Some(("MemoryPilot", "recall")));
+        assert_eq!(
+            split_qualified("supabase.execute_sql"),
+            Some(("supabase", "execute_sql"))
+        );
+        assert_eq!(
+            split_qualified("MemoryPilot/recall"),
+            Some(("MemoryPilot", "recall"))
+        );
         assert_eq!(split_qualified("execute_sql"), None);
         assert_eq!(split_qualified(".x"), None);
         assert_eq!(split_qualified("x/"), None);

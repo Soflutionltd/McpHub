@@ -109,7 +109,13 @@ pub fn cause_of(error: &str) -> String {
         let masked = if word.chars().any(|c| c.is_ascii_digit()) {
             let kept: String = word
                 .chars()
-                .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { '#' } else { c })
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        '#'
+                    } else {
+                        c
+                    }
+                })
                 .collect();
             // `#` runs collapse: an id and a number read the same.
             let mut collapsed = String::new();
@@ -231,10 +237,16 @@ fn add_line(audit: &mut Audit, line: Line, since: Option<&str>) {
     if let Some(mistake) = mistake {
         *entry.mistakes.entry(mistake.key()).or_default() += 1;
     }
-    if line.renamed_arguments.is_some_and(|names| !names.is_empty()) {
+    if line
+        .renamed_arguments
+        .is_some_and(|names| !names.is_empty())
+    {
         entry.renamed += 1;
     }
-    if line.coerced_arguments.is_some_and(|names| !names.is_empty()) {
+    if line
+        .coerced_arguments
+        .is_some_and(|names| !names.is_empty())
+    {
         entry.coerced += 1;
     }
     // A refused call took no time; a deferred one only says when it was put aside.
@@ -289,11 +301,7 @@ fn percentile(sorted: &[u64], share: f64) -> u64 {
 fn durations(mut values: Vec<u64>) -> Value {
     values.sort_unstable();
     let count = values.len() as u64;
-    let average = values
-        .iter()
-        .sum::<u64>()
-        .checked_div(count)
-        .unwrap_or(0);
+    let average = values.iter().sum::<u64>().checked_div(count).unwrap_or(0);
     json!({
         "count": count,
         "averageMs": average,
@@ -458,13 +466,31 @@ mod tests {
     #[test]
     fn mistakes_are_read_from_the_error_text() {
         let cases = [
-            ("Unknown argument 'path' for depsonar/depsonar_check: nothing was executed.", Some(Mistake::Argument)),
-            ("Unknown arguments 'from', 'to' for depsonar/depsonar_changelog", Some(Mistake::Argument)),
-            ("MCP error -32602: Input validation error: Invalid arguments for tool fl_act", Some(Mistake::Format)),
-            (r#"{"error":{"name":"ZodError","message":"[{\"code\":\"invalid_type\"}]"}}"#, Some(Mistake::Format)),
-            ("Unknown tool 'add_memorie' on server 'MemoryPilot'", Some(Mistake::Tool)),
+            (
+                "Unknown argument 'path' for depsonar/depsonar_check: nothing was executed.",
+                Some(Mistake::Argument),
+            ),
+            (
+                "Unknown arguments 'from', 'to' for depsonar/depsonar_changelog",
+                Some(Mistake::Argument),
+            ),
+            (
+                "MCP error -32602: Input validation error: Invalid arguments for tool fl_act",
+                Some(Mistake::Format),
+            ),
+            (
+                r#"{"error":{"name":"ZodError","message":"[{\"code\":\"invalid_type\"}]"}}"#,
+                Some(Mistake::Format),
+            ),
+            (
+                "Unknown tool 'add_memorie' on server 'MemoryPilot'",
+                Some(Mistake::Tool),
+            ),
             ("Unknown server: github", Some(Mistake::Server)),
-            ("Tool 'firecrawl_scrape' execution failed: Insufficient credits", None),
+            (
+                "Tool 'firecrawl_scrape' execution failed: Insufficient credits",
+                None,
+            ),
             ("Error: Tab t1 not found", None),
         ];
         for (text, expected) in cases {
@@ -538,8 +564,14 @@ mod tests {
             cause_of("Error: Tab t12 not found: closed, released after 30 min"),
             cause_of("Error: Tab t7 not found: closed, released after 5 min")
         );
-        assert_eq!(cause_of("MCP error: HTTP 403 Forbidden de stripe"), "MCP error: HTTP # Forbidden de stripe");
-        assert_ne!(cause_of("HTTP 403 Forbidden"), cause_of("HTTP 422 Unprocessable Entity"));
+        assert_eq!(
+            cause_of("MCP error: HTTP 403 Forbidden de stripe"),
+            "MCP error: HTTP # Forbidden de stripe"
+        );
+        assert_ne!(
+            cause_of("HTTP 403 Forbidden"),
+            cause_of("HTTP 422 Unprocessable Entity")
+        );
         assert!(cause_of(&"word ".repeat(100)).chars().count() <= CAUSE_CHARS);
     }
 
@@ -570,7 +602,10 @@ mod tests {
         assert_eq!(failures["kinds"]["connection"], 1);
         // Two servers with two failures each: the tie goes by name.
         assert_eq!(failures["servers"][0], json!({"server": "db", "count": 2}));
-        assert_eq!(failures["servers"][1], json!({"server": "deps", "count": 2}));
+        assert_eq!(
+            failures["servers"][1],
+            json!({"server": "deps", "count": 2})
+        );
         assert_eq!(failures["hiddenGroups"], 0);
         let groups = failures["groups"].as_array().unwrap();
         let tabs = groups.iter().find(|g| g["server"] == "web").unwrap();
@@ -580,6 +615,8 @@ mod tests {
         // Two failures without a message, of two kinds: two groups, each counted in its kind.
         let silent: Vec<&Value> = groups.iter().filter(|g| g["server"] == "db").collect();
         assert_eq!(silent.len(), 2);
-        assert!(silent.iter().all(|g| g["cause"] == NO_MESSAGE && g["count"] == 1));
+        assert!(silent
+            .iter()
+            .all(|g| g["cause"] == NO_MESSAGE && g["count"] == 1));
     }
 }
