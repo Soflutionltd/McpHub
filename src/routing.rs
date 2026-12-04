@@ -246,6 +246,15 @@ pub fn search_aliases(
         .collect()
 }
 
+/// L'`intent` de chaque serveur qui en déclare un : ce que l'index de recherche reçoit avec
+/// chacun de ses outils (`SearchEngine::set_intents`).
+pub fn search_intents(routing: &HashMap<String, ServerRouting>) -> HashMap<String, String> {
+    routing
+        .iter()
+        .filter_map(|(name, server)| Some((name.clone(), server.intent.clone()?)))
+        .collect()
+}
+
 /// À quoi sert ce serveur d'après `routing` (l'aiguillage d'une config), s'il le déclare.
 pub fn intent<'a>(routing: &'a HashMap<String, ServerRouting>, server: &str) -> Option<&'a str> {
     routing

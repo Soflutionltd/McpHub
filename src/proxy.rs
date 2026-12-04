@@ -331,6 +331,7 @@ impl ProxyServer {
         crate::toolguard::configure(config.guard.clone());
         let mut search_engine = SearchEngine::new();
         search_engine.set_aliases(crate::routing::search_aliases(&config.routing));
+        search_engine.set_intents(crate::routing::search_intents(&config.routing));
         let response_cache = ResponseCache::new();
         response_cache.set_ttl_secs(config.response_cache.ttl_secs);
         let child_manager = Arc::new(ChildManager::new(
@@ -6055,13 +6056,18 @@ async fn apply_config_change(
 
     crate::toolguard::configure(new_config.guard.clone());
     let search_aliases = crate::routing::search_aliases(&new_config.routing);
+    let search_intents = crate::routing::search_intents(&new_config.routing);
     let keep_preloaded_warm = new_config.keep_preloaded_warm;
     let new_preload = new_config.preload.clone();
     {
         let mut cfg = config_store.lock().await;
         *cfg = new_config;
     }
-    engine.lock().await.set_aliases(search_aliases);
+    {
+        let mut engine = engine.lock().await;
+        engine.set_aliases(search_aliases);
+        engine.set_intents(search_intents);
+    }
     // Filtres, descriptions et mots de recherche peuvent avoir changé sans redémarrage de serveur.
     if let Some(cached) = crate::cache::load_cache() {
         let all_tools = indexed_tools_from_servers(&cached.servers);
@@ -7808,16 +7814,18 @@ done
             "all_tools": ["api_request", "list_apps"],
         });
 
-        // Les mots de recherche de la config font sortir l'outil générique en tête, et la
-        // réponse dit à quoi sert son serveur et le nom de tous ses outils.
+        // Les mots de recherche de la config font sortir l'outil générique en tête, l'intent du
+        // serveur (« screenshots, review ») fait passer son autre outil devant l'envoi d'un
+        // fichier dans un bucket, et la réponse dit à quoi sert le serveur et le nom de tous ses
+        // outils.
         let payload = search_payload(
             &hub,
             json!({ "query": "upload screenshots and submit for review" }),
         )
         .await;
         assert_eq!(
-            found_tools(&payload)[..2],
-            ["store/api_request", "files/put_object"]
+            found_tools(&payload),
+            ["store/api_request", "store/list_apps", "files/put_object"]
         );
         assert_eq!(payload["servers"], json!([store]));
         let hint = payload["hint"].as_str().expect("conseil");

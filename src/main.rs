@@ -270,7 +270,10 @@ fn cmd_search(query: &str) {
         match config::read_raw(&config::dedicated_config_path())
             .and_then(|json| json.as_ref().map(routing::parse).transpose())
         {
-            Ok(Some(routing)) => engine.set_aliases(routing::search_aliases(&routing)),
+            Ok(Some(routing)) => {
+                engine.set_aliases(routing::search_aliases(&routing));
+                engine.set_intents(routing::search_intents(&routing));
+            }
             Ok(None) => {}
             Err(error) => eprintln!(
                 "[McpHub][WARN] mots de recherche de la config ignores : {}",

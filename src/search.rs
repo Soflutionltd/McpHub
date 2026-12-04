@@ -37,6 +37,10 @@ pub struct SearchEngine {
     /// Mots de recherche que la config ajoute à un outil (`searchAliases`), par serveur puis
     /// par outil : indexés avec son nom et sa description, jamais montrés.
     aliases: HashMap<String, HashMap<String, String>>,
+    /// What each server is for, by server (`intent` in the config): indexed with every tool of
+    /// that server, never shown, so a tool whose own name and description leave out what the
+    /// server does ("A JPEG of the screen") is found by the task's words ("iOS simulator").
+    intents: HashMap<String, String>,
 }
 
 impl SearchEngine {
@@ -47,6 +51,7 @@ impl SearchEngine {
             idf: HashMap::new(),
             avg_doc_length: 0.0,
             aliases: HashMap::new(),
+            intents: HashMap::new(),
         }
     }
 
@@ -54,6 +59,11 @@ impl SearchEngine {
     /// construction suivante de l'index.
     pub fn set_aliases(&mut self, aliases: HashMap<String, HashMap<String, String>>) {
         self.aliases = aliases;
+    }
+
+    /// Replaces the servers' intents. They count from the next index build.
+    pub fn set_intents(&mut self, intents: HashMap<String, String>) {
+        self.intents = intents;
     }
 
     pub fn tool_count(&self) -> usize {
@@ -98,9 +108,13 @@ impl SearchEngine {
                 .get(&tool.server_name)
                 .and_then(|tools| tools.get(&tool.original_name))
                 .map_or("", String::as_str);
+            let intent = self
+                .intents
+                .get(&tool.server_name)
+                .map_or("", String::as_str);
             let text = format!(
-                "{} {} {} {}",
-                tool.original_name, tool.name, tool.description, aliases
+                "{} {} {} {} {}",
+                tool.original_name, tool.name, tool.description, aliases, intent
             );
 
             let terms = tokenize(&text);
