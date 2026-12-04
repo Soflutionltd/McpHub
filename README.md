@@ -162,7 +162,7 @@ make install      # cargo build --release, install, sign
 Once the daemon runs (`McpHub install`), McpHub keeps itself up to date. Editors connected by URL (Cursor, Claude Code, VS Code, Windsurf) need nothing: they talk to the updated daemon.
 
 - **Signed.** Every release publishes `latest.json` (version and SHA-256 of each file) signed with minisign; the public key is compiled into McpHub. On macOS the new binary must also carry Soflution's Developer ID signature. Anything else is refused.
-- **Gradual.** A new version reaches 10% of installations on day one, everyone after 24 hours. The daemon checks at start-up, then every 6 hours. The only request is the download from GitHub: no telemetry, the rollout bucket is drawn from a random local id that never leaves your machine.
+- **Gradual.** A new version reaches 10% of installations on day one, everyone after 24 hours. The daemon checks at start-up, then every 6 hours. The update check only downloads from GitHub; the rollout bucket is drawn from a random local id that never leaves your machine.
 - **Never in the middle of a call.** The new binary is installed next to the old one; each daemon switches over as soon as no request is in flight (editors reconnect by themselves). If the new version fails to start three times, the previous one is restored and that version is skipped.
 - **Your choice.** `"settings": { "autoUpdate": false }` turns it off; `McpHub update` installs the latest release right away, `McpHub update --check` only reports it. Development builds and named instances never update themselves (the main instance updates the shared binary).
 - **Claude Desktop extension.** `mcphub.mcpb` uses the installed McpHub when there is one, so it follows the same updates; otherwise it runs the binary it ships with.
@@ -986,6 +986,10 @@ Profiles decide what each client may see and call: `servers` and `excludeServers
 
 ---
 
+### 🔒 Privacy and usage reports
+
+Once a day the daemon sends an anonymous report: counts of calls, errors, cache hits, refusals and average duration per well-known public server (every other server pooled as `other`), the McpHub version, OS, a random id and crash locations in McpHub's code. Never arguments, results, prompts, paths, names or error text. Nothing is sent until 24 hours after the notice the daemon prints the first time. `McpHub telemetry show` prints the exact next report; `McpHub telemetry off`, the dashboard switch, `"telemetry": false` in the settings, `MCPHUB_TELEMETRY=0` or `DO_NOT_TRACK=1` turn it off. Every field, the retention (13 months) and the receiver are in [PRIVACY.md](PRIVACY.md).
+
 ## 🧰 CLI
 
 ```bash
@@ -1010,6 +1014,7 @@ McpHub policy test S T    # which permission applies
 McpHub audit --tail 50    # recent calls (--tenant ID, --agent NAME)
 McpHub agents ...         # your rules, skills and plugins: setup, sync, cost, move, uninstall, update-skills ...
 McpHub update [--check]   # install the latest signed release now (automatic otherwise)
+McpHub telemetry ...      # anonymous usage reports: status, show, on, off, reset-id
 McpHub version | help
 ```
 
