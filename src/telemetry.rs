@@ -295,7 +295,7 @@ pub fn notice_time(dir: &Path) -> Option<u64> {
         .ok()
 }
 
-const NOTICE: &str = "[McpHub][TELEMETRY] Anonymous usage reports are on. Once a day, starting 24 hours from now, McpHub sends to telemetry.soflution.com: its version, OS, a random id, the number of enabled servers, and per day the count of calls, errors, cache hits, refusals and average duration per well-known public server (all others pooled as \"other\"), plus crash locations in McpHub's code. Never arguments, results, prompts, paths, names or error text. Turn it off with `McpHub telemetry off`, the dashboard switch, MCPHUB_TELEMETRY=0 or DO_NOT_TRACK=1. See exactly what is sent: `McpHub telemetry show`. Details: PRIVACY.md";
+const NOTICE: &str = "[McpHub][TELEMETRY] Anonymous usage reports are on. Once a day, starting 24 hours from now, McpHub sends to telemetry.soflution.com: its version, OS, a random id, the number of enabled servers, and per day the count of calls, errors, cache hits, refusals and average duration per well-known public server (all others pooled as \"other\"), plus crash locations in McpHub's code. Never arguments, results, prompts, paths, names or error text. Turn it off with `McpHub telemetry off`, the dashboard switch, or MCPHUB_TELEMETRY=0 or DO_NOT_TRACK=1 in the daemon's environment. See exactly what is sent: `McpHub telemetry show`. Details: PRIVACY.md";
 
 /// Écrit l'avis la première fois et le dit dans le journal du démon. Rend son instant.
 fn ensure_notice(dir: &Path, now: u64) -> Option<u64> {
@@ -704,6 +704,9 @@ fn reports_for(dir: &Path, id: &str, days: &[String]) -> Vec<(String, Value)> {
         .collect()
 }
 
+/// Identifiant montré dans l'aperçu quand les rapports sont coupés et qu'aucun n'existe.
+const PREVIEW_ID: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
 /// Le prochain rapport : le plus ancien jour en attente, ou hier s'il n'y en a aucun.
 pub struct Preview {
     pub state: Result<(), Off>,
@@ -728,8 +731,8 @@ impl Preview {
     }
 }
 
-/// Lecture seule à part l'identifiant, créé s'il manque. Lit le journal : hors du fil des
-/// requêtes.
+/// Lecture seule à part l'identifiant, créé s'il manque quand les rapports sont allumés. Lit
+/// le journal : hors du fil des requêtes.
 pub fn preview() -> Preview {
     let dir = crate::instance::hub_dir();
     let now = unix_now();
@@ -741,10 +744,15 @@ pub fn preview() -> Preview {
         .first()
         .cloned()
         .unwrap_or_else(|| day_of(now.saturating_sub(DAY_SECS)));
-    let payload =
-        ensure_id(&dir).and_then(|id| reports_for(&dir, &id, &[day]).pop().map(|(_, p)| p));
+    let state = state();
+    // Coupé : aucun identifiant n'est créé pour un simple aperçu.
+    let id = match state {
+        Ok(()) => ensure_id(&dir),
+        Err(_) => Some(read_id(&dir).unwrap_or_else(|| PREVIEW_ID.to_string())),
+    };
+    let payload = id.and_then(|id| reports_for(&dir, &id, &[day]).pop().map(|(_, p)| p));
     Preview {
-        state: state(),
+        state,
         endpoint: endpoint(|key| std::env::var(key).ok()),
         notice,
         pending,
@@ -794,17 +802,21 @@ async fn post(url: &str, body: Vec<u8>) -> Result<(), SendError> {
     }
 }
 
+/// Coupé : les jours jusqu'à aujourd'hui ne seront jamais envoyés, même rallumé plus tard.
+fn skip_while_off(dir: &Path, now: u64) {
+    if notice_time(dir).is_some() {
+        if let Err(e) = mark_through(dir, &day_of(now)) {
+            eprintln!("[McpHub][TELEMETRY] state not saved: {}", e);
+        }
+    }
+}
+
 /// Une passe : jours en attente envoyés du plus ancien au plus récent, arrêt au premier échec.
 async fn run_cycle() {
     let dir = crate::instance::hub_dir();
     let now = unix_now();
     if state().is_err() {
-        // Coupé : les jours passés pendant ce temps ne seront jamais envoyés.
-        if notice_time(&dir).is_some() {
-            if let Err(e) = mark_through(&dir, &day_of(now)) {
-                eprintln!("[McpHub][TELEMETRY] state not saved: {}", e);
-            }
-        }
+        skip_while_off(&dir, now);
         return;
     }
     let Some(notice) = ensure_notice(&dir, now) else {
@@ -871,8 +883,12 @@ pub fn spawn_daemon_task() {
     if dev_build() || crate::instance::current().name.is_some() {
         return;
     }
-    if state().is_ok() {
-        ensure_notice(&crate::instance::hub_dir(), unix_now());
+    let dir = crate::instance::hub_dir();
+    match state() {
+        Ok(()) => {
+            ensure_notice(&dir, unix_now());
+        }
+        Err(_) => skip_while_off(&dir, unix_now()),
     }
     tokio::spawn(async {
         tokio::time::sleep(FIRST_ATTEMPT).await;
