@@ -988,7 +988,7 @@ Profiles decide what each client may see and call: `servers` and `excludeServers
 
 ### 🔒 Privacy and usage reports
 
-Once a day the daemon sends an anonymous report: counts of calls, errors, cache hits, refusals and average duration per well-known public server (every other server pooled as `other`), the McpHub version, OS, a random id and crash locations in McpHub's code. Never arguments, results, prompts, paths, names or error text. Nothing is sent until 24 hours after the notice the daemon prints the first time. `McpHub telemetry show` prints the exact next report; `McpHub telemetry off`, the dashboard switch, `"telemetry": false` in the settings, `MCPHUB_TELEMETRY=0` or `DO_NOT_TRACK=1` turn it off. Every field, the retention (13 months) and the receiver are in [PRIVACY.md](PRIVACY.md).
+Once a day the daemon sends an anonymous report: counts of calls, errors, cache hits, refusals and average duration per well-known public server (every other server pooled as `other`), the McpHub version, OS, a random id and crash locations in McpHub's code. Never arguments, results, prompts, paths, names or error text. Nothing is sent until 24 hours after the notice the daemon prints the first time. `McpHub telemetry show` prints the exact next report; `McpHub telemetry off`, the dashboard switch, `"telemetry": false` in the settings, or `MCPHUB_TELEMETRY=0` / `DO_NOT_TRACK=1` in the daemon's environment (not just your shell) turn it off. Every field, the retention (13 months) and the receiver are in [PRIVACY.md](PRIVACY.md).
 
 ## 🧰 CLI
 

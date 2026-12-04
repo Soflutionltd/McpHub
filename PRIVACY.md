@@ -16,7 +16,7 @@ One report per complete UTC day, as one JSON object (schema version 1):
 | `version` | The McpHub version, for example `5.21.0`. |
 | `os`, `arch` | `macos`, `linux`, `windows` or `other`; `x86_64`, `aarch64` or `other`. |
 | `enabledServers` | How many servers are enabled in your configuration. A number only. |
-| `servers` | For that day, per server: `calls`, `errors`, `cached` (answers served from the response cache), `denied` (calls refused by a rule or a confirmation) and `avgMs` (average duration). A server is named only when its name is a well-known public service listed in McpHub's brand icons (`github`, `stripe`, `supabase`…). Every other server, including any server you named yourself, is pooled under `other`. Tenant suffixes (`server@client`) are removed. |
+| `servers` | For that day, per server: `calls`, `errors`, `cached` (answers served from the response cache), `denied` (calls refused by a rule or a confirmation) and `avgMs` (average duration). A server is named only when its name is one of the well-known public services listed in McpHub's brand icons (`github`, `stripe`, `supabase`…, the list is in `static/brands.js`). Every other server name is pooled under `other`, so a name you made up is never sent unless it happens to be one of those public names. Tenant suffixes (`server@client`) are removed. |
 | `client` | Counters of the McpHub Node client for that day: `calls` (tool calls) and `bootstrapCalls` (conversations started). |
 | `clients` | Which agent apps made calls that day, mapped to a fixed list: `claude-code`, `claude-desktop`, `cursor`, `codex`, `windsurf`, `vscode`, `zed` or `other`. Absent when none was recorded. |
 | `panics` | Where McpHub crashed that day, if it did: source file of McpHub or of a library it uses, line, and count (at most 20 entries). Never the crash message. Paths from your machine are cut down to the library's own path, or to the file name. |
@@ -59,7 +59,8 @@ and drops it if anything else is in it.
   never a named instance (`MCPHUB_INSTANCE`), never a development build.
 - The first attempt comes 10 minutes after the daemon starts, then every 6 hours. Each complete
   day is sent once; days not sent yet wait, at most the 7 most recent, older ones are dropped. When
-  the daemon finds reports off, every day up to that point is marked as never to be sent.
+  the daemon finds reports off (at its start or at an attempt), every day up to that point is
+  marked as never to be sent.
 - Reports go by HTTPS to `https://telemetry.soflution.com/v1/mcphub`, a Cloudflare Worker run by
   Soflution (source in [`telemetry-worker/`](telemetry-worker/)). A failure is retried at the next
   attempt and never slows or affects a tool call.
@@ -80,8 +81,14 @@ Any one of these is enough:
   `~/.McpHub/config.json`, with a backup of the previous file);
 - the **Anonymous usage reports** switch in the dashboard (Settings, Protection);
 - `"settings": { "telemetry": false }` in `~/.McpHub/config.json`;
-- the environment variable `MCPHUB_TELEMETRY=0` (or `false`, `off`) for the daemon;
-- the environment variable `DO_NOT_TRACK=1` (any value other than empty or `0`).
+- the environment variable `MCPHUB_TELEMETRY=0` (or `false`, `off`) in the daemon's environment;
+- the environment variable `DO_NOT_TRACK=1` (any value other than empty or `0`) in the daemon's
+  environment.
+
+The daemon started at login (launchd, systemd) does not read your shell profile: a variable
+exported in `.zshrc` reaches `McpHub telemetry status` in that terminal but not the daemon. Set it
+in the service's environment (for example `launchctl setenv DO_NOT_TRACK 1`, then restart the
+daemon), or use `McpHub telemetry off`, which needs nothing else.
 
 The setting is a protected setting: only you can change it, from the dashboard page or the
 command line. An agent connected to McpHub cannot turn reports back on.
