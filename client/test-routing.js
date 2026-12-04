@@ -16,7 +16,8 @@ import {
   readsInstructions,
   routingLead,
   routingServers,
-  routingTextLimit
+  routingTextLimit,
+  toolNamesPerServer
 } from './routing.js';
 
 const bytes = (text) => Buffer.byteLength(text);
@@ -102,6 +103,34 @@ const accentedTable = lines(routingLead, 'notes: carnets et mémos');
 assert.equal(buildRoutingTable(accented, bytes(accentedTable)), accentedTable);
 assert.equal(buildRoutingTable(accented, accentedTable.length), lines(routingLead, 'Connected: notes.'));
 
+// Tool names fill the room left, one per described server in turn, by name; never on a server
+// with no intent, never more than toolNamesPerServer, never past the budget.
+const withTools = [
+  { name: 'pdf', intent: 'PDF files', tools: ['pdf_merge', 'pdf_split', 'a', 'b', 'c', 'd', 'e'] },
+  { name: 'db', intent: 'SQL', tools: ['execute_sql'] },
+  { name: 'plain', tools: ['hidden_tool'] }
+];
+const roomy = buildRoutingTable(withTools, 2000);
+assert.equal(
+  roomy,
+  lines(
+    routingLead,
+    'db: SQL (tools: execute_sql)',
+    `pdf: PDF files (tools: pdf_merge, pdf_split, a, b, ${'c'})`,
+    'Also connected: plain.'
+  )
+);
+assert.equal(toolNamesPerServer, 5);
+const bare = lines(routingLead, 'db: SQL', 'pdf: PDF files', 'Also connected: plain.');
+assert.equal(buildRoutingTable(withTools, bytes(bare)), bare);
+// Room for one name: the first server by name gets it.
+const oneName = lines(routingLead, 'db: SQL (tools: execute_sql)', 'pdf: PDF files', 'Also connected: plain.');
+assert.equal(buildRoutingTable(withTools, bytes(oneName)), oneName);
+assert.equal(
+  buildRoutingTable(withTools, bytes(oneName) + bytes(' (tools: pdf_merge)')),
+  lines(routingLead, 'db: SQL (tools: execute_sql)', 'pdf: PDF files (tools: pdf_merge)', 'Also connected: plain.')
+);
+
 // --- What config.json gives ------------------------------------------------------------------
 
 assert.equal(intentOf({ intent: '  web search  ' }), 'web search');
@@ -123,13 +152,14 @@ const hubConfig = {
   }
 };
 const usageOf = (name) => ({ supabase: 12 })[name] ?? 0;
-assert.deepEqual(routingServers(hubConfig, (name) => name !== 'secret', usageOf), [
-  { name: 'supabase', intent: 'Postgres databases', calls: 12 },
-  { name: 'exa', intent: undefined, calls: 0 }
+const toolsOf = (name) => ({ supabase: ['execute_sql', 'list_tables'] })[name] ?? [];
+assert.deepEqual(routingServers(hubConfig, (name) => name !== 'secret', usageOf, toolsOf), [
+  { name: 'supabase', intent: 'Postgres databases', calls: 12, tools: ['execute_sql', 'list_tables'] },
+  { name: 'exa', intent: undefined, calls: 0, tools: [] }
 ]);
-// The other key the daemon reads, and a config without servers.
+// The other key the daemon reads, and a config without servers; no tool list: none named.
 assert.deepEqual(routingServers({ servers: { exa: { command: 'x' } } }, () => true, usageOf), [
-  { name: 'exa', intent: undefined, calls: 0 }
+  { name: 'exa', intent: undefined, calls: 0, tools: [] }
 ]);
 for (const empty of [{}, undefined, { mcpServers: [] }, { mcpServers: 'none' }]) {
   assert.deepEqual(routingServers(empty, () => true, usageOf), []);
@@ -223,13 +253,13 @@ const callDescription = async (client) =>
 const openTable = lines(
   routingLead,
   'deepcrawl: crawl a site and extract its pages',
-  'supabase: Postgres databases: SQL, migrations, logs',
+  'supabase: Postgres databases: SQL, migrations, logs (tools: execute_sql)',
   'Also connected: exa.'
 );
 const acmeTable = lines(
   routingLead,
   'acme-crm: customer records of Acme',
-  'supabase: Postgres databases: SQL, migrations, logs'
+  'supabase: Postgres databases: SQL, migrations, logs (tools: execute_sql)'
 );
 
 const connections = [];

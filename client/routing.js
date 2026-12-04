@@ -10,6 +10,11 @@ export const routingTextLimit = 2000;
 // Longueur maximale d'un `intent`, même règle que le démon (src/routing.rs).
 export const intentMaxChars = 100;
 
+// Noms d'outils ajoutés, au plus, à la ligne d'un serveur décrit : les premiers qu'il liste.
+// Un agent qui lit « pdf_merge » sait que la fusion est là ; une description générale ne le
+// lui dit pas toujours.
+export const toolNamesPerServer = 5;
+
 export const routingLead =
   'Servers connected through McpHub, called with mcphub_call. When one covers the task, use it instead of a built-in web tool or a CLI. If none seems to, run mcphub_search before concluding that a capability is missing.';
 
@@ -43,16 +48,20 @@ export function intentOf(entry) {
 }
 
 /**
- * La table d'aiguillage de `servers` (`{ name, intent, calls }`), en `budget` octets au plus :
- * une ligne `serveur: à quoi il sert` par serveur décrit, puis le nom des autres. Quand tout ne
- * tient pas, les serveurs les plus appelés ne gardent que leur nom, puis sortent de la liste, et
- * la table dit combien manquent. Aucun serveur, ou une place trop petite : chaîne vide.
+ * La table d'aiguillage de `servers` (`{ name, intent, calls, tools }`), en `budget` octets au
+ * plus : une ligne `serveur: à quoi il sert` par serveur décrit, puis le nom des autres. Quand
+ * tout ne tient pas, les serveurs les plus appelés ne gardent que leur nom, puis sortent de la
+ * liste, et la table dit combien manquent. La place qui reste donne aux serveurs décrits les
+ * noms de leurs premiers outils, un à la fois chacun à leur tour, par nom. Aucun serveur, ou une
+ * place trop petite : chaîne vide.
  */
 export function buildRoutingTable(servers, budget) {
-  const known = servers.map(({ name, intent, calls }) => ({
+  const known = servers.map(({ name, intent, calls, tools }) => ({
     name,
     intent,
-    calls: Number.isFinite(calls) && calls > 0 ? calls : 0
+    calls: Number.isFinite(calls) && calls > 0 ? calls : 0,
+    tools: Array.isArray(tools) ? tools.slice(0, toolNamesPerServer) : [],
+    shown: 0
   }));
   const described = known.filter((server) => server.intent).sort(byName);
   const named = known.filter((server) => !server.intent).sort(byName);
@@ -63,7 +72,7 @@ export function buildRoutingTable(servers, budget) {
     const more = left > 0 ? `${names ? ' and ' : ''}${left} more (mcphub_status lists them all)` : '';
     return [
       routingLead,
-      ...described.map((server) => `${server.name}: ${server.intent}`),
+      ...described.map((server) => `${server.name}: ${server.intent}${toolsNote(server)}`),
       names || more ? `${described.length > 0 ? 'Also connected' : 'Connected'}: ${names}${more}.` : ''
     ]
       .filter(Boolean)
@@ -84,7 +93,21 @@ export function buildRoutingTable(servers, budget) {
       return '';
     }
   }
+  for (let grew = true; grew; ) {
+    grew = false;
+    for (const server of described) {
+      if (server.shown >= server.tools.length) continue;
+      server.shown += 1;
+      if (bytes(render()) > budget) server.shown -= 1;
+      else grew = true;
+    }
+  }
   return render();
+}
+
+function toolsNote(server) {
+  if (server.shown === 0) return '';
+  return ` (tools: ${server.tools.slice(0, server.shown).join(', ')})`;
 }
 
 // Le hub listé sous son nom dans sa propre config n'est pas un serveur. Le démon l'écarte
@@ -93,9 +116,10 @@ const selfNames = new Set(['mcphub', 'mcp-hub', 'mcp-on-demand']);
 
 /**
  * Les serveurs de la table, lus dans config.json : ceux qui sont activés et que `visible`
- * laisse passer, avec leur nombre d'appels (`callsOf`, d'après les statistiques d'usage).
+ * laisse passer, avec leur nombre d'appels (`callsOf`, d'après les statistiques d'usage) et le
+ * nom de leurs outils dans l'ordre où ils les listent (`toolsOf`, d'après le cache des schémas).
  */
-export function routingServers(config, visible, callsOf) {
+export function routingServers(config, visible, callsOf, toolsOf = () => []) {
   const servers = config?.mcpServers ?? config?.servers ?? {};
   if (servers === null || typeof servers !== 'object' || Array.isArray(servers)) return [];
   return Object.entries(servers)
@@ -108,7 +132,12 @@ export function routingServers(config, visible, callsOf) {
         entry.disabled !== true &&
         visible(name)
     )
-    .map(([name, entry]) => ({ name, intent: intentOf(entry), calls: callsOf(name) }));
+    .map(([name, entry]) => ({
+      name,
+      intent: intentOf(entry),
+      calls: callsOf(name),
+      tools: toolsOf(name)
+    }));
 }
 
 // Claude Code montre à son modèle les instructions d'un serveur dans chaque conversation : la

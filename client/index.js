@@ -2149,10 +2149,18 @@ async function readRoutingEntries() {
     for (const [server, entry] of Object.entries((await readUsageTotals()).byServer)) {
       calls.set(serverKey(server), (calls.get(serverKey(server)) ?? 0) + countOf(entry?.calls));
     }
+    const schemas = await readSchemaServers().catch((error) => {
+      if (error.code !== 'ENOENT') logLine(`routing table: tool names left out, ${errorMessage(error)}`);
+      return {};
+    });
     return routingServers(
       config,
       serverVisibility(projectConfig, process.cwd()),
-      (name) => calls.get(serverKey(name)) ?? 0
+      (name) => calls.get(serverKey(name)) ?? 0,
+      (name) =>
+        (Array.isArray(schemas[name]) ? schemas[name] : [])
+          .map((tool) => tool?.name)
+          .filter((toolName) => typeof toolName === 'string' && toolName !== '')
     );
   } catch (error) {
     if (error.code !== 'ENOENT') logLine(`routing table: left out, ${errorMessage(error)}`);
