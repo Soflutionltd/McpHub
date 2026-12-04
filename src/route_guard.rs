@@ -364,50 +364,47 @@ fn is_redirection(bytes: &[u8], i: usize) -> bool {
         || bytes[i] == b'&' && next == Some(b'>')
 }
 
-/// Mots d'une commande (hors guillemets), avec leur position de début.
-fn words(command: &str) -> Vec<(usize, String)> {
-    let bytes = command.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
-        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= bytes.len() {
-            break;
-        }
-        let start = i;
-        let mut word = String::new();
-        let (mut single, mut double) = (false, false);
-        while i < bytes.len() && (single || double || !bytes[i].is_ascii_whitespace()) {
-            let c = bytes[i];
-            match c {
-                b'\'' if !double => single = !single,
-                b'"' if !single => double = !double,
-                b'\\' if !single && i + 1 < bytes.len() => {
-                    i += 1;
-                    word.push(bytes[i] as char);
-                }
-                _ => {
-                    let len = utf8_len(c);
-                    word.push_str(&command[i..(i + len).min(bytes.len())]);
-                    i += len - 1;
-                }
-            }
-            i += 1;
-        }
-        out.push((start, word));
-    }
-    out
+/// Un mot d'une commande : sa fin dans le texte (octets, toujours sur une limite de
+/// caractère) et sa valeur sans guillemets ni barres obliques inverses.
+struct Word {
+    end: usize,
+    text: String,
 }
 
-fn utf8_len(first: u8) -> usize {
-    match first {
-        0xF0..=0xFF => 4,
-        0xE0..=0xEF => 3,
-        0xC0..=0xDF => 2,
-        _ => 1,
+/// Mots d'une commande, séparés par les blancs hors guillemets. Lu caractère par caractère :
+/// jamais coupé au milieu d'un caractère de plusieurs octets.
+fn words(command: &str) -> Vec<Word> {
+    let mut out = Vec::new();
+    let mut chars = command.char_indices().peekable();
+    while let Some(&(start, c)) = chars.peek() {
+        if c.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        let mut text = String::new();
+        let (mut single, mut double) = (false, false);
+        let mut end = start;
+        while let Some(&(at, c)) = chars.peek() {
+            if !single && !double && c.is_whitespace() {
+                break;
+            }
+            chars.next();
+            end = at + c.len_utf8();
+            match c {
+                '\'' if !double => single = !single,
+                '"' if !single => double = !double,
+                '\\' if !single => {
+                    if let Some((at, escaped)) = chars.next() {
+                        end = at + escaped.len_utf8();
+                        text.push(escaped);
+                    }
+                }
+                _ => text.push(c),
+            }
+        }
+        out.push(Word { end, text });
     }
+    out
 }
 
 /// `NOM=valeur` en tête de commande.
@@ -424,11 +421,12 @@ fn is_assignment(word: &str) -> bool {
 fn command_subject(command: &str) -> Option<String> {
     let command = command.trim_start_matches(['(', '{', ' ', '\t']);
     let words = words(command);
+    let text = |at: usize| words.get(at).map(|w| w.text.as_str());
     let mut at = 0;
     loop {
-        let (_, word) = words.get(at)?;
-        let next = words.get(at + 1).map(|(_, w)| w.as_str());
-        let skip = match word.as_str() {
+        let word = text(at)?;
+        let next = text(at + 1);
+        let skip = match word {
             w if is_assignment(w) => 1,
             "sudo" | "time" | "env" | "npx" | "bunx" | "pnpx" | "exec" | "nohup" => 1,
             "pnpm" | "yarn" if next == Some("dlx") => 2,
@@ -442,32 +440,14 @@ fn command_subject(command: &str) -> Option<String> {
         }
         at += skip;
     }
-    let (start, program) = &words[at];
-    let next = words.get(at + 1).map(|(_, w)| w.as_str());
-    match program.as_str() {
+    let program = &words[at];
+    match program.text.as_str() {
         "which" | "type" => return None,
-        "command" if matches!(next, Some("-v" | "-V")) => return None,
+        "command" if matches!(text(at + 1), Some("-v" | "-V")) => return None,
         _ => {}
     }
-    let name = program.rsplit('/').next().unwrap_or(program);
-    let rest = &command[start + raw_word_len(&command[*start..])..];
-    Some(format!("{}{}", name, rest))
-}
-
-/// Longueur, dans le texte d'origine, du mot qui commence `text` (guillemets compris).
-fn raw_word_len(text: &str) -> usize {
-    let bytes = text.as_bytes();
-    let (mut i, mut single, mut double) = (0, false, false);
-    while i < bytes.len() && (single || double || !bytes[i].is_ascii_whitespace()) {
-        match bytes[i] {
-            b'\'' if !double => single = !single,
-            b'"' if !single => double = !double,
-            b'\\' if !single => i += 1,
-            _ => {}
-        }
-        i += 1;
-    }
-    i.min(bytes.len())
+    let name = program.text.rsplit('/').next().unwrap_or(&program.text);
+    Some(format!("{}{}", name, &command[program.end..]))
 }
 
 // ─── Serveurs visibles depuis le dossier ─────────────────────────────────
@@ -1098,6 +1078,7 @@ mod tests {
         );
         assert_eq!(bash("(cd site && wrangler deploy)"), ["cf-orchestrator"]);
         assert_eq!(bash("wrangler deploy 2>&1 | tail -5"), ["cf-orchestrator"]);
+        assert_eq!(bash("\"wrangler\" deploy"), ["cf-orchestrator"]);
         assert_eq!(
             bash_commands("a 2>&1 | b &> log && c >| f"),
             ["a 2>&1", "b &> log", "c >| f"]
@@ -1115,6 +1096,24 @@ mod tests {
         assert!(bash("type npm").is_empty());
         assert!(bash("wrangler whoami").is_empty());
         assert!(bash("pnpm install").is_empty());
+    }
+
+    #[test]
+    fn caracteres_de_plusieurs_octets_jamais_coupes() {
+        for line in [
+            "echo \\é",
+            "echo \\\u{1F600} && é=1 wrangler deploy",
+            "\\é\\",
+            "printf 'é' | ü\\ ö \"ß\" \\",
+            "日本 \\語 'x\u{1F600}' \"\u{1F600}\\\u{1F600}\"",
+            "\\",
+            "'unterminated é",
+        ] {
+            let _ = bash_commands(line);
+        }
+        assert_eq!(bash_commands("echo \\é"), ["echo \\é"]);
+        assert_eq!(bash("é=1 wrangler deploy"), Vec::<String>::new());
+        assert_eq!(bash("X=é wrangler deploy"), ["cf-orchestrator"]);
     }
 
     #[test]
