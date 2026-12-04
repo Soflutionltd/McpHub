@@ -887,6 +887,8 @@ try {
   // A pinned argument left out is neither refused nor filled in: the call goes as written.
   assert.equal(text(await pinnedCall('weather', 'forecast', { city: 'Lyon' })), 'done forecast');
   assert.deepEqual(sentTo('forecast').at(-1).arguments, { city: 'Lyon' });
+  // The daemon is told which arguments are pinned, so it never renames an unknown one onto them.
+  assert.deepEqual(sentTo('forecast').at(-1)._mcphub_context.pinned_arguments, ['region', 'units']);
   assert.equal(text(await pinnedCall('weather', 'forecast', { region: null })), 'done forecast');
   const forecasts = sentTo('forecast').length;
   const otherRegion = await pinnedCall('weather', 'forecast', { region: 'us' });
