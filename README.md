@@ -25,6 +25,15 @@
   and your servers run <b>once, sandboxed</b>, shared by Cursor, Claude, Windsurf and VS Code.
 </p>
 
+**Quick start** (macOS and Linux): install the binary, then connect Claude Code, Cursor and the Claude desktop app in one step.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Soflutionltd/McpHub/main/get.sh | bash
+~/.local/bin/McpHub setup
+```
+
+In the Claude desktop app, without a terminal: install [`mcphub.mcpb`](https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb). Details and other paths in [Install](#-install).
+
 <p align="center">
   <a href="#-install">Install</a> ·
   <a href="#-connect-your-editor">Connect your editor</a> ·
