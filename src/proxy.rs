@@ -7689,6 +7689,7 @@ done
                         "api_request".to_string(),
                         "screenshots upload submit review".to_string(),
                     )]),
+                    routes: Vec::new(),
                 },
             )]),
             audit: crate::audit::AuditConfig {

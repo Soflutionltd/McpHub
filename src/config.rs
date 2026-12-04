@@ -1146,6 +1146,24 @@ mod tests {
         assert_eq!(plain.servers, routed.servers);
         let error = with(json!({ "command": "x", "intent": 42 })).unwrap_err();
         assert!(error.contains("web : intent"), "{}", error);
+        // Une règle `routes` mal écrite refuse la config, serveur nommé.
+        let error = with(json!({
+            "command": "x",
+            "routes": [{ "tool": "Bash", "match": "wrangler (deploy" }]
+        }))
+        .unwrap_err();
+        assert!(
+            error.contains("web : routes[0].match n'est pas une expression valide"),
+            "{}",
+            error
+        );
+        let routes = with(json!({
+            "command": "x",
+            "routes": [{ "tool": "Bash", "match": "wrangler\\s+deploy" }]
+        }))
+        .expect("config valide");
+        assert_eq!(routes.routing["web"].routes.len(), 1);
+        assert_eq!(plain.servers, routes.servers);
     }
 
     #[test]

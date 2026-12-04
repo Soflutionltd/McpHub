@@ -31,6 +31,9 @@ toml_edit = { version = "0.25.21", default-features = false, features = ["parse"
 # Accès distant par relais : WebSocket sortant (rustls, même fournisseur que reqwest).
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Garde d'aiguillage (`routes` de config.json) : expressions écrites par l'utilisateur, sans
+# retour arrière (temps linéaire, un motif ne peut pas bloquer le hook).
+regex = "1.13.2"
 
 # Notifications natives de Windows et Linux ; macOS passe par osascript (health.rs).
 [target.'cfg(not(target_os = "macos"))'.dependencies]
