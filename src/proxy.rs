@@ -3819,8 +3819,9 @@ impl ProxyServer {
                 let guesses: Vec<String> = unknown
                     .iter()
                     .filter_map(|name| {
-                        closest_argument(name, &accepted)
-                            .map(|guess| format!("'{}' for '{}'", guess, name))
+                        let guesses = closest_argument(name, &accepted);
+                        (!guesses.is_empty())
+                            .then(|| format!("{} for '{}'", or_list(&guesses), name))
                     })
                     .collect();
                 let message = format!(
@@ -5284,28 +5285,46 @@ const ARGUMENT_FAMILIES: &[&[&str]] = &[
     &["id", "identifier", "key", "name"],
 ];
 
-/// L'argument accepté qu'un agent voulait sans doute écrire à la place de `name` : le seul
-/// qui en est à une ou deux fautes de frappe, sinon le seul de la même famille de noms.
-/// Aucun, ou plusieurs : rien n'est proposé (l'agent lit la liste des arguments acceptés).
-fn closest_argument(name: &str, accepted: &[String]) -> Option<String> {
+/// Les arguments acceptés qu'un agent voulait sans doute écrire à la place de `name` : le seul
+/// qui en est à une ou deux fautes de frappe, sinon ceux de la même famille de noms (`path` →
+/// `directory` et `project`), sinon toutes les fautes de frappe possibles. Vide : rien à
+/// proposer (l'agent lit la liste des arguments acceptés). Plusieurs : ambigu, tous nommés.
+fn closest_argument(name: &str, accepted: &[String]) -> Vec<String> {
     let lower = name.to_lowercase();
-    let only = |found: Vec<&String>| (found.len() == 1).then(|| found[0].clone());
-    let typo = accepted
+    let typo: Vec<String> = accepted
         .iter()
         .filter(|candidate| crate::child::edit_distance(&candidate.to_lowercase(), &lower) <= 2)
+        .cloned()
         .collect();
-    if let Some(guess) = only(typo) {
-        return Some(guess);
+    if typo.len() == 1 {
+        return typo;
     }
-    let family = ARGUMENT_FAMILIES
+    let family: Vec<String> = ARGUMENT_FAMILIES
         .iter()
-        .find(|family| family.contains(&lower.as_str()))?;
-    only(
-        accepted
-            .iter()
-            .filter(|candidate| family.contains(&candidate.to_lowercase().as_str()))
-            .collect(),
-    )
+        .find(|family| family.contains(&lower.as_str()))
+        .map(|family| {
+            accepted
+                .iter()
+                .filter(|candidate| family.contains(&candidate.to_lowercase().as_str()))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    if family.is_empty() {
+        typo
+    } else {
+        family
+    }
+}
+
+/// « 'a' », « 'a' or 'b' », « 'a', 'b' or 'c' » : les candidats d'une suggestion.
+fn or_list(names: &[String]) -> String {
+    let quoted: Vec<String> = names.iter().map(|n| format!("'{}'", n)).collect();
+    match quoted.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} or {}", rest.join(", "), last),
+        Some((last, _)) => last.clone(),
+        None => String::new(),
+    }
 }
 
 /// Arguments reçus que le schéma de l'outil ne déclare pas. Vide dès que le schéma ne permet
@@ -5988,30 +6007,51 @@ mod tests {
     #[test]
     fn l_argument_le_plus_proche_est_propose() {
         let accepted = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<String>>();
         assert_eq!(
             closest_argument("path", &accepted(&["project"])),
-            Some("project".into())
+            names(&["project"])
         );
+        // Plusieurs arguments de la même famille : tous nommés, dans l'ordre du schéma.
         assert_eq!(
             closest_argument("Path", &accepted(&["all", "directory", "project"])),
-            None
+            names(&["directory", "project"])
         );
         assert_eq!(
             closest_argument("qeury", &accepted(&["query", "limit"])),
-            Some("query".into())
+            names(&["query"])
         );
         assert_eq!(
             closest_argument("max_results", &accepted(&["query", "limit"])),
-            Some("limit".into())
+            names(&["limit"])
         );
-        assert_eq!(
-            closest_argument("url", &accepted(&["query", "limit"])),
-            None
-        );
+        assert!(closest_argument("url", &accepted(&["query", "limit"])).is_empty());
         assert_eq!(
             closest_argument("colour", &accepted(&["color", "size"])),
-            Some("color".into())
+            names(&["color"])
         );
+        // Une faute de frappe unique l'emporte sur la famille.
+        assert_eq!(
+            closest_argument("projet", &accepted(&["directory", "project"])),
+            names(&["project"])
+        );
+        // Deux fautes de frappe possibles, pas de famille : les deux.
+        assert_eq!(
+            closest_argument("cat", &accepted(&["cap", "car"])),
+            names(&["cap", "car"])
+        );
+    }
+
+    #[test]
+    fn les_candidats_sont_lus_comme_une_alternative() {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<String>>();
+        assert_eq!(or_list(&names(&["project"])), "'project'");
+        assert_eq!(
+            or_list(&names(&["directory", "project"])),
+            "'directory' or 'project'"
+        );
+        assert_eq!(or_list(&names(&["a", "b", "c"])), "'a', 'b' or 'c'");
+        assert_eq!(or_list(&[]), "");
     }
 
     #[tokio::test]
