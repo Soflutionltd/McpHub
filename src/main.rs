@@ -38,6 +38,7 @@ mod route_engine;
 mod route_guard;
 mod routing;
 mod sandbox;
+mod savings;
 mod search;
 mod server_admin;
 mod server_permissions;
@@ -345,6 +346,7 @@ async fn cmd_serve() {
     proxy.init().await;
     update::spawn_daemon_tasks(proxy.clone());
     telemetry::spawn_daemon_task();
+    savings::spawn_daemon_task();
     eprintln!(
         "[McpHub][SERVE] Ready. Waiting for SSE connections on http://127.0.0.1:{}/sse",
         instance::port()

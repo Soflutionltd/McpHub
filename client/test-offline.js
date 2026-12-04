@@ -1580,6 +1580,13 @@ try {
     // Earlier searches of this run, in the same home, are counted too.
     assert.ok(today.searches.count >= windows.length, String(today.searches.count));
     assert.ok(today.searches.tokens > 0);
+    // Each window is a session of its own: each names the servers it called, and only those.
+    const windowSessions = Object.values(today.sessions).filter((servers) => servers.includes('windows'));
+    assert.ok(windowSessions.length >= windows.length, String(windowSessions.length));
+    assert.ok(windowSessions.every((servers) => new Set(servers).size === servers.length));
+    assert.ok(!Object.values(today.sessions).some((servers) => servers.includes('mcphub_run')));
+    // What McpHub's own tools cost in the catalog, as tools/list describes them.
+    assert.ok(today.hubCatalog.fullBytes > today.hubCatalog.nameBytes && today.hubCatalog.nameBytes > 0);
   } finally {
     await Promise.all(windows.map((window) => window.close()));
   }

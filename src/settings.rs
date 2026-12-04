@@ -172,12 +172,19 @@ fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
                 Some(text) if text.chars().count() <= 80 => Ok(()),
                 _ => Err(invalid("stats.model must be a short text")),
             }),
-            "inputPricePerMTok" => Some(match field.as_f64() {
-                Some(price) if (0.0..=1_000.0).contains(&price) => Ok(()),
-                _ => Err(invalid(
-                    "stats.inputPricePerMTok must be a number between 0 and 1000",
-                )),
-            }),
+            "inputPricePerMTok" | "cacheWritePricePerMTok" | "cacheReadPricePerMTok" => {
+                Some(match field.as_f64() {
+                    Some(price) if (0.0..=1_000.0).contains(&price) => Ok(()),
+                    _ => Err(invalid(format!(
+                        "stats.{} must be a number between 0 and 1000",
+                        name
+                    ))),
+                })
+            }
+            // Savings: in euros on the API, in tokens on a subscription (no price per token).
+            "billing" => Some(one_of("stats.billing", field, &["api", "subscription"])),
+            // Turns in a conversation, on average: how often its catalog is read again.
+            "turnsPerConversation" => Some(integer("stats.turnsPerConversation", field, 1, 500)),
             _ => None,
         }),
         "registry" => object(key, value, |name, field| match name {
@@ -464,6 +471,10 @@ pub fn view(config: &Value) -> Result<Value, String> {
         "stats": {
             "model": settings.pointer("/stats/model"),
             "inputPricePerMTok": settings.pointer("/stats/inputPricePerMTok"),
+            "cacheWritePricePerMTok": settings.pointer("/stats/cacheWritePricePerMTok"),
+            "cacheReadPricePerMTok": settings.pointer("/stats/cacheReadPricePerMTok"),
+            "billing": settings.pointer("/stats/billing"),
+            "turnsPerConversation": settings.pointer("/stats/turnsPerConversation"),
         },
         "securityKeys": SECURITY_KEYS,
     }))
@@ -714,10 +725,24 @@ mod tests {
         let mut cfg = config(json!({}));
         assert_eq!(
             view(&cfg).unwrap()["stats"],
-            json!({"model": null, "inputPricePerMTok": null})
+            json!({
+                "model": null,
+                "inputPricePerMTok": null,
+                "cacheWritePricePerMTok": null,
+                "cacheReadPricePerMTok": null,
+                "billing": null,
+                "turnsPerConversation": null,
+            })
         );
         assert!(!SECURITY_KEYS.contains(&"stats"));
-        let patch = json!({"stats": {"model": "Claude Sonnet 5.5", "inputPricePerMTok": 2.5}});
+        let patch = json!({"stats": {
+            "model": "Claude Sonnet 5.5",
+            "inputPricePerMTok": 2,
+            "cacheWritePricePerMTok": 2.5,
+            "cacheReadPricePerMTok": 0.1,
+            "billing": "api",
+            "turnsPerConversation": 20,
+        }});
         assert_eq!(apply(&mut cfg, &patch, false).unwrap(), ["stats"]);
         assert_eq!(view(&cfg).unwrap()["stats"], patch["stats"]);
         for patch in [
@@ -725,6 +750,10 @@ mod tests {
             json!({"stats": {"inputPricePerMTok": 1001}}),
             json!({"stats": {"inputPricePerMTok": "2"}}),
             json!({"stats": {"model": 3}}),
+            json!({"stats": {"cacheReadPricePerMTok": -0.1}}),
+            json!({"stats": {"billing": "free"}}),
+            json!({"stats": {"turnsPerConversation": 0}}),
+            json!({"stats": {"turnsPerConversation": 2.5}}),
             json!({"stats": {"currency": "EUR"}}),
         ] {
             assert_eq!(apply(&mut cfg, &patch, false).unwrap_err().status, 400);

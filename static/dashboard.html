@@ -768,6 +768,31 @@
       <button type="button" role="tab" id="stats-tab-usage" aria-selected="true" aria-controls="stats-usage" onclick="statsSetTab('usage')">Usage</button>
       <button type="button" role="tab" id="stats-tab-measures" aria-selected="false" aria-controls="stats-measures" onclick="statsSetTab('measures')">Measures</button>
       <button type="button" role="tab" id="stats-tab-failures" aria-selected="false" aria-controls="stats-failures" onclick="statsSetTab('failures')">Failures</button>
+      <button type="button" role="tab" id="stats-tab-savings" aria-selected="false" aria-controls="stats-savings" onclick="statsSetTab('savings')">Savings</button>
+    </div>
+    <div id="stats-savings" role="tabpanel" aria-labelledby="stats-tab-savings" class="hidden">
+      <p class="lede">What McpHub saved against the same servers connected directly to your agents. The headline is the realistic case: each conversation would have loaded, in full, the servers it actually called. The range runs from Claude Code, which lists tools by name only, to every server loaded in every conversation.</p>
+      <div class="controls">
+        <div class="segmented" role="group" aria-label="Period">
+          <button type="button" data-savings-period="7" aria-checked="false" onclick="savingsSetPeriod(7)">7 days</button>
+          <button type="button" data-savings-period="30" aria-checked="true" onclick="savingsSetPeriod(30)">30 days</button>
+          <button type="button" data-savings-period="90" aria-checked="false" onclick="savingsSetPeriod(90)">90 days</button>
+          <button type="button" data-savings-period="all" aria-checked="false" onclick="savingsSetPeriod('all')">All</button>
+        </div>
+        <label class="note">Billing
+          <select id="savings-billing" class="inp sm" onchange="savingsSave({billing:this.value})">
+            <option value="api">API, in euros</option>
+            <option value="subscription">Subscription, in tokens</option>
+          </select>
+        </label>
+        <label class="note">Model
+          <select id="savings-model" class="inp sm" onchange="statsPickModel(this.value)"></select>
+        </label>
+        <label class="note">Turns per conversation
+          <input id="savings-turns" class="inp sm" style="width:72px" type="number" min="1" max="500" step="1" inputmode="numeric" onchange="savingsTypeTurns(this)">
+        </label>
+      </div>
+      <div id="savings-body"></div>
     </div>
     <div id="stats-failures" role="tabpanel" aria-labelledby="stats-tab-failures" class="hidden">
       <p class="lede">Calls that were well formed but failed on the server's side: an error from the tool, a refused connection, or no answer in time. Grouped by server and cause, so you can see what to fix in McpHub or in the server. The agents' own mistakes are in Measures.</p>
@@ -1154,7 +1179,7 @@ function switchView(view){
   const shown=sectionOf(view);
   [...new Set(VIEWS.map(sectionOf))].forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==shown));
   if(view==='tools')renderTools();
-  if(view==='stats'){fetchStats();fetchMetrics();if(statsTab!=='usage')fetchMeasures()}
+  if(view==='stats'){fetchStats();fetchMetrics();if(statsTab==='measures'||statsTab==='failures')fetchMeasures();if(statsTab==='savings')fetchSavings()}
   if(view==='clients')fetchClients();
   if(view==='remote')fetchRemote();
   if(view==='library'&&!libLoaded)libSearch();
@@ -2770,7 +2795,8 @@ async function fetchMetrics(){
 // ─── Statistics ───
 // Prix d'entrée en dollars par million de jetons, lus le 2026-12-03 sur
 // platform.claude.com/docs/en/about-claude/pricing. Le prix enregistré fait foi, pas cette liste.
-const STATS_MODELS=[['Claude Fable 5.2',8],['Claude Opus 5.5',4],['Claude Sonnet 5.5',2],['Claude Haiku 5.5',0.1]];
+// Name, input, 5-minute cache write and cache read, in $ per million tokens (Anthropic pricing page).
+const STATS_MODELS=[['Claude Fable 5.2',8,10,0.2],['Claude Opus 5.5',4,5,0.2],['Claude Sonnet 5.5',2,2.5,0.1],['Claude Haiku 5.5',0.1,0.125,0.01]];
 const STATS_RUN='mcphub_run';
 let statsData=null,statsError=null,statsPriceError=null,statsPeriod=30,statsChart='calls',statsSort='tokens',statsPrice=null,statsModel=null;
 const statsNum=v=>Number(v)||0;
@@ -2779,12 +2805,6 @@ function money(tokens){
   if(statsPrice===null)return '<span class="muted">-</span>';
   const v=statsNum(tokens)*statsPrice/1e6;
   return v>=100?'$'+count(Math.round(v)):v>=0.005||v===0?'$'+v.toFixed(2):'&lt;$0.01';
-}
-// Jetons que le catalogue complet coûterait à chaque conversation, contre les outils de McpHub.
-function statsCatalogSaved(){
-  if((settings.mode||'discover')!=='discover')return 0;
-  const cost=servers.filter(s=>!s.disabled).reduce((a,s)=>a+(s.schemaTokens||s.tools*80),0);
-  return Math.max(0,cost-920);
 }
 function statsDays(period){
   if(!statsData)return [];
@@ -2824,23 +2844,25 @@ function statsControls(){
   if(document.activeElement!==inp)inp.value=statsPrice===null?'':statsPrice;
   document.querySelectorAll('#view-stats [data-period]').forEach(b=>b.setAttribute('aria-checked',String(b.dataset.period===String(statsPeriod))));
 }
-async function statsSavePrice(model,price){
+// Another model: the cache multipliers Anthropic gives for most models (write 1.25x, read 0.1x).
+async function statsSavePrice(model,price,write=price*1.25,read=price*0.1){
+  const round=n=>Math.round(n*1e6)/1e6;
   try{
-    await api('PUT','/api/settings',{stats:{model,inputPricePerMTok:price}});
-    statsModel=model;statsPrice=price;notify('Saved');
+    await api('PUT','/api/settings',{stats:{model,inputPricePerMTok:price,cacheWritePricePerMTok:round(write),cacheReadPricePerMTok:round(read)}});
+    statsModel=model;statsPrice=price;savingsSettings.write=round(write);savingsSettings.read=round(read);notify('Saved');
   }catch(e){notify(e.message,'danger')}
-  renderStats();renderGrid();
+  renderStats();renderGrid();if(statsTab==='savings')renderSavings();
 }
 function statsPickModel(name){
   const preset=STATS_MODELS.find(m=>m[0]===name);
-  if(preset)return statsSavePrice(preset[0],preset[1]);
+  if(preset)return statsSavePrice(preset[0],preset[1],preset[2],preset[3]);
   if(name==='custom'){const inp=document.getElementById('stats-price');inp.focus();inp.select()}
 }
 function statsTypePrice(input){
   const n=Number(input.value);
   if(input.value===''||!Number.isFinite(n)||n<0||n>1000){notify('A price between 0 and 1000','danger');input.blur();statsControls();return}
   const preset=STATS_MODELS.find(m=>m[1]===n&&m[0]===statsModel);
-  statsSavePrice(preset?preset[0]:'Another model',n);
+  if(preset)statsSavePrice(preset[0],preset[1],preset[2],preset[3]);else statsSavePrice('Another model',n);
 }
 function statsSetPeriod(p){statsPeriod=p;renderStats()}
 function statsSetChart(c){statsChart=c;renderStats()}
@@ -2854,6 +2876,7 @@ async function fetchStats(){
     statsPriceError=v.ok?null:(view.error||('HTTP '+v.status));
     const price=v.ok&&view.stats?view.stats.inputPricePerMTok:null;
     statsPrice=typeof price==='number'?price:null;statsModel=v.ok&&view.stats?view.stats.model:null;
+    if(v.ok&&view.stats)savingsReadSettings(view.stats);
   }catch(e){statsError=e.message}
   renderStats();renderGrid();
 }
@@ -2865,7 +2888,7 @@ function renderStats(){
   const days=statsDays(statsPeriod),perDay=days.map(statsDay),rows=statsByServer(days);
   const sum=k=>perDay.reduce((a,d)=>a+d[k],0);
   const calls=sum('calls'),errors=sum('errors'),tokens=sum('tokens'),shaped=Math.max(0,sum('raw')-tokens),conversations=sum('conversations');
-  const catalog=conversations*statsCatalogSaved(),kept=shaped+catalog;
+  const kept=shaped;
   const used=rows.filter(r=>r.name!==STATS_RUN&&r.calls>0).length,enabled=servers.filter(s=>!s.disabled).length;
   const priced=statsPrice!==null;
   const tiles=`<dl class="stats stats-4">
@@ -2875,7 +2898,7 @@ function renderStats(){
     <div><dt>Conversations</dt><dd>${compact(conversations)}</dd></div>
     <div><dt>Tokens in context</dt><dd>${compact(tokens)}</dd></div>
     <div><dt>Estimated cost</dt><dd>${priced?money(tokens):'<small>choose a model</small>'}</dd></div>
-    <div><dt>Tokens kept out</dt><dd>${compact(kept)}</dd></div>
+    <div><dt>Cut from results</dt><dd>${compact(kept)}</dd></div>
     <div><dt>Estimated saving</dt><dd>${priced?money(kept):'<small>choose a model</small>'}</dd></div>
   </dl>`;
   const key=statsChart,peak=Math.max(1,...perDay.map(d=>d[key]));
@@ -2910,7 +2933,7 @@ function renderStats(){
     :'Tokens are counted from the first call made with this version of the McpHub client; calls come from the audit log.');
   notes.push('Tokens in context: what the results put in the conversation, after McpHub reduced them. Tokens are estimated ('+esc(statsData.tokenMethod)+').');
   notes.push('Cost counts each result once, at the input price. A result stays in the conversation and is read again at each turn, so the real cost is higher. McpHub does not see the rest of the conversation.');
-  notes.push(`Kept out: ${count(Math.round(shaped))} tokens cut from results, and ${count(Math.round(catalog))} for the tool catalog your agents did not load (${plural(conversations,'conversation')}, at today's catalog size).`);
+  notes.push(`Cut from results: ${count(Math.round(shaped))} tokens McpHub kept out of the conversations. What it saves on the tool catalog, against your servers connected directly, is in Savings.`);
   notes.push('Calls made inside a script are counted under their server; only what the script returns reaches the context.');
   box.innerHTML=tiles+chart+'<h2>Servers</h2>'+table+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
@@ -2919,11 +2942,12 @@ function renderStats(){
 let statsTab='usage',measuresPeriod=30,measuresData=null,measuresError=null;
 function statsSetTab(tab){
   statsTab=tab;
-  for(const t of ['usage','measures','failures']){
+  for(const t of ['usage','measures','failures','savings']){
     document.getElementById('stats-tab-'+t).setAttribute('aria-selected',String(t===tab));
     document.getElementById('stats-'+t).classList.toggle('hidden',t!==tab);
   }
-  if(tab!=='usage')fetchMeasures();
+  if(tab==='measures'||tab==='failures')fetchMeasures();
+  if(tab==='savings')fetchSavings();
 }
 function measuresSince(period){
   if(period==='all')return null;
@@ -3029,6 +3053,145 @@ function renderFailures(){
   notes.push('Failures logged before McpHub kept the tool\'s error message (28 November 2026) are grouped as "(no message logged)".');
   if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
   box.innerHTML=tiles+chart+(servers?'<h2>Servers</h2>'+servers:'')+'<h2>Causes</h2>'+groups+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+}
+
+// ─── Statistics: Savings ───
+const SAVINGS_TURNS=20;
+let savingsPeriod=30,savingsData=null,savingsError=null,savingsRequest=0;
+const savingsSettings={billing:'api',turns:SAVINGS_TURNS,write:null,read:null};
+function savingsReadSettings(stats){
+  savingsSettings.billing=stats.billing==='subscription'?'subscription':'api';
+  savingsSettings.turns=Number.isInteger(stats.turnsPerConversation)?stats.turnsPerConversation:SAVINGS_TURNS;
+  savingsSettings.write=typeof stats.cacheWritePricePerMTok==='number'?stats.cacheWritePricePerMTok:null;
+  savingsSettings.read=typeof stats.cacheReadPricePerMTok==='number'?stats.cacheReadPricePerMTok:null;
+}
+function savingsSetPeriod(p){savingsPeriod=p;fetchSavings()}
+async function savingsSave(patch){
+  try{
+    const body={};
+    if('billing' in patch)body.billing=patch.billing;
+    if('turns' in patch)body.turnsPerConversation=patch.turns;
+    await api('PUT','/api/settings',{stats:body});
+    Object.assign(savingsSettings,patch);notify('Saved');
+  }catch(e){notify(e.message,'danger')}
+  renderSavings();
+}
+function savingsTypeTurns(input){
+  const n=Number(input.value);
+  if(!Number.isInteger(n)||n<1||n>500){notify('A whole number of turns between 1 and 500','danger');input.value=savingsSettings.turns;return}
+  savingsSave({turns:n});
+}
+async function fetchSavings(){
+  document.querySelectorAll('[data-savings-period]').forEach(b=>b.setAttribute('aria-checked',String(b.dataset.savingsPeriod===String(savingsPeriod))));
+  // Only the last request counts: a slow answer for an earlier period is dropped.
+  const request=++savingsRequest;
+  savingsData=null;savingsError=null;renderSavings();
+  const since=measuresSince(savingsPeriod);
+  let data=null,error=null;
+  try{
+    const [r,v]=await Promise.all([fetch('/api/savings'+(since?'?since='+since:'')),fetch('/api/settings/view')]);
+    const d=await r.json(),view=await v.json();
+    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    if(!v.ok)throw new Error(view.error||('HTTP '+v.status));
+    const price=view.stats?view.stats.inputPricePerMTok:null;
+    statsPrice=typeof price==='number'?price:null;statsModel=view.stats?view.stats.model:null;
+    savingsReadSettings(view.stats||{});
+    data=d;
+  }catch(e){error=e.message}
+  if(request!==savingsRequest)return;
+  savingsData=data;savingsError=error;renderSavings();
+}
+function savingsControls(){
+  const sel=document.getElementById('savings-model');
+  const preset=STATS_MODELS.find(m=>m[0]===statsModel&&m[1]===statsPrice);
+  sel.innerHTML=(statsPrice===null?'<option value="" selected>Choose a model</option>':'')
+    +STATS_MODELS.map(m=>`<option value="${esc(m[0])}"${preset===m?' selected':''}>${esc(m[0])}</option>`).join('')
+    +(statsPrice!==null&&!preset?`<option value="custom" selected>${esc(statsModel||'Another model')}</option>`:'');
+  document.getElementById('savings-billing').value=savingsSettings.billing;
+  const turns=document.getElementById('savings-turns');
+  if(document.activeElement!==turns)turns.value=savingsSettings.turns;
+  document.getElementById('savings-model').disabled=savingsSettings.billing!=='api';
+}
+// What a day's tokens cost in euros (or dollars without a rate): the catalog is written to the
+// cache once and read again at every later turn; a cut result would have entered mid-way, so
+// on average for half the turns.
+function savingsMoney(day,tokens,midway,inEuros){
+  const {write,read,turns}=savingsSettings;
+  const reads=midway?Math.max(0,turns/2-1):turns-1;
+  const usd=tokens*(write+read*reads)/1e6;
+  // All in euros or all in dollars: one day without a rate puts the whole period in dollars.
+  return inEuros?usd/day.usdPerEur:usd;
+}
+function savingsFormat(value,inEuros){
+  const v=Math.abs(value)<0.005?0:value,sign=v<0?'-':'',a=Math.abs(v);
+  const text=a>=100?count(Math.round(a)):a.toFixed(2);
+  return inEuros?`${sign}${text}<small> €</small>`:`${sign}$${text}`;
+}
+function renderSavings(){
+  savingsControls();
+  const box=document.getElementById('savings-body');
+  if(savingsError){box.innerHTML=problemPanel('Savings unavailable',savingsError);return}
+  if(!savingsData){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
+  const inMoney=savingsSettings.billing==='api'&&statsPrice!==null&&savingsSettings.write!==null&&savingsSettings.read!==null;
+  const days=savingsData.days.filter(d=>d.catalogTokens);
+  const unmeasured=savingsData.days.length-days.length;
+  const missingRate=inMoney&&days.some(d=>!d.usdPerEur);
+  const inEuros=inMoney&&!missingRate;
+  // Per day, per scenario: euros (or dollars) on the API, tokens kept out on a subscription.
+  // The Claude Code figure can be below zero: kept signed.
+  const value=(d,scenario)=>{
+    const catalog=Number(d.catalogTokens[scenario])||0,shaped=statsNum(d.shapedTokens);
+    return inMoney?savingsMoney(d,catalog,false,inEuros)+savingsMoney(d,shaped,true,inEuros):catalog+shaped;
+  };
+  const show=v=>inMoney?savingsFormat(v,inEuros):(v<0?'-':'')+compact(Math.round(Math.abs(v)))+'<small> tokens</small>';
+  const total=s=>days.reduce((a,d)=>a+value(d,s),0);
+  const realistic=total('realistic'),low=total('claudeCode'),high=total('theoretical');
+  const perDay=days.length?realistic/days.length:0;
+  const conversations=days.reduce((a,d)=>a+statsNum(d.conversations),0);
+  const tiles=`<dl class="stats stats-4">
+    <div><dt>Saved, realistic</dt><dd>${days.length?show(realistic):'<span class="muted">-</span>'}</dd></div>
+    <div><dt>Per week</dt><dd>${days.length?show(perDay*7):'<span class="muted">-</span>'}</dd></div>
+    <div><dt>Per month</dt><dd>${days.length?show(perDay*30):'<span class="muted">-</span>'}</dd></div>
+    <div><dt>Days measured</dt><dd>${count(days.length)}<small> ${plural(conversations,'conversation')}</small></dd></div>
+    <div><dt>Claude Code, names only</dt><dd${low<0?' class="is-bad"':''}>${days.length?show(low):'<span class="muted">-</span>'}</dd></div>
+    <div><dt>Every server loaded</dt><dd>${days.length?show(high):'<span class="muted">-</span>'}</dd></div>
+  </dl>`;
+  // The realistic saving added up day after day.
+  let running=0;
+  const cumulative=days.map(d=>{running+=value(d,'realistic');return {day:d.day,value:running}});
+  const peak=Math.max(1e-9,...cumulative.map(c=>c.value));
+  const bars=cumulative.map(c=>`<i${c.value>0?` style="height:${Math.max(2,c.value/peak*100)}%"`:' class="zero"'} title="${esc(c.day)}: ${show(c.value).replace(/<[^>]+>/g,'')} saved since ${esc(cumulative[0].day)}"></i>`).join('');
+  const chart=days.length?`<div class="chart">
+    <div class="chart-head"><h2>Realistic saving, added up</h2><span class="note">${show(running).replace(/<[^>]+>/g,'')} by ${esc(cumulative[cumulative.length-1].day)}</span></div>
+    <div class="bars" role="img" aria-label="Realistic saving added up from ${esc(cumulative[0].day)} to ${esc(cumulative[cumulative.length-1].day)}">${bars}</div>
+    <div class="bars-axis"><span>${esc(cumulative[0].day)}</span><span>${esc(cumulative[cumulative.length-1].day)} (UTC)</span></div>
+  </div>`:'';
+  // Weeks start on Monday (UTC).
+  const weeks=new Map();
+  for(const d of days){
+    const date=new Date(d.day+'T00:00:00Z'),monday=new Date(date-((date.getUTCDay()+6)%7)*864e5).toISOString().slice(0,10);
+    const w=weeks.get(monday)||{days:0,conversations:0,realistic:0,claudeCode:0,theoretical:0,shaped:0};
+    w.days+=1;w.conversations+=statsNum(d.conversations);
+    for(const s of ['realistic','claudeCode','theoretical'])w[s]+=value(d,s);
+    w.shaped+=inMoney?savingsMoney(d,statsNum(d.shapedTokens),true,inEuros):statsNum(d.shapedTokens);
+    weeks.set(monday,w);
+  }
+  const table=weeks.size?`<div class="tbl-wrap"><table>
+      <thead><tr><th scope="col">Week of</th><th scope="col" class="r">Days</th><th scope="col" class="r">Conversations</th><th scope="col" class="r">Realistic</th><th scope="col" class="r">Claude Code</th><th scope="col" class="r">Every server</th><th scope="col" class="r">Of which cut results</th></tr></thead>
+      <tbody>${[...weeks].reverse().map(([monday,w])=>`<tr><td>${esc(monday)}</td><td class="r">${count(w.days)}</td><td class="r">${count(w.conversations)}</td><td class="r">${show(w.realistic)}</td><td class="r${w.claudeCode<0?' is-bad':''}">${show(w.claudeCode)}</td><td class="r">${show(w.theoretical)}</td><td class="r">${show(w.shaped)}</td></tr>`).join('')}</tbody>
+    </table></div>`:`<p class="note" style="margin-top:12px">No day measured in this period yet: the catalog is taken once an hour by the daemon, and each session notes the servers it calls, from this version on.</p>`;
+  const notes=[];
+  if(savingsSettings.billing==='subscription')notes.push('Subscription: no price per token, so the saving is shown in tokens kept out of the conversations. It is what your plan\'s limits did not spend on tool descriptions and long results.');
+  else if(!inMoney&&statsPrice!==null)notes.push('The cache prices of the chosen model are not saved yet (it was chosen before Savings existed): choose it again in the Model list to see the saving in money. Until then it is shown in tokens.');
+  else if(!inMoney)notes.push('Choose a model to see the saving in money. Until then it is shown in tokens.');
+  else notes.push(`In money: the catalog is written once to the prompt cache, then read again at each later turn of a conversation (${count(savingsSettings.turns)} turns in all); a result cut by McpHub would have entered mid-way, so for half the turns. Prices of ${esc(statsModel||'the chosen model')}: $${savingsSettings.write} per million tokens written, $${savingsSettings.read} read. The number of turns is an estimate: McpHub does not see the turns of a conversation.`);
+  if(missingRate)notes.push('No euro rate for some days of this period (before the first ECB rate kept, or the ECB file could not be read): every amount is in dollars.');
+  else if(inMoney)notes.push(`Euros at the ECB reference rate of each day (${esc(savingsData.ratesSource)}).`);
+  notes.push('Realistic: each session, counted as one conversation, would have loaded in full the servers it called. A client that runs several conversations in one session (Claude Desktop can) is counted once: the realistic figure is then low. Claude Code: every tool listed by name, against McpHub\'s names and its routing table; it can come out below zero. Every server: every enabled server loaded in full in every conversation, which no conversation can hold.');
+  notes.push('Tokens are estimated at 4 bytes each, as in Usage: likely 15 % to 50 % under the real count on Claude models.');
+  if(unmeasured)notes.push(`${plural(unmeasured,'day')} of this period ${unmeasured>1?'are':'is'} not measured: no catalog had been taken yet, or McpHub's own catalog was not known. Nothing is filled in for them.`);
+  if(savingsData.sessionsCappedDays)notes.push(`${plural(savingsData.sessionsCappedDays,'day')} reached the 500 sessions noted per day: the realistic figure is low there.`);
+  box.innerHTML=tiles+chart+'<h2>Per week</h2>'+table+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
 
 let logsSource=null;

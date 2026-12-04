@@ -232,11 +232,44 @@ function recordSearchUsage(result) {
   searches.tokens += resultTokens(result);
 }
 
+// Measured once tools are registered (below); declared here so usage code can read it.
+let hubCatalog;
+
+// Sessions noted per day, at most: past it, a new session is not noted (Savings says so).
+const sessionsPerDayKept = 500;
+
+/**
+ * The servers this session called today, for the Savings tab: what a conversation would have
+ * loaded had those servers been connected directly. Names only.
+ */
+function recordSessionServer(day, server) {
+  // A script's own line: the servers it called are noted under their own names.
+  if (server === runUsageKey) return;
+  const sessions = (day.sessions ??= Object.create(null));
+  if (!sessions[sessionId]) {
+    if (Object.keys(sessions).length >= sessionsPerDayKept) return;
+    sessions[sessionId] = [];
+  }
+  if (!sessions[sessionId].includes(server)) sessions[sessionId].push(server);
+}
+
+/**
+ * What McpHub's own tools put in the client's catalog today, as measured from tools/list
+ * (bytes): Savings subtracts it from what the direct servers would have cost.
+ */
+function stampHubCatalog(day) {
+  if (!hubCatalog) return;
+  day.hubCatalog = { ...hubCatalog };
+}
+
 function recordDayUsage(server, tokens, rawTokens) {
-  const entry = (dayUsage(usage, usageDay()).servers[server] ??= { calls: 0, tokens: 0, rawTokens: 0 });
+  const day = dayUsage(usage, usageDay());
+  const entry = (day.servers[server] ??= { calls: 0, tokens: 0, rawTokens: 0 });
   entry.calls += 1;
   entry.tokens += tokens;
   entry.rawTokens += rawTokens;
+  recordSessionServer(day, server);
+  stampHubCatalog(day);
 }
 
 const countOf = (value) => (Number.isFinite(value) && value > 0 ? value : 0);
@@ -275,6 +308,23 @@ function addUsage(target, added) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) continue;
     const total = dayUsage(target, day);
     total.conversations += countOf(addedDay?.conversations);
+    let sessionCount = Object.keys(total.sessions ?? {}).length;
+    for (const [session, servers] of Object.entries(addedDay?.sessions ?? {})) {
+      if (!Array.isArray(servers)) continue;
+      const sessions = (total.sessions ??= Object.create(null));
+      if (!sessions[session]) {
+        if (sessionCount >= sessionsPerDayKept) continue;
+        sessionCount += 1;
+      }
+      const kept = (sessions[session] ??= []);
+      for (const server of servers) {
+        if (typeof server === 'string' && !kept.includes(server)) kept.push(server);
+      }
+    }
+    const hub = addedDay?.hubCatalog;
+    if (hub && ['fullBytes', 'nameBytes', 'routingBytes'].every((key) => Number.isFinite(hub[key]))) {
+      total.hubCatalog = { fullBytes: hub.fullBytes, nameBytes: hub.nameBytes, routingBytes: hub.routingBytes };
+    }
     if (addedDay?.searches) {
       const searches = (total.searches ??= { count: 0, tokens: 0 });
       searches.count += countOf(addedDay.searches.count);
@@ -2470,7 +2520,9 @@ registerHubTool(
       });
     }
     usage.bootstrapCalls += 1;
-    dayUsage(usage, usageDay()).conversations += 1;
+    const today = dayUsage(usage, usageDay());
+    today.conversations += 1;
+    stampHubCatalog(today);
     markUsageDirty();
     const [context, securityAlerts, skills] = await Promise.all([
       bootstrapMemory(projectName, workspace, hints),
@@ -3049,7 +3101,7 @@ const serverSkillsRelay = {
 routingEntries = await readRoutingEntries();
 
 // Mesuré une fois, sur les outils tels que tools/list les décrit.
-const hubCatalog = measureHubCatalog();
+hubCatalog = measureHubCatalog();
 
 // Les skills ne se servent qu'en révision 2026-07-28 chez Claude Code : serveStdio négocie la
 // révision et sert aussi les clients plus anciens. Sans le réglage, rien ne change sur le fil.
