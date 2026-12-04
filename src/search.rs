@@ -314,61 +314,25 @@ impl SearchEngine {
         self.tools.iter().any(|tool| tool.server_name == server)
     }
 
-    pub fn infer_server_from_tool_query(&self, query: &str) -> Option<String> {
-        if self.tools.is_empty() {
-            return None;
-        }
-
+    /// The server of the tool whose name the whole query is (`execute_sql`, `search cloudflare
+    /// documentation`), when exactly one server has a tool of that name. A query that only
+    /// contains a tool name aims at no server: `screenshot` in "iOS simulator screenshot" or
+    /// `click` in "browser click page" are words of the task, and locking the search on the one
+    /// server whose tool is named that way hides the servers that fit the task better.
+    pub fn server_of_tool_named(&self, query: &str) -> Option<String> {
         let normalized_query = normalize_identifier(query);
         if normalized_query.len() < 3 {
             return None;
         }
-
-        let query_terms = tokenize(query);
-        let mut server_best_scores: HashMap<String, i32> = HashMap::new();
-        let mut exact_match_servers = HashSet::new();
-
-        for tool in &self.tools {
-            let tool_name = normalize_identifier(&tool.original_name);
-            let score = score_tool_name_match(&tool_name, &normalized_query, &query_terms);
-            if score > 0 {
-                let entry = server_best_scores
-                    .entry(tool.server_name.clone())
-                    .or_default();
-                *entry = (*entry).max(score);
-            }
-            if tool_name == normalized_query {
-                exact_match_servers.insert(tool.server_name.clone());
-            }
-        }
-
-        if exact_match_servers.len() == 1 {
-            return exact_match_servers.into_iter().next();
-        }
-
-        if exact_match_servers.len() > 1 {
-            return None;
-        }
-
-        if server_best_scores.is_empty() {
-            return None;
-        }
-
-        let mut ranked_servers: Vec<(String, i32)> = server_best_scores.into_iter().collect();
-        ranked_servers
-            .sort_by(|left, right| right.1.cmp(&left.1).then_with(|| left.0.cmp(&right.0)));
-
-        if ranked_servers.len() == 1 {
-            return Some(ranked_servers[0].0.clone());
-        }
-
-        let top = &ranked_servers[0];
-        let runner_up = &ranked_servers[1];
-        if top.1 >= 160 && top.1 >= runner_up.1 + 50 {
-            Some(top.0.clone())
-        } else {
-            None
-        }
+        let mut servers = self
+            .tools
+            .iter()
+            .filter(|tool| normalize_identifier(&tool.original_name) == normalized_query)
+            .map(|tool| tool.server_name.as_str());
+        let first = servers.next()?;
+        servers
+            .all(|server| server == first)
+            .then(|| first.to_string())
     }
 }
 
@@ -452,30 +416,6 @@ fn normalize_identifier(text: &str) -> String {
         .filter(|char| char.is_ascii_alphanumeric())
         .flat_map(|char| char.to_lowercase())
         .collect()
-}
-
-fn score_tool_name_match(tool_name: &str, normalized_query: &str, query_terms: &[String]) -> i32 {
-    if tool_name.is_empty() {
-        return 0;
-    }
-
-    let mut score = 0;
-
-    if tool_name == normalized_query {
-        score += 220;
-    } else if tool_name.len() >= 4 && normalized_query.contains(tool_name) {
-        score += 140;
-    } else if normalized_query.len() >= 4 && tool_name.contains(normalized_query) {
-        score += 90;
-    }
-
-    for query_term in query_terms {
-        if query_term.len() >= 3 && tool_name.contains(query_term) {
-            score += 25;
-        }
-    }
-
-    score
 }
 
 static STOPWORDS: std::sync::LazyLock<HashSet<&'static str>> = std::sync::LazyLock::new(|| {
@@ -725,7 +665,7 @@ mod tests {
     }
 
     #[test]
-    fn test_infer_server_from_tool_query_returns_unique_server() {
+    fn test_server_of_tool_named_needs_the_whole_query() {
         let mut engine = SearchEngine::new();
         engine.build_index(vec![
             IndexedTool {
@@ -770,17 +710,27 @@ mod tests {
         ]);
 
         assert_eq!(
-            engine.infer_server_from_tool_query("please recall project memory"),
+            engine.server_of_tool_named("recall"),
             Some("MemoryPilot".to_string())
         );
         assert_eq!(
-            engine.infer_server_from_tool_query("execute_sql for this database"),
+            engine.server_of_tool_named("Execute SQL"),
             Some("supabase".to_string())
         );
+        // A tool name inside a longer query is a word of the task, not a server to lock on.
+        assert_eq!(
+            engine.server_of_tool_named("please recall project memory"),
+            None
+        );
+        assert_eq!(
+            engine.server_of_tool_named("execute_sql for this database"),
+            None
+        );
+        assert_eq!(engine.server_of_tool_named("sql"), None);
     }
 
     #[test]
-    fn test_infer_server_from_tool_query_returns_none_when_ambiguous() {
+    fn test_server_of_tool_named_returns_none_when_two_servers_share_the_name() {
         let mut engine = SearchEngine::new();
         engine.build_index(vec![
             IndexedTool {
@@ -811,11 +761,11 @@ mod tests {
             },
         ]);
 
-        assert_eq!(engine.infer_server_from_tool_query("search"), None);
+        assert_eq!(engine.server_of_tool_named("search"), None);
     }
 
     #[test]
-    fn test_infer_server_from_tool_query_returns_none_for_duplicate_exact_tool_name() {
+    fn test_server_of_tool_named_returns_none_for_duplicate_exact_tool_name() {
         let mut engine = SearchEngine::new();
         engine.build_index(vec![
             IndexedTool {
@@ -846,9 +796,6 @@ mod tests {
             },
         ]);
 
-        assert_eq!(
-            engine.infer_server_from_tool_query("browser navigate"),
-            None
-        );
+        assert_eq!(engine.server_of_tool_named("browser navigate"), None);
     }
 }

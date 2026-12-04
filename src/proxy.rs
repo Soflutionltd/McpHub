@@ -5177,7 +5177,7 @@ pub(crate) fn infer_discover_server_filter(
     // à l'appelant (profil, compte client) : un de ceux-là ne limite pas la recherche, et son
     // nom ne sort pas.
     if let Some(filter) = engine
-        .infer_server_from_tool_query(query)
+        .server_of_tool_named(query)
         .filter(|server| all_server_names.contains(server))
     {
         return (Some(filter), Some(DiscoverFilterSource::QueryToolName));
@@ -7533,6 +7533,71 @@ done
 
         assert_eq!(server_filter, Some("cloudflare-docs".to_string()));
         assert_eq!(filter_source, Some(DiscoverFilterSource::QueryToolName));
+    }
+
+    #[test]
+    fn un_mot_qui_est_le_nom_d_un_outil_ne_verrouille_pas_la_recherche() {
+        let mut engine = SearchEngine::new();
+        engine.build_index(vec![
+            routed_tool(
+                "xcodebuildmcp",
+                "screenshot",
+                "Capture a simulator screenshot",
+            ),
+            routed_tool(
+                "phonesimulator",
+                "sim_screenshot",
+                "A JPEG of the iOS Simulator screen",
+            ),
+            routed_tool("chrome-research", "click", "Click an element"),
+            routed_tool(
+                "rocketwright",
+                "fl_act",
+                "Click, fill and type in the user's browser",
+            ),
+            routed_tool(
+                "cloudflare-docs",
+                "search_cloudflare_documentation",
+                "Search Cloudflare documentation",
+            ),
+            routed_tool(
+                "cloudflare-api",
+                "execute",
+                "Call the Cloudflare API: Workers, KV, R2",
+            ),
+        ]);
+        let servers: Vec<String> = [
+            "xcodebuildmcp",
+            "phonesimulator",
+            "chrome-research",
+            "rocketwright",
+            "cloudflare-docs",
+            "cloudflare-api",
+        ]
+        .iter()
+        .map(|name| name.to_string())
+        .collect();
+        // One word of the task that happens to be a tool's name, or the one weak name match in
+        // the catalog: the search stays on every server, so the one that fits can come first.
+        for query in [
+            "iOS simulator screenshot",
+            "browser click page signed in",
+            "Cloudflare KV",
+        ] {
+            assert_eq!(
+                infer_discover_server_filter(query, None, &servers, &engine),
+                (None, None),
+                "{query}"
+            );
+        }
+        // The query is the tool's name: its server.
+        assert_eq!(
+            infer_discover_server_filter("sim_screenshot", None, &servers, &engine),
+            (
+                Some("phonesimulator".to_string()),
+                Some(DiscoverFilterSource::QueryToolName)
+            )
+        );
     }
 
     fn routed_tool(server: &str, name: &str, description: &str) -> IndexedTool {
