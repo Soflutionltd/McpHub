@@ -179,9 +179,11 @@ jobs:
           npm run -s test:tokens
           npm run -s test:offline
           npm run -s test:skills
+          npm run -s test:routing
           npm run -s bundle
           MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:offline
           MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:skills
+          MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:routing
       - uses: actions/upload-artifact@v4
         with:
           name: client

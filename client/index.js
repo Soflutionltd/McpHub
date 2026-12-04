@@ -13,6 +13,13 @@ import { serveStdio, StdioServerTransport } from '@modelcontextprotocol/server/s
 import { encode as encodeToon } from '@toon-format/toon';
 import { z } from 'zod';
 import {
+  announceRoutingInTools,
+  buildRoutingTable,
+  routingServers,
+  routingTextLimit,
+  routingToolName
+} from './routing.js';
+import {
   announceSkillsInTools,
   holdCatalogRequests,
   resolveAgentsDirectory,
@@ -2104,6 +2111,48 @@ function logLine(message) {
 const hubInstructions =
   'On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back.';
 
+// Les serveurs de la table d'aiguillage de cette conversation, lus une fois au démarrage : les
+// serveurs activés que le projet du dossier courant peut appeler, avec leur nombre d'appels.
+// Config ou politique de projet illisible : aucun, plutôt qu'une table qui nommerait des
+// serveurs fermés à ce dossier.
+let routingEntries = [];
+
+async function readRoutingEntries() {
+  try {
+    const config = JSON.parse(await readFile(hubConfigPath, 'utf8'));
+    const [, projectConfig] = resolveProject(undefined, process.cwd());
+    const calls = new Map();
+    for (const [server, entry] of Object.entries((await readUsageTotals()).byServer)) {
+      calls.set(serverKey(server), (calls.get(serverKey(server)) ?? 0) + countOf(entry?.calls));
+    }
+    return routingServers(
+      config,
+      serverVisibility(projectConfig, process.cwd()),
+      (name) => calls.get(serverKey(name)) ?? 0
+    );
+  } catch (error) {
+    if (error.code !== 'ENOENT') logLine(`routing table: left out, ${errorMessage(error)}`);
+    return [];
+  }
+}
+
+// La table qui tient à côté de `text` dans un même texte (les instructions, la description de
+// mcphub_call) : chacun reste sous la limite, annonce des skills comprise.
+function routingTableBeside(text) {
+  return buildRoutingTable(
+    routingEntries,
+    routingTextLimit - Buffer.byteLength(text) - Buffer.byteLength('\n\n')
+  );
+}
+
+// Les instructions du serveur : la table d'aiguillage, les conseils d'usage puis, pour
+// l'application qui la reçoit, l'annonce des skills.
+function hubInstructionsWith(notice) {
+  const advice = notice ? `${hubInstructions} ${notice}` : hubInstructions;
+  const table = routingTableBeside(advice);
+  return table ? `${table}\n\n${advice}` : advice;
+}
+
 // Le serveur MCP qui sert la connexion en cours, et l'application qui l'appelle. En révision
 // 2026-07-28 il n'y a pas d'initialize : l'identité du client arrive avec chaque requête.
 let hubServer;
@@ -2116,7 +2165,8 @@ function callerName() {
 /**
  * Ajoute l'annonce des skills, selon l'application qui se présente, aux instructions rendues à
  * l'initialisation (ou à server/discover en révision 2026-07-28) et à la description d'un outil
- * de tools/list : les instructions et les outils du serveur sont fixés avant de la connaître.
+ * de tools/list, où la table d'aiguillage la suit pour une application qui ne lit pas les
+ * instructions : les instructions et les outils du serveur sont fixés avant de la connaître.
  * L'application est connue avant tools/list dans les deux révisions : par l'initialize qui
  * précède toute requête, ou par l'enveloppe de chaque requête en révision 2026-07-28. Lue dans
  * les fichiers : ni l'initialisation ni la liste n'attendent le démon.
@@ -2137,7 +2187,7 @@ function announceSkills(transport) {
             ? await skillsNotice(agentsDirectory, client)
             : undefined;
         if (notice) {
-          const instructions = `${message.result.instructions} ${notice}`;
+          const instructions = hubInstructionsWith(notice);
           return transport.send({ ...message, result: { ...message.result, instructions } }, options);
         }
       }
@@ -2145,7 +2195,11 @@ function announceSkills(transport) {
         const client = listing.get(message.id);
         listing.delete(message.id);
         if (Array.isArray(message.result?.tools)) {
-          const tools = await announceSkillsInTools(message.result.tools, agentsDirectory, client);
+          const tools = announceRoutingInTools(
+            await announceSkillsInTools(message.result.tools, agentsDirectory, client),
+            routingTableBeside,
+            client
+          );
           return transport.send({ ...message, result: { ...message.result, tools } }, options);
         }
       }
@@ -2184,7 +2238,7 @@ function registerHubTool(name, config, handler) {
 function buildHubServer() {
   const server = new McpServer(
     { name: 'McpHub', version: '1.4.0' },
-    { instructions: hubInstructions }
+    { instructions: hubInstructionsWith() }
   );
   for (const [name, config] of hubTools) {
     // Le SDK 2.x attend un schéma complet, plus la forme brute des champs.
@@ -2718,7 +2772,17 @@ function measureHubCatalog() {
     );
     nameBytes += Buffer.byteLength(`mcp__${hubServerName}__${name}\n`);
   }
-  return { fullBytes, nameBytes };
+  // La table d'aiguillage entre dans chaque conversation : avec les instructions chez Claude
+  // Code, avec la description de mcphub_call ailleurs (mesurée sans l'annonce des skills).
+  const tableBytes = (text) => {
+    const table = routingTableBeside(text);
+    return table ? Buffer.byteLength(`\n\n${table}`) : 0;
+  };
+  return {
+    fullBytes: fullBytes + tableBytes(hubTools.get(routingToolName).description),
+    nameBytes,
+    routingBytes: tableBytes(hubInstructions)
+  };
 }
 
 async function readSchemaCatalog() {
@@ -2770,17 +2834,15 @@ registerHubTool(
         0,
         catalog.cursorCatalogBytes - hubCatalog.fullBytes
       );
-      const claudeCodeSaved = Math.max(
-        0,
-        catalog.claudeCodeNameBytes - hubCatalog.nameBytes
-      );
+      const claudeCodeHubBytes = hubCatalog.nameBytes + hubCatalog.routingBytes;
+      const claudeCodeSaved = Math.max(0, catalog.claudeCodeNameBytes - claudeCodeHubBytes);
       const versusClaudeCodeDeferredLoading = {
         directCatalogBytes: catalog.claudeCodeNameBytes,
-        hubCatalogBytes: hubCatalog.nameBytes,
+        hubCatalogBytes: claudeCodeHubBytes,
         savedBytes: claudeCodeSaved,
         approximateTokensSavedPerConversation: Math.round(claudeCodeSaved / 4),
         methodology:
-          'Names against names: Claude Code lists deferred tools as mcp__<server>__<tool> and loads schemas on demand, for the direct catalog as for the 7 McpHub tools. Not counted: usage costs on either side (schemas loaded on demand, mcphub_search results, extra round trips). Bytes divided by four; excludes prompts and tool results.'
+          'Names against names: Claude Code lists deferred tools as mcp__<server>__<tool> and loads schemas on demand, for the direct catalog as for the 7 McpHub tools. The McpHub side also counts its routing table (the connected servers and what each is for), in context in every conversation. Not counted: usage costs on either side (schemas loaded on demand, mcphub_search results, extra round trips). Bytes divided by four; excludes prompts and tool results.'
       };
       const legacySaved = Math.max(
         0,
@@ -2891,6 +2953,8 @@ const serverSkillsRelay = {
     return daemonJson(`/api/server-skills/file?${query}`, 60_000);
   }
 };
+
+routingEntries = await readRoutingEntries();
 
 // Mesuré une fois, sur les outils tels que tools/list les décrit.
 const hubCatalog = measureHubCatalog();
