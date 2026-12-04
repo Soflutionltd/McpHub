@@ -236,7 +236,7 @@ pub fn deny_reason(server: &str, route: &Route) -> String {
 #[derive(Debug, PartialEq)]
 enum Subject {
     /// Commandes d'une ligne Bash, lues depuis leur début (préfixes retirés).
-    Commands(Vec<String>),
+    Commands(BashLine),
     /// Appels de serveurs McpHub : (serveur, `serveur/outil`).
     HubCalls(Vec<(String, String)>),
     /// Un texte lu en entier (URL, requête, type d'agent, JSON).
@@ -249,12 +249,12 @@ impl Subject {
         match tool {
             "Bash" | "PowerShell" => Subject::Commands(
                 field("command")
-                    .map(|c| bash_commands(&c))
+                    .map(|c| BashLine::read(&c))
                     .unwrap_or_default(),
             ),
             // Monitor lance une commande comme Bash, ou ouvre un WebSocket (`ws.url`).
             "Monitor" => match field("command") {
-                Some(command) => Subject::Commands(bash_commands(&command)),
+                Some(command) => Subject::Commands(BashLine::read(&command)),
                 None => Subject::Text(
                     input
                         .get("ws")
@@ -286,11 +286,14 @@ impl Subject {
     /// serveur de la règle lui-même n'est jamais refusé.
     fn matches(&self, server: &str, route: &Route) -> bool {
         match self {
-            Subject::Commands(commands) => match &route.pattern {
+            Subject::Commands(line) => match &route.pattern {
                 None => true,
-                Some(pattern) => commands
-                    .iter()
-                    .any(|c| pattern.find(c).is_some_and(|m| m.start() == 0)),
+                Some(pattern) => {
+                    line.commands
+                        .iter()
+                        .any(|c| pattern.find(c).is_some_and(|m| m.start() == 0))
+                        || line.assignments.iter().any(|a| pattern.is_match(a))
+                }
             },
             Subject::HubCalls(calls) => {
                 let own = crate::proxy::normalize_server_key(server);
@@ -333,23 +336,40 @@ const MAX_NESTING: usize = 3;
 /// du programme réduit à son nom (`/usr/local/bin/wrangler deploy` → `wrangler deploy`). Les
 /// recherches (`which`, `command -v`, `type`) sont écartées. Le texte de `bash -c "…"`,
 /// `sh -c`, `zsh -c`, `eval …`, `$(…)` et des accents graves est lu à son tour comme une ligne.
+#[cfg(test)]
 pub fn bash_commands(line: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    collect_commands(line, 0, &mut out);
-    out
+    BashLine::read(line).commands
 }
 
-fn collect_commands(line: &str, depth: usize, out: &mut Vec<String>) {
-    let (segments, substitutions) = scan_line(line);
-    let mut inner = substitutions;
-    for segment in segments {
-        if let Some(subject) = command_subject(segment, &mut inner) {
-            out.push(subject);
-        }
+/// Ce qu'une ligne Bash donne à lire aux règles.
+#[derive(Debug, Default, PartialEq)]
+struct BashLine {
+    /// Commandes, lues depuis leur début.
+    commands: Vec<String>,
+    /// Affectations (`NOM=valeur`) : la valeur, le mot entier, et le texte d'une commande qui
+    /// n'est faite que d'affectations, lus n'importe où (`f=~/.cf-orchestrator/projects.json`).
+    assignments: Vec<String>,
+}
+
+impl BashLine {
+    fn read(line: &str) -> Self {
+        let mut read = BashLine::default();
+        read.collect(line, 0);
+        read
     }
-    if depth < MAX_NESTING {
-        for text in inner {
-            collect_commands(&text, depth + 1, out);
+
+    fn collect(&mut self, line: &str, depth: usize) {
+        let (segments, substitutions) = scan_line(line);
+        let mut inner = substitutions;
+        for segment in segments {
+            if let Some(subject) = command_subject(segment, &mut inner, &mut self.assignments) {
+                self.commands.push(subject);
+            }
+        }
+        if depth < MAX_NESTING {
+            for text in inner {
+                self.collect(&text, depth + 1);
+            }
         }
     }
 }
@@ -627,19 +647,35 @@ fn prefix(word: &str, next: Option<&str>) -> Option<(usize, &'static [&'static s
 }
 
 /// La commande lue depuis son programme : préfixes retirés, chemin réduit au nom. `None` pour
-/// une recherche (`which`, `command -v`, `type`) ou une commande vide. Le texte d'un
+/// une recherche (`which`, `command -v`, `type`) ou une commande vide ; les affectations vont
+/// dans `assignments`. Le texte d'un
 /// `bash -c`, `sh -c`, `zsh -c` ou `eval` est ajouté à `inner`, pour être lu comme une ligne.
-fn command_subject(command: &str, inner: &mut Vec<String>) -> Option<String> {
+fn command_subject(
+    command: &str,
+    inner: &mut Vec<String>,
+    assignments: &mut Vec<String>,
+) -> Option<String> {
     let command = command.trim_start_matches(['(', '{', ' ', '\t']);
     let words = words(command);
     let text = |at: usize| words.get(at).map(|w| w.text.as_str());
     let mut at = 0;
+    let mut only_assignments = true;
     loop {
-        let word = text(at)?;
+        let Some(word) = text(at) else {
+            if only_assignments && at > 0 {
+                assignments.push(command.to_string());
+            }
+            return None;
+        };
         if is_assignment(word) {
+            if let Some((_, value)) = word.split_once('=') {
+                assignments.push(value.to_string());
+            }
+            assignments.push(word.to_string());
             at += 1;
             continue;
         }
+        only_assignments = false;
         let Some((length, valued, positional)) = prefix(word, text(at + 1)) else {
             break;
         };
@@ -1330,6 +1366,31 @@ mod tests {
         assert!(bash("type npm").is_empty());
         assert!(bash("wrangler whoami").is_empty());
         assert!(bash("pnpm install").is_empty());
+    }
+
+    #[test]
+    fn affectations_lues_n_importe_ou() {
+        let routing = routing(json!({
+            "cf-orchestrator": { "command": "x", "routes": [
+                { "tool": "Bash", "match": "\\.cf-orchestrator/projects\\.json", "use": "deploy_status" }
+            ]}
+        }));
+        let hit =
+            |line: &str| !matching_routes(&routing, "Bash", &json!({ "command": line })).is_empty();
+        assert!(hit("f=~/.cf-orchestrator/projects.json; jq -r . \"$f\""));
+        assert!(hit(
+            "F=\"$HOME/.cf-orchestrator/projects.json\" jq . \"$F\""
+        ));
+        assert!(hit("export X=1; P=~/.cf-orchestrator/projects.json"));
+        // Lu depuis son début dans une commande : `cat` en tête ne correspond pas.
+        assert!(!hit("cat ~/.cf-orchestrator/projects.json"));
+        assert!(!hit("f=~/notes.json; jq . \"$f\""));
+        let line = BashLine::read("A=1 B=x/y wrangler deploy; C=z");
+        assert_eq!(line.commands, ["wrangler deploy"]);
+        assert_eq!(
+            line.assignments,
+            ["1", "A=1", "x/y", "B=x/y", "z", "C=z", "C=z"]
+        );
     }
 
     #[test]
