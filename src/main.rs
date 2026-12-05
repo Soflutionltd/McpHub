@@ -339,6 +339,7 @@ async fn cmd_stdio() {
 /// HTTP-only server mode: dashboard + SSE, no stdio.
 /// Used by `McpHub serve` and auto-start (install).
 async fn cmd_serve() {
+    logs::spawn_rotation_task();
     eprintln!("McpHub v{} — serve mode (HTTP only)", VERSION);
     update::startup_guard();
     let config = auto_detect();

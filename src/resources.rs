@@ -68,7 +68,9 @@ pub fn parse_etime(s: &str) -> Option<u64> {
 
 /// Whether a process is the McpHub client an agent conversation starts.
 fn is_client(p: &Proc) -> bool {
-    p.args.contains("/.McpHub/client/") || p.args.contains("/McpHub client")
+    p.args.contains("/.McpHub/client/")
+        || p.args.contains("/McpHub client")
+        || p.args.starts_with("McpHub client")
 }
 
 /// The application behind a client, from the command line of the process that started it. Only
