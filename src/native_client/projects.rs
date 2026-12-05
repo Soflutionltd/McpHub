@@ -218,8 +218,8 @@ impl ProjectsState {
         if self.projects_fingerprint.as_deref() == Some(fingerprint.as_str()) {
             return Ok(());
         }
-        let raw = if fingerprint == "absent" {
-            json!({ "projects": {} })
+        let (raw, ordered_raw) = if fingerprint == "absent" {
+            (json!({ "projects": {} }), None)
         } else {
             let text = std::fs::read_to_string(&self.projects_path).map_err(|err| {
                 format!(
@@ -227,23 +227,40 @@ impl ProjectsState {
                     self.projects_path.display()
                 )
             })?;
-            serde_json::from_str::<Value>(&text).map_err(|err| {
+            let val = serde_json::from_str::<Value>(&text).map_err(|err| {
                 format!(
                     "Invalid McpHub projects file {}: {err}",
                     self.projects_path.display()
                 )
-            })?
+            })?;
+            let ordered = super::ordered_json::OrderedValue::parse(&text).ok();
+            (val, ordered)
         };
+        let ordered_projects = ordered_raw
+            .as_ref()
+            .and_then(|v| v.get("projects"))
+            .and_then(super::ordered_json::OrderedValue::as_object);
         let projects_obj = raw
             .get("projects")
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
 
-        let mut owners = HashMap::new();
-        let mut parsed = Vec::with_capacity(projects_obj.len());
+        let project_names: Vec<String> = match ordered_projects {
+            Some(entries) => entries.iter().map(|(k, _)| k.clone()).collect(),
+            None => projects_obj.keys().cloned().collect(),
+        };
 
-        for (name, entry) in projects_obj {
+        let mut owners = HashMap::new();
+        let mut parsed = Vec::with_capacity(project_names.len());
+
+        for name in project_names {
+            let Some(entry) = projects_obj.get(&name).cloned() else {
+                continue;
+            };
+            let ordered_entry = ordered_projects
+                .and_then(|entries| entries.iter().find(|(k, _)| k == &name))
+                .map(|(_, v)| v);
             let owned = match entry.get("ownedServers") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(Value::Array(items)) => items
@@ -269,7 +286,8 @@ impl ProjectsState {
                 owners.insert(key, name.clone());
             }
 
-            let pins_by_server = build_project_pins(&self.projects_path, &name, &entry)?;
+            let pins_by_server =
+                build_project_pins(&self.projects_path, &name, &entry, ordered_entry)?;
             let workspaces = string_array(entry.get("workspaces"));
             let allowed_servers = string_array(entry.get("allowedServers"));
             let shared_servers = string_array(entry.get("sharedServers"));
@@ -743,6 +761,7 @@ fn build_project_pins(
     projects_path: &Path,
     project_name: &str,
     entry: &Value,
+    ordered_entry: Option<&super::ordered_json::OrderedValue>,
 ) -> Result<HashMap<String, ServerPins>, String> {
     let invalid = |reason: String| {
         format!(
@@ -758,7 +777,17 @@ fn build_project_pins(
                 "must be an object of { \"server\": { \"argument\": value } }.".to_string(),
             ));
         };
-        for (server, pinned) in declared_obj {
+        let ordered_declared = ordered_entry
+            .and_then(|e| e.get("pinnedArgs"))
+            .and_then(super::ordered_json::OrderedValue::as_object);
+        let server_names: Vec<&String> = match ordered_declared {
+            Some(entries) => entries.iter().map(|(k, _)| k).collect(),
+            None => declared_obj.keys().collect(),
+        };
+        for server in server_names {
+            let Some(pinned) = declared_obj.get(server) else {
+                continue;
+            };
             let s_key = server_key(server);
             let Some(pinned_obj) = pinned.as_object() else {
                 return Err(invalid(format!(
@@ -775,8 +804,18 @@ fn build_project_pins(
                     "names server \"{server}\" twice (case, \"-\", \"_\" and spaces do not count)."
                 )));
             }
+            let ordered_pinned = ordered_declared
+                .and_then(|entries| entries.iter().find(|(k, _)| k == server))
+                .and_then(|(_, v)| v.as_object());
+            let arg_names: Vec<&String> = match ordered_pinned {
+                Some(entries) => entries.iter().map(|(k, _)| k).collect(),
+                None => pinned_obj.keys().collect(),
+            };
             let mut pins = Vec::new();
-            for (argument, value) in pinned_obj {
+            for argument in arg_names {
+                let Some(value) = pinned_obj.get(argument) else {
+                    continue;
+                };
                 let a_key = argument_key(argument);
                 if a_key.is_empty()
                     || !matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))

@@ -170,7 +170,7 @@ async fn run_async() -> Result<(), String> {
 
     let mut projects_state =
         ProjectsState::new(projects_path, hub_config_path.clone(), tenants_dir);
-    let _ = projects_state.refresh();
+    projects_state.refresh()?;
     let mut schema_cache_reader = SchemaCacheReader::new(schema_cache_path);
     let mut usage_tracker = UsageTracker::new(usage_path, session_id.clone());
 
@@ -372,16 +372,49 @@ fn parse_default_result_max_chars() -> Result<usize, String> {
     }
 }
 
+fn format_uuid_v4_from_hex(hex: &str) -> String {
+    let mut chars: Vec<char> = hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .take(32)
+        .collect();
+    while chars.len() < 32 {
+        chars.push('0');
+    }
+    // RFC 4122 version 4 and variant 10xx bits.
+    chars[12] = '4';
+    chars[16] = match chars[16] {
+        '0'..='3' => '8',
+        '4'..='7' => '9',
+        '8'..='b' => 'a',
+        _ => 'b',
+    };
+    let s: String = chars.into_iter().collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &s[0..8],
+        &s[8..12],
+        &s[12..16],
+        &s[16..20],
+        &s[20..32]
+    )
+}
+
 fn generate_session_id() -> String {
     match crate::http_guard::random_token() {
-        Some(tok) => tok,
+        Some(tok) => {
+            let hex = tok.strip_prefix("mcphub_").unwrap_or(&tok);
+            format_uuid_v4_from_hex(hex)
+        }
         None => {
             log_line("random_token() failed, falling back to timestamp-based session id");
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            format!("native-{}-{nanos:x}", std::process::id())
+            let fallback_hex = format!("{:08x}{:024x}", std::process::id(), nanos);
+            format_uuid_v4_from_hex(&fallback_hex)
         }
     }
 }

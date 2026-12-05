@@ -1493,8 +1493,10 @@ impl AgentSkillsCatalog {
             return;
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let agents_dir = fs::canonicalize(&self.agents_directory)
+        let raw_agents_dir = self.agents_directory.clone();
+        let canonical_agents_dir = fs::canonicalize(&self.agents_directory)
             .unwrap_or_else(|_| self.agents_directory.clone());
+        let watch_target = canonical_agents_dir.clone();
         let tx_watch = tx.clone();
 
         // Try native recursive watcher; if the directory does not exist yet or watch fails,
@@ -1504,12 +1506,16 @@ impl AgentSkillsCatalog {
                 if let Ok(event) = res {
                     let relevant = event.paths.is_empty()
                         || event.paths.iter().any(|p| {
-                            let rel = p.strip_prefix(&agents_dir).unwrap_or(p);
+                            let rel = p
+                                .strip_prefix(&canonical_agents_dir)
+                                .or_else(|_| p.strip_prefix(&raw_agents_dir))
+                                .unwrap_or(p);
                             let mut comps = rel.components();
-                            let first = comps
-                                .next()
-                                .and_then(|c| c.as_os_str().to_str())
-                                .unwrap_or("");
+                            let Some(first_comp) = comps.next() else {
+                                // Event on the watched agents directory itself.
+                                return true;
+                            };
+                            let first = first_comp.as_os_str().to_str().unwrap_or("");
                             SKILL_FOLDERS.contains(&first)
                                 && !rel.components().any(|c| {
                                     c.as_os_str().to_str().is_some_and(|s| s.starts_with('.'))
@@ -1522,7 +1528,7 @@ impl AgentSkillsCatalog {
             }) {
                 Ok(mut watcher) => {
                     if watcher
-                        .watch(&self.agents_directory, RecursiveMode::Recursive)
+                        .watch(&watch_target, RecursiveMode::Recursive)
                         .is_ok()
                     {
                         let mut guard = self._watcher.lock().unwrap_or_else(|e| e.into_inner());

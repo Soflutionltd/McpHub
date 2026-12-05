@@ -75,6 +75,7 @@ pub struct SchemaCacheReader {
     path: PathBuf,
     last_mtime_nanos: Option<u128>,
     servers: Map<String, Value>,
+    ordered_servers: Option<super::ordered_json::OrderedValue>,
 }
 
 impl SchemaCacheReader {
@@ -83,6 +84,7 @@ impl SchemaCacheReader {
             path,
             last_mtime_nanos: None,
             servers: Map::new(),
+            ordered_servers: None,
         }
     }
 
@@ -103,13 +105,21 @@ impl SchemaCacheReader {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
+            self.ordered_servers = super::ordered_json::OrderedValue::parse(&text)
+                .ok()
+                .and_then(|v| v.get("servers").cloned());
             self.last_mtime_nanos = Some(mtime);
         }
         Ok(&self.servers)
     }
 
-    pub fn cached_input_schema(&mut self, server: &str, tool: &str) -> Option<Value> {
-        let servers = self.read_servers().ok()?;
+    pub fn cached_input_schema(
+        &mut self,
+        server: &str,
+        tool: &str,
+    ) -> Option<super::ordered_json::OrderedValue> {
+        let _ = self.read_servers().ok()?;
+        let servers = self.ordered_servers.as_ref()?.as_object()?;
         let target_key = super::projects::server_key(server);
         let (_, tools_val) = servers
             .iter()
@@ -117,12 +127,12 @@ impl SchemaCacheReader {
         let tools = tools_val.as_array()?;
         let found = tools
             .iter()
-            .find(|item| item.get("name").and_then(Value::as_str) == Some(tool))
+            .find(|item| item.get("name").and_then(|v| v.as_str()) == Some(tool))
             .or_else(|| {
                 let lower = tool.to_lowercase();
                 tools.iter().find(|item| {
                     item.get("name")
-                        .and_then(Value::as_str)
+                        .and_then(|v| v.as_str())
                         .is_some_and(|n| n.to_lowercase() == lower)
                 })
             })?;
@@ -334,17 +344,22 @@ pub fn with_unknown_suggestions(
     )
 }
 
-fn lean_schema(schema: &Value, nested_descriptions: bool, depth: usize) -> Value {
+fn lean_schema(
+    schema: &super::ordered_json::OrderedValue,
+    nested_descriptions: bool,
+    depth: usize,
+) -> super::ordered_json::OrderedValue {
+    use super::ordered_json::OrderedValue;
     match schema {
-        Value::Array(items) => Value::Array(
+        OrderedValue::Array(items) => OrderedValue::Array(
             items
                 .iter()
                 .map(|i| lean_schema(i, nested_descriptions, depth))
                 .collect(),
         ),
-        Value::Object(map) => {
-            let mut out = Map::new();
-            for (key, value) in map {
+        OrderedValue::Object(entries) => {
+            let mut out = Vec::with_capacity(entries.len());
+            for (key, value) in entries {
                 if SCHEMA_NOISE_KEYS.contains(&key.as_str()) {
                     continue;
                 }
@@ -360,61 +375,62 @@ fn lean_schema(schema: &Value, nested_descriptions: bool, depth: usize) -> Value
                 }
                 if key == "properties" {
                     if let Some(props) = value.as_object() {
-                        let mut pmap = Map::new();
+                        let mut pmap = Vec::with_capacity(props.len());
                         for (pname, pval) in props {
-                            pmap.insert(
+                            pmap.push((
                                 pname.clone(),
                                 lean_schema(pval, nested_descriptions, depth + 1),
-                            );
+                            ));
                         }
-                        out.insert(key.clone(), Value::Object(pmap));
+                        out.push((key.clone(), OrderedValue::Object(pmap)));
                         continue;
                     }
                 }
                 if matches!(key.as_str(), "items" | "anyOf" | "oneOf" | "allOf") {
-                    out.insert(key.clone(), lean_schema(value, nested_descriptions, depth));
+                    out.push((key.clone(), lean_schema(value, nested_descriptions, depth)));
                 } else {
-                    out.insert(key.clone(), value.clone());
+                    out.push((key.clone(), value.clone()));
                 }
             }
-            Value::Object(out)
+            OrderedValue::Object(out)
         }
         other => other.clone(),
     }
 }
 
-fn argument_schema_text(schema: &Value) -> String {
-    let full = lean_schema(schema, true, 0).to_string();
+fn argument_schema_text(schema: &super::ordered_json::OrderedValue) -> String {
+    use super::ordered_json::OrderedValue;
+    let full = lean_schema(schema, true, 0).to_json_string();
     if full.chars().count() <= ARGUMENT_SCHEMA_MAX_CHARS {
         return full;
     }
-    let compact = lean_schema(schema, false, 0).to_string();
+    let compact = lean_schema(schema, false, 0).to_json_string();
     if compact.chars().count() <= ARGUMENT_SCHEMA_MAX_CHARS {
         return compact;
     }
-    let mut args_map = Map::new();
-    if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+    let mut args_map = Vec::new();
+    if let Some(props) = schema.get("properties").and_then(OrderedValue::as_object) {
         for (name, prop) in props {
             let ty = prop
                 .get("type")
                 .cloned()
-                .unwrap_or_else(|| Value::String("any".to_string()));
-            args_map.insert(name.clone(), ty);
+                .unwrap_or_else(|| OrderedValue::String("any".to_string()));
+            args_map.push((name.clone(), ty));
         }
     }
-    let mut summary = Map::new();
-    summary.insert("arguments".to_string(), Value::Object(args_map));
-    if let Some(req) = schema.get("required").filter(|v| v.is_array()) {
-        summary.insert("required".to_string(), req.clone());
+    let mut summary = Vec::new();
+    summary.push(("arguments".to_string(), OrderedValue::Object(args_map)));
+    if let Some(req) = schema.get("required").filter(|v| v.as_array().is_some()) {
+        summary.push(("required".to_string(), req.clone()));
     }
-    summary.insert(
+    summary.push((
         "note".to_string(),
-        Value::String(
+        OrderedValue::String(
             "Schema too large to show here: mcphub_search with this server, the tool name as query and expand=true returns it in full."
                 .to_string(),
         ),
-    );
-    Value::Object(summary).to_string()
+    ));
+    OrderedValue::Object(summary).to_json_string()
 }
 
 /// Attaches a tool's signature or lean `inputSchema` when a call fails with an argument error.
@@ -422,7 +438,7 @@ pub fn with_argument_schema(
     mut result: Value,
     server: &str,
     tool: &str,
-    refused_schema: Option<&Value>,
+    refused_schema: Option<&super::ordered_json::OrderedValue>,
     refused_signature: Option<&str>,
     cache: &mut SchemaCacheReader,
 ) -> Value {
@@ -451,7 +467,7 @@ pub fn with_argument_schema(
                 }
             }
         };
-        if !schema.is_object() {
+        if schema.as_object().is_none() {
             return result;
         }
         format!(

@@ -359,7 +359,8 @@ async fn drive_sse_stream(
                         }
                     } else if event_type == "message" {
                         match serde_json::from_str::<RxJsonRpcMessage<RoleClient>>(&data) {
-                            Ok(message) => {
+                            Ok(mut message) => {
+                                preserve_error_input_schema_order(&data, &mut message);
                                 if incoming_tx.send(message).await.is_err() {
                                     return;
                                 }
@@ -385,6 +386,32 @@ async fn drive_sse_stream(
                 }
                 return;
             }
+        }
+    }
+}
+
+/// Preserves the exact wire key order of `error.data.inputSchema` from an SSE JSON-RPC error
+/// frame before `serde_json::Value` alphabetizes object keys.
+fn preserve_error_input_schema_order(raw: &str, message: &mut RxJsonRpcMessage<RoleClient>) {
+    let rmcp::model::JsonRpcMessage::Error(err_msg) = message else {
+        return;
+    };
+    let Some(Value::Object(ref mut data_obj)) = err_msg.error.data else {
+        return;
+    };
+    if !data_obj.contains_key("inputSchema") {
+        return;
+    }
+    if let Ok(ordered) = super::ordered_json::OrderedValue::parse(raw) {
+        if let Some(schema) = ordered
+            .get("error")
+            .and_then(|e| e.get("data"))
+            .and_then(|d| d.get("inputSchema"))
+        {
+            data_obj.insert(
+                "__orderedInputSchema".to_string(),
+                Value::String(schema.to_json_string()),
+            );
         }
     }
 }

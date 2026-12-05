@@ -1429,7 +1429,7 @@ impl NativeClientServer {
             call_args.insert("confirmation_token".into(), Value::String(tok.to_string()));
         }
 
-        let mut refused_schema: Option<Value> = None;
+        let mut refused_schema: Option<crate::native_client::ordered_json::OrderedValue> = None;
         let mut refused_signature: Option<String> = None;
         let result = match self
             .ctx
@@ -1444,7 +1444,16 @@ impl NativeClientServer {
             }
             Err(HubCallError::Protocol(err)) => {
                 if let Some(ref data) = err.data {
-                    refused_schema = data.get("inputSchema").cloned();
+                    refused_schema = data
+                        .get("__orderedInputSchema")
+                        .and_then(Value::as_str)
+                        .and_then(|raw| {
+                            crate::native_client::ordered_json::OrderedValue::parse(raw).ok()
+                        })
+                        .or_else(|| {
+                            data.get("inputSchema")
+                                .map(crate::native_client::ordered_json::OrderedValue::from_value)
+                        });
                     refused_signature = data
                         .get("signature")
                         .and_then(Value::as_str)
@@ -1521,11 +1530,7 @@ impl ServerHandler for NativeClientServer {
     }
 
     fn supported_protocol_versions(&self) -> Cow<'static, [ProtocolVersion]> {
-        if self.skills_enabled() {
-            Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
-        } else {
-            Cow::Borrowed(ProtocolVersion::known_up_to(&ProtocolVersion::V_2025_11_25))
-        }
+        Cow::Borrowed(ProtocolVersion::KNOWN_VERSIONS)
     }
 
     fn initialize(
@@ -1730,13 +1735,16 @@ impl ServerHandler for NativeClientServer {
         self.update_caller_from_meta(&context.meta);
         let server = self.clone();
         async move {
-            {
+            let refresh_err = {
                 let mut guard = server
                     .ctx
                     .projects
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
-                let _ = guard.refresh();
+                guard.refresh().err()
+            };
+            if let Some(msg) = refresh_err {
+                return Ok(value_to_call_tool_result(error_value(&msg, "error")).into());
             }
             let tool_name = request.name.to_string();
             let args = request.arguments.unwrap_or_default();
@@ -1772,35 +1780,26 @@ pub fn build_base_tools(hub_config_path: &Path, home_dir: &Path) -> Vec<Tool> {
     let shaping_props = json!({
         "fields": {
             "type": "array",
+            "minItems": 1,
             "items": { "type": "string" },
-            "description": "Keys to keep on each row of a list result (dot notation allowed, e.g. [\"id\",\"user.name\"])."
+            "description": "Keep only these keys in each row of a JSON result."
         },
         "max_rows": {
             "type": "integer",
-            "minimum": 1,
-            "description": "Maximum number of rows to return from a list result."
-        },
-        "compact": {
-            "type": "boolean",
-            "description": "Remove empty, null, and false-y noise fields from JSON objects."
-        },
-        "format": {
-            "type": "string",
-            "enum": ["json", "csv", "toon"],
-            "description": "Output format for tabular/list results: json, csv, or toon."
+            "description": "Keep only the first rows of each JSON array of the result (at least 1)."
         },
         "max_chars": {
             "type": "integer",
-            "minimum": 1000,
-            "description": "Maximum characters to return before truncating into a readable handle."
+            "description": "Cut the result text beyond this size; the rest stays readable by handle (at least 1000)."
         },
-        "strip_noise": {
-            "type": "boolean",
-            "description": "Strip ANSI escape sequences and progress noise from terminal text."
+        "format": {
+            "type": "string",
+            "enum": ["json", "toon", "csv"],
+            "description": "toon writes a JSON result as TOON: each list of rows as one header line plus one line per row. csv is the most compact for a plain list of rows: one header line, one line per row."
         },
         "raw": {
             "type": "boolean",
-            "description": "Return the unshaped child tool output."
+            "description": "Return the child result untouched (no pruning, no cut)."
         }
     });
 
