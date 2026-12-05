@@ -13,7 +13,7 @@
 //! profils et au journal d'audit.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -271,7 +271,7 @@ fn spawn_in_process_for_tests() -> CodeModeProcess {
 fn spawn_binary(exe: &Path) -> std::io::Result<CodeModeProcess> {
     #[cfg(target_os = "macos")]
     let mut cmd = {
-        let sandbox = PathBuf::from("/usr/bin/sandbox-exec");
+        let sandbox = std::path::PathBuf::from("/usr/bin/sandbox-exec");
         if sandbox.exists() {
             let mut c = tokio::process::Command::new(sandbox);
             c.arg("-p").arg(sandbox_profile(exe)).arg(exe);

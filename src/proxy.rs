@@ -7424,6 +7424,7 @@ done
         hub.shutdown().await;
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn code_mode_refuse_un_argument_sans_valeur_declaree() {
         let hub = preload_hub(

@@ -36,6 +36,11 @@ jobs:
       # Le coffre chiffré par DPAPI (vault.rs) ne s'exécute que sous Windows.
       - name: Test vault
         run: cargo test --locked --bin McpHub -- vault::sealed_file
+      # QuickJS-NG embarqué (`mcphub_run`) sous Windows MSVC.
+      - name: Test codemode
+        run: |
+          cargo test --locked --bin McpHub -- codemode::tests
+          cargo test --locked --test codemode_worker
 
   client:
     # The JS suites drive the native client built into the binary, as an agent does.
