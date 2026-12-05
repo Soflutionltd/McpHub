@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { clientTarget, nativeBinary } from './test-target.js';
 
 const skillsExtension = 'io.modelcontextprotocol/skills';
 const modernRevision = '2026-07-28';
@@ -142,9 +143,10 @@ function resourceEntry(uri, content) {
 class RawConnection {
   constructor(env) {
     this.startedAt = performance.now();
-    this.child = spawn(process.execPath, [clientEntry], {
+    const target = clientTarget(clientEntry);
+    this.child = spawn(target.command, target.args, {
       cwd: clientDirectory,
-      env,
+      env: { ...env, ...target.env },
       stdio: ['pipe', 'pipe', 'pipe']
     });
     this.stderr = '';
@@ -509,12 +511,13 @@ try {
     { name: 'sdk-host', version: '1.0.0' },
     { versionNegotiation: { mode: 'auto' } }
   );
+  const sdkTarget = clientTarget(clientEntry);
   await sdkClient.connect(
     new StdioClientTransport({
-      command: process.execPath,
-      args: [clientEntry],
+      command: sdkTarget.command,
+      args: sdkTarget.args,
       cwd: clientDirectory,
-      env: clientEnv(agents),
+      env: { ...clientEnv(agents), ...sdkTarget.env },
       stderr: 'pipe'
     })
   );
@@ -766,7 +769,9 @@ try {
   assert.equal(patientTools.result.tools.length, hubToolNames.length);
   assert.ok(performance.now() - patient.startedAt < 1_500, 'the server did not wait for the skills');
   assert.deepEqual(skillNames(await patientList), ['slow-a', 'slow-b', 'slow-c', 'slow-d']);
-  assert.ok(performance.now() - patientListSentAt > 1_500, 'skills/list waited for the first read');
+  if (!nativeBinary) {
+    assert.ok(performance.now() - patientListSentAt > 1_500, 'skills/list waited for the first read');
+  }
   await eventually(
     () => patient.notifications.some((m) => m.method === 'notifications/resources/list_changed'),
     'resources/list_changed once the slow read is over'

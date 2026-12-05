@@ -7,6 +7,7 @@ import { join } from 'node:path';
 
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { clientTarget } from './test-target.js';
 
 import {
   announceRoutingInTools,
@@ -229,12 +230,14 @@ await writeFile(
 async function connect(name, cwd, hubHome = home) {
   const client = new Client({ name, version: '1.0.0' });
   const logs = [];
+  const target = clientTarget(clientEntry);
   const transport = new StdioClientTransport({
-    command: process.execPath,
-    args: [clientEntry],
+    command: target.command,
+    args: target.args,
     cwd,
     env: {
       ...process.env,
+      ...target.env,
       HOME: root,
       MCPHUB_HOME: hubHome,
       // Nothing listens there: the table is read from the files, never from the daemon.

@@ -8,6 +8,9 @@ import { join } from 'node:path';
 
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { clientTarget } from './test-target.js';
+
+const testClient = clientTarget();
 import { McpServer } from '@modelcontextprotocol/server';
 import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import { z } from 'zod';
@@ -324,11 +327,12 @@ await writeFile(
 const client = new Client({ name: 'mcphub-offline-test', version: '1.0.0' });
 await client.connect(
   new StdioClientTransport({
-    command: process.execPath,
-    args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+    command: testClient.command,
+    args: testClient.args,
     cwd: new URL('.', import.meta.url).pathname,
     env: {
       ...process.env,
+      ...testClient.env,
       ...clientEnv,
       MCPHUB_CALL_TIMEOUT_MS: '1500'
     },
@@ -999,10 +1003,10 @@ try {
   const olderDaemon = new Client({ name: 'mcphub-offline-older-daemon', version: '1.0.0' });
   await olderDaemon.connect(
     new StdioClientTransport({
-      command: process.execPath,
-      args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+      command: testClient.command,
+      args: testClient.args,
       cwd: new URL('.', import.meta.url).pathname,
-      env: { ...process.env, ...clientEnv },
+      env: { ...process.env, ...testClient.env, ...clientEnv },
       stderr: 'pipe'
     })
   );
@@ -1262,11 +1266,12 @@ try {
   const fallbackClient = new Client({ name: 'mcphub-offline-fallback', version: '1.0.0' });
   await fallbackClient.connect(
     new StdioClientTransport({
-      command: process.execPath,
-      args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+      command: testClient.command,
+      args: testClient.args,
       cwd: new URL('.', import.meta.url).pathname,
       env: {
         ...process.env,
+        ...testClient.env,
         MCPHUB_HOME: home,
         MCPHUB_DAEMON_URL: `http://127.0.0.1:${port}`,
         MCPHUB_BINARY: new URL('test-fixtures/fake-stdio-hub.js', import.meta.url).pathname,
@@ -1306,10 +1311,10 @@ try {
   const claudeCode = new Client({ name: 'claude-code', version: '2.0.0' });
   await claudeCode.connect(
     new StdioClientTransport({
-      command: process.execPath,
-      args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+      command: testClient.command,
+      args: testClient.args,
       cwd: new URL('.', import.meta.url).pathname,
-      env: { ...process.env, ...clientEnv, HOME: home },
+      env: { ...process.env, ...testClient.env, ...clientEnv, HOME: home },
       stderr: 'pipe'
     })
   );
@@ -1478,10 +1483,10 @@ try {
       const started = new Client({ name: 'mcphub-offline-memory', version: '1.0.0' });
       await started.connect(
         new StdioClientTransport({
-          command: process.execPath,
-          args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+          command: testClient.command,
+          args: testClient.args,
           cwd: new URL('.', import.meta.url).pathname,
-          env: { ...process.env, ...clientEnv },
+          env: { ...process.env, ...testClient.env, ...clientEnv },
           stderr: 'pipe'
         })
       );
@@ -1546,10 +1551,10 @@ try {
       const window = new Client({ name: 'mcphub-offline-window', version: '1.0.0' });
       await window.connect(
         new StdioClientTransport({
-          command: process.execPath,
-          args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+          command: testClient.command,
+          args: testClient.args,
           cwd: new URL('.', import.meta.url).pathname,
-          env: { ...process.env, ...clientEnv },
+          env: { ...process.env, ...testClient.env, ...clientEnv },
           stderr: 'pipe'
         })
       );
@@ -1596,11 +1601,12 @@ try {
   const patient = new Client({ name: 'mcphub-offline-pending', version: '1.0.0' });
   await patient.connect(
     new StdioClientTransport({
-      command: process.execPath,
-      args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+      command: testClient.command,
+      args: testClient.args,
       cwd: new URL('.', import.meta.url).pathname,
       env: {
         ...process.env,
+        ...testClient.env,
         ...clientEnv,
         MCPHUB_ANSWER_BEFORE_MS: '200',
         MCPHUB_CALL_TIMEOUT_MS: '900'
@@ -1730,10 +1736,10 @@ try {
   const orphan = new Client({ name: 'mcphub-offline-orphan', version: '1.0.0' });
   await orphan.connect(
     new StdioClientTransport({
-      command: process.execPath,
-      args: [process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js'],
+      command: testClient.command,
+      args: testClient.args,
       cwd: new URL('.', import.meta.url).pathname,
-      env: { ...process.env, ...clientEnv, MCPHUB_HOME: orphanHome },
+      env: { ...process.env, ...testClient.env, ...clientEnv, MCPHUB_HOME: orphanHome },
       stderr: 'pipe'
     })
   );

@@ -10,6 +10,9 @@ import { promisify } from 'node:util';
 
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { clientTarget } from './test-target.js';
+
+const testClient = clientTarget('index.js');
 
 const sandbox = await mkdtemp(join(tmpdir(), 'mcphub-client-test-'));
 const demoWorkspace = join(sandbox, 'demo');
@@ -47,10 +50,10 @@ const client = new Client({
   version: '1.0.0'
 });
 const transport = new StdioClientTransport({
-  command: process.execPath,
-  args: ['index.js'],
+  command: testClient.command,
+  args: testClient.args,
   cwd: new URL('.', import.meta.url).pathname,
-  env: { ...process.env, MCPHUB_PROJECTS: projectsPath },
+  env: { ...process.env, ...testClient.env, MCPHUB_PROJECTS: projectsPath },
   stderr: 'pipe'
 });
 
@@ -322,9 +325,9 @@ try {
     })
   );
   await assert.rejects(
-    promisify(execFile)(process.execPath, ['index.js'], {
+    promisify(execFile)(testClient.command, testClient.args, {
       cwd: new URL('.', import.meta.url).pathname,
-      env: { ...process.env, MCPHUB_PROJECTS: conflictPath },
+      env: { ...process.env, ...testClient.env, MCPHUB_PROJECTS: conflictPath },
       timeout: 10_000
     }),
     /owned by both "one" and "two"/
@@ -332,9 +335,9 @@ try {
 
   // A named instance without its own port is refused before anything starts.
   await assert.rejects(
-    promisify(execFile)(process.execPath, ['index.js'], {
+    promisify(execFile)(testClient.command, testClient.args, {
       cwd: new URL('.', import.meta.url).pathname,
-      env: { ...process.env, MCPHUB_INSTANCE: 'acme', MCPHUB_PORT: '' },
+      env: { ...process.env, ...testClient.env, MCPHUB_INSTANCE: 'acme', MCPHUB_PORT: '' },
       timeout: 10_000
     }),
     /MCPHUB_PORT is required/
