@@ -2,6 +2,13 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## 5.22.0 (2026-12-05)
+
+- **The client of each conversation is native: 14 MB instead of 55 to 193 MB, no Node.** `McpHub client`, the MCP server every agent conversation starts, used to run a Node.js file that McpHub downloaded and kept at its version. It is now built into the `McpHub` binary (Rust, one thread), with the same seven tools and the same answers. Measured on a Mac with the same daemon and the same calls: 14 MB of memory per conversation against 55 MB idle and 193 MB after the first calls for Node, 103 MB for 15 open conversations against 2,096 MB, `initialize` in 37 to 63 ms against 519 to 852 ms, the tool list in 1 to 14 ms against 30 to 227 ms and 9 % shorter. Calls take the same time: the daemon and the servers set the pace. Node is no longer needed to run McpHub (only code mode, `mcphub_run`, still runs scripts in a sandboxed Node). Agent configs do not change: they already start `McpHub client`. `McpHub setup` now connects every agent through the shared daemon, and `McpHub client migrate` still rewrites a config that starts the former Node client file. Releases no longer ship `mcphub-client.mjs`, and the daemon no longer downloads it.
+- Fixed: **the first message of a fast client could be refused.** The daemon announced a new SSE connection before registering it, so a client that answered within the same millisecond got a 404 on its first message. The connection is now registered first.
+- Fixed: **tool fingerprints, cached answers and permission rules depended on JSON key order.** They relied on serde_json sorting keys; the keys are now sorted explicitly before hashing, with a frozen fingerprint in the tests, so a dependency that changes the order can no longer turn every pinned tool into a "changed tool".
+- `make install` restarts the daemon through launchd and no longer kills McpHub processes by name.
+
 ## 5.21.2 (2026-12-04)
 
 - Fixed: **Savings measured nothing when `config.json` lists its servers under `servers`.** The daily catalog only read `mcpServers`, so with the other spelling no day was ever measured.

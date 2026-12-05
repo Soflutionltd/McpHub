@@ -906,7 +906,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-hub"
-version = "5.21.2"
+version = "5.22.0"
 dependencies = [
  "chacha20poly1305",
  "dirs",
