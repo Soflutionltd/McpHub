@@ -23,6 +23,7 @@ mod jobs;
 mod launcher;
 mod logs;
 mod metrics;
+mod native_client;
 mod oauth;
 mod permissions;
 mod protocol;
@@ -376,8 +377,7 @@ async fn cmd_serve() {
     dashboard::start_server(proxy).await;
 }
 
-#[tokio::main]
-async fn main() {
+fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Err(error) = instance::init() {
         eprintln!("[McpHub] {}", error);
@@ -386,6 +386,26 @@ async fn main() {
     // Seul élément toujours actif des rapports d'usage : rien n'est fait tant que rien ne plante.
     telemetry::install_panic_hook();
 
+    // `McpHub client` en mode natif tourne sur un runtime Tokio monothread pour limiter le RSS
+    // par conversation (sans démarrer le pool multithread par défaut).
+    if args.get(1).map(String::as_str) == Some("client")
+        && args.get(2).is_none()
+        && native_client::is_native_requested()
+    {
+        std::process::exit(native_client::run());
+    }
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap_or_else(|error| {
+            eprintln!("[McpHub] cannot start async runtime: {}", error);
+            std::process::exit(1);
+        });
+    runtime.block_on(async_main(args));
+}
+
+async fn async_main(args: Vec<String>) {
     match args.get(1).map(|s| s.as_str()) {
         Some("help") | Some("--help") | Some("-h") => print_help(),
         Some("version") | Some("--version") | Some("-V") => println!("McpHub v{}", VERSION),
