@@ -443,37 +443,57 @@ impl DaemonBridge {
         )
         .with_protocol_version(ProtocolVersion::V_2025_11_25);
 
-        match SseDaemonTransport::connect(
-            &self.target.base_url,
-            &self.target.session_id,
-            self.target.auth_token.as_deref(),
-            self.connect_timeout,
-        )
-        .await
-        {
-            Ok(transport) => {
-                let service = client_config
-                    .clone()
-                    .serve(transport)
-                    .await
-                    .map_err(|err| format!("SSE initialize with daemon failed: {err}"))?;
-                let peer = service.peer().clone();
-                *guard = Some(ActiveDaemon {
-                    #[cfg(test)]
-                    mode: BridgeMode::Sse,
-                    service,
-                });
-                return Ok(peer);
-            }
-            Err(sse_err) => {
-                if !self.allow_stdio_fallback {
-                    return Err(sse_err.to_string());
+        // Retry SSE once if the initial handshake hits HTTP 404 (SessionExpired), e.g. against an
+        // older daemon that emits `event: endpoint` slightly before registering the session map.
+        let mut last_sse_err: Option<String> = None;
+        for attempt in 0..2 {
+            match SseDaemonTransport::connect(
+                &self.target.base_url,
+                &self.target.session_id,
+                self.target.auth_token.as_deref(),
+                self.connect_timeout,
+            )
+            .await
+            {
+                Ok(transport) => match client_config.clone().serve(transport).await {
+                    Ok(service) => {
+                        let peer = service.peer().clone();
+                        *guard = Some(ActiveDaemon {
+                            #[cfg(test)]
+                            mode: BridgeMode::Sse,
+                            service,
+                        });
+                        return Ok(peer);
+                    }
+                    Err(init_err) => {
+                        let msg = init_err.to_string();
+                        let expired = msg.contains("SSE session expired") || msg.contains("404");
+                        if expired && attempt == 0 {
+                            tokio::time::sleep(Duration::from_millis(25)).await;
+                            continue;
+                        }
+                        last_sse_err = Some(format!("SSE initialize with daemon failed: {msg}"));
+                        break;
+                    }
+                },
+                Err(sse_err) => {
+                    if matches!(sse_err, SseError::SessionExpired) && attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    last_sse_err = Some(sse_err.to_string());
+                    break;
                 }
-                eprintln!(
-                    "[McpHub][client] daemon SSE unavailable ({sse_err}); falling back to `McpHub stdio`"
-                );
             }
         }
+
+        let sse_reason = last_sse_err.unwrap_or_else(|| "SSE connection failed".to_string());
+        if !self.allow_stdio_fallback {
+            return Err(sse_reason);
+        }
+        eprintln!(
+            "[McpHub][client] daemon SSE unavailable ({sse_reason}); falling back to `McpHub stdio`"
+        );
 
         let transport = spawn_stdio_fallback(&self.target.binary_path, &self.target.hub_dir)?;
         let service = client_config

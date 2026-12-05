@@ -3,7 +3,13 @@
 //! Runs on a dedicated single-threaded Tokio runtime (`new_current_thread`) so every agent
 //! conversation keeps memory overhead minimal compared to a multi-threaded runtime or Node/V8.
 
+#[cfg(test)]
+pub mod ordered_json;
+#[cfg(test)]
+pub mod routing;
 pub mod server;
+#[cfg(test)]
+pub mod tokens;
 pub mod transport;
 #[cfg(test)]
 pub mod utf16;
@@ -121,8 +127,14 @@ fn generate_session_id() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut hasher = Sha256::new();
-    if let Some(token) = crate::http_guard::random_token() {
-        hasher.update(token.as_bytes());
+    match crate::http_guard::random_token() {
+        Some(token) => hasher.update(token.as_bytes()),
+        None => {
+            #[cfg(unix)]
+            eprintln!(
+                "[McpHub][client] warning: OS CSPRNG (/dev/urandom) unavailable for session id; falling back to timestamp+pid entropy"
+            );
+        }
     }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
