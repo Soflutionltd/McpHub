@@ -49,7 +49,11 @@ fn measure_catalog(hub_dir: &Path) -> Option<BTreeMap<String, ServerSize>> {
         serde_json::from_str(&std::fs::read_to_string(hub_dir.join("schema-cache.json")).ok()?)
             .ok()?;
     let config = crate::config::read_raw(&hub_dir.join("config.json")).ok()??;
-    let configured = config.get("mcpServers").and_then(Value::as_object)?;
+    // Both spellings config.json accepts.
+    let configured = config
+        .get("mcpServers")
+        .or_else(|| config.get("servers"))
+        .and_then(Value::as_object)?;
     let mut sizes = BTreeMap::new();
     for (name, tools) in cache.get("servers").and_then(Value::as_object)? {
         let enabled = configured
@@ -382,6 +386,17 @@ mod tests {
         .unwrap();
         snapshot_catalog(&dir, "2026-12-04").unwrap();
         let file = read_json(&dir.join(CATALOG_FILE));
+        // The other spelling of config.json gives the same catalog.
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"servers":{"db":{"command":"x"},"off":{"command":"y","disabled":true}}}"#,
+        )
+        .unwrap();
+        snapshot_catalog(&dir, "2026-12-05").unwrap();
+        assert_eq!(
+            read_json(&dir.join(CATALOG_FILE))["days"]["2026-12-05"],
+            file["days"]["2026-12-04"]
+        );
         let day = &file["days"]["2026-12-04"];
         assert_eq!(day.as_object().unwrap().len(), 1);
         assert_eq!(day["db"]["tools"], 2);
