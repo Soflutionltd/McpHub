@@ -2,6 +2,9 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## Unreleased
+
+- **See what McpHub costs your computer.** A new Resources tab under Statistics shows the memory and processor of the daemon, of each local server it started, and of the McpHub client each agent conversation runs, grouped by Claude Code, Claude and Cursor. A server counts every process it opened, such as the hidden browser a crawler starts. On one Mac, the clients of 15 open conversations used more memory (821 MB) than the daemon and all its servers together. The figures come from `ps` every 5 seconds while the tab is open, and through `GET /api/resources`.
 ## 5.21.2 (2026-12-04)
 
 - Fixed: **Savings measured nothing when `config.json` lists its servers under `servers`.** The daily catalog only read `mcpServers`, so with the other spelling no day was ever measured.
