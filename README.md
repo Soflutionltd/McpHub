@@ -241,9 +241,24 @@ Use `http://127.0.0.1:24680/sse` with the same `Authorization` header.
 
 **One profile per client.** Give each editor its own view: `http://127.0.0.1:24680/mcp/cursor` only shows what the `cursor` profile allows (see [Profiles](#profiles-per-client)).
 
-### Project-aware client (optional)
+### The client of each conversation
 
-`client/` is a small Node MCP server that sits between your editor and the daemon. It talks to the running daemon (SSE, token from `~/.McpHub/auth-token`) and falls back to `McpHub stdio`. It exposes seven tools:
+`McpHub client` is the MCP server each agent conversation starts. It is built into the `McpHub` binary (Rust, one thread): no Node, no file to install or keep in step with the daemon. It talks to the running daemon (SSE, token from `~/.McpHub/auth-token`), reconnects by itself when the daemon restarts, and falls back to `McpHub stdio` when no daemon answers.
+
+What one conversation costs, measured on a Mac (Apple Silicon) on 2026-12-05, same daemon, same calls, against the Node client it replaced in 5.22:
+
+| Per conversation | Node client (5.21) | **Native client (5.22)** |
+|---|---|---|
+| Memory (RSS) | 55 MB idle, 193 MB after its first calls | **14 MB** |
+| 15 conversations open | 2,096 MB | **103 MB** |
+| Start (`initialize`) | 519 to 852 ms | **37 to 63 ms** |
+| Tool list (`tools/list`) | 30 to 227 ms | **1 to 14 ms** |
+| Tool list size | 9,607 characters | **8,737 characters** |
+| `mcphub_search`, `mcphub_call` | same results, same time: the daemon and the servers set the pace | same |
+
+The answers are the same, byte for byte on the shared test suites (`client/test-*.js` drive the binary as an agent does). The binary grows by 1.5 MB.
+
+It exposes seven tools:
 
 - `mcphub_bootstrap`: call once per conversation. Resolves the project from the workspace, returns its aliases and allowed servers, and recalls compact context from your memory server, also for folders without a project entry: [MemoryPilot](https://github.com/Soflutionltd/MemoryPilot) when the hub has it, any other server with [`settings.memory`](#memory-server-for-mcphub_bootstrap), and nothing when there is none.
 - `mcphub_search`, `mcphub_call`: same as the daemon, plus suggestions on a misspelled tool or server, and the tool's one-line signature joined to an argument error (unknown argument, wrong type, missing field); `tool` may be written `server.tool` when `server` is left out. The `mcphub_call` description and the server instructions carry the [routing table](#telling-agents-what-a-server-is-for): the connected servers and what each is for.
@@ -311,7 +326,7 @@ A project can pin any argument of any server with `pinnedArgs`:
 - `"memory": false`: no memory server, nothing is called.
 - An entry that cannot be read (wrong type, unknown field, a server your hub does not have), or a `config.json` that is not valid JSON, leaves the rest of the bootstrap intact and comes back as `memoryError`, with what to fix, and nothing is recalled. The dashboard does not edit this entry: write it in `config.json`. The description of the `mcphub_bootstrap` tool names the server set when the client started; restart the agent's MCP server to refresh it.
 
-Each release ships the client as a single file, `mcphub-client.mjs`, installed in `~/.McpHub/client/` by `get.sh` and kept at the daemon's version (the daemon replaces a missing or outdated one when it starts). Agents start it with `McpHub client`, which finds Node (20 or later, no `npm install`) and runs that file, so the agent's config names neither Node nor a file and survives a Node upgrade:
+Agents start it with `McpHub client`. The config names the binary only, so an update of McpHub reaches every agent at its next conversation:
 
 ```json
 {
@@ -321,11 +336,8 @@ Each release ships the client as a single file, `mcphub-client.mjs`, installed i
 }
 ```
 
-- `McpHub client migrate` rewrites the McpHub entry of Claude Code, Cursor, Claude Desktop and Cursor's local plugins (`~/.cursor/plugins/local/<plugin>/mcp.json`) that still runs `node /path/to/client/index.js` or `node …/mcphub-client.mjs` (a client inside a clone changes whenever someone switches branch there). It only touches that entry, keeps its `env`, leaves a backup next to each file, and `--dry-run` shows what it would do. `McpHub doctor` reports the configs left to migrate.
-- Node is looked up in `MCPHUB_NODE`, the `PATH`, then nvm, Volta, fnm, mise, asdf and the usual install folders. An agent picks up a new client the next time it starts the server.
-- From a clone: `make install` builds the client and installs it in the same place. To run a client under development, set `MCPHUB_CLIENT_ENTRY=/path/to/McpHub/client/index.js` in the entry's `env` (after `cd client && npm ci`).
-
-`npm test` runs smoke tests against the local daemon (MemoryPilot and supabase configured), with a throwaway project file.
+- `McpHub client migrate` rewrites the McpHub entry of Claude Code, Cursor, Claude Desktop and Cursor's local plugins (`~/.cursor/plugins/local/<plugin>/mcp.json`) that still runs the former Node client (`node …/mcphub-client.mjs`, or `node /path/to/client/index.js` from a clone). It only touches that entry, keeps its `env`, leaves a backup next to each file, and `--dry-run` shows what it would do. `McpHub doctor` reports the configs left to migrate. `McpHub setup` writes the new form directly.
+- From a clone: `make install` builds, signs and installs the binary, then restarts the daemon through launchd. To test the client, `cd client && npm ci`, then `MCPHUB_TEST_BINARY=../target/debug/McpHub npm run test:offline` (also `test:skills`, `test:routing`); `npm test` runs smoke tests against the local daemon (MemoryPilot and supabase configured), with a throwaway project file.
 
 ### Working on client accounts
 
@@ -342,7 +354,7 @@ Connecting to a client's Stripe (or Supabase, Cloudflare…) should not log you 
 }
 ```
 
-An owned server only answers, appears in `mcphub_search` and in `mcphub_status` when `working_dir` is inside that client's workspace; the `project` argument alone is not enough. A server owned by two projects is a start-up error. This guard lives in the Node client: an editor connected straight to the daemon still sees every server, so give it a profile with `"excludeServers": ["*-acme"]`.
+An owned server only answers, appears in `mcphub_search` and in `mcphub_status` when `working_dir` is inside that client's workspace; the `project` argument alone is not enough. A server owned by two projects is a start-up error. This guard lives in `McpHub client`: an editor connected straight to the daemon still sees every server, so give it a profile with `"excludeServers": ["*-acme"]`.
 
 **2. Tenants (same McpHub, the client's own tokens, enforced by the daemon).** Mark the client's project as a tenant and declare, server by server, which secrets of *its* vault replace yours:
 
@@ -778,22 +790,20 @@ Run `McpHub dashboard` (a one-time link opens your browser).
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/assets/dashboard-servers.png" alt="Servers"/><p align="center"><sub>Servers: status, tools, enable or disable in one click</sub></p></td>
-    <td width="50%"><img src="docs/assets/dashboard-tools.png" alt="Tools"/><p align="center"><sub>Every indexed tool, searchable</sub></p></td>
+    <td width="50%"><img src="docs/assets/dashboard-servers.png" alt="Servers tab: active and asleep servers, one-click connect for common services"/><p align="center"><sub>Servers: status, tools, calls, wake or put to sleep in one click</sub></p></td>
+    <td width="50%"><img src="docs/assets/dashboard-library.png" alt="Library tab: the official MCP Registry ranked by GitHub stars, with a trust score"/><p align="center"><sub>Library: the official MCP Registry, popular first, each server scored</sub></p></td>
   </tr>
   <tr>
-    <td width="50%"><img src="docs/assets/dashboard-metrics.png" alt="Live counters"/><p align="center"><sub>Live calls, errors and latency per server, now at the bottom of the Statistics tab</sub></p></td>
-    <td width="50%" valign="top">
-      <ul>
-        <li>Add, edit, enable and disable servers</li>
-        <li>Live logs with filters</li>
-        <li>Rebuild the tool cache in one click</li>
-        <li>Real token savings counter</li>
-        <li>One-click diagnosis of a failing server</li>
-      </ul>
-    </td>
+    <td width="50%"><img src="docs/assets/dashboard-statistics.png" alt="Statistics tab: calls and tokens per day and per server"/><p align="center"><sub>Statistics: calls, tokens in context and cost, per day and per server</sub></p></td>
+    <td width="50%"><img src="docs/assets/dashboard-tools.png" alt="Tools tab: every indexed tool, searchable"/><p align="center"><sub>Every indexed tool, searchable</sub></p></td>
   </tr>
 </table>
+
+- Add, edit, wake and put servers to sleep
+- Live logs with filters
+- Rebuild the tool cache in one click
+- Real token savings counter
+- One-click diagnosis of a failing server
 
 ### Statistics
 
