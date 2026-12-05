@@ -1830,6 +1830,27 @@ impl ChildManager {
         }
     }
 
+    /// The process groups of each running local server (one per instance of its pool): a remote
+    /// server has none. Read by the resource counter.
+    pub async fn process_groups(&self) -> Vec<(String, Vec<u32>)> {
+        self.pools
+            .lock()
+            .await
+            .iter()
+            .map(|(name, pool)| {
+                let groups = pool
+                    .handles
+                    .iter()
+                    .filter_map(|h| match h {
+                        KillHandle::Pid(pid) => Some(*pid),
+                        KillHandle::Remote(_) => None,
+                    })
+                    .collect();
+                (name.clone(), groups)
+            })
+            .collect()
+    }
+
     pub async fn is_running(&self, name: &str) -> bool {
         self.pools.lock().await.contains_key(name)
     }

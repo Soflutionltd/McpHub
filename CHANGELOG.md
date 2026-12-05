@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## Unreleased
+
+- **See what McpHub costs your computer.** A new Resources tab under Statistics shows the memory and processor of the daemon, of each local server it started, and of the McpHub client each agent conversation runs, grouped by Claude Code, Claude and Cursor. A server counts every process it opened, such as the hidden browser a crawler starts. The figures come from `ps` every 5 seconds while the tab is open, and through `GET /api/resources`.
+
 ## 5.22.0 (2026-12-05)
 
 - **The client of each conversation is native: 14 MB instead of 55 to 193 MB, no Node.** `McpHub client`, the MCP server every agent conversation starts, used to run a Node.js file that McpHub downloaded and kept at its version. It is now built into the `McpHub` binary (Rust, one thread), with the same seven tools and the same answers. Measured on a Mac with the same daemon and the same calls: 14 MB of memory per conversation against 55 MB idle and 193 MB after the first calls for Node, 103 MB for 15 open conversations against 2,096 MB, `initialize` in 37 to 63 ms against 519 to 852 ms, the tool list in 1 to 14 ms against 30 to 227 ms and 9 % shorter. Calls take the same time: the daemon and the servers set the pace. Node is no longer needed to run McpHub (only code mode, `mcphub_run`, still runs scripts in a sandboxed Node). Agent configs do not change: they already start `McpHub client`. `McpHub setup` now connects every agent through the shared daemon, and `McpHub client migrate` still rewrites a config that starts the former Node client file. Releases no longer ship `mcphub-client.mjs`, and the daemon no longer downloads it.

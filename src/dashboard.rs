@@ -2836,6 +2836,17 @@ async fn route(
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
         ("GET", "/api/stats") => handle_get_stats().await,
+        // Memory and processor of the daemon, its servers and the agents' clients, read now.
+        ("GET", "/api/resources") => match &proxy {
+            None => json_err(503, "the resource counter needs the daemon (McpHub serve)"),
+            Some(proxy) => {
+                let groups = proxy.server_process_groups().await;
+                match crate::resources::current(&groups).await {
+                    Ok(report) => http_response(200, "OK", "application/json", &report.to_string()),
+                    Err(e) => json_err(500, &e),
+                }
+            }
+        },
         ("GET", "/api/savings") => handle_get_savings(query_param(&req.path, "since")).await,
         ("GET", "/api/quality") => handle_get_quality(query_param(&req.path, "since")).await,
         ("GET", "/api/settings/view") => handle_settings_view(),

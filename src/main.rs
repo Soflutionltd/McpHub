@@ -33,6 +33,7 @@ mod redaction;
 mod registry;
 mod remote;
 mod remote_access;
+mod resources;
 mod response_cache;
 mod route_dictionary;
 mod route_engine;

@@ -769,6 +769,11 @@
       <button type="button" role="tab" id="stats-tab-measures" aria-selected="false" aria-controls="stats-measures" onclick="statsSetTab('measures')">Measures</button>
       <button type="button" role="tab" id="stats-tab-failures" aria-selected="false" aria-controls="stats-failures" onclick="statsSetTab('failures')">Failures</button>
       <button type="button" role="tab" id="stats-tab-savings" aria-selected="false" aria-controls="stats-savings" onclick="statsSetTab('savings')">Savings</button>
+      <button type="button" role="tab" id="stats-tab-resources" aria-selected="false" aria-controls="stats-resources" onclick="statsSetTab('resources')">Resources</button>
+    </div>
+    <div id="stats-resources" role="tabpanel" aria-labelledby="stats-tab-resources" class="hidden">
+      <p class="lede">Memory and processor McpHub uses on this computer right now: the daemon, each local server it started (with every process the server opened, such as a hidden browser) and the McpHub client each agent conversation starts. Read from the system every 5 seconds while this tab is open, and never in the background.</p>
+      <div id="resources-body"></div>
     </div>
     <div id="stats-savings" role="tabpanel" aria-labelledby="stats-tab-savings" class="hidden">
       <p class="lede">What McpHub saved against the same servers connected directly to your agents. The headline is the realistic case: each conversation would have loaded, in full, the servers it actually called. The range runs from Claude Code, which lists tools by name only, to every server loaded in every conversation.</p>
@@ -1179,7 +1184,7 @@ function switchView(view){
   const shown=sectionOf(view);
   [...new Set(VIEWS.map(sectionOf))].forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==shown));
   if(view==='tools')renderTools();
-  if(view==='stats'){fetchStats();fetchMetrics();if(statsTab==='measures'||statsTab==='failures')fetchMeasures();if(statsTab==='savings')fetchSavings()}
+  if(view==='stats'){fetchStats();fetchMetrics();if(statsTab==='measures'||statsTab==='failures')fetchMeasures();if(statsTab==='savings')fetchSavings();if(statsTab==='resources')resourcesWatch(true)}
   if(view==='clients')fetchClients();
   if(view==='remote')fetchRemote();
   if(view==='library'&&!libLoaded)libSearch();
@@ -2942,12 +2947,56 @@ function renderStats(){
 let statsTab='usage',measuresPeriod=30,measuresData=null,measuresError=null;
 function statsSetTab(tab){
   statsTab=tab;
-  for(const t of ['usage','measures','failures','savings']){
+  for(const t of ['usage','measures','failures','savings','resources']){
     document.getElementById('stats-tab-'+t).setAttribute('aria-selected',String(t===tab));
     document.getElementById('stats-'+t).classList.toggle('hidden',t!==tab);
   }
   if(tab==='measures'||tab==='failures')fetchMeasures();
   if(tab==='savings')fetchSavings();
+  resourcesWatch(tab==='resources');
+}
+
+// ─── Statistics: Resources ───
+let resourcesData=null,resourcesError=null,resourcesTimer=null;
+function resourcesWatch(on){
+  clearInterval(resourcesTimer);resourcesTimer=null;
+  if(!on)return;
+  fetchResources();
+  resourcesTimer=setInterval(()=>{if(currentView!=='stats'||statsTab!=='resources')resourcesWatch(false);else if(!document.hidden)fetchResources()},5000);
+}
+async function fetchResources(){
+  try{resourcesData=await api('GET','/api/resources');resourcesError=null}
+  catch(e){resourcesError=e.message}
+  renderResources();
+}
+function mbText(v){v=statsNum(v);return v>=1024?(v/1024).toFixed(2)+'<small> GB</small>':Math.round(v)+'<small> MB</small>'}
+function cpuText(v){return statsNum(v).toFixed(1)+'<small> %</small>'}
+function uptimeText(s){s=statsNum(s);const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d} d ${h} h`:h?`${h} h ${m} min`:m?`${m} min`:`${Math.round(s)} s`}
+function renderResources(){
+  const box=document.getElementById('resources-body');
+  if(resourcesError){box.innerHTML=problemPanel('Resources unavailable',resourcesError);return}
+  if(!resourcesData){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
+  const d=resourcesData,sum=(rows,k)=>rows.reduce((a,r)=>a+statsNum(r[k]),0);
+  const servers=d.servers||[],agents=d.agents||[];
+  const plain=v=>mbText(v).replace(/<\/?small>/g,'');
+  const tiles=`<dl class="stats stats-4">
+    <div><dt>Total memory</dt><dd>${mbText(d.total.memoryMb)}<small> · ${cpuText(d.total.cpu).replace(/<\/?small>/g,'')} of a core</small></dd></div>
+    <div><dt>Daemon</dt><dd>${mbText(d.daemon.memoryMb)}<small> · up ${esc(uptimeText(d.daemon.uptimeSecs))}</small></dd></div>
+    <div><dt>Servers running</dt><dd>${count(servers.length)}<small> · ${plain(sum(servers,'memoryMb'))}</small></dd></div>
+    <div><dt>Agent conversations</dt><dd>${count(agents.length)}<small> · ${plain(sum(agents,'memoryMb'))}</small></dd></div>
+  </dl>`;
+  const serverTable=servers.length?`<div class="tbl-wrap"><table>
+      <thead><tr><th scope="col">Server</th><th scope="col" class="r">Memory</th><th scope="col" class="r">Processor</th><th scope="col" class="r">Processes</th><th scope="col" class="r">Running for</th></tr></thead>
+      <tbody>${servers.map(r=>`<tr><td>${esc(r.name)}</td><td class="r">${mbText(r.memoryMb)}</td><td class="r">${cpuText(r.cpu)}</td><td class="r">${count(r.processes)}</td><td class="r">${esc(uptimeText(r.uptimeSecs))}</td></tr>`).join('')}</tbody>
+    </table></div>`:`<p class="note" style="margin-top:12px">No local server is running: each starts on its first call and stops after its idle delay.</p>`;
+  const byApp={};for(const a of agents){const k=a.app||'unknown';(byApp[k]=byApp[k]||{app:k,n:0,mem:0,cpu:0,oldest:0});byApp[k].n++;byApp[k].mem+=statsNum(a.memoryMb);byApp[k].cpu+=statsNum(a.cpu);byApp[k].oldest=Math.max(byApp[k].oldest,statsNum(a.uptimeSecs))}
+  const apps=Object.values(byApp).sort((a,b)=>b.mem-a.mem);
+  const agentTable=apps.length?`<div class="tbl-wrap"><table>
+      <thead><tr><th scope="col">Application</th><th scope="col" class="r">Conversations</th><th scope="col" class="r">Memory</th><th scope="col" class="r">Processor</th><th scope="col" class="r">Oldest open for</th></tr></thead>
+      <tbody>${apps.map(a=>`<tr><td>${esc(a.app)}</td><td class="r">${count(a.n)}</td><td class="r">${mbText(a.mem)}</td><td class="r">${cpuText(a.cpu)}</td><td class="r">${esc(uptimeText(a.oldest))}</td></tr>`).join('')}</tbody>
+    </table></div>`:`<p class="note" style="margin-top:12px">No agent conversation is connected to McpHub right now.</p>`;
+  const notes=['Each open conversation of Claude Code, Claude or Cursor keeps one McpHub client running until the conversation is closed: most of its memory is Node.js itself. Closing or archiving conversations you no longer use frees it.','Processor: the share of one core over the last moments, as the system reports it; 100 % is one full core.'];
+  box.innerHTML=tiles+'<h2>Servers</h2>'+serverTable+'<h2>Agents</h2>'+agentTable+notes.map(n=>`<p class="note" style="margin-top:8px">${esc(n)}</p>`).join('');
 }
 function measuresSince(period){
   if(period==='all')return null;
