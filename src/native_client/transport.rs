@@ -8,31 +8,90 @@
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
-    ListToolsResult, PaginatedRequestParams, ProtocolVersion,
+    ProtocolVersion,
 };
-use rmcp::service::{RoleClient, RunningService, RxJsonRpcMessage, TxJsonRpcMessage};
+use rmcp::service::{RoleClient, RunningService, RxJsonRpcMessage, ServiceError, TxJsonRpcMessage};
 use rmcp::transport::{TokioChildProcess, Transport};
-use rmcp::ServiceExt;
+use rmcp::{ErrorData, ServiceExt};
+use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, Mutex};
+
+const DAEMON_PROBE_TIMEOUT_MS: u64 = 1_500;
+const CONNECTION_CLOSED_WIRE_CODE: i32 = -32000;
 
 /// Configuration needed by `DaemonBridge` to reach the daemon over SSE or spawn `McpHub stdio`.
 #[derive(Debug, Clone)]
 pub struct DaemonTarget {
     /// Base HTTP URL of the daemon, e.g. `http://127.0.0.1:24680`.
     pub base_url: String,
-    /// Optional Bearer token read from `<hub_dir>/auth-token`.
+    /// Optional static Bearer token (used in unit tests).
     pub auth_token: Option<String>,
+    /// Path to `<hub_dir>/auth-token` (read dynamically when `auth_token` is `None`).
+    pub auth_token_path: Option<PathBuf>,
     /// Stable conversation/session identifier passed on `GET /sse?session=<id>`.
     pub session_id: String,
     /// Path to the `McpHub` executable used for the `stdio` fallback.
     pub binary_path: PathBuf,
     /// Optional `MCPHUB_HOME` override propagated to the stdio fallback child.
     pub hub_dir: PathBuf,
+    /// Instance environment variables forwarded to the stdio fallback child.
+    pub instance_env: Vec<(String, String)>,
+    /// Per-call timeout on child tool calls (default 600 s).
+    pub call_timeout: Duration,
+    /// Interval before re-probing the daemon while running on stdio fallback (default 60 s).
+    pub daemon_retry_interval: Duration,
+}
+
+/// Capabilities discovered once per daemon connection from the daemon's `tools/list`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DaemonCapabilities {
+    pub enforces_run_policy: bool,
+    pub refuses_run_arguments: bool,
+    pub enforces_tenants: bool,
+}
+
+/// Structured failure returned by `DaemonBridge::call_hub_tool`.
+#[derive(Debug)]
+pub enum HubCallError {
+    /// JSON-RPC error returned by the hub (unknown tool/server, invalid args, guard block, etc.).
+    Protocol(ErrorData),
+    /// Request was already sent to the hub, then the transport closed or timed out.
+    UnknownOutcome(String),
+    /// Transport or connection failure before the request reached the hub.
+    Transport(String),
+}
+
+impl HubCallError {
+    pub fn status(&self) -> String {
+        match self {
+            Self::Protocol(err) => err
+                .data
+                .as_ref()
+                .and_then(|d| d.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("error")
+                .to_string(),
+            Self::UnknownOutcome(_) => "unknown_outcome".to_string(),
+            Self::Transport(_) => "error".to_string(),
+        }
+    }
+}
+
+impl fmt::Display for HubCallError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Protocol(err) => write!(f, "MCP error {}: {}", err.code.0, err.message),
+            Self::UnknownOutcome(msg) => write!(f, "{msg}"),
+            Self::Transport(msg) => write!(f, "{msg}"),
+        }
+    }
 }
 
 /// Errors produced by `SseDaemonTransport`.
@@ -243,7 +302,6 @@ impl SseParser {
                 continue;
             }
             if line.starts_with(':') {
-                // SSE comment / keepalive.
                 continue;
             }
             let (field, value) = match line.split_once(':') {
@@ -283,7 +341,6 @@ async fn drive_sse_stream(
                         let valid_up_to = err.valid_up_to();
                         if valid_up_to == 0 {
                             if err.error_len().is_some() {
-                                // Invalid UTF-8 byte sequence: drop malformed bytes to avoid stall.
                                 pending_bytes.clear();
                             }
                             continue;
@@ -309,7 +366,7 @@ async fn drive_sse_stream(
                             }
                             Err(err) => {
                                 eprintln!(
-                                    "[McpHub][client] ignoring malformed SSE JSON-RPC frame: {err}"
+                                    "[McpHub client] ignoring malformed SSE JSON-RPC frame: {err}"
                                 );
                             }
                         }
@@ -333,34 +390,52 @@ async fn drive_sse_stream(
 }
 
 /// Active transport mode used by `DaemonBridge`.
-#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeMode {
     Sse,
     StdioFallback,
 }
 
+impl BridgeMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sse => "daemon",
+            Self::StdioFallback => "stdio",
+        }
+    }
+}
+
 struct ActiveDaemon {
-    #[cfg(test)]
     mode: BridgeMode,
     service: RunningService<RoleClient, ClientConfig>,
+    capabilities: Option<DaemonCapabilities>,
 }
 
 /// Manages the client connection to the McpHub daemon (SSE primary, `McpHub stdio` fallback).
 pub struct DaemonBridge {
     target: DaemonTarget,
+    http: reqwest::Client,
     connect_timeout: Duration,
     allow_stdio_fallback: bool,
     active: Mutex<Option<ActiveDaemon>>,
+    in_flight: AtomicUsize,
+    last_daemon_probe: Mutex<Option<Instant>>,
 }
 
 impl DaemonBridge {
     pub fn new(target: DaemonTarget) -> Self {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_millis(DAEMON_PROBE_TIMEOUT_MS))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             target,
+            http,
             connect_timeout: Duration::from_secs(3),
             allow_stdio_fallback: true,
             active: Mutex::new(None),
+            in_flight: AtomicUsize::new(0),
+            last_daemon_probe: Mutex::new(None),
         }
     }
 
@@ -370,55 +445,326 @@ impl DaemonBridge {
         self
     }
 
-    /// Returns the currently active bridge mode if connected.
-    #[cfg(test)]
-    pub async fn mode(&self) -> Option<BridgeMode> {
-        self.active.lock().await.as_ref().map(|a| a.mode)
+    /// Returns the currently active transport label (`"daemon"`, `"stdio"`, or `"not connected"`).
+    pub async fn transport_label(&self) -> &'static str {
+        self.active
+            .lock()
+            .await
+            .as_ref()
+            .filter(|a| !a.service.is_closed())
+            .map(|a| a.mode.as_str())
+            .unwrap_or("not connected")
     }
 
-    /// Relays `tools/list` to the daemon, connecting (or reconnecting once) if needed.
-    pub async fn list_tools(
+    fn read_auth_token(&self) -> Option<String> {
+        if let Some(ref token) = self.target.auth_token {
+            return Some(token.clone());
+        }
+        let path = self.target.auth_token_path.as_deref()?;
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Probes `<base_url>/api/servers` with the Bearer token (1.5 s timeout).
+    pub async fn daemon_reachable(&self) -> bool {
+        let url = format!("{}/api/servers", self.target.base_url.trim_end_matches('/'));
+        let mut req = self.http.get(&url);
+        if let Some(token) = self.read_auth_token() {
+            req = req.bearer_auth(token);
+        }
+        matches!(
+            tokio::time::timeout(Duration::from_millis(DAEMON_PROBE_TIMEOUT_MS), req.send()).await,
+            Ok(Ok(resp)) if resp.status().is_success()
+        )
+    }
+
+    /// Fetches JSON from a daemon HTTP endpoint (used for `/api/server-skills` and file reads).
+    pub async fn daemon_json(&self, path: &str, timeout: Duration) -> Result<Value, String> {
+        let base = self.target.base_url.trim_end_matches('/');
+        let url = if path.starts_with('/') {
+            format!("{base}{path}")
+        } else {
+            format!("{base}/{path}")
+        };
+        let mut req = self.http.get(&url);
+        if let Some(token) = self.read_auth_token() {
+            req = req.bearer_auth(token);
+        }
+        let response = tokio::time::timeout(timeout, req.send())
+            .await
+            .map_err(|_| format!("timeout fetching {path}"))?
+            .map_err(|err| err.to_string())?;
+        let status = response.status();
+        let payload: Value = response.json().await.unwrap_or_else(|_| json!({}));
+        if !status.is_success() {
+            let msg = payload
+                .get("error")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("McpHub returned HTTP {} for {path}", status.as_u16()));
+            return Err(msg);
+        }
+        Ok(payload)
+    }
+
+    /// Reads redacted daemon health from `GET /api/servers` (matches `readDaemonStatus` in JS).
+    pub async fn read_daemon_status(&self) -> Result<Value, String> {
+        let url = format!("{}/api/servers", self.target.base_url.trim_end_matches('/'));
+        let mut req = self.http.get(&url);
+        if let Some(token) = self.read_auth_token() {
+            req = req.bearer_auth(token);
+        }
+        let response =
+            tokio::time::timeout(Duration::from_millis(DAEMON_PROBE_TIMEOUT_MS), req.send())
+                .await
+                .map_err(|_| "McpHub dashboard timed out.".to_string())?
+                .map_err(|err| err.to_string())?;
+        if !response.status().is_success() {
+            return Err(format!(
+                "McpHub dashboard returned HTTP {}.",
+                response.status().as_u16()
+            ));
+        }
+        let payload: Value = response.json().await.map_err(|err| err.to_string())?;
+        let transport = self.transport_label().await;
+
+        let mut servers_out = Vec::new();
+        if let Some(servers) = payload.get("servers").and_then(Value::as_array) {
+            for s in servers {
+                let name = s.get("name").cloned().unwrap_or(Value::Null);
+                let status = s.get("status").and_then(Value::as_str).unwrap_or("");
+                let error_str = s.get("error").and_then(Value::as_str).unwrap_or("");
+                let lower_err = error_str.to_ascii_lowercase();
+                let auth = if lower_err.contains("unauthorized")
+                    || lower_err.contains("authentication")
+                    || lower_err.contains("oauth")
+                    || lower_err.contains("token")
+                {
+                    "required"
+                } else if status == "error" {
+                    "error"
+                } else {
+                    "unknown"
+                };
+                let mut item = Map::new();
+                item.insert("name".into(), name);
+                if s.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    item.insert("disabled".into(), Value::Bool(true));
+                }
+                item.insert("status".into(), Value::String(status.to_string()));
+                if let Some(tools) = s.get("tools") {
+                    item.insert("tools".into(), tools.clone());
+                }
+                item.insert("auth".into(), Value::String(auth.to_string()));
+                if !error_str.is_empty() {
+                    item.insert("error".into(), Value::String(error_str.to_string()));
+                }
+                servers_out.push(Value::Object(item));
+            }
+        }
+
+        let mut out = Map::new();
+        out.insert("transport".into(), Value::String(transport.to_string()));
+        if let Some(v) = payload.get("cacheExists") {
+            out.insert("cacheExists".into(), v.clone());
+        }
+        if let Some(v) = payload.get("totalTools") {
+            out.insert("totalTools".into(), v.clone());
+        }
+        if let Some(v) = payload.get("settings") {
+            out.insert("settings".into(), v.clone());
+        }
+        out.insert(
+            "securityAlerts".into(),
+            payload
+                .get("securityAlerts")
+                .cloned()
+                .unwrap_or_else(|| Value::Array(Vec::new())),
+        );
+        if let Some(unused) = payload
+            .get("unusedTenantSecrets")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            out.insert("unusedTenantSecrets".into(), Value::Array(unused.clone()));
+        }
+        out.insert("servers".into(), Value::Array(servers_out));
+        Ok(Value::Object(out))
+    }
+
+    /// Discovers (and caches per connection) whether the daemon enforces `mcphub_run` policies,
+    /// `refused_args`, and tenant `_mcphub_context`.
+    pub async fn daemon_capabilities(&self) -> Result<DaemonCapabilities, HubCallError> {
+        {
+            let guard = self.active.lock().await;
+            if let Some(active) = guard.as_ref().filter(|a| !a.service.is_closed()) {
+                if let Some(caps) = active.capabilities {
+                    return Ok(caps);
+                }
+            }
+        }
+        let peer = self
+            .ensure_connected()
+            .await
+            .map_err(HubCallError::Transport)?;
+        let listed = peer
+            .list_tools(None)
+            .await
+            .map_err(|err| HubCallError::Transport(err.to_string()))?;
+        let mut caps = DaemonCapabilities::default();
+        for tool in &listed.tools {
+            if tool.name == "mcphub_run" {
+                let policy = tool
+                    .input_schema
+                    .get("properties")
+                    .and_then(|p| p.get("policy"));
+                caps.enforces_run_policy = policy.is_some();
+                caps.refuses_run_arguments = policy
+                    .and_then(|p| p.get("properties"))
+                    .and_then(|p| p.get("refused_args"))
+                    .is_some();
+            } else if tool.name == "mcphub_call" {
+                caps.enforces_tenants = tool
+                    .input_schema
+                    .get("properties")
+                    .and_then(|p| p.get("_mcphub_context"))
+                    .is_some();
+            }
+        }
+        let mut guard = self.active.lock().await;
+        if let Some(active) = guard.as_mut() {
+            active.capabilities = Some(caps);
+        }
+        Ok(caps)
+    }
+
+    /// Calls a hub tool (`mcphub_call`, `mcphub_search`, `mcphub_run`) with exact Node client
+    /// retry / unknown-outcome semantics:
+    /// - JSON-RPC protocol errors (except `-32000`) are returned immediately without retry.
+    /// - Never-reached-hub errors (404 / connection refused / not connected) reconnect & retry once.
+    /// - Mid-flight drops or timeouts retry ONLY if `replay_safe` is true; otherwise return
+    ///   `HubCallError::UnknownOutcome` (`status: "unknown_outcome"`).
+    pub async fn call_hub_tool(
         &self,
-        params: Option<PaginatedRequestParams>,
-    ) -> Result<ListToolsResult, String> {
-        for attempt in 0..2 {
-            let peer = self.ensure_connected().await?;
-            match peer.list_tools(params.clone()).await {
-                Ok(result) => return Ok(result),
-                Err(err) => {
-                    self.drop_connection().await;
-                    if attempt == 1 {
-                        return Err(format!("daemon tools/list failed: {err}"));
-                    }
-                }
-            }
-        }
-        Err("daemon tools/list failed".to_string())
+        name: &str,
+        arguments: Map<String, Value>,
+        replay_safe: bool,
+    ) -> Result<CallToolResult, HubCallError> {
+        self.leave_stdio_fallback().await;
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let result = self
+            .call_hub_tool_once(name, arguments, replay_safe, true)
+            .await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        result
     }
 
-    /// Relays `tools/call` to the daemon, connecting (or reconnecting once) if needed.
-    pub async fn call_tool(&self, params: CallToolRequestParams) -> Result<CallToolResult, String> {
-        for attempt in 0..2 {
-            let peer = self.ensure_connected().await?;
-            match peer.call_tool(params.clone()).await {
-                Ok(result) => return Ok(result),
-                Err(err) => {
+    async fn call_hub_tool_once(
+        &self,
+        name: &str,
+        arguments: Map<String, Value>,
+        replay_safe: bool,
+        retry: bool,
+    ) -> Result<CallToolResult, HubCallError> {
+        let peer = match self.ensure_connected().await {
+            Ok(peer) => peer,
+            Err(err) => {
+                if retry {
                     self.drop_connection().await;
-                    if attempt == 1 {
-                        return Err(format!("daemon tools/call failed: {err}"));
-                    }
+                    return Box::pin(self.call_hub_tool_once(name, arguments, replay_safe, false))
+                        .await;
+                }
+                return Err(HubCallError::Transport(err));
+            }
+        };
+
+        let params = CallToolRequestParams::new(name.to_string()).with_arguments(arguments.clone());
+        let call_fut = peer.call_tool(params);
+        let outcome = tokio::time::timeout(self.target.call_timeout, call_fut).await;
+        match outcome {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(ServiceError::McpError(err))) if err.code.0 != CONNECTION_CLOSED_WIRE_CODE => {
+                Err(HubCallError::Protocol(err))
+            }
+            Ok(Err(service_err)) => {
+                let never_reached = request_never_reached_hub(&service_err);
+                self.drop_connection().await;
+                if retry && (replay_safe || never_reached) {
+                    return Box::pin(self.call_hub_tool_once(name, arguments, replay_safe, false))
+                        .await;
+                }
+                if never_reached {
+                    Err(HubCallError::Transport(service_err.to_string()))
+                } else {
+                    Err(HubCallError::UnknownOutcome(unknown_outcome_message(
+                        name,
+                        &service_err.to_string(),
+                    )))
                 }
             }
+            Err(_) => {
+                // Request timed out after being sent to the hub.
+                self.drop_connection().await;
+                if retry && replay_safe {
+                    return Box::pin(self.call_hub_tool_once(name, arguments, replay_safe, false))
+                        .await;
+                }
+                Err(HubCallError::UnknownOutcome(unknown_outcome_message(
+                    name,
+                    "request timed out",
+                )))
+            }
         }
-        Err("daemon tools/call failed".to_string())
+    }
+
+    async fn leave_stdio_fallback(&self) {
+        if self.in_flight.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let is_stdio = self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|a| a.mode == BridgeMode::StdioFallback && !a.service.is_closed());
+        if !is_stdio {
+            return;
+        }
+        let should_probe = {
+            let mut last = self.last_daemon_probe.lock().await;
+            let ready = last
+                .map(|t| t.elapsed() >= self.target.daemon_retry_interval)
+                .unwrap_or(true);
+            if ready {
+                *last = Some(Instant::now());
+            }
+            ready
+        };
+        if !should_probe {
+            return;
+        }
+        if !self.daemon_reachable().await {
+            return;
+        }
+        if self.in_flight.load(Ordering::SeqCst) > 0 {
+            return;
+        }
+        let still_stdio = self
+            .active
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|a| a.mode == BridgeMode::StdioFallback);
+        if still_stdio {
+            self.drop_connection().await;
+        }
     }
 
     /// Closes any active daemon connection cleanly.
     pub async fn shutdown(&self) {
-        let taken = self.active.lock().await.take();
-        if let Some(active) = taken {
-            let _ = active.service.cancel().await;
-        }
+        self.drop_connection().await;
     }
 
     async fn drop_connection(&self) {
@@ -437,12 +783,18 @@ impl DaemonBridge {
             guard.take();
         }
 
+        {
+            let mut last = self.last_daemon_probe.lock().await;
+            *last = Some(Instant::now());
+        }
+
         let client_config = ClientConfig::new(
             ClientCapabilities::default(),
-            Implementation::new("mcphub-client", env!("CARGO_PKG_VERSION")),
+            Implementation::new("mcphub-client", "1.4.0"),
         )
         .with_protocol_version(ProtocolVersion::V_2025_11_25);
 
+        let token = self.read_auth_token();
         // Retry SSE once if the initial handshake hits HTTP 404 (SessionExpired), e.g. against an
         // older daemon that emits `event: endpoint` slightly before registering the session map.
         let mut last_sse_err: Option<String> = None;
@@ -450,7 +802,7 @@ impl DaemonBridge {
             match SseDaemonTransport::connect(
                 &self.target.base_url,
                 &self.target.session_id,
-                self.target.auth_token.as_deref(),
+                token.as_deref(),
                 self.connect_timeout,
             )
             .await
@@ -459,9 +811,9 @@ impl DaemonBridge {
                     Ok(service) => {
                         let peer = service.peer().clone();
                         *guard = Some(ActiveDaemon {
-                            #[cfg(test)]
                             mode: BridgeMode::Sse,
                             service,
+                            capabilities: None,
                         });
                         return Ok(peer);
                     }
@@ -491,36 +843,68 @@ impl DaemonBridge {
         if !self.allow_stdio_fallback {
             return Err(sse_reason);
         }
-        eprintln!(
-            "[McpHub][client] daemon SSE unavailable ({sse_reason}); falling back to `McpHub stdio`"
-        );
 
-        let transport = spawn_stdio_fallback(&self.target.binary_path, &self.target.hub_dir)?;
+        let transport = spawn_stdio_fallback(
+            &self.target.binary_path,
+            &self.target.hub_dir,
+            &self.target.instance_env,
+        )?;
         let service = client_config
             .serve(transport)
             .await
             .map_err(|err| format!("stdio fallback initialize failed: {err}"))?;
         let peer = service.peer().clone();
         *guard = Some(ActiveDaemon {
-            #[cfg(test)]
             mode: BridgeMode::StdioFallback,
             service,
+            capabilities: None,
         });
         Ok(peer)
     }
 }
 
+fn request_never_reached_hub(error: &ServiceError) -> bool {
+    match error {
+        ServiceError::TransportSend(err) => {
+            let msg = err.to_string();
+            msg.contains("SSE session expired")
+                || msg.contains("HTTP 404")
+                || msg.contains("Connection refused")
+                || msg.contains("connection refused")
+                || msg.contains("Not connected")
+        }
+        _ => false,
+    }
+}
+
+fn unknown_outcome_message(name: &str, cause: &str) -> String {
+    format!(
+        "[issue inconnue] {name} : la requête a été envoyée au hub mais aucune réponse n'est arrivée ({cause}). L'action a pu s'exécuter : vérifier son effet avant de relancer."
+    )
+}
+
 /// Spawns `McpHub stdio` as a child process transport (cross-platform: macOS, Linux, Windows).
-fn spawn_stdio_fallback(binary_path: &Path, hub_dir: &Path) -> Result<TokioChildProcess, String> {
+fn spawn_stdio_fallback(
+    binary_path: &Path,
+    hub_dir: &Path,
+    instance_env: &[(String, String)],
+) -> Result<TokioChildProcess, String> {
     let mut command = tokio::process::Command::new(binary_path);
     command.arg("stdio");
     command.env("MCPHUB_HOME", hub_dir);
-    TokioChildProcess::new(command).map_err(|err| {
-        format!(
-            "cannot spawn stdio fallback `{}`: {err}",
-            binary_path.display()
-        )
-    })
+    for (k, v) in instance_env {
+        command.env(k, v);
+    }
+    TokioChildProcess::builder(command)
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|(transport, _stderr)| transport)
+        .map_err(|err| {
+            format!(
+                "cannot spawn stdio fallback `{}`: {err}",
+                binary_path.display()
+            )
+        })
 }
 
 /// Shared handle to a `DaemonBridge`.

@@ -47,6 +47,7 @@ impl OrderedValue {
         }
     }
 
+    #[cfg(test)]
     pub fn as_array(&self) -> Option<&[OrderedValue]> {
         match self {
             Self::Array(items) => Some(items),

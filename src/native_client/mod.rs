@@ -1,35 +1,68 @@
-//! Native Rust MCP client (`MCPHUB_CLIENT=native McpHub client`).
+//! Native Rust MCP client (`McpHub client` when `MCPHUB_CLIENT=native`).
 //!
-//! Runs on a dedicated single-threaded Tokio runtime (`new_current_thread`) so every agent
-//! conversation keeps memory overhead minimal compared to a multi-threaded runtime or Node/V8.
+//! Replaces the per-conversation Node.js MCP client (`client/index.js`, `client/skills.js`,
+//! `client/routing.js`, `client/tokens.js`) with a single-threaded Tokio runtime inside the
+//! existing `McpHub` binary.
+//!
+//! Node remains the default client until every JS test suite passes against `MCPHUB_CLIENT=native`
+//! and `x86_64-pc-windows-msvc` compiles cleanly in CI.
 
-#[cfg(test)]
+pub mod memory;
 pub mod ordered_json;
-#[cfg(test)]
+pub mod pending;
+pub mod projects;
 pub mod routing;
 pub mod server;
-#[cfg(test)]
 pub mod shaping;
-#[cfg(test)]
+pub mod skills;
+pub mod suggestions;
 pub mod tokens;
 pub mod transport;
-#[cfg(test)]
+pub mod usage;
 pub mod utf16;
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mcp_hub::instance;
 use rmcp::transport::async_rw::AsyncRwTransport;
+use rmcp::transport::io::stdio;
 use rmcp::ServiceExt;
+use serde_json::Value;
 
-use server::{NativeClientServer, ProtocolGateTransport};
-use transport::{DaemonBridge, DaemonTarget};
+use crate::native_client::pending::PendingCallStore;
+use crate::native_client::projects::{server_key, ProjectsState};
+use crate::native_client::routing::{routing_servers, RoutingServer};
+use crate::native_client::server::{
+    build_base_tools, measure_hub_catalog, normalize_server_calls, ClientContext,
+    DaemonServerSkillsRelay, NativeClientServer, ProtocolGateTransport,
+};
+use crate::native_client::shaping::ResultStore;
+use crate::native_client::skills::{
+    read_relays_server_skills, read_serve_skills_setting, resolve_agents_directory,
+    AgentSkillsCatalog, LogFn, ServerSkillsRelay,
+};
+use crate::native_client::suggestions::SchemaCacheReader;
+use crate::native_client::transport::{DaemonBridge, DaemonTarget};
+use crate::native_client::usage::UsageTracker;
 
-/// Entrypoint for `McpHub client` when `MCPHUB_CLIENT=native`.
-///
-/// Builds its own single-threaded Tokio runtime so calling this from synchronous `fn main()`
-/// spawns zero worker thread pool overhead.
+const USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Returns `true` when `MCPHUB_CLIENT=native` is explicitly requested in the environment.
+/// Node remains the default until all JS test suites pass against native and Windows CI compiles.
+pub fn is_native_requested() -> bool {
+    std::env::var("MCPHUB_CLIENT")
+        .map(|v| v.trim().eq_ignore_ascii_case("native"))
+        .unwrap_or(false)
+}
+
+fn log_line(message: &str) {
+    eprintln!("[McpHub client] {message}");
+}
+
+/// Synchronous entry point called from `main.rs` before constructing the multi-threaded Tokio
+/// runtime. Builds a dedicated single-threaded Tokio runtime to keep per-conversation RSS minimal.
 pub fn run() -> i32 {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -37,225 +70,318 @@ pub fn run() -> i32 {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("[McpHub][client] cannot start async runtime: {err}");
+            eprintln!("[McpHub client] cannot start async runtime: {err}");
             return 1;
         }
     };
-
-    runtime.block_on(run_async())
-}
-
-async fn run_async() -> i32 {
-    let hub_dir = instance::hub_dir();
-    let base_url = resolve_daemon_url();
-    let auth_token = read_auth_token(&hub_dir);
-    let binary_path = resolve_binary_path();
-    let session_id = generate_session_id();
-    let serve_skills = resolve_serve_skills(&hub_dir);
-
-    let bridge = Arc::new(DaemonBridge::new(DaemonTarget {
-        base_url,
-        auth_token,
-        session_id,
-        binary_path,
-        hub_dir,
-    }));
-
-    let (stdin, stdout) = rmcp::transport::stdio();
-    let stdio_transport = AsyncRwTransport::new_server(stdin, stdout);
-    let gated_transport = ProtocolGateTransport::new(stdio_transport, serve_skills);
-    let handler = NativeClientServer::new(bridge.clone(), serve_skills);
-
-    let running = match handler.serve(gated_transport).await {
-        Ok(service) => service,
+    match runtime.block_on(run_async()) {
+        Ok(()) => 0,
         Err(err) => {
-            // EOF before initialize is a normal shutdown when an agent closes the pipe.
-            let msg = err.to_string();
-            if !msg.contains("connection closed") && !msg.contains("UnexpectedEof") {
-                eprintln!("[McpHub][client] MCP initialize failed: {msg}");
-            }
-            bridge.shutdown().await;
-            return 0;
-        }
-    };
-
-    let ct = running.cancellation_token();
-    tokio::spawn(async move {
-        wait_for_shutdown_signal().await;
-        ct.cancel();
-    });
-
-    let _ = running.waiting().await;
-    bridge.shutdown().await;
-    0
-}
-
-fn resolve_daemon_url() -> String {
-    if let Ok(explicit) = std::env::var("MCPHUB_DAEMON_URL") {
-        let trimmed = explicit.trim();
-        if !trimmed.is_empty() {
-            return trimmed.trim_end_matches('/').to_string();
+            eprintln!("[McpHub client] {err}");
+            1
         }
     }
-    format!("http://127.0.0.1:{}", instance::port())
 }
 
-fn read_auth_token(hub_dir: &Path) -> Option<String> {
-    let raw = std::fs::read_to_string(hub_dir.join("auth-token")).ok()?;
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        None
-    } else {
-        Some(trimmed.to_string())
-    }
-}
-
-fn resolve_binary_path() -> PathBuf {
-    if let Some(explicit) = std::env::var_os("MCPHUB_BINARY").filter(|v| !v.is_empty()) {
-        return PathBuf::from(explicit);
-    }
-    std::env::current_exe().unwrap_or_else(|_| {
-        if cfg!(windows) {
-            PathBuf::from("McpHub.exe")
-        } else {
-            PathBuf::from("McpHub")
+async fn run_async() -> Result<(), String> {
+    let instance_name = std::env::var("MCPHUB_INSTANCE")
+        .ok()
+        .filter(|s| !s.is_empty());
+    if let Some(ref name) = instance_name {
+        if !is_valid_instance_name(name) || name.starts_with("tenant") {
+            return Err(format!(
+                "MCPHUB_INSTANCE=\"{name}\" is invalid: use 1 to 32 lowercase letters, digits or dashes, not starting with \"tenant\"."
+            ));
         }
-    })
-}
-
-/// Generates a random session identifier formatted as UUID v4 without extra crate dependencies.
-fn generate_session_id() -> String {
-    use sha2::{Digest, Sha256};
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let mut hasher = Sha256::new();
-    match crate::http_guard::random_token() {
-        Some(token) => hasher.update(token.as_bytes()),
-        None => {
-            #[cfg(unix)]
-            eprintln!(
-                "[McpHub][client] warning: OS CSPRNG (/dev/urandom) unavailable for session id; falling back to timestamp+pid entropy"
+        if std::env::var("MCPHUB_PORT")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            return Err(
+                "MCPHUB_PORT is required with MCPHUB_INSTANCE (each instance has its own port)."
+                    .to_string(),
             );
         }
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    hasher.update(nanos.to_le_bytes());
-    hasher.update(std::process::id().to_le_bytes());
-    hasher.update(COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
-    let mut bytes: [u8; 16] = hasher.finalize()[..16].try_into().unwrap_or([0u8; 16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 1
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0],
-        bytes[1],
-        bytes[2],
-        bytes[3],
-        bytes[4],
-        bytes[5],
-        bytes[6],
-        bytes[7],
-        bytes[8],
-        bytes[9],
-        bytes[10],
-        bytes[11],
-        bytes[12],
-        bytes[13],
-        bytes[14],
-        bytes[15]
+
+    let answer_before_ms = parse_answer_before_ms()?;
+    let default_result_max_chars = parse_default_result_max_chars()?;
+    let call_timeout_ms = std::env::var("MCPHUB_CALL_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(600_000);
+    let daemon_retry_ms = std::env::var("MCPHUB_DAEMON_RETRY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(60_000);
+
+    let home_dir = dirs::home_dir().unwrap_or_else(|| PathBuf::from("."));
+    let hub_dir = match std::env::var("MCPHUB_HOME").ok().filter(|s| !s.is_empty()) {
+        Some(custom) => PathBuf::from(custom),
+        None => match instance_name {
+            Some(ref name) => home_dir.join(format!(".McpHub-{name}")),
+            None => home_dir.join(".McpHub"),
+        },
+    };
+    let projects_path = std::env::var("MCPHUB_PROJECTS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| hub_dir.join("projects.json"));
+    let tenants_dir = hub_dir.join("tenants");
+    let usage_path = hub_dir.join("client-usage-stats.json");
+    let schema_cache_path = hub_dir.join("schema-cache.json");
+    let auth_token_path = hub_dir.join("auth-token");
+    let hub_config_path = hub_dir.join("config.json");
+    let agents_directory = resolve_agents_directory(&hub_dir, &home_dir);
+
+    let port = std::env::var("MCPHUB_PORT")
+        .ok()
+        .and_then(|v| v.parse::<u16>().ok())
+        .unwrap_or(24680);
+    let base_url = std::env::var("MCPHUB_DAEMON_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
+
+    let binary_path = std::env::var("MCPHUB_BINARY")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_exe().unwrap_or_else(|_| PathBuf::from("McpHub")));
+
+    let instance_env: Vec<(String, String)> = [
+        "MCPHUB_INSTANCE",
+        "MCPHUB_PORT",
+        "MCPHUB_HOME",
+        "MCPHUB_VAULT_SERVICE",
+    ]
+    .iter()
+    .filter_map(|&k| {
+        std::env::var(k)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(|v| (k.to_string(), v))
+    })
+    .collect();
+
+    let session_id = generate_session_id();
+
+    let mut projects_state =
+        ProjectsState::new(projects_path, hub_config_path.clone(), tenants_dir);
+    let _ = projects_state.refresh();
+    let mut schema_cache_reader = SchemaCacheReader::new(schema_cache_path);
+    let mut usage_tracker = UsageTracker::new(usage_path, session_id.clone());
+
+    let routing_entries = read_routing_entries(
+        &hub_config_path,
+        &projects_state,
+        &usage_tracker,
+        &mut schema_cache_reader,
+    );
+
+    let base_tools = build_base_tools(&hub_config_path, &home_dir);
+    let hub_catalog = measure_hub_catalog(&base_tools, &routing_entries);
+    usage_tracker.set_hub_catalog(hub_catalog);
+
+    let target = DaemonTarget {
+        base_url,
+        auth_token: None,
+        auth_token_path: Some(auth_token_path),
+        session_id: session_id.clone(),
+        binary_path,
+        hub_dir,
+        instance_env,
+        call_timeout: Duration::from_millis(call_timeout_ms),
+        daemon_retry_interval: Duration::from_millis(daemon_retry_ms),
+    };
+    let bridge = Arc::new(DaemonBridge::new(target));
+    let projects = Arc::new(Mutex::new(projects_state));
+    let usage = Arc::new(Mutex::new(usage_tracker));
+    let schema_cache = Arc::new(Mutex::new(schema_cache_reader));
+
+    let log_cb: LogFn = Arc::new(log_line);
+    let serve_own_skills = read_serve_skills_setting(&hub_config_path, &log_line)?;
+    let relay_server_skills = read_relays_server_skills(&hub_config_path);
+    let skills = if serve_own_skills || relay_server_skills {
+        let relay: Option<Arc<dyn ServerSkillsRelay>> = if relay_server_skills {
+            Some(Arc::new(DaemonServerSkillsRelay {
+                bridge: Arc::clone(&bridge),
+                projects: Arc::clone(&projects),
+            }))
+        } else {
+            None
+        };
+        Some(AgentSkillsCatalog::start(
+            agents_directory.clone(),
+            serve_own_skills,
+            relay,
+            log_cb,
+        ))
+    } else {
+        None
+    };
+
+    let allow_modern = skills.is_some();
+
+    let ctx = Arc::new(ClientContext {
+        hub_config_path,
+        agents_directory,
+        home_directory: home_dir,
+        session_id,
+        routing_entries,
+        bridge: Arc::clone(&bridge),
+        projects,
+        usage: Arc::clone(&usage),
+        schema_cache,
+        results: Arc::new(Mutex::new(ResultStore::new(default_result_max_chars))),
+        pending: Arc::new(PendingCallStore::new(answer_before_ms)),
+        skills,
+        base_tools,
+        hub_catalog,
+    });
+
+    let usage_bg = Arc::clone(&usage);
+    let flush_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(USAGE_FLUSH_INTERVAL);
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            let mut guard = usage_bg.lock().unwrap_or_else(|e| e.into_inner());
+            guard.flush();
+        }
+    });
+
+    let server = NativeClientServer::new(ctx);
+    let (stdin, stdout) = stdio();
+    let transport =
+        ProtocolGateTransport::new(AsyncRwTransport::new_server(stdin, stdout), allow_modern);
+    let running = server
+        .serve(transport)
+        .await
+        .map_err(|err| format!("failed to start native MCP client: {err}"))?;
+    let _ = running.waiting().await;
+
+    flush_task.abort();
+    {
+        let mut guard = usage.lock().unwrap_or_else(|e| e.into_inner());
+        guard.flush();
+    }
+    bridge.shutdown().await;
+    Ok(())
+}
+
+fn read_routing_entries(
+    hub_config_path: &Path,
+    projects: &ProjectsState,
+    usage: &UsageTracker,
+    schema_cache: &mut SchemaCacheReader,
+) -> Vec<RoutingServer> {
+    let text = match std::fs::read_to_string(hub_config_path) {
+        Ok(t) => t,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            log_line(&format!("routing table: left out, {err}"));
+            return Vec::new();
+        }
+    };
+    let config: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(err) => {
+            log_line(&format!("routing table: left out, {err}"));
+            return Vec::new();
+        }
+    };
+    let cwd = std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .to_string_lossy()
+        .into_owned();
+    let project_config = match projects.resolve_project(None, Some(&cwd), &cwd) {
+        Ok(res) => res.map(|(_, cfg)| cfg),
+        Err(err) => {
+            log_line(&format!("routing table: left out, {err}"));
+            return Vec::new();
+        }
+    };
+    let calls = normalize_server_calls(usage.read_calls_by_server());
+    let empty_schemas = serde_json::Map::new();
+    let schemas = match schema_cache.read_servers() {
+        Ok(s) => s,
+        Err(_) => &empty_schemas,
+    };
+    let tool_names_map: HashMap<String, Vec<String>> = schemas
+        .iter()
+        .map(|(srv, tools)| {
+            let names = tools
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|t| t.get("name").and_then(Value::as_str))
+                        .filter(|n| !n.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (srv.clone(), names)
+        })
+        .collect();
+
+    routing_servers(
+        Some(&config),
+        |srv| projects.is_server_visible(project_config, srv, Some(&cwd), &cwd),
+        |srv| *calls.get(&server_key(srv)).unwrap_or(&0),
+        |srv| tool_names_map.get(srv).cloned().unwrap_or_default(),
     )
 }
 
-/// Resolves whether MCP Skills (2026-07-28) are enabled, matching `client/skills.js` precedence:
-/// `MCPHUB_SERVE_SKILLS` overrides `settings.agents.serveSkills` in `<hub_dir>/config.json`.
-/// Malformed config is reported on stderr instead of silently treated as disabled.
-fn resolve_serve_skills(hub_dir: &Path) -> bool {
-    if let Ok(env_val) = std::env::var("MCPHUB_SERVE_SKILLS") {
-        let normalized = env_val.trim().to_ascii_lowercase();
-        if matches!(normalized.as_str(), "1" | "true" | "yes") {
-            return true;
-        }
-        if matches!(normalized.as_str(), "0" | "false" | "no") {
-            return false;
-        }
-    }
-    let config_path = hub_dir.join("config.json");
-    let raw = match std::fs::read_to_string(&config_path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(err) => {
-            eprintln!(
-                "[McpHub] skills: not served, cannot read {}: {err}",
-                config_path.display()
-            );
-            return false;
-        }
-    };
-    let parsed: serde_json::Value = match serde_json::from_str(&raw) {
-        Ok(value) => value,
-        Err(_) => {
-            eprintln!(
-                "[McpHub] skills: not served, {} is not valid JSON",
-                config_path.display()
-            );
-            return false;
-        }
-    };
-    let Some(setting) = parsed
-        .get("settings")
-        .and_then(|s| s.get("agents"))
-        .and_then(|a| a.get("serveSkills"))
-    else {
+fn is_valid_instance_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 32 {
         return false;
+    }
+    let bytes = name.as_bytes();
+    if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+fn parse_answer_before_ms() -> Result<u64, String> {
+    let Ok(raw) = std::env::var("MCPHUB_ANSWER_BEFORE_MS") else {
+        return Ok(50_000);
     };
-    match setting.as_bool() {
-        Some(flag) => flag,
+    match raw.parse::<f64>() {
+        Ok(n) if n.is_finite() && n >= 100.0 => Ok(n.round() as u64),
+        _ => Err(format!(
+            "Invalid MCPHUB_ANSWER_BEFORE_MS \"{raw}\": expected a number of milliseconds, 100 or more."
+        )),
+    }
+}
+
+fn parse_default_result_max_chars() -> Result<usize, String> {
+    let Ok(raw) = std::env::var("MCPHUB_RESULT_MAX_CHARS") else {
+        return Ok(shaping::DEFAULT_RESULT_MAX_CHARS);
+    };
+    match raw.parse::<usize>() {
+        Ok(n) if n >= 1_000 => Ok(n),
+        _ => Err(format!(
+            "MCPHUB_RESULT_MAX_CHARS=\"{raw}\" is invalid: use an integer of at least 1000."
+        )),
+    }
+}
+
+fn generate_session_id() -> String {
+    match crate::http_guard::random_token() {
+        Some(tok) => tok,
         None => {
-            eprintln!(
-                "[McpHub] skills: not served, settings.agents.serveSkills in {} must be true or false",
-                config_path.display()
-            );
-            false
+            log_line("random_token() failed, falling back to timestamp-based session id");
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("native-{}-{nanos:x}", std::process::id())
         }
     }
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate()).ok();
-        let mut sighup = signal(SignalKind::hangup()).ok();
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            _ = async {
-                if let Some(ref mut s) = sigterm {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-            _ = async {
-                if let Some(ref mut s) = sighup {
-                    s.recv().await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
-}
-
-/// Returns true when the caller explicitly requested the native client via `MCPHUB_CLIENT=native`.
-pub fn is_native_requested() -> bool {
-    std::env::var("MCPHUB_CLIENT")
-        .map(|val| val.trim().eq_ignore_ascii_case("native"))
-        .unwrap_or(false)
 }

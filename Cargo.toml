@@ -36,6 +36,8 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 regex = "1.13.2"
 # Client MCP natif (`McpHub client`, MCP 2026-07-28 + skills SEP-2640).
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "client", "transport-io", "transport-child-process", "base64"] }
+yaml_serde = "0.10.7"
+notify = "9.0.0"
 
 # Notifications natives de Windows et Linux ; macOS passe par osascript (health.rs).
 [target.'cfg(not(target_os = "macos"))'.dependencies]

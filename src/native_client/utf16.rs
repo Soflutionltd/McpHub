@@ -38,6 +38,7 @@ pub fn utf16_len(text: &str) -> usize {
 }
 
 /// Converts a UTF-8 byte index on a char boundary into a UTF-16 code-unit offset.
+#[cfg(test)]
 pub fn byte_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
     debug_assert!(text.is_char_boundary(byte_offset));
     utf16_len(&text[..byte_offset])
