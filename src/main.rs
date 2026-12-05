@@ -394,6 +394,44 @@ fn main() {
         std::process::exit(native_client::run());
     }
 
+    // Purely synchronous subcommands run without spawning a multi-threaded Tokio runtime.
+    // Especially important for `hook` (runs before every Claude Code tool call) and
+    // `git-credential` (runs on every git remote operation).
+    match args.get(1).map(String::as_str) {
+        Some("help") | Some("--help") | Some("-h") => {
+            print_help();
+            return;
+        }
+        Some("version") | Some("--version") | Some("-V") => {
+            println!("McpHub v{}", VERSION);
+            return;
+        }
+        Some("hook") => std::process::exit(route_guard::run_cli(&args[2..])),
+        Some("git-credential") => std::process::exit(git_credential::run_cli(&args[2..])),
+        Some("status") => {
+            cmd_status();
+            return;
+        }
+        Some("setup") => std::process::exit(client::setup(&args[2..])),
+        Some("vault") => {
+            vault::run_cli(&args[2..]);
+            return;
+        }
+        Some("pins") => std::process::exit(toolguard::cmd_pins(&args[2..])),
+        Some("sync") => std::process::exit(sync::run_cli(&args[2..])),
+        Some("agents") => std::process::exit(mcp_hub::agents::run_cli(&args[2..])),
+        Some("audit") => {
+            audit::run_cli(&args[2..]);
+            return;
+        }
+        Some("search") => {
+            let query = args.get(2).map(|s| s.as_str()).unwrap_or("*");
+            cmd_search(query);
+            return;
+        }
+        _ => {}
+    }
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -406,9 +444,6 @@ fn main() {
 
 async fn async_main(args: Vec<String>) {
     match args.get(1).map(|s| s.as_str()) {
-        Some("help") | Some("--help") | Some("-h") => print_help(),
-        Some("version") | Some("--version") | Some("-V") => println!("McpHub v{}", VERSION),
-        Some("status") => cmd_status(),
         Some("doctor") => doctor::run(args.iter().skip(2).any(|a| a == "--json")),
         Some("logs") => {
             let mut server = None;
@@ -440,25 +475,16 @@ async fn async_main(args: Vec<String>) {
         Some("dashboard") | Some("ui") | Some("web") => dashboard::start_dashboard().await,
         Some("install") => install::install(),
         Some("uninstall") => install::uninstall(),
-        Some("setup") => std::process::exit(client::setup(&args[2..])),
         Some("client") => std::process::exit(client::run_cli(&args[2..]).await),
         Some("telemetry") => std::process::exit(telemetry::run_cli(&args[2..])),
         Some("update") => update::run(args.iter().skip(2).any(|a| a == "--check")).await,
         Some("serve") => cmd_serve().await,
         Some("stdio") => cmd_stdio().await,
-        Some("search") => {
-            let query = args.get(2).map(|s| s.as_str()).unwrap_or("*");
-            cmd_search(query);
-        }
-        Some("vault") => vault::run_cli(&args[2..]),
-        Some("git-credential") => std::process::exit(git_credential::run_cli(&args[2..])),
-        Some("hook") => std::process::exit(route_guard::run_cli(&args[2..])),
         Some("tenant") | Some("tenants") => std::process::exit(tenant::run_cli(&args[2..])),
         Some("policy") => {
             let config = auto_detect();
             permissions::run_cli(&args[2..], &config.permissions);
         }
-        Some("audit") => audit::run_cli(&args[2..]),
         Some("sandbox") => {
             // McpHub sandbox [show SERVEUR] : isolation effective (diagnostic).
             let config = auto_detect();
@@ -497,11 +523,8 @@ async fn async_main(args: Vec<String>) {
                 }
             }
         }
-        Some("pins") => std::process::exit(toolguard::cmd_pins(&args[2..])),
         Some("oauth") => std::process::exit(oauth::run_cli(&args[2..]).await),
         Some("remote") => std::process::exit(remote_access::run_cli(&args[2..]).await),
-        Some("sync") => std::process::exit(sync::run_cli(&args[2..])),
-        Some("agents") => std::process::exit(mcp_hub::agents::run_cli(&args[2..])),
         Some("registry") | Some("library") => {
             std::process::exit(registry::run_cli(&args[2..]).await)
         }

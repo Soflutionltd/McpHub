@@ -86,7 +86,13 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
 
 /// Les règles `routes` d'un serveur. Toute erreur nomme le serveur et la règle : une règle
 /// ignorée en silence laisserait passer ce qu'elle devait aiguiller.
-fn server_routes(name: &str, config: &Value) -> Result<Vec<Route>, String> {
+/// When `only_tool` is `Some(target)`, rules whose `tool` glob does not match `target` skip
+/// compiling their regex (hot path of `McpHub hook pre-tool-use`).
+fn server_routes(
+    name: &str,
+    config: &Value,
+    only_tool: Option<&str>,
+) -> Result<Vec<Route>, String> {
     let items = match config.get("routes") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(Value::Array(items)) => items,
@@ -125,6 +131,9 @@ fn server_routes(name: &str, config: &Value) -> Result<Vec<Route>, String> {
                     at, ROUTE_TOOL_MAX_CHARS
                 )
             })?;
+        if only_tool.is_some_and(|target| !glob_match(tool.as_bytes(), target.as_bytes())) {
+            continue;
+        }
         let optional = |key: &str, max: usize| -> Result<Option<String>, String> {
             match rule.get(key) {
                 None | Some(Value::Null) => Ok(None),
@@ -165,7 +174,11 @@ fn one_line(value: &Value, max: usize) -> Option<String> {
     Some(text.to_string())
 }
 
-fn server_routing(name: &str, config: &Value) -> Result<ServerRouting, String> {
+fn server_routing(
+    name: &str,
+    config: &Value,
+    only_tool: Option<&str>,
+) -> Result<ServerRouting, String> {
     let intent = match config.get("intent") {
         None | Some(Value::Null) => None,
         Some(value) => Some(one_line(value, INTENT_MAX_CHARS).ok_or_else(|| {
@@ -199,13 +212,29 @@ fn server_routing(name: &str, config: &Value) -> Result<ServerRouting, String> {
     Ok(ServerRouting {
         intent,
         search_aliases,
-        routes: server_routes(name, config)?,
+        routes: server_routes(name, config, only_tool)?,
     })
 }
 
 /// L'aiguillage de chaque serveur activé de la config qui en déclare un. Les entrées que le
 /// chargement des serveurs ignore (désactivées, nom en `_`, McpHub lui-même) le sont ici aussi.
 pub fn parse(json: &Value) -> Result<HashMap<String, ServerRouting>, String> {
+    parse_inner(json, None)
+}
+
+/// Like [`parse`], but only compiles `routes` regexes whose `tool` matches `target_tool`.
+/// Used on the latency-sensitive `McpHub hook pre-tool-use` path.
+pub fn parse_for_tool(
+    json: &Value,
+    target_tool: &str,
+) -> Result<HashMap<String, ServerRouting>, String> {
+    parse_inner(json, Some(target_tool))
+}
+
+fn parse_inner(
+    json: &Value,
+    only_tool: Option<&str>,
+) -> Result<HashMap<String, ServerRouting>, String> {
     let mut routing = HashMap::new();
     let servers = json
         .get("mcpServers")
@@ -226,7 +255,7 @@ pub fn parse(json: &Value) -> Result<HashMap<String, ServerRouting>, String> {
         {
             continue;
         }
-        let server = server_routing(name, config)?;
+        let server = server_routing(name, config, only_tool)?;
         if server != ServerRouting::default() {
             routing.insert(name.clone(), server);
         }

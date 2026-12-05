@@ -6,7 +6,7 @@
 //! whether a connected server does that job. No entry names a server: the same table serves any
 //! catalog, and a need no server answers changes nothing.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use regex::Regex;
 
@@ -32,6 +32,9 @@ pub struct Need {
 
 struct Entry {
     key: &'static str,
+    /// Leading program names that can match `pattern` (empty for host patterns). Used to skip
+    /// compiling irrelevant regexes on every short-lived `McpHub hook` process.
+    programs: &'static [&'static str],
     /// Matched from the start of one command (as the route guard reads it: prefixes removed,
     /// program reduced to its name).
     pattern: &'static str,
@@ -41,12 +44,14 @@ struct Entry {
 
 const fn entry(
     key: &'static str,
+    programs: &'static [&'static str],
     pattern: &'static str,
     query: &'static str,
     reach: Reach,
 ) -> Entry {
     Entry {
         key,
+        programs,
         pattern,
         query,
         reach,
@@ -60,25 +65,35 @@ const COMMANDS: &[Entry] = &[
     // Mobile simulators and emulators.
     entry(
         "simctl-screenshot",
+        &["xcrun"],
         r"^xcrun\s+simctl\s+io\s+\S+\s+(screenshot|recordVideo)\b",
         "iOS simulator screenshot",
         Refuse,
     ),
     entry(
         "simctl-launch",
+        &["xcrun"],
         r"^xcrun\s+simctl\s+(launch|install|openurl|terminate)\b",
         "iOS simulator launch app",
         Refuse,
     ),
-    entry("simctl", r"^xcrun\s+simctl\b", "iOS simulator", Refuse),
+    entry(
+        "simctl",
+        &["xcrun"],
+        r"^xcrun\s+simctl\b",
+        "iOS simulator",
+        Refuse,
+    ),
     entry(
         "adb-input",
+        &["adb"],
         r"^adb\b.*\binput\s+(tap|swipe|text|keyevent)\b",
         "Android emulator tap",
         Refuse,
     ),
     entry(
         "adb-screencap",
+        &["adb"],
         r"^adb\b.*\b(screencap|screenrecord)\b",
         "Android emulator screenshot",
         Refuse,
@@ -86,36 +101,42 @@ const COMMANDS: &[Entry] = &[
     // Browsers driven by hand.
     entry(
         "cdp",
+        &["curl", "wget", "http"],
         r"^(curl|wget|http)\b.*(127\.0\.0\.1|localhost):9222",
         "browser open page click",
         Refuse,
     ),
     entry(
         "cdp-script",
+        &["node", "python", "python3", "deno", "bun"],
         r"^(node|python3?|deno|bun)\b.*(connectOverCDP|connect_over_cdp|remote-debugging-port)",
         "browser open page click",
         Refuse,
     ),
     entry(
         "browser-cli",
+        &["playwright", "puppeteer"],
         r"^(playwright|puppeteer)\s+(open|codegen|screenshot|pdf)\b",
         "browser open page screenshot",
         Refuse,
     ),
     entry(
         "open-browser",
+        &["open"],
         r"^open\s+(-[a-zA-Z]+\s+)*-a\s+.*(Google Chrome|Brave|Safari|Chromium|Arc|Firefox|Microsoft Edge)",
         "browser open page",
         Refuse,
     ),
     entry(
         "open-url",
+        &["open"],
         r#"^open\s+(-[a-zA-Z]+\s+)*['"]?https?://"#,
         "browser open page",
         Hint,
     ),
     entry(
         "osascript-browser",
+        &["osascript"],
         r"^osascript\b.*(Google Chrome|Brave|Safari|Arc|Chromium)",
         "browser open page click",
         Refuse,
@@ -123,6 +144,7 @@ const COMMANDS: &[Entry] = &[
     // Web performance.
     entry(
         "lighthouse",
+        &["lighthouse"],
         r"^lighthouse\b",
         "Lighthouse performance audit",
         Refuse,
@@ -130,48 +152,56 @@ const COMMANDS: &[Entry] = &[
     // Dependencies.
     entry(
         "deps-outdated",
+        &["npm", "pnpm", "yarn", "bun"],
         r"^(npm|pnpm|yarn|bun)\s+outdated\b",
         "outdated dependencies",
         Refuse,
     ),
     entry(
         "deps-audit",
+        &["npm", "pnpm", "yarn", "bun"],
         r"^(npm|pnpm|yarn|bun)\s+audit\b",
         "dependency vulnerabilities audit",
         Refuse,
     ),
     entry(
         "ncu",
+        &["npm-check-updates", "ncu"],
         r"^(npm-check-updates|ncu)\b",
         "outdated dependencies",
         Refuse,
     ),
     entry(
         "cargo-deps",
+        &["cargo"],
         r"^cargo\s+(outdated|audit)\b",
         "outdated dependencies vulnerabilities audit",
         Refuse,
     ),
     entry(
         "pub-outdated",
+        &["flutter", "dart"],
         r"^(flutter|dart)\s+pub\s+outdated\b",
         "outdated dependencies",
         Refuse,
     ),
     entry(
         "pip-outdated",
+        &["pip", "pip3"],
         r"^pip3?\s+list\b.*--outdated",
         "outdated dependencies",
         Refuse,
     ),
     entry(
         "secrets-scan",
+        &["gitleaks", "trufflehog"],
         r"^(gitleaks|trufflehog)\b",
         "secrets scan",
         Refuse,
     ),
     entry(
         "licenses",
+        &["license-checker", "licensee"],
         r"^(license-checker|licensee)\b",
         "dependency licenses",
         Refuse,
@@ -179,14 +209,29 @@ const COMMANDS: &[Entry] = &[
     // PDF.
     entry(
         "pdf-merge",
+        &[
+            "qpdf",
+            "pdfunite",
+            "pdftk",
+            "pdfjam",
+            "pdfseparate",
+            "mutool",
+        ],
         r"^(qpdf|pdfunite|pdftk|pdfjam|pdfseparate|mutool)\b",
         "PDF merge split pages",
         Refuse,
     ),
-    entry("pdf-text", r"^pdftotext\b", "PDF read text", Refuse),
-    entry("pdf-ocr", r"^ocrmypdf\b", "PDF OCR", Refuse),
+    entry(
+        "pdf-text",
+        &["pdftotext"],
+        r"^pdftotext\b",
+        "PDF read text",
+        Refuse,
+    ),
+    entry("pdf-ocr", &["ocrmypdf"], r"^ocrmypdf\b", "PDF OCR", Refuse),
     entry(
         "pdf-gs",
+        &["gs"],
         r"^gs\b.*-sDEVICE=pdfwrite",
         "PDF compress",
         Refuse,
@@ -194,44 +239,57 @@ const COMMANDS: &[Entry] = &[
     // Video and audio.
     entry(
         "video-download",
+        &["yt-dlp", "youtube-dl"],
         r"^(yt-dlp|youtube-dl)\b",
         "video download",
         Refuse,
     ),
     entry(
         "transcribe",
+        &["whisper"],
         r"^whisper\b",
         "transcribe video audio",
         Refuse,
     ),
-    entry("video-probe", r"^ffprobe\b", "video analyze", Refuse),
+    entry(
+        "video-probe",
+        &["ffprobe"],
+        r"^ffprobe\b",
+        "video analyze",
+        Refuse,
+    ),
     // Hosted services through their own CLI.
     entry(
         "cloudflare-deploy",
+        &["wrangler"],
         r"^wrangler\s+(deploy|publish|rollback|deployments|versions|pages\s+(deploy|publish|deployment))\b",
         "Cloudflare deploy",
         Refuse,
     ),
     entry(
         "cloudflare-storage",
+        &["wrangler"],
         r"^wrangler\s+(kv|r2|d1|secret)\b",
         "Cloudflare KV R2 D1 secrets",
         Refuse,
     ),
     entry(
         "supabase-cli",
+        &["supabase"],
         r"^supabase\s+(db|migration|functions|secrets|projects)\b",
         "Supabase database tables SQL",
         Refuse,
     ),
     entry(
         "stripe-cli",
+        &["stripe"],
         r"^stripe\s+(get|post|delete|customers|charges|subscriptions|prices|products|invoices|payment_intents)\b",
         "Stripe",
         Refuse,
     ),
     entry(
         "sentry-cli",
+        &["sentry-cli"],
         r"^sentry-cli\s+(issues|events|releases)\b",
         "Sentry issues errors",
         Refuse,
@@ -240,113 +298,141 @@ const COMMANDS: &[Entry] = &[
 
 /// Hosts a command line fetches (`curl`, `wget`, `http`, `xh`), most specific first.
 const HOSTS: &[Entry] = &[
-    entry("host-stripe", r"api\.stripe\.com", "Stripe", Refuse),
+    entry("host-stripe", &[], r"api\.stripe\.com", "Stripe", Refuse),
     entry(
         "host-cloudflare",
+        &[],
         r"api\.cloudflare\.com",
         "Cloudflare account Workers DNS",
         Refuse,
     ),
     entry(
         "host-supabase",
+        &[],
         r"(api\.supabase\.com|\.supabase\.co/(rest|storage|auth))",
         "Supabase database tables SQL",
         Refuse,
     ),
     entry(
         "host-github",
+        &[],
         r"api\.github\.com",
         "GitHub repositories issues pull requests",
         Refuse,
     ),
     entry(
         "host-sentry",
+        &[],
         r"sentry\.io/api",
         "Sentry issues errors",
         Refuse,
     ),
     entry(
         "host-notion",
+        &[],
         r"api\.notion\.com",
         "Notion pages databases",
         Refuse,
     ),
     entry(
         "host-huggingface",
+        &[],
         r"huggingface\.co/api",
         "Hugging Face models datasets",
         Refuse,
     ),
-    entry("host-resend", r"api\.resend\.com", "send email", Refuse),
+    entry(
+        "host-resend",
+        &[],
+        r"api\.resend\.com",
+        "send email",
+        Refuse,
+    ),
     entry(
         "host-revenuecat",
+        &[],
         r"api\.revenuecat\.com",
         "RevenueCat subscriptions",
         Refuse,
     ),
     entry(
         "host-pagespeed",
+        &[],
         r"(pagespeedonline\.googleapis\.com|pagespeed\.web\.dev)",
         "Lighthouse performance audit",
         Refuse,
     ),
     entry(
         "host-npm",
+        &[],
         r"registry\.(npmjs\.org|yarnpkg\.com)",
         "package versions documentation",
         Hint,
     ),
 ];
 
-const FETCHERS: &str = r"^(curl|wget|http|https|xh)\b";
+const FETCHER_PROGRAMS: &[&str] = &["curl", "wget", "http", "https", "xh"];
 
 struct Compiled {
-    key: &'static str,
-    pattern: Regex,
-    query: &'static str,
-    reach: Reach,
+    entry: &'static Entry,
+    pattern: OnceLock<Regex>,
 }
 
-fn compile(entries: &[Entry]) -> Vec<Compiled> {
+impl Compiled {
+    fn regex(&self) -> &Regex {
+        self.pattern
+            .get_or_init(|| Regex::new(self.entry.pattern).expect("dictionary pattern"))
+    }
+}
+
+fn slots(entries: &'static [Entry]) -> Vec<Compiled> {
     entries
         .iter()
-        .map(|e| Compiled {
-            key: e.key,
-            pattern: Regex::new(e.pattern).expect("dictionary pattern"),
-            query: e.query,
-            reach: e.reach,
+        .map(|entry| Compiled {
+            entry,
+            pattern: OnceLock::new(),
         })
         .collect()
 }
 
-static COMPILED_COMMANDS: LazyLock<Vec<Compiled>> = LazyLock::new(|| compile(COMMANDS));
-static COMPILED_FETCHERS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(FETCHERS).expect("fetchers"));
-static COMPILED_HOSTS: LazyLock<Vec<Compiled>> = LazyLock::new(|| compile(HOSTS));
+static COMPILED_COMMANDS: LazyLock<Vec<Compiled>> = LazyLock::new(|| slots(COMMANDS));
+static COMPILED_HOSTS: LazyLock<Vec<Compiled>> = LazyLock::new(|| slots(HOSTS));
 /// Any URL a fetcher reads, with its host (an IPv6 literal reads as `[`).
 static ANY_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"https?://([^\s/:'"]+)"#).expect("url"));
 
+fn leading_program(command: &str) -> &str {
+    command
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .next()
+        .unwrap_or("")
+}
+
 fn need(c: &Compiled) -> Need {
     Need {
-        key: c.key,
-        query: c.query,
-        reach: c.reach,
+        key: c.entry.key,
+        query: c.entry.query,
+        reach: c.entry.reach,
     }
 }
 
 /// The need of one command, read from its start (as `route_guard` reads Bash lines).
 pub fn command_need(command: &str) -> Option<Need> {
+    let program = leading_program(command);
+    if program.is_empty() {
+        return None;
+    }
     if let Some(found) = COMPILED_COMMANDS
         .iter()
-        .find(|c| c.pattern.is_match(command))
+        .filter(|c| c.entry.programs.contains(&program))
+        .find(|c| c.regex().is_match(command))
     {
         return Some(need(found));
     }
-    if !COMPILED_FETCHERS.is_match(command) {
+    if !FETCHER_PROGRAMS.contains(&program) {
         return None;
     }
-    if let Some(found) = COMPILED_HOSTS.iter().find(|c| c.pattern.is_match(command)) {
+    if let Some(found) = COMPILED_HOSTS.iter().find(|c| c.regex().is_match(command)) {
         return Some(need(found));
     }
     // Any other remote page: worth a note only (an agent fetches many URLs for good reasons).
@@ -391,7 +477,14 @@ mod tests {
     #[test]
     fn every_pattern_compiles() {
         assert_eq!(COMPILED_COMMANDS.len(), COMMANDS.len());
+        for c in COMPILED_COMMANDS.iter() {
+            assert!(!c.entry.programs.is_empty(), "{}", c.entry.key);
+            let _ = c.regex();
+        }
         assert_eq!(COMPILED_HOSTS.len(), HOSTS.len());
+        for c in COMPILED_HOSTS.iter() {
+            let _ = c.regex();
+        }
     }
 
     #[test]

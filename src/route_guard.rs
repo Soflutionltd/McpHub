@@ -181,7 +181,7 @@ fn decide(input: &str) -> Result<Option<Advice>, String> {
     let Some(config) = crate::config::read_raw(&crate::config::dedicated_config_path())? else {
         return Ok(None);
     };
-    let routing = crate::routing::parse(&config)?;
+    let routing = crate::routing::parse_for_tool(&config, tool)?;
     let matched = matching_routes(&routing, tool, tool_input);
     let engine_need =
         matched.is_empty() && crate::route_engine::need_of(tool, tool_input).is_some();
