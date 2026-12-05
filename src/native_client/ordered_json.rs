@@ -189,79 +189,57 @@ impl<'de> Deserialize<'de> for OrderedValue {
 }
 
 /// Checks whether a raw JSON string contains any numeric literal that JS IEEE-754 double parsing
-/// could not round-trip without precision loss (16+ integer digits or >15 significant digits in a
-/// decimal/float). Matches `client/index.js`'s safety guard that refuses to rewrite such JSON.
+/// could not safely round-trip without precision loss: >= 16 integer digits, > 17 significant
+/// digits, or any scientific exponent (`e`/`E`). Exact port of `hasUnsafeNumber` in
+/// `client/index.js`.
 pub fn has_unsafe_json_number(raw: &str) -> bool {
     let bytes = raw.as_bytes();
+    let mut in_string = false;
+    let mut in_number = false;
+    let mut integer_digits = 0usize;
+    let mut significant = 0usize;
+    let mut in_fraction = false;
     let mut idx = 0usize;
     while idx < bytes.len() {
-        match bytes[idx] {
-            b'"' => {
-                idx += 1;
-                while idx < bytes.len() {
-                    if bytes[idx] == b'\\' {
-                        idx += 2;
-                    } else if bytes[idx] == b'"' {
-                        idx += 1;
-                        break;
-                    } else {
-                        idx += 1;
-                    }
-                }
+        let code = bytes[idx];
+        if in_string {
+            if code == b'\\' {
+                idx += 2;
+                continue;
             }
-            b'-' | b'0'..=b'9' => {
-                let start = idx;
-                if bytes[idx] == b'-' {
-                    idx += 1;
-                }
-                let int_start = idx;
-                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-                    idx += 1;
-                }
-                let mut is_float = false;
-                if idx < bytes.len() && bytes[idx] == b'.' {
-                    is_float = true;
-                    idx += 1;
-                    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-                        idx += 1;
-                    }
-                }
-                if idx < bytes.len() && matches!(bytes[idx], b'e' | b'E') {
-                    is_float = true;
-                    idx += 1;
-                    if idx < bytes.len() && matches!(bytes[idx], b'+' | b'-') {
-                        idx += 1;
-                    }
-                    while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-                        idx += 1;
-                    }
-                }
-                let literal = &raw[start..idx];
-                if !is_float {
-                    // JS Number.MAX_SAFE_INTEGER = 9007199254740991 (16 digits, > 2^53 - 1).
-                    let digits = &raw[int_start..idx];
-                    if digits.len() >= 16 {
-                        let parsed = literal.parse::<i128>().ok();
-                        let safe = parsed.is_some_and(|n| n.abs() <= 9_007_199_254_740_991);
-                        if !safe {
-                            return true;
-                        }
-                    }
-                } else {
-                    // Check significant digits outside exponent: > 15 significant digits risks loss.
-                    let mantissa = literal.split(['e', 'E']).next().unwrap_or(literal);
-                    let sig_digits = mantissa
-                        .chars()
-                        .filter(|c| c.is_ascii_digit())
-                        .skip_while(|&c| c == '0')
-                        .count();
-                    if sig_digits > 15 {
-                        return true;
-                    }
-                }
+            if code == b'"' {
+                in_string = false;
             }
-            _ => idx += 1,
+            idx += 1;
+            continue;
         }
+        if code.is_ascii_digit() {
+            if !in_number {
+                in_number = true;
+                integer_digits = 0;
+                significant = 0;
+                in_fraction = false;
+            }
+            if !in_fraction {
+                integer_digits += 1;
+            }
+            if significant > 0 || code != b'0' {
+                significant += 1;
+            }
+            if integer_digits >= 16 || significant > 17 {
+                return true;
+            }
+        } else if code == b'.' && in_number && !in_fraction {
+            in_fraction = true;
+        } else if (code == b'e' || code == b'E') && in_number {
+            return true;
+        } else {
+            in_number = false;
+            if code == b'"' {
+                in_string = true;
+            }
+        }
+        idx += 1;
     }
     false
 }

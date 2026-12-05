@@ -9,6 +9,8 @@ pub mod ordered_json;
 pub mod routing;
 pub mod server;
 #[cfg(test)]
+pub mod shaping;
+#[cfg(test)]
 pub mod tokens;
 pub mod transport;
 #[cfg(test)]

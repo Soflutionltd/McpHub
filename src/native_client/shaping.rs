@@ -1,0 +1,1193 @@
+//! Result shaping, CSV/TOON formatting, terminal noise removal, and bounded handle store
+//! (`read_result` / `search_result`).
+//!
+//! Direct port of `client/index.js` lines 715-1175.
+
+use std::collections::{HashSet, VecDeque};
+use std::sync::OnceLock;
+
+use regex::Regex;
+use serde_json::{json, Value};
+
+use super::ordered_json::{encode_toon, has_unsafe_json_number, OrderedValue};
+use super::utf16::{
+    find_case_insensitive_utf16, slice_utf16, truncate_utf16, utf16_len, Utf16Error,
+};
+
+pub const DEFAULT_RESULT_MAX_CHARS: usize = 60_000;
+pub const RESULT_MAX_CHARS_FLOOR: usize = 1_000;
+pub const STORED_RESULT_LIMIT: usize = 16;
+pub const SHAPING_HINT_MIN_CHARS: usize = 8_000;
+
+const REPEATED_LINE_MIN: usize = 5;
+const REPEATED_LINE_MIN_CHARS: usize = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputFormat {
+    Json,
+    Toon,
+    Csv,
+}
+
+impl OutputFormat {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "json" => Some(Self::Json),
+            "toon" => Some(Self::Toon),
+            "csv" => Some(Self::Csv),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Toon => "toon",
+            Self::Csv => "csv",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ShapingOptions {
+    pub fields: Option<Vec<String>>,
+    pub max_rows: Option<i64>,
+    pub max_chars: Option<i64>,
+    pub format: Option<OutputFormat>,
+    pub raw: bool,
+}
+
+#[derive(Debug, Clone)]
+struct StoredEntry {
+    handle: String,
+    text: String,
+    server: String,
+}
+
+/// FIFO bounded store of full cut results (`r1`, `r2`, ...), keeping the last `STORED_RESULT_LIMIT`.
+#[derive(Debug, Default)]
+pub struct ResultStore {
+    entries: VecDeque<StoredEntry>,
+    sequence: u64,
+    default_max_chars: usize,
+}
+
+impl ResultStore {
+    pub fn new(default_max_chars: usize) -> Self {
+        Self {
+            entries: VecDeque::new(),
+            sequence: 0,
+            default_max_chars,
+        }
+    }
+
+    pub fn default_max_chars(&self) -> usize {
+        self.default_max_chars
+    }
+
+    pub fn store(&mut self, text: String, server: String) -> String {
+        self.sequence += 1;
+        let handle = format!("r{}", self.sequence);
+        self.entries.push_back(StoredEntry {
+            handle: handle.clone(),
+            text,
+            server,
+        });
+        while self.entries.len() > STORED_RESULT_LIMIT {
+            self.entries.pop_front();
+        }
+        handle
+    }
+
+    pub fn get(&self, handle: &str) -> Option<(&str, &str)> {
+        self.entries
+            .iter()
+            .find(|e| e.handle == handle)
+            .map(|e| (e.text.as_str(), e.server.as_str()))
+    }
+}
+
+fn bounded_shaping(
+    value: Option<i64>,
+    floor: usize,
+    name: &str,
+    notes: &mut Vec<String>,
+) -> Option<usize> {
+    let raw = value?;
+    let floor_i64 = floor as i64;
+    if raw >= floor_i64 {
+        Some(raw as usize)
+    } else {
+        notes.push(format!("{name} {raw} raised to {floor}, its minimum."));
+        Some(floor)
+    }
+}
+
+fn is_row(value: &OrderedValue) -> bool {
+    matches!(value, OrderedValue::Object(_))
+}
+
+fn prune_empty(value: OrderedValue) -> OrderedValue {
+    match value {
+        OrderedValue::Array(items) => {
+            OrderedValue::Array(items.into_iter().map(prune_empty).collect())
+        }
+        OrderedValue::Object(entries) => {
+            let kept = entries
+                .into_iter()
+                .filter(|(_, child)| {
+                    !matches!(child, OrderedValue::Null)
+                        && !matches!(child, OrderedValue::String(s) if s.is_empty())
+                })
+                .map(|(key, child)| (key, prune_empty(child)))
+                .collect();
+            OrderedValue::Object(kept)
+        }
+        other => other,
+    }
+}
+
+fn shape_rows(
+    value: OrderedValue,
+    fields: Option<&[String]>,
+    max_rows: Option<usize>,
+    notes: &mut Vec<String>,
+) -> OrderedValue {
+    let shape_array = |mut rows: Vec<OrderedValue>, label: &str, notes: &mut Vec<String>| {
+        if let Some(limit) = max_rows {
+            if rows.len() > limit {
+                notes.push(format!(
+                    "{label}: kept {limit} of {} rows (max_rows).",
+                    rows.len()
+                ));
+                rows.truncate(limit);
+            }
+        }
+        if let Some(wanted) = fields {
+            rows = rows
+                .into_iter()
+                .map(|row| match row {
+                    OrderedValue::Object(entries) => {
+                        let mut projected = Vec::with_capacity(wanted.len());
+                        for key in wanted {
+                            if let Some((_, val)) = entries.iter().find(|(k, _)| k == key) {
+                                projected.push((key.clone(), val.clone()));
+                            }
+                        }
+                        OrderedValue::Object(projected)
+                    }
+                    other => other,
+                })
+                .collect();
+        }
+        OrderedValue::Array(rows)
+    };
+
+    match value {
+        OrderedValue::Array(items) => shape_array(items, "result", notes),
+        OrderedValue::Object(entries) => {
+            let has_any_rows = entries
+                .iter()
+                .any(|(_, child)| matches!(child, OrderedValue::Array(a) if a.iter().any(is_row)));
+            if !has_any_rows {
+                notes.push(
+                    "fields and max_rows ignored: no array of rows at the root of this result."
+                        .to_string(),
+                );
+                return OrderedValue::Object(entries);
+            }
+            let mapped = entries
+                .into_iter()
+                .map(|(key, child)| match child {
+                    OrderedValue::Array(items) if items.iter().any(is_row) => {
+                        let shaped = shape_array(items, &key, notes);
+                        (key, shaped)
+                    }
+                    other => (key, other),
+                })
+                .collect();
+            OrderedValue::Object(mapped)
+        }
+        other => {
+            notes.push(
+                "fields and max_rows ignored: no array of rows at the root of this result."
+                    .to_string(),
+            );
+            other
+        }
+    }
+}
+
+fn count_rows(value: &OrderedValue) -> usize {
+    let rows_of = |child: &OrderedValue| match child {
+        OrderedValue::Array(items) if items.iter().any(is_row) => items.len(),
+        _ => 0,
+    };
+    match value {
+        OrderedValue::Array(_) => rows_of(value),
+        OrderedValue::Object(entries) => entries
+            .iter()
+            .map(|(_, child)| rows_of(child))
+            .max()
+            .unwrap_or(0),
+        _ => 0,
+    }
+}
+
+fn parse_json_container(text: &str) -> Option<OrderedValue> {
+    let first = text.trim_start().chars().next()?;
+    if first != '{' && first != '[' {
+        return None;
+    }
+    if has_unsafe_json_number(text) {
+        return None;
+    }
+    OrderedValue::parse(text).ok()
+}
+
+fn csv_cell(value: Option<&OrderedValue>) -> String {
+    let Some(val) = value else {
+        return String::new();
+    };
+    let text = match val {
+        OrderedValue::Null => return String::new(),
+        OrderedValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+        OrderedValue::Int(n) => n.to_string(),
+        OrderedValue::Uint(n) => n.to_string(),
+        OrderedValue::Float(_) | OrderedValue::Array(_) | OrderedValue::Object(_) => {
+            val.to_json_string()
+        }
+        OrderedValue::String(s) => s.clone(),
+    };
+    let needs_quote = text.contains('"')
+        || text.contains(',')
+        || text.contains('\n')
+        || text.contains('\r')
+        || text != text.trim();
+    if needs_quote {
+        format!("\"{}\"", text.replace('"', "\"\""))
+    } else {
+        text
+    }
+}
+
+fn encode_csv(json: &OrderedValue) -> Option<String> {
+    let mut head: Vec<String> = Vec::new();
+    let rows: &[OrderedValue] = match json {
+        OrderedValue::Array(items) => items.as_slice(),
+        OrderedValue::Object(entries) => {
+            let lists: Vec<(&str, &[OrderedValue])> = entries
+                .iter()
+                .filter_map(|(k, v)| match v {
+                    OrderedValue::Array(items) if items.iter().any(is_row) => {
+                        Some((k.as_str(), items.as_slice()))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if lists.len() != 1 {
+                return None;
+            }
+            let (list_key, list_rows) = lists[0];
+            for (key, value) in entries {
+                if key == list_key {
+                    continue;
+                }
+                let formatted = match value {
+                    OrderedValue::Array(_) | OrderedValue::Object(_) => value.to_json_string(),
+                    OrderedValue::String(s) if s.contains('\n') || s.contains('\r') => {
+                        value.to_json_string()
+                    }
+                    OrderedValue::String(s) => s.clone(),
+                    OrderedValue::Null => "null".to_string(),
+                    OrderedValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+                    OrderedValue::Int(n) => n.to_string(),
+                    OrderedValue::Uint(n) => n.to_string(),
+                    OrderedValue::Float(_) => value.to_json_string(),
+                };
+                head.push(format!("# {key}: {formatted}"));
+            }
+            head.push(format!("# {list_key}:"));
+            list_rows
+        }
+        _ => return None,
+    };
+
+    if rows.is_empty() || !rows.iter().all(is_row) {
+        return None;
+    }
+
+    let mut columns: Vec<&str> = Vec::new();
+    let mut known: HashSet<&str> = HashSet::new();
+    for row in rows {
+        if let OrderedValue::Object(entries) = row {
+            for (key, _) in entries {
+                if known.insert(key.as_str()) {
+                    columns.push(key.as_str());
+                }
+            }
+        }
+    }
+    if columns.is_empty() {
+        return None;
+    }
+
+    let mut lines = head;
+    lines.push(
+        columns
+            .iter()
+            .map(|col| csv_cell(Some(&OrderedValue::String((*col).to_string()))))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    for row in rows {
+        if let OrderedValue::Object(entries) = row {
+            let line = columns
+                .iter()
+                .map(|col| {
+                    let val = entries.iter().find(|(k, _)| k == col).map(|(_, v)| v);
+                    csv_cell(val)
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            lines.push(line);
+        }
+    }
+    Some(lines.join("\n"))
+}
+
+fn ansi_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+            .expect("valid ANSI regex")
+    })
+}
+
+/// Strips ANSI escape sequences, in-place carriage-return redraws, and runs of 5+ identical
+/// long lines (>= 20 trimmed UTF-16 chars). Preserves ordinary text, short repeated data lines,
+/// and standard CRLF endings.
+pub fn remove_terminal_noise(text: &str) -> String {
+    if !text.contains('\x1b') && !text.contains('\r') && !text.contains('\n') {
+        return text.to_string();
+    }
+    let stripped = ansi_regex().replace_all(text, "");
+    let mut out: Vec<String> = Vec::new();
+    let mut run = 0usize;
+
+    let flush = |out: &mut Vec<String>, run: &mut usize| {
+        if *run >= REPEATED_LINE_MIN {
+            let drop_count = *run - 1;
+            let new_len = out.len().saturating_sub(drop_count);
+            out.truncate(new_len);
+            out.push(format!(
+                "[McpHub: the line above came {} times in a row]",
+                *run
+            ));
+        }
+        *run = 0;
+    };
+
+    for raw_line in stripped.split('\n') {
+        let body = raw_line.trim_end_matches('\r');
+        let line = if body.contains('\r') {
+            body.rsplit('\r').next().unwrap_or("")
+        } else {
+            raw_line
+        };
+        if run > 0
+            && out.last().map(String::as_str) == Some(line)
+            && utf16_len(line.trim()) >= REPEATED_LINE_MIN_CHARS
+        {
+            run += 1;
+        } else {
+            flush(&mut out, &mut run);
+            run = 1;
+        }
+        out.push(line.to_string());
+    }
+    flush(&mut out, &mut run);
+    out.join("\n")
+}
+
+#[derive(Debug, Clone)]
+pub struct ShapedText {
+    pub text: String,
+    pub json: Option<OrderedValue>,
+}
+
+/// Applies JSON pruning, row shaping, TOON/CSV formatting, terminal noise removal, and UTF-16
+/// length cutting to a single text content block.
+pub fn shape_text(
+    text: &str,
+    shaping: &ShapingOptions,
+    notes: &mut Vec<String>,
+    server: &str,
+    store: &mut ResultStore,
+) -> ShapedText {
+    let mut shaped = text.to_string();
+    let mut json = parse_json_container(text);
+
+    if let Some(parsed) = json.take() {
+        let mut current = prune_empty(parsed);
+        if shaping.fields.is_some() || shaping.max_rows.is_some() {
+            let max_rows = bounded_shaping(shaping.max_rows, 1, "max_rows", notes);
+            current = shape_rows(current, shaping.fields.as_deref(), max_rows, notes);
+        }
+        shaped = current.to_json_string();
+        let rows = if shaping.fields.is_some() || shaping.max_rows.is_some() {
+            0
+        } else {
+            count_rows(&current)
+        };
+        let shaped_u16_len = utf16_len(&shaped);
+        if rows > 1 && shaped_u16_len >= SHAPING_HINT_MIN_CHARS {
+            notes.push(format!(
+                "Large result: {shaped_u16_len} chars for {rows} rows. Next time pass fields (keys to keep) and max_rows to this call."
+            ));
+        }
+        match shaping.format {
+            Some(OutputFormat::Toon) => {
+                shaped = encode_toon(&current);
+                json = None;
+            }
+            Some(OutputFormat::Csv) => match encode_csv(&current) {
+                None => {
+                    notes.push(
+                        "csv needs a list of rows (or an object holding one): sent as JSON."
+                            .to_string(),
+                    );
+                    json = Some(current);
+                }
+                Some(csv) => {
+                    shaped = csv;
+                    json = None;
+                }
+            },
+            _ => {
+                json = Some(current);
+            }
+        }
+    } else if text.trim_start().starts_with(['{', '[']) {
+        if let Some(fmt) = shaping.format {
+            if fmt != OutputFormat::Json {
+                notes.push(format!(
+                    "format {} not applied: this JSON holds a number too large to rewrite safely, or is not complete.",
+                    fmt.as_str()
+                ));
+            }
+        }
+    } else {
+        let quiet = remove_terminal_noise(text);
+        let orig_u16 = utf16_len(text);
+        let quiet_u16 = utf16_len(&quiet);
+        if quiet_u16 < orig_u16 {
+            notes.push(format!(
+                "Terminal noise removed ({} chars: colour codes, progress redraws, long lines repeated in a row). raw: true gives the original.",
+                orig_u16 - quiet_u16
+            ));
+            shaped = quiet;
+        }
+    }
+
+    let limit = bounded_shaping(
+        shaping.max_chars,
+        RESULT_MAX_CHARS_FLOOR,
+        "max_chars",
+        notes,
+    )
+    .unwrap_or_else(|| store.default_max_chars());
+    let total_u16 = utf16_len(&shaped);
+    if total_u16 <= limit {
+        return ShapedText { text: shaped, json };
+    }
+
+    let handle = store.store(shaped.clone(), server.to_string());
+    let head = truncate_utf16(&shaped, limit);
+    let head_text = head.text.to_string();
+    let head_u16 = head.next_utf16;
+    notes.push(format!(
+        "Result cut at {head_u16} of {total_u16} chars. To find something in the rest without reading it all: mcphub_call server \"mcphub\", tool \"search_result\", arguments {{\"handle\":\"{handle}\",\"query\":\"words to find\"}}. To read on: tool \"read_result\", arguments {{\"handle\":\"{handle}\",\"offset\":{head_u16}}}."
+    ));
+    ShapedText {
+        text: head_text,
+        json: None,
+    }
+}
+
+/// Strips `structuredContent` from a tool result, promoting it into a text content block only
+/// when no text content block is already present (matches `withStructuredText` in `client/index.js`).
+pub fn with_structured_text(mut result: Value) -> Value {
+    let Some(obj) = result.as_object_mut() else {
+        return result;
+    };
+    let structured = obj.remove("structuredContent");
+    let has_text = obj
+        .get("content")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        });
+    if !has_text {
+        if let Some(sc) = structured {
+            let entry = obj
+                .entry("content".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = entry.as_array_mut() {
+                arr.push(json!({ "type": "text", "text": sc.to_string() }));
+            }
+        }
+    }
+    result
+}
+
+/// Result of shaping a complete MCP child `tools/call` response.
+#[derive(Debug, Clone)]
+pub struct ShapedChildResult {
+    pub result: Value,
+    pub batch_value: Value,
+    pub notes: Vec<String>,
+}
+
+/// Applies shaping across every text content block of a successful child tool result.
+/// Leaves error results and `raw: true` results untouched.
+pub fn shape_child_result(
+    result: Value,
+    shaping: &ShapingOptions,
+    server: &str,
+    store: &mut ResultStore,
+) -> ShapedChildResult {
+    let is_err = result.get("isError").and_then(Value::as_bool) == Some(true);
+    if shaping.raw || is_err {
+        let joined = extract_text(&result);
+        return ShapedChildResult {
+            result,
+            batch_value: Value::String(joined),
+            notes: Vec::new(),
+        };
+    }
+
+    let mut notes = Vec::new();
+    let mut shaped_texts: Vec<ShapedText> = Vec::new();
+    let mut out_result = result.clone();
+    let items = result
+        .get("content")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut new_content: Vec<Value> = Vec::with_capacity(items.len() + 1);
+    for mut item in items {
+        if item.get("type").and_then(Value::as_str) == Some("text") {
+            let original = item
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let shaped = shape_text(&original, shaping, &mut notes, server, store);
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert("text".to_string(), Value::String(shaped.text.clone()));
+            }
+            shaped_texts.push(shaped);
+        }
+        new_content.push(item);
+    }
+
+    let batch_value = if shaped_texts.len() == 1 {
+        if let Some(ref ordered) = shaped_texts[0].json {
+            serde_json::from_str(&ordered.to_json_string())
+                .unwrap_or_else(|_| Value::String(shaped_texts[0].text.clone()))
+        } else {
+            Value::String(shaped_texts[0].text.clone())
+        }
+    } else {
+        Value::String(
+            shaped_texts
+                .iter()
+                .map(|s| s.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+    };
+
+    if !notes.is_empty() {
+        new_content.push(json!({
+            "type": "text",
+            "text": format!("[McpHub] {}", notes.join(" "))
+        }));
+    }
+    if let Some(obj) = out_result.as_object_mut() {
+        obj.insert("content".to_string(), Value::Array(new_content));
+    }
+
+    ShapedChildResult {
+        result: out_result,
+        batch_value,
+        notes,
+    }
+}
+
+pub fn extract_text(result: &Value) -> String {
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|i| i.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// Builds a JSON MCP tool result with text content and optional `isError: true`.
+pub fn text_result(message: impl Into<String>, is_error: bool) -> Value {
+    if is_error {
+        json!({
+            "content": [{ "type": "text", "text": message.into() }],
+            "isError": true
+        })
+    } else {
+        json!({
+            "content": [{ "type": "text", "text": message.into() }]
+        })
+    }
+}
+
+/// Reads a slice of a previously cut result stored in `store`.
+pub fn read_stored_result(
+    store: &ResultStore,
+    handle: Option<&str>,
+    offset: Option<i64>,
+    length: Option<i64>,
+    owner_allows: impl Fn(&str) -> bool,
+) -> Value {
+    let handle_display = handle.unwrap_or("undefined");
+    let stored = handle.and_then(|h| store.get(h));
+    let full = stored
+        .filter(|(_, server)| owner_allows(server))
+        .map(|(text, _)| text);
+    let Some(full) = full else {
+        return text_result(
+            format!(
+                "Unknown result handle \"{handle_display}\": handles live in this McpHub client process and only the last {STORED_RESULT_LIMIT} cut results are kept. Call the tool again."
+            ),
+            true,
+        );
+    };
+
+    let full_u16 = utf16_len(full);
+    let offset_i64 = offset.unwrap_or(0);
+    if offset_i64 < 0 || offset_i64 as usize > full_u16 {
+        return text_result(
+            format!("offset must be an integer between 0 and {full_u16}."),
+            true,
+        );
+    }
+    let offset_u16 = offset_i64 as usize;
+
+    let length_u16 = match length {
+        Some(len) if len < 1 => {
+            return text_result("length must be a positive integer.", true);
+        }
+        Some(len) => len as usize,
+        None => store.default_max_chars(),
+    };
+
+    let chunk = match slice_utf16(full, offset_u16, length_u16) {
+        Ok(slice) => slice,
+        Err(Utf16Error::InsideCharacter { offset: bad }) => {
+            return text_result(
+                format!(
+                    "offset {bad} is inside a character: use {} or {}.",
+                    bad.saturating_sub(1),
+                    bad + 1
+                ),
+                true,
+            );
+        }
+    };
+
+    let next = chunk.next_utf16;
+    let footer = if next < full_u16 {
+        format!("[McpHub] chars {offset_u16} to {next} of {full_u16}. Next offset: {next}.")
+    } else {
+        format!("[McpHub] chars {offset_u16} to {next} of {full_u16}. End of result.")
+    };
+
+    json!({
+        "content": [
+            { "type": "text", "text": chunk.text },
+            { "type": "text", "text": footer }
+        ]
+    })
+}
+
+/// Searches a previously cut result for one or more whitespace-separated words, returning ranked
+/// excerpts with their exact UTF-16 offsets for `read_result`.
+pub fn search_stored_result(
+    store: &ResultStore,
+    handle: Option<&str>,
+    query: Option<&str>,
+    context: Option<i64>,
+    max_matches: Option<i64>,
+    owner_allows: impl Fn(&str) -> bool,
+) -> Value {
+    let handle_display = handle.unwrap_or("undefined");
+    let stored = handle.and_then(|h| store.get(h));
+    let full = stored
+        .filter(|(_, server)| owner_allows(server))
+        .map(|(text, _)| text);
+    let Some(full) = full else {
+        return text_result(
+            format!(
+                "Unknown result handle \"{handle_display}\": handles live in this McpHub client process and only the last {STORED_RESULT_LIMIT} cut results are kept. Call the tool again."
+            ),
+            true,
+        );
+    };
+
+    let mut seen = HashSet::new();
+    let terms: Vec<String> = query
+        .unwrap_or("")
+        .to_lowercase()
+        .split_whitespace()
+        .filter(|w| !w.is_empty() && seen.insert((*w).to_string()))
+        .take(12)
+        .map(ToOwned::to_owned)
+        .collect();
+    if terms.is_empty() {
+        return text_result("query must be one or more words to find.", true);
+    }
+
+    let context_i64 = context.unwrap_or(200);
+    if !(20..=2000).contains(&context_i64) {
+        return text_result("context must be an integer between 20 and 2000.", true);
+    }
+    let context_u16 = context_i64 as usize;
+
+    let max_matches_i64 = max_matches.unwrap_or(8);
+    if !(1..=50).contains(&max_matches_i64) {
+        return text_result("max_matches must be an integer between 1 and 50.", true);
+    }
+    let max_matches_usize = max_matches_i64 as usize;
+
+    let full_u16 = utf16_len(full);
+    const HIT_LIMIT_PER_TERM: usize = 5_000;
+
+    #[derive(Clone, Copy)]
+    struct Hit {
+        at: usize,
+        end: usize,
+        term_idx: usize,
+    }
+
+    let mut hits: Vec<Hit> = Vec::new();
+    let mut capped = false;
+    let mut found = vec![false; terms.len()];
+
+    for (term_idx, term) in terms.iter().enumerate() {
+        let positions = find_case_insensitive_utf16(full, term);
+        if !positions.is_empty() {
+            found[term_idx] = true;
+        }
+        for (count, (at, end)) in positions.into_iter().enumerate() {
+            if count >= HIT_LIMIT_PER_TERM {
+                capped = true;
+                break;
+            }
+            hits.push(Hit { at, end, term_idx });
+        }
+    }
+
+    if hits.is_empty() {
+        let listed = terms
+            .iter()
+            .map(|t| serde_json::to_string(t).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return text_result(
+            format!("[McpHub] No match for {listed} in the {full_u16} chars of {handle_display}."),
+            false,
+        );
+    }
+
+    hits.sort_by_key(|h| h.at);
+
+    struct Passage {
+        start: usize,
+        end: usize,
+        terms: HashSet<usize>,
+    }
+
+    let mut passages: Vec<Passage> = Vec::new();
+    for hit in &hits {
+        let merged = if let Some(last) = passages.last_mut() {
+            if hit.at.saturating_sub(last.end) <= context_u16
+                && hit.end.saturating_sub(last.start) <= context_u16 * 6
+            {
+                last.end = last.end.max(hit.end);
+                last.terms.insert(hit.term_idx);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !merged {
+            let mut set = HashSet::new();
+            set.insert(hit.term_idx);
+            passages.push(Passage {
+                start: hit.at,
+                end: hit.end,
+                terms: set,
+            });
+        }
+    }
+
+    let mut frequency = vec![0usize; terms.len()];
+    for hit in &hits {
+        frequency[hit.term_idx] += 1;
+    }
+
+    let mut ranked: Vec<(usize, f64, usize)> = passages
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let weight: f64 = p
+                .terms
+                .iter()
+                .map(|&t| 1.0 / (frequency[t].max(1) as f64))
+                .sum();
+            (p.terms.len(), weight, idx)
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| passages[a.2].start.cmp(&passages[b.2].start))
+    });
+    ranked.truncate(max_matches_usize);
+
+    const BUDGET: usize = 20_000;
+    let mut chosen: Vec<(usize, String, usize)> = Vec::new();
+    let mut used = 0usize;
+
+    for (_, _, idx) in ranked {
+        let passage = &passages[idx];
+        let mut from = passage.start.saturating_sub(context_u16);
+        // If `from` lands inside a surrogate pair, back up by 1 UTF-16 unit to the leading surrogate.
+        let slice = match slice_utf16(full, from, passage.end - from + context_u16) {
+            Ok(s) => s,
+            Err(Utf16Error::InsideCharacter { .. }) => {
+                from = from.saturating_sub(1);
+                slice_utf16(full, from, passage.end - from + context_u16)
+                    .expect("previous unit is always a valid leading surrogate")
+            }
+        };
+        let excerpt_u16 = slice.next_utf16 - from;
+        if !chosen.is_empty() && used + excerpt_u16 > BUDGET {
+            continue;
+        }
+        used += excerpt_u16;
+        chosen.push((from, slice.text.to_string(), slice.next_utf16));
+    }
+
+    chosen.sort_by_key(|(from, _, _)| *from);
+
+    let mut content: Vec<Value> = chosen
+        .into_iter()
+        .map(|(from, excerpt, to)| {
+            json!({
+                "type": "text",
+                "text": format!("[chars {from} to {to}]\n{excerpt}")
+            })
+        })
+        .collect();
+
+    let missing: Vec<String> = terms
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !found[*idx])
+        .map(|(_, t)| serde_json::to_string(t).unwrap_or_default())
+        .collect();
+    let missing_note = if missing.is_empty() {
+        String::new()
+    } else {
+        format!(" Never found: {}.", missing.join(", "))
+    };
+    let cap_suffix = if capped { "+" } else { "" };
+    let shown = content.len();
+    content.push(json!({
+        "type": "text",
+        "text": format!(
+            "[McpHub] {shown} of {} passages shown, {}{cap_suffix} matches in {full_u16} chars.{missing_note} Read around one with read_result and its offset.",
+            passages.len(),
+            hits.len()
+        )
+    }));
+
+    json!({ "content": content })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shape_one(
+        text: &str,
+        shaping: ShapingOptions,
+        store: &mut ResultStore,
+    ) -> (String, Vec<String>) {
+        let mut notes = Vec::new();
+        let shaped = shape_text(text, &shaping, &mut notes, "fake", store);
+        (shaped.text, notes)
+    }
+
+    #[test]
+    fn json_pruning_unsafe_numbers_proto_and_no_rows_match_test_offline() {
+        let mut store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
+
+        // Unsafe 21-digit float stays untouched.
+        let unsafe_float = r#"{"amount":1234.12345678901234567,"note":null}"#;
+        let (out, notes) = shape_one(unsafe_float, ShapingOptions::default(), &mut store);
+        assert_eq!(out, unsafe_float);
+        assert!(notes.is_empty());
+
+        // `__proto__` is regular data, null fields pruned, insertion order preserved.
+        let proto = r#"{"__proto__":{"x":1},"b":2,"c":null}"#;
+        let (out, _) = shape_one(proto, ShapingOptions::default(), &mut store);
+        assert_eq!(out, r#"{"__proto__":{"x":1},"b":2}"#);
+
+        // `fields` on object without rows array adds note.
+        let (out, notes) = shape_one(
+            r#"{"id":1,"name":"alpha"}"#,
+            ShapingOptions {
+                fields: Some(vec!["id".to_string()]),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        assert_eq!(out, r#"{"id":1,"name":"alpha"}"#);
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("fields and max_rows ignored")));
+    }
+
+    #[test]
+    fn csv_and_toon_formatting_match_test_offline() {
+        let mut store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
+
+        let people = r#"[{"id":1,"name":"Ann, Lee","tags":["a","b"]},{"id":2,"name":"Bob \"B\"","city":"Paris"}]"#;
+        let (csv, _) = shape_one(
+            people,
+            ShapingOptions {
+                format: Some(OutputFormat::Csv),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        assert_eq!(
+            csv,
+            "id,name,tags,city\n1,\"Ann, Lee\",\"[\"\"a\"\",\"\"b\"\"]\",\n2,\"Bob \"\"B\"\"\",,Paris"
+        );
+
+        let wrapped = r#"{"total":2,"rows":[{"id":1},{"id":2}]}"#;
+        let (csv, _) = shape_one(
+            wrapped,
+            ShapingOptions {
+                format: Some(OutputFormat::Csv),
+                fields: Some(vec!["id".to_string()]),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        assert_eq!(csv, "# total: 2\n# rows:\nid\n1\n2");
+
+        let multiline = r#"{"note":"two\nlines","rows":[{"id":1}]}"#;
+        let (csv, _) = shape_one(
+            multiline,
+            ShapingOptions {
+                format: Some(OutputFormat::Csv),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        assert_eq!(csv, "# note: \"two\\nlines\"\n# rows:\nid\n1");
+
+        let (toon, _) = shape_one(
+            r#"{"rows":[{"id":1,"name":"alpha"},{"id":2,"name":"beta"},{"id":3,"name":"gamma"}],"tags":[]}"#,
+            ShapingOptions {
+                format: Some(OutputFormat::Toon),
+                fields: Some(vec!["id".to_string(), "name".to_string()]),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        assert_eq!(
+            toon,
+            "rows[3]{id,name}:\n  1,alpha\n  2,beta\n  3,gamma\ntags: []"
+        );
+
+        // Unsafe 17-digit ID skips format csv with note.
+        let big = r#"[{"id":12345678901234567},{"id":2}]"#;
+        let (out, notes) = shape_one(
+            big,
+            ShapingOptions {
+                format: Some(OutputFormat::Csv),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        assert_eq!(out, big);
+        assert!(notes.iter().any(|n| n.contains("format csv not applied")));
+    }
+
+    #[test]
+    fn terminal_noise_stripping_matches_test_offline() {
+        let mut store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
+        let noisy = format!(
+            "\x1b[32mPASS\x1b[0m suite one\ndownloading 10%\rdownloading 55%\rdownloading 100%\n{}\ndone",
+            ["warning: deprecated call"; 7].join("\n")
+        );
+        let (quiet, notes) = shape_one(&noisy, ShapingOptions::default(), &mut store);
+        assert_eq!(
+            quiet,
+            "PASS suite one\ndownloading 100%\nwarning: deprecated call\n[McpHub: the line above came 7 times in a row]\ndone"
+        );
+        assert!(notes.iter().any(|n| n.contains("Terminal noise removed")));
+
+        for plain in [
+            "one\ntwo\n\n\nthree",
+            "if (a) {\n}\n}\n}\n}\nend",
+            "line one\r\nline two\r\n",
+            "a,b\n1,2",
+            "0\n0\n0\n0\n0\n0",
+            "---\n---\n---\n---\n---",
+            "x\r\r\ny",
+        ] {
+            let (same, notes) = shape_one(plain, ShapingOptions::default(), &mut store);
+            assert_eq!(same, plain, "plain={plain:?}");
+            assert!(notes.is_empty(), "notes={notes:?}");
+        }
+    }
+
+    #[test]
+    fn emoji_cut_read_result_and_search_result_match_test_offline() {
+        let mut store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
+        let emoji_text = format!("{}{}{}", "a".repeat(999), "😀", "b".repeat(10));
+        let (head, notes) = shape_one(
+            &emoji_text,
+            ShapingOptions {
+                max_chars: Some(1000),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        assert_eq!(head, "a".repeat(999));
+        assert!(notes[0].contains(r#""handle":"r1","offset":999"#));
+
+        let one = read_stored_result(&store, Some("r1"), Some(999), Some(1), |_| true);
+        assert_eq!(one["content"][0]["text"], json!("😀"));
+        assert!(one["content"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Next offset: 1001."));
+
+        let inside = read_stored_result(&store, Some("r1"), Some(1000), None, |_| true);
+        assert_eq!(inside["isError"], json!(true));
+        assert!(inside["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("inside a character"));
+
+        // Expanding lowercase ('İ') + surrogate pairs ('😀') + context search.
+        let tricky = format!(
+            "{} {}needle {}",
+            "İ".repeat(40),
+            "😀".repeat(60),
+            "z".repeat(1200)
+        );
+        let _ = shape_one(
+            &tricky,
+            ShapingOptions {
+                max_chars: Some(1000),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        let found =
+            search_stored_result(&store, Some("r2"), Some("NEEDLE"), Some(21), None, |_| true);
+        let first = found["content"][0]["text"].as_str().unwrap();
+        assert!(first.contains("needle"));
+        let from: usize = first
+            .strip_prefix("[chars ")
+            .unwrap()
+            .split(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let reread = read_stored_result(&store, Some("r2"), Some(from as i64), Some(60), |_| true);
+        assert_ne!(reread["isError"], json!(true));
+        assert!(reread["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("needle"));
+
+        // Rare term not hidden by 9000 occurrences of common word.
+        let log = format!("{}one error at the end\n", "the quick line\n".repeat(9000));
+        let _ = shape_one(
+            &log,
+            ShapingOptions {
+                max_chars: Some(1000),
+                ..Default::default()
+            },
+            &mut store,
+        );
+        let rare = search_stored_result(
+            &store,
+            Some("r3"),
+            Some("the error"),
+            Some(2000),
+            Some(50),
+            |_| true,
+        );
+        let blocks = rare["content"].as_array().unwrap();
+        assert!(blocks
+            .iter()
+            .any(|b| b["text"].as_str().unwrap().contains("one error at the end")));
+        let summary = blocks.last().unwrap()["text"].as_str().unwrap();
+        assert!(!summary.contains("Never found"));
+        assert!(summary.contains("5001+ matches"));
+
+        // OutputFormat::parse + with_structured_text + shape_child_result (raw & structured).
+        assert_eq!(OutputFormat::parse("json"), Some(OutputFormat::Json));
+        assert_eq!(OutputFormat::parse("toon"), Some(OutputFormat::Toon));
+        assert_eq!(OutputFormat::parse("csv"), Some(OutputFormat::Csv));
+        assert_eq!(OutputFormat::parse("xml"), None);
+
+        let with_sc = with_structured_text(json!({
+            "content": [],
+            "structuredContent": { "id": 1, "empty": null }
+        }));
+        let shaped = shape_child_result(with_sc, &ShapingOptions::default(), "fake", &mut store);
+        assert_eq!(shaped.batch_value, json!({ "id": 1 }));
+        assert!(shaped.notes.is_empty());
+
+        let raw_kept = shape_child_result(
+            json!({ "content": [{ "type": "text", "text": "{\"a\":null}" }] }),
+            &ShapingOptions {
+                raw: true,
+                ..Default::default()
+            },
+            "fake",
+            &mut store,
+        );
+        assert_eq!(raw_kept.result["content"][0]["text"], json!("{\"a\":null}"));
+    }
+}
