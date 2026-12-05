@@ -188,8 +188,10 @@ pub fn routing_servers(
     let Some(root) = config.and_then(Value::as_object) else {
         return Vec::new();
     };
+    // `config.mcpServers ?? config.servers` in the JS client: a `null` key falls through too.
     let servers = root
         .get("mcpServers")
+        .filter(|value| !value.is_null())
         .or_else(|| root.get("servers"))
         .and_then(Value::as_object);
     let Some(map) = servers else {
@@ -225,10 +227,12 @@ pub fn routing_servers(
 
 /// Returns true for clients (Claude Code) that surface server instructions directly to the model.
 pub fn reads_instructions(client_name: Option<&str>) -> bool {
-    let Some(name) = client_name else {
-        return false;
-    };
-    name.len() >= 11 && name[..11].eq_ignore_ascii_case("claude-code")
+    const PREFIX: &str = "claude-code";
+    // `get` rather than slicing: a client name with a multi-byte character across byte 11 must
+    // not panic.
+    client_name
+        .and_then(|name| name.get(..PREFIX.len()))
+        .is_some_and(|start| start.eq_ignore_ascii_case(PREFIX))
 }
 
 /// Appends the routing table to `mcphub_call`'s description for clients that do not show
@@ -470,5 +474,171 @@ mod tests {
             append_routing_to_call_description("Call.", |_| String::new(), Some("claude-ai")),
             "Call."
         );
+    }
+
+    // Ported from client/test-routing.js (the pure builder part), assertions the tests above did
+    // not carry over yet.
+    #[test]
+    fn builder_keeps_least_called_names_and_shares_tool_names_within_budget() {
+        // Names that do not fit leave the list most called first: the ones kept are the least
+        // called, in order.
+        let many: Vec<_> = (0..60)
+            .map(|idx| srv(&format!("server-{idx:02}"), None, idx as u64, &[]))
+            .collect();
+        let tight = build_routing_table(&many, ROUTING_LEAD.len() + 400);
+        let kept: Vec<&str> = many
+            .iter()
+            .filter(|s| tight.contains(&s.name))
+            .map(|s| s.name.as_str())
+            .collect();
+        let expected: Vec<&str> = many[..kept.len()].iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(kept, expected, "{tight}");
+
+        assert_eq!(TOOL_NAMES_PER_SERVER, 5);
+        assert_eq!(INTENT_MAX_CHARS, 100);
+        let with_tools = [
+            srv(
+                "pdf",
+                Some("PDF files"),
+                0,
+                &["pdf_merge", "pdf_split", "a", "b", "c", "d", "e"],
+            ),
+            srv("db", Some("SQL"), 0, &["execute_sql"]),
+            srv("plain", None, 0, &["hidden_tool"]),
+        ];
+        let bare = [
+            ROUTING_LEAD,
+            "db: SQL",
+            "pdf: PDF files",
+            "Also connected: plain.",
+        ]
+        .join("\n");
+        assert_eq!(build_routing_table(&with_tools, bare.len()), bare);
+        // Room for one name: the first server by name gets it.
+        let one_name = [
+            ROUTING_LEAD,
+            "db: SQL (tools: execute_sql)",
+            "pdf: PDF files",
+            "Also connected: plain.",
+        ]
+        .join("\n");
+        assert_eq!(build_routing_table(&with_tools, one_name.len()), one_name);
+        assert_eq!(
+            build_routing_table(&with_tools, one_name.len() + " (tools: pdf_merge)".len()),
+            [
+                ROUTING_LEAD,
+                "db: SQL (tools: execute_sql)",
+                "pdf: PDF files (tools: pdf_merge)",
+                "Also connected: plain.",
+            ]
+            .join("\n")
+        );
+    }
+
+    #[test]
+    fn routing_servers_reads_both_keys_and_ignores_configs_without_servers() {
+        assert_eq!(intent_of(None), None);
+
+        let hub_config = json!({
+            "mcpServers": {
+                "supabase": { "command": "x", "intent": "Postgres databases" },
+                "exa": { "url": "https://example.com/mcp" },
+                "retired": { "command": "x", "intent": "gone", "disabled": true },
+                "_note": { "command": "x", "intent": "a comment" },
+                "McpHub": { "command": "McpHub", "intent": "the hub itself" },
+                "broken": "not an entry",
+                "secret": { "command": "x", "intent": "closed to this folder" }
+            }
+        });
+        let tools_of = |name: &str| {
+            if name == "supabase" {
+                vec!["execute_sql".to_string(), "list_tables".to_string()]
+            } else {
+                Vec::new()
+            }
+        };
+        let calls_of = |name: &str| if name == "supabase" { 12 } else { 0 };
+        // serde_json keeps object keys sorted (no `preserve_order`), so the servers come out by
+        // name rather than in file order as in the JS client; the table sorts them anyway.
+        assert_eq!(
+            routing_servers(
+                Some(&hub_config),
+                |name| name != "secret",
+                calls_of,
+                tools_of
+            ),
+            vec![
+                srv("exa", None, 0, &[]),
+                srv(
+                    "supabase",
+                    Some("Postgres databases"),
+                    12,
+                    &["execute_sql", "list_tables"]
+                ),
+            ]
+        );
+        // The other key the daemon reads; no tool list: none named.
+        assert_eq!(
+            routing_servers(
+                Some(&json!({ "servers": { "exa": { "command": "x" } } })),
+                |_| true,
+                calls_of,
+                |_| Vec::new(),
+            ),
+            vec![srv("exa", None, 0, &[])]
+        );
+        // `mcpServers: null` falls through to `servers`, as `??` does in the JS client.
+        assert_eq!(
+            routing_servers(
+                Some(&json!({ "mcpServers": null, "servers": { "exa": { "command": "x" } } })),
+                |_| true,
+                calls_of,
+                |_| Vec::new(),
+            ),
+            vec![srv("exa", None, 0, &[])]
+        );
+        let empties = [
+            json!({}),
+            json!({ "mcpServers": [] }),
+            json!({ "mcpServers": "none" }),
+        ];
+        for empty in &empties {
+            assert!(
+                routing_servers(Some(empty), |_| true, calls_of, |_| Vec::new()).is_empty(),
+                "{empty}"
+            );
+        }
+        assert!(routing_servers(None, |_| true, calls_of, |_| Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn only_claude_code_reads_instructions_and_others_get_the_table_beside_mcphub_call() {
+        for app in [
+            Some("claude-ai"),
+            Some("cursor-vscode"),
+            Some("some-new-app"),
+            Some(""),
+            None,
+        ] {
+            assert!(!reads_instructions(app), "{app:?}");
+        }
+        // A multi-byte character across byte 11 is a name like any other, not a panic.
+        assert!(!reads_instructions(Some("claude-codé")));
+        assert!(reads_instructions(Some("CLAUDE-CODE")));
+
+        // The table is the one that fits beside the description it follows.
+        let mut beside = Vec::new();
+        assert_eq!(
+            append_routing_to_call_description(
+                "Call.",
+                |text| {
+                    beside.push(text.to_string());
+                    "Table".to_string()
+                },
+                Some("claude-ai"),
+            ),
+            "Call.\n\nTable"
+        );
+        assert_eq!(beside, vec!["Call.".to_string()]);
     }
 }
