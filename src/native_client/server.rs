@@ -1981,9 +1981,9 @@ fn memory_failure_map(
     m
 }
 
+/// Compact JSON, as the Node client wrote it: indentation would only add tokens to every answer.
 fn json_text_result(value: &Value, is_error: bool) -> Value {
-    let serialized = serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string());
-    text_result(serialized, is_error)
+    text_result(value.to_string(), is_error)
 }
 
 fn merge_schema_props(prop_objects: &[&Value], required: &[&str]) -> JsonObject {
