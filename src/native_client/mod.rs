@@ -49,12 +49,28 @@ use crate::native_client::usage::UsageTracker;
 
 const USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Returns `true` when `MCPHUB_CLIENT=native` is explicitly requested in the environment.
-/// Node remains the default until all JS test suites pass against native and Windows CI compiles.
+/// Decides whether `McpHub client` runs the built-in native Rust client (default) or falls back
+/// to the legacy Node client (`MCPHUB_CLIENT=node`, or `MCPHUB_CLIENT_ENTRY` pointing to a JS
+/// entry point when `MCPHUB_CLIENT` is unset).
+fn should_use_native(client_env: Option<&str>, entry_env: Option<&str>) -> bool {
+    if let Some(raw) = client_env {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("node") {
+            return false;
+        }
+        if trimmed.eq_ignore_ascii_case("native") {
+            return true;
+        }
+    }
+    !entry_env.is_some_and(|v| !v.is_empty())
+}
+
+/// Returns `true` when `McpHub client` should run the built-in native Rust client (default).
+/// Set `MCPHUB_CLIENT=node` to fall back to the legacy Node client.
 pub fn is_native_requested() -> bool {
-    std::env::var("MCPHUB_CLIENT")
-        .map(|v| v.trim().eq_ignore_ascii_case("native"))
-        .unwrap_or(false)
+    let client_env = std::env::var("MCPHUB_CLIENT").ok();
+    let entry_env = std::env::var("MCPHUB_CLIENT_ENTRY").ok();
+    should_use_native(client_env.as_deref(), entry_env.as_deref())
 }
 
 fn log_line(message: &str) {
@@ -407,5 +423,21 @@ fn generate_session_id() -> String {
             let fallback_hex = format!("{:08x}{:024x}", std::process::id(), nanos);
             format_uuid_v4_from_hex(&fallback_hex)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_use_native;
+
+    #[test]
+    fn native_client_is_default_with_node_escape_hatch() {
+        assert!(should_use_native(None, None));
+        assert!(should_use_native(Some(""), None));
+        assert!(should_use_native(Some("native"), None));
+        assert!(should_use_native(Some("NATIVE"), Some("/tmp/index.js")));
+        assert!(!should_use_native(Some("node"), None));
+        assert!(!should_use_native(Some(" NODE "), None));
+        assert!(!should_use_native(None, Some("/tmp/index.js")));
     }
 }
