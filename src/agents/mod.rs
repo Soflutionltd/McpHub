@@ -300,11 +300,12 @@ fn print_usage() {
   profiles show <folder>                          Show the families a folder activates, and the skills reduced to their name there
   profiles apply [<folder>] [--dry-run]           Write skillOverrides \"name-only\" entries in .claude/settings.local.json of every known project, or of one folder
   profiles clear [<folder>]                       Remove the entries McpHub wrote, everywhere or in one folder
+  import-subagents                                Import unmanaged subagents from ~/.cursor/agents and ~/.claude/agents into subagents/ and sync
 
   The agents folder is MCPHUB_AGENTS_DIR, else <McpHub folder>/agents, else ~/.MemoryPilot/agents when
   only that one exists.
 
-  setup, sync, cost, uninstall, add-skill, update-skills, update-plugins, auto-update, rollback-update, move, enforced and profiles take --json: one
+  setup, sync, cost, uninstall, import-subagents, add-skill, update-skills, update-plugins, auto-update, rollback-update, move, enforced and profiles take --json: one
   JSON document on standard output instead of text (with --apply, update-skills and update-plugins then
   need a NAME)"
     );
@@ -360,9 +361,15 @@ pub fn run_cli(args: &[String]) -> i32 {
             match subagents::import_existing(&agents, &home, &claude) {
                 Ok(outcome) => {
                     if outcome.imported.is_empty() {
-                        println!("No unmanaged subagents found in ~/.cursor/agents or ~/.claude/agents.");
+                        println!(
+                            "No unmanaged subagents found in ~/.cursor/agents or ~/.claude/agents."
+                        );
                     } else {
-                        println!("Imported {} subagent(s): {}", outcome.imported.len(), outcome.imported.join(", "));
+                        println!(
+                            "Imported {} subagent(s): {}",
+                            outcome.imported.len(),
+                            outcome.imported.join(", ")
+                        );
                         if sync::is_set_up() {
                             sync::sync_agents();
                         }

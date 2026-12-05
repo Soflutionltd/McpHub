@@ -510,6 +510,7 @@ pub async fn auto_sync_loop() {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Write {
     Sync,
+    ImportSubagents,
     Check,
     ApplyUpdate,
     StageSkill,
@@ -534,6 +535,7 @@ impl Write {
     pub fn route(method: &str, path: &str) -> Result<Write, Reply> {
         let (expected, write) = match path {
             "/api/agents/sync" => ("POST", Write::Sync),
+            "/api/agents/subagents/import" => ("POST", Write::ImportSubagents),
             "/api/agents/updates/check" => ("POST", Write::Check),
             "/api/agents/updates/apply" => ("POST", Write::ApplyUpdate),
             "/api/agents/skills/stage" => ("POST", Write::StageSkill),
@@ -566,6 +568,7 @@ impl Write {
     pub fn action(self) -> &'static str {
         match self {
             Write::Sync => "agents.sync",
+            Write::ImportSubagents => "agents.subagents.import",
             Write::Check => "agents.updates.check",
             Write::ApplyUpdate => "agents.updates.apply",
             Write::StageSkill => "agents.skills.stage",
@@ -722,6 +725,13 @@ pub async fn write(write: Write, body: &str) -> Outcome {
         Write::Sync => {
             let reply = match Running::begin("sync") {
                 Ok(_running) => run(&["sync"], SYNC_LIMIT).await,
+                Err(busy) => busy,
+            };
+            outcome(write, None, reply)
+        }
+        Write::ImportSubagents => {
+            let reply = match Running::begin("import subagents") {
+                Ok(_running) => run(&["import-subagents"], SYNC_LIMIT).await,
                 Err(busy) => busy,
             };
             outcome(write, None, reply)
@@ -1245,6 +1255,16 @@ mod tests {
         assert_eq!(
             Write::route("POST", "/api/agents/tools/disconnect"),
             Ok(Write::ToolDisconnect)
+        );
+        assert_eq!(
+            Write::route("POST", "/api/agents/subagents/import"),
+            Ok(Write::ImportSubagents)
+        );
+        assert_eq!(
+            Write::route("GET", "/api/agents/subagents/import")
+                .unwrap_err()
+                .status,
+            405
         );
         assert_eq!(
             Write::route("GET", "/api/agents/sync").unwrap_err().status,

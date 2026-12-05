@@ -12,7 +12,9 @@
 
 use super::enforced_codex::Setting;
 use super::plugins::{self, files, UNDONE_PREFIX};
-use super::{auto_update, catalog, cost, coverage, enforced, enforced_codex, skills, sync, vendor};
+use super::{
+    auto_update, catalog, cost, coverage, enforced, enforced_codex, skills, subagents, sync, vendor,
+};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -431,6 +433,19 @@ pub fn status() -> Result<Value, String> {
         "sync_errors": sync::recent_errors(SYNC_ERRORS_SHOWN),
         "enforced": enforced_value()?,
         "cost": cost::value(&agents, dirs::home_dir().as_deref()),
+        "external_subagents": dirs::home_dir()
+            .map(|home| {
+                let claude = std::env::var("CLAUDE_CONFIG_DIR")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".claude"));
+                subagents::external(&agents, &home, &claude)
+                    .into_iter()
+                    .map(|ext| ext.subagent.name)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
     }))
 }
 
@@ -630,11 +645,60 @@ fn plugin_item(agents: &Path, name: &str) -> Result<Value, Refusal> {
     }))
 }
 
-/// Le contenu lisible d'un élément : `kind` vaut `skill`, `rule` ou `plugin`. `file` ne vaut
-/// que pour un skill (un autre fichier de son dossier). Ne fait que lire.
+fn subagent_item(agents: &Path, name: &str) -> Result<Value, Refusal> {
+    if let Some(sub) = subagents::find(agents, name) {
+        return Ok(json!({
+            "type": "subagent",
+            "name": sub.name,
+            "file": sub.file_name,
+            "origin": "perso",
+            "description": sub.description,
+            "model": sub.model,
+            "claude_model": sub.claude_model,
+            "readonly": sub.readonly,
+            "is_background": sub.is_background,
+            "path": sub.path.display().to_string(),
+            "content": sub.raw,
+            "rendered_claude": subagents::render_for_tool(&sub, "claude"),
+            "rendered_cursor": subagents::render_for_tool(&sub, "cursor"),
+        }));
+    }
+    if let Some(home) = dirs::home_dir() {
+        let claude = std::env::var("CLAUDE_CONFIG_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".claude"));
+        if let Some(ext) = subagents::external(agents, &home, &claude)
+            .into_iter()
+            .find(|e| e.subagent.name == name)
+        {
+            let sub = ext.subagent;
+            return Ok(json!({
+                "type": "subagent",
+                "name": sub.name,
+                "file": sub.file_name,
+                "origin": "external",
+                "description": sub.description,
+                "model": sub.model,
+                "claude_model": sub.claude_model,
+                "readonly": sub.readonly,
+                "is_background": sub.is_background,
+                "path": sub.path.display().to_string(),
+                "content": sub.raw,
+                "rendered_claude": subagents::render_for_tool(&sub, "claude"),
+                "rendered_cursor": subagents::render_for_tool(&sub, "cursor"),
+            }));
+        }
+    }
+    Err(refuse(404, format!("No subagent named '{}'.", name)))
+}
+
+/// Le contenu lisible d'un élément : `kind` vaut `skill`, `rule`, `subagent` ou `plugin`. `file`
+/// ne vaut que pour un skill (un autre fichier de son dossier). Ne fait que lire.
 pub fn item(kind: &str, name: &str, file: Option<&str>) -> Result<Value, Refusal> {
-    if !matches!(kind, "skill" | "rule" | "plugin") {
-        return Err(refuse(400, "type must be skill, rule or plugin"));
+    if !matches!(kind, "skill" | "rule" | "subagent" | "plugin") {
+        return Err(refuse(400, "type must be skill, rule, subagent or plugin"));
     }
     if !valid_item_name(name) {
         return Err(refuse(400, "name must be the name of one item, not a path"));
@@ -652,6 +716,7 @@ pub fn item(kind: &str, name: &str, file: Option<&str>) -> Result<Value, Refusal
     match kind {
         "skill" => skill_item(&agents, name, file),
         "rule" => rule_item(&agents, name),
+        "subagent" => subagent_item(&agents, name),
         _ => plugin_item(&agents, name),
     }
 }
@@ -1426,6 +1491,40 @@ pub fn enforced_cli(args: &[String]) -> i32 {
     code
 }
 
+fn import_subagents_json() -> Answer {
+    let agents = match agents_root() {
+        Ok(agents) => agents,
+        Err(answer) => return answer,
+    };
+    let Some(home) = dirs::home_dir() else {
+        return fail("failed", "Cannot find home directory");
+    };
+    let claude = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"));
+    match subagents::import_existing(&agents, &home, &claude) {
+        Ok(outcome) => {
+            let sync_res = if !outcome.imported.is_empty() && sync::is_set_up() {
+                Some(sync_value(&sync::sync_now()))
+            } else {
+                None
+            };
+            (
+                0,
+                json!({
+                    "ok": true,
+                    "imported": outcome.imported,
+                    "skipped": outcome.skipped,
+                    "sync": sync_res,
+                }),
+            )
+        }
+        Err(error) => fail("failed", error),
+    }
+}
+
 /// Une commande `McpHub agents <commande> ... --json` : écrit un seul document JSON sur la
 /// sortie standard et rend le code de sortie. `None` pour une commande qui n'a pas de
 /// variante `--json`.
@@ -1435,6 +1534,7 @@ pub fn run_json(command: &str, args: &[String]) -> Option<i32> {
         "sync" => sync_json(),
         "setup" => setup_json(args),
         "uninstall" => uninstall_json(args),
+        "import-subagents" => import_subagents_json(),
         "cost" => return Some(cost::cost_cli(true)),
         "update-skills" | "update-plugins" => {
             let kind = if command == "update-skills" {
@@ -1665,5 +1765,32 @@ mod tests {
         assert_eq!(positional(&args, &["--skill"]), Some("owner/repo"));
         assert_eq!(positional(&args, &[]), Some("demo"));
         assert_eq!(positional(&args[3..], &[]), None);
+    }
+
+    #[test]
+    fn subagent_item_renders_per_tool_and_rejects_traversal() {
+        let dir = temp_dir("subagent-item");
+        let agents = dir.0.join("agents");
+        write(
+            &agents.join("subagents/reviewer.md"),
+            "---\nname: reviewer\ndescription: Checks PRs\nmodel: composer-2.5[fast=false]\nreadonly: true\n---\nReview carefully.\n",
+        );
+
+        let value = subagent_item(&agents, "reviewer").expect("valid subagent");
+        assert_eq!(value["type"], "subagent");
+        assert_eq!(value["name"], "reviewer");
+        assert_eq!(value["file"], "reviewer.md");
+        assert!(value["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("subagents/reviewer.md"));
+        let claude = value["rendered_claude"].as_str().unwrap();
+        assert!(!claude.contains("composer-2.5"));
+        assert!(claude.contains("disallowedTools: Edit, Write, NotebookEdit"));
+        let cursor = value["rendered_cursor"].as_str().unwrap();
+        assert!(cursor.contains("model: composer-2.5[fast=false]"));
+
+        assert_eq!(subagent_item(&agents, "../secret").unwrap_err().status, 404);
+        assert_eq!(subagent_item(&agents, "missing").unwrap_err().status, 404);
     }
 }

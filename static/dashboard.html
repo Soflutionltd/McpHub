@@ -571,6 +571,7 @@
     <button type="button" data-view="tools" onclick="switchView('tools')">Tools</button>
     <button type="button" data-view="skills" onclick="switchView('skills')">Skills</button>
     <button type="button" data-view="rules" onclick="switchView('rules')">Rules</button>
+    <button type="button" data-view="subagents" onclick="switchView('subagents')">Subagents</button>
     <button type="button" data-view="plugins" onclick="switchView('plugins')">Plugins</button>
     <button type="button" data-view="enforced" onclick="switchView('enforced')">Enforced settings</button>
     <button type="button" data-view="clients" onclick="switchView('clients')">Client accounts</button>
@@ -683,6 +684,7 @@
           <input type="search" id="skill-search" aria-label="Search by name or description" placeholder="A name, or a word of the description" oninput="renderSkills()">
         </div>
         <button type="button" class="btn btn-primary" id="agents-add" aria-haspopup="dialog" onclick="skillAddOpen()">Add a skill</button>
+        <button type="button" class="btn btn-primary hidden" id="agents-import-subagents" onclick="subagentsImport()">Import existing</button>
         <button type="button" class="btn" id="agents-sync" onclick="agentsSync()">Sync now</button>
         <button type="button" class="btn" id="agents-check" onclick="agentsCheck()">Check for updates</button>
       </div>
@@ -1173,10 +1175,10 @@ function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" ari
 function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
 function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
-const VIEWS=['servers','library','tools','skills','rules','plugins','enforced','clients','remote','stats','logs','settings'];
-// Skills, Rules, Plugins et Enforced settings partagent une section : la vue choisit le genre
+const VIEWS=['servers','library','tools','skills','rules','subagents','plugins','enforced','clients','remote','stats','logs','settings'];
+// Skills, Rules, Subagents, Plugins et Enforced settings partagent une section : la vue choisit le genre
 // qu'elle liste.
-const AGENT_VIEWS={skills:'skill',rules:'rule',plugins:'plugin',enforced:'enforced'};
+const AGENT_VIEWS={skills:'skill',rules:'rule',subagents:'subagent',plugins:'plugin',enforced:'enforced'};
 function sectionOf(view){return AGENT_VIEWS[view]?'skills':view}
 function switchView(view){
   currentView=view;
@@ -1516,6 +1518,7 @@ const skillOrigins=new Set();
 const AGENT_TEXT={
   skill:{title:'Skills',one:'skill',many:'skills',lede:'A skill is a set of instructions an agent loads only when a task calls for it. Yours and the ones you adopt from others live in one folder, connected to each of your tools.'},
   rule:{title:'Rules',one:'rules file',many:'rules files',lede:'Rules are the instructions every agent loads at the start of every task. One file, connected to each of your tools.'},
+  subagent:{title:'Subagents',one:'subagent',many:'subagents',lede:'Specialist subagents (Markdown with YAML frontmatter) that your main agent delegates tasks to. One file in subagents/, adapted and synced natively to Claude Code and Cursor.'},
   plugin:{title:'Plugins',one:'plugin',many:'plugins',lede:'A plugin bundles skills, agents, hooks and commands that are installed and updated together.'},
   enforced:{title:'Enforced settings',one:'rule',many:'rules',lede:'Settings McpHub writes into your tools and keeps there. They live in your agents folder, so a new machine gets them with your skills and rules: the tools Claude Code is denied, and the MCP servers, tools and plugins Codex has switched off.'},
 };
@@ -1684,7 +1687,7 @@ function agentToolPill(t){
 }
 // Ce que chaque outil branché reçoit, par contenu. McpHub sait ce qu'il a écrit, pas ce que
 // l'outil a chargé : aucun libellé ne dit « vérifié ». Tout le texte vient de l'API : esc().
-const RECEIVE_KIND={rules:'Rules',skills:'Skills',plugins:'Plugins',enforced:'Enforced settings'};
+const RECEIVE_KIND={rules:'Rules',skills:'Skills',subagents:'Subagents',plugins:'Plugins',enforced:'Enforced settings'};
 const RECEIVE_STATE={documented:['Written',''],unconfirmed:['May not be read','fair'],unsupported:['Not supported',''],not_written:['Not written','fair'],empty:['Nothing yet','']};
 function toolContents(t){return (Array.isArray(t.contents)?t.contents:[]).filter(c=>c&&RECEIVE_KIND[c.kind]&&RECEIVE_STATE[c.state])}
 function toolAttention(t){return Number.isInteger(t.needs_attention)?t.needs_attention:toolContents(t).filter(c=>RECEIVE_STATE[c.state][1]==='fair').length}
@@ -1802,8 +1805,12 @@ function renderSkills(){
   body.classList.remove('hidden');
   const items=(Array.isArray(c.items)?c.items:[]).filter(x=>x&&typeof x.name==='string');
   const pool=items.filter(x=>x.type===skillKind);
+  const extSubagents=Array.isArray(s.external_subagents)?s.external_subagents:[];
+  const importBtn=document.getElementById('agents-import-subagents');
+  importBtn.classList.toggle('hidden',skillKind!=='subagent'||!extSubagents.length);
+  if(extSubagents.length)importBtn.textContent=`Import ${plural(extSubagents.length,'existing subagent')}`;
   document.getElementById('agents-add').classList.toggle('hidden',skillKind!=='skill');
-  document.getElementById('agents-check').classList.toggle('hidden',skillKind==='rule'||skillKind==='enforced');
+  document.getElementById('agents-check').classList.toggle('hidden',skillKind==='rule'||skillKind==='subagent'||skillKind==='enforced');
   document.getElementById('enforced-form').classList.toggle('hidden',skillKind!=='enforced');
   document.getElementById('codex-form').classList.toggle('hidden',skillKind!=='enforced');
   document.getElementById('skill-search-box').classList.toggle('hidden',skillKind==='rule'||pool.length<2);
@@ -1834,8 +1841,26 @@ function renderSkills(){
   else if(pool.length)list.innerHTML=emptyState(raw?`No ${text.one} matches “${esc(raw)}”${filtered?' with this origin':''}`:`No ${text.one} with this origin`,'Search looks at names and descriptions.','<button type="button" class="btn" onclick="skillClear()">Clear search and filters</button>');
   else if(skillKind==='skill')list.innerHTML=emptyState('No skill yet',`Write one in <code>${dir}/skills/&lt;name&gt;/SKILL.md</code>, or add one that someone else wrote from its Git repository. Sync now then connects it to your tools.`,'<button type="button" class="btn btn-primary" aria-haspopup="dialog" onclick="skillAddOpen()">Add a skill</button>');
   else if(skillKind==='rule')list.innerHTML=emptyState('No rules file yet',`Write what every agent should always follow in <code>${dir}/rules/AGENTS.md</code>. Sync now then connects it to your tools.`);
+  else if(skillKind==='subagent')list.innerHTML=emptyState('No subagent yet',`Put specialist subagents (Markdown files with YAML frontmatter) in <code>${dir}/subagents/&lt;name&gt;.md</code>. Sync now then generates them in <code>~/.claude/agents/</code> and <code>~/.cursor/agents/</code>, adapting Cursor-only fields for Claude Code.`,extSubagents.length?`<button type="button" class="btn btn-primary" onclick="subagentsImport()">Import ${plural(extSubagents.length,'existing subagent')}</button>`:'');
   else list.innerHTML=emptyState('No plugin yet',`A plugin is one folder that bundles skills, agents, hooks and commands, so they are installed and updated together in Claude Code and Cursor. Put a Claude Code plugin, a folder that holds <code>.claude-plugin/plugin.json</code>, in <code>${dir}/plugins/</code>. Sync now then installs it in your tools.`);
-  autoBox.innerHTML=skillKind==='rule'?'':agentsAutoHtml(s);
+  autoBox.innerHTML=skillKind==='rule'||skillKind==='subagent'?'':agentsAutoHtml(s);
+}
+
+async function subagentsImport(){
+  const button=document.getElementById('agents-import-subagents');
+  if(button)busy(button,'Importing');
+  try{
+    const d=await agentsSend('POST','/api/agents/subagents/import');
+    const imported=Array.isArray(d.imported)?d.imported:[];
+    if(imported.length){
+      notify(`Imported ${plural(imported.length,'subagent')}`);
+      agentsShowResult(d.sync?agentsSyncPanel(d.sync):agentsPanel('good','Imported',imported.join(', ')));
+    }else{
+      agentsShowResult(agentsPanel('quiet','Nothing to import','All subagents in ~/.cursor/agents and ~/.claude/agents are already in your agents folder.'));
+    }
+  }catch(e){agentsShowResult(agentsPanel('bad','Import failed',e.message))}
+  if(button)idle(button,'Import existing');
+  await fetchSkills();
 }
 
 // Après une écriture : ce que la synchronisation qui la suit a signalé, puis la liste à jour.
@@ -2416,6 +2441,18 @@ function agentRender(focus){
       html+=v.fileError?problemPanel(v.file+' could not be read',v.fileError):v.content==null?'<div class="log text" style="margin-top:12px" role="status"><div class="sys">Loading '+esc(v.file)+'</div></div>':agentTextBox(v.file,v.content);
     }else if(item.type==='rule'){
       html+=agentTextBox('AGENTS.md',item.content);
+    }else if(item.type==='subagent'){
+      const subFacts=[
+        item.model?'Model: '+esc(item.model):'',
+        item.claude_model?'Claude model: '+esc(item.claude_model):'',
+        item.readonly?'Read-only':'',
+        item.is_background?'Background':'',
+      ].filter(Boolean);
+      if(subFacts.length)html+=`<div class="meta" style="margin-top:8px">${subFacts.map(f=>`<span>${f}</span>`).join('')}</div>`;
+      html+=agentTextBox(item.file||'Source',item.content);
+      if(item.rendered_claude&&item.rendered_claude!==item.content){
+        html+='<div class="label" style="margin-top:14px">Generated for Claude Code (~/.claude/agents/)</div>'+agentTextBox('Claude Code copy',item.rendered_claude);
+      }
     }else{
       const inside=Array.isArray(item.skills)?item.skills:[];
       html+=`<div class="label">${inside.length?plural(inside.length,'skill')+' in this plugin':'No skill in this plugin'}</div>`;
