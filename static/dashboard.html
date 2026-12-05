@@ -2962,7 +2962,7 @@ function resourcesWatch(on){
   clearInterval(resourcesTimer);resourcesTimer=null;
   if(!on)return;
   fetchResources();
-  resourcesTimer=setInterval(()=>{if(currentView==='stats'&&statsTab==='resources'&&!document.hidden)fetchResources();else resourcesWatch(false)},5000);
+  resourcesTimer=setInterval(()=>{if(currentView!=='stats'||statsTab!=='resources')resourcesWatch(false);else if(!document.hidden)fetchResources()},5000);
 }
 async function fetchResources(){
   try{resourcesData=await api('GET','/api/resources');resourcesError=null}

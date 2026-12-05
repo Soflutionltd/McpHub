@@ -72,21 +72,32 @@ fn is_client(p: &Proc) -> bool {
 }
 
 /// The application behind a client, from the command line of the process that started it. Only
-/// the program is read, never its arguments: they hold folder names (`~/Cursor/App/...`).
+/// the program's own name and app bundle are read, never its arguments: they hold folder names
+/// (`~/Cursor/App/...`) and may hold anything else, which must not reach the page.
 pub fn app_of(parent_args: &str) -> String {
-    let program = parent_args
-        .split(" --")
-        .next()
-        .unwrap_or(parent_args)
-        .trim();
-    let name = program.rsplit('/').next().unwrap_or(program);
-    if program.starts_with("Cursor Helper") || program.contains("/Cursor.app/") {
+    let raw = parent_args.trim();
+    if raw.starts_with("Cursor Helper") {
+        return "Cursor".into();
+    }
+    // In an app bundle, the program is the word after Contents/MacOS/ (or Helpers/); elsewhere,
+    // the first word of the command line.
+    let marker = ["/Contents/MacOS/", "/Contents/Helpers/"]
+        .iter()
+        .find_map(|m| raw.find(m).map(|at| (at, m.len())));
+    let (bundle, name) = match marker {
+        Some((at, len)) => (&raw[..at], raw[at + len..].split(' ').next().unwrap_or("")),
+        None => {
+            let first = raw.split_whitespace().next().unwrap_or("");
+            ("", first.rsplit('/').next().unwrap_or(first))
+        }
+    };
+    if bundle.ends_with("/Cursor.app") {
         "Cursor".into()
     } else if name == "claude" {
         "Claude Code".into()
-    } else if program.contains("/Claude.app/") {
+    } else if bundle.ends_with("/Claude.app") {
         "Claude".into()
-    } else if name == "codex" || program.contains("/Codex.app/") {
+    } else if name == "codex" || bundle.ends_with("/Codex.app") {
         "Codex".into()
     } else {
         name.chars().take(40).collect()
@@ -136,7 +147,9 @@ pub fn report(procs: &[Proc], servers: &[(String, Vec<u32>)], daemon_pid: u32) -
 
     let mut agents: Vec<Value> = procs
         .iter()
-        .filter(|p| is_client(p) && p.pid != daemon_pid)
+        .filter(|p| {
+            is_client(p) && p.pid != daemon_pid && !servers.iter().any(|(_, g)| g.contains(&p.pgid))
+        })
         .map(|p| {
             let parent = procs
                 .iter()
@@ -264,6 +277,15 @@ garbage line
             "a folder named Cursor in the arguments does not make it Cursor"
         );
         assert_eq!(app_of("/usr/bin/zsh"), "zsh");
+        assert_eq!(
+            app_of("/bin/sh -c /Users/a/Secret/Project run"),
+            "sh",
+            "no argument reaches the page"
+        );
+        assert_eq!(
+            app_of("/Applications/X.app/Contents/MacOS/X /Users/a/secret file"),
+            "X"
+        );
         assert_eq!(app_of(""), "");
     }
 }

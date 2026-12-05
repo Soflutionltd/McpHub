@@ -449,12 +449,12 @@ impl ProxyServer {
         )
     }
 
-    /// Instance de tenant en cours d'exécution (tableau de bord).
     /// Process groups of the running local servers, for the resource counter.
     pub async fn server_process_groups(&self) -> Vec<(String, Vec<u32>)> {
         self.child_manager.process_groups().await
     }
 
+    /// Instance de tenant en cours d'exécution (tableau de bord).
     pub async fn instance_running(&self, instance: &str) -> bool {
         self.child_manager.is_running(instance).await
     }
