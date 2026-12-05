@@ -25,7 +25,9 @@
 //! ancien emplacement. `retarget` suit un dossier déplacé (`agents move`).
 
 use super::coverage::{self, Content, State};
-use super::{catalog, enforced, enforced_codex as codex, layout, link, plugin_servers, plugins};
+use super::{
+    catalog, enforced, enforced_codex as codex, layout, link, plugin_servers, plugins, subagents,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -40,7 +42,8 @@ const MANIFEST_VERSION: u32 = 1;
 /// 3 : Windsurf / Devin reçoit les règles, qu'il n'avait pas.
 /// 4 : les skills d'un plugin sont liés dans `~/.agents/skills` pour les outils qui ne lisent
 /// que ce dossier, que le plugin ait ou non une variante Cursor.
-const WIRING_REVISION: u32 = 4;
+/// 5 : les sous-agents (`subagents/*.md`) sont générés dans `~/.claude/agents/` et `~/.cursor/agents/`.
+const WIRING_REVISION: u32 = 5;
 /// Que Cursor lise `~/.cursor/rules/agents.mdc` n'est pas documenté. Interrupteur unique :
 /// à false, la synchronisation suivante retire la règle générée.
 const CURSOR_RULE_FROM_AGENTS_MD: bool = true;
@@ -257,6 +260,14 @@ enum Entry {
         #[serde(default, skip_serializing_if = "enforced::Created::is_nothing")]
         created: enforced::Created,
     },
+    /// Fichier de sous-agent généré dans `~/.claude/agents/` ou `~/.cursor/agents/` depuis
+    /// `<agents>/subagents/<name>.md`.
+    SubagentFile {
+        tool: String,
+        path: PathBuf,
+        name: String,
+        sha256: String,
+    },
     /// Réglage `setting` de Codex dans son fichier `path` (voir `enforced_codex.rs`).
     /// `adopted` : il y était déjà, écrit à la main, et n'en sera jamais retiré.
     /// `before` : ce que la pose a trouvé à sa place, rendu au retrait.
@@ -278,6 +289,7 @@ impl Entry {
             | Entry::Import { tool, .. }
             | Entry::Block { tool, .. }
             | Entry::File { tool, .. }
+            | Entry::SubagentFile { tool, .. }
             | Entry::JsonArray { tool, .. }
             | Entry::ClaudePlugin { tool, .. }
             | Entry::DenyRule { tool, .. }
@@ -291,6 +303,7 @@ impl Entry {
             | Entry::Import { path, .. }
             | Entry::Block { path, .. }
             | Entry::File { path, .. }
+            | Entry::SubagentFile { path, .. }
             | Entry::JsonArray { path, .. }
             | Entry::ClaudePlugin { path, .. }
             | Entry::DenyRule { path, .. }
@@ -392,6 +405,19 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
     } else {
         format!("wiring={}|", WIRING_REVISION)
     };
+    let subagents_fp = if previous_wiring() {
+        String::new()
+    } else {
+        let items: Vec<String> = subagents::list(&paths.agents)
+            .into_iter()
+            .map(|sub| format!("{}:{}", sub.file_name, sha256_hex(sub.raw.as_bytes())))
+            .collect();
+        if items.is_empty() {
+            String::new()
+        } else {
+            format!("|subagents={}", items.join(","))
+        }
+    };
     let text = format!(
         "v{}|{}{}|cursor_rule={}|{}|{}|{}|cursor_skills={}|{}|{}|{}|{}|{}",
         MANIFEST_VERSION,
@@ -411,7 +437,8 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
         paths.codex.display(),
         paths.gemini.display(),
         paths.opencode.display()
-    ) + &enforced_fingerprint(paths);
+    ) + &enforced_fingerprint(paths)
+        + &subagents_fp;
     sha256_hex(text.as_bytes())
 }
 
@@ -558,7 +585,7 @@ fn in_place(entry: &Entry) -> bool {
         Entry::Import { text: import, .. } => text.contains(import.as_str()),
         Entry::Block { sha256, .. } => find_block(&text)
             .is_some_and(|(start, end)| sha256_hex(&text.as_bytes()[start..end]) == *sha256),
-        Entry::File { path, sha256, .. } => {
+        Entry::File { path, sha256, .. } | Entry::SubagentFile { path, sha256, .. } => {
             std::fs::read(path).is_ok_and(|bytes| sha256_hex(&bytes) == *sha256)
         }
         // Un fichier qui n'est pas du JSON en ce moment (une édition en cours) n'est pas un
@@ -922,6 +949,28 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
                     path: paths.home.join(".agents/skills").join(name),
                     target: dir,
                     adopted: false,
+                });
+            }
+        }
+    }
+    if !legacy {
+        for sub in subagents::list(&paths.agents) {
+            if has("claude") {
+                let rendered = subagents::render_for_tool(&sub, "claude");
+                out.push(Entry::SubagentFile {
+                    tool: "claude".into(),
+                    path: paths.claude.join("agents").join(&sub.file_name),
+                    name: sub.name.clone(),
+                    sha256: sha256_hex(rendered.as_bytes()),
+                });
+            }
+            if has("cursor") {
+                let rendered = subagents::render_for_tool(&sub, "cursor");
+                out.push(Entry::SubagentFile {
+                    tool: "cursor".into(),
+                    path: paths.home.join(".cursor/agents").join(&sub.file_name),
+                    name: sub.name.clone(),
+                    sha256: sha256_hex(rendered.as_bytes()),
                 });
             }
         }
@@ -1307,6 +1356,42 @@ impl Ctx<'_> {
                 let ok = self.write(&path, &wanted, format!("generate {}", shown));
                 ok.then_some(Entry::File { tool, path, sha256 })
             }
+            Entry::SubagentFile {
+                tool,
+                path,
+                name,
+                sha256,
+            } => {
+                let Some(sub) = subagents::find(&self.paths.agents, &name) else {
+                    return None;
+                };
+                let wanted = subagents::render_for_tool(&sub, &tool);
+                if let Ok(current) = std::fs::read_to_string(&path) {
+                    if current == wanted {
+                        return Some(Entry::SubagentFile {
+                            tool,
+                            path,
+                            name,
+                            sha256,
+                        });
+                    }
+                    let ours = matches!(old, Some(Entry::SubagentFile { sha256: old_sha, .. }) if *old_sha == sha256_hex(current.as_bytes()));
+                    if !ours {
+                        self.skip(format!("{} (file already exists or edited by hand)", shown));
+                        return None;
+                    }
+                } else if path.exists() || link::is_link(&path) {
+                    self.skip(format!("{} (cannot be read)", shown));
+                    return None;
+                }
+                let ok = self.write(&path, &wanted, format!("generate subagent {}", shown));
+                ok.then_some(Entry::SubagentFile {
+                    tool,
+                    path,
+                    name,
+                    sha256,
+                })
+            }
             Entry::JsonArray {
                 tool,
                 path,
@@ -1638,13 +1723,15 @@ impl Ctx<'_> {
                     format!("remove rules block from {}", shown),
                 );
             }
-            Entry::File { path, sha256, .. } => match std::fs::read(path) {
-                Ok(bytes) if sha256_hex(&bytes) == *sha256 => {
-                    self.remove_file(path, format!("remove {}", shown))
+            Entry::File { path, sha256, .. } | Entry::SubagentFile { path, sha256, .. } => {
+                match std::fs::read(path) {
+                    Ok(bytes) if sha256_hex(&bytes) == *sha256 => {
+                        self.remove_file(path, format!("remove {}", shown))
+                    }
+                    Ok(_) => self.skip(format!("{}: edited by hand, left in place", shown)),
+                    Err(_) => {}
                 }
-                Ok(_) => self.skip(format!("{}: edited by hand, left in place", shown)),
-                Err(_) => {}
-            },
+            }
             Entry::JsonArray {
                 path,
                 key,
@@ -3048,7 +3135,9 @@ pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
                     *path = new_path;
                 }
             }
-            Entry::Block { path, .. } | Entry::File { path, .. } => regenerated.push(path.clone()),
+            Entry::Block { path, .. }
+            | Entry::File { path, .. }
+            | Entry::SubagentFile { path, .. } => regenerated.push(path.clone()),
             Entry::DenyRule { .. } | Entry::CodexSetting { .. } => {}
         }
     }
@@ -3214,6 +3303,7 @@ fn rules_entry<'a>(entries: &'a [Entry], tool: &str) -> Option<&'a Entry> {
                     .file_name()
                     .is_some_and(|name| name == LINKED_RULE_NAME),
                 Entry::ClaudePlugin { .. }
+                | Entry::SubagentFile { .. }
                 | Entry::DenyRule { .. }
                 | Entry::CodexSetting { .. } => false,
             }
@@ -3253,7 +3343,7 @@ fn rules_still_there(entry: &Entry) -> bool {
             .nth(1)
             .is_some_and(|line| text().lines().any(|found| found.trim() == line)),
         Entry::Block { .. } => find_block(&text()).is_some(),
-        Entry::File { path, .. } => path.is_file(),
+        Entry::File { path, .. } | Entry::SubagentFile { path, .. } => path.is_file(),
         Entry::JsonArray { key, value, .. } => {
             serde_json::from_str::<Value>(&text()).is_ok_and(|config| {
                 config[key.as_str()]
@@ -3669,8 +3759,60 @@ fn enforced_content(enforced: &EnforcedState, tool: &str) -> Option<Content> {
     })
 }
 
-/// Ce qu'un outil branché reçoit, par type de contenu : règles et skills toujours, plugins
-/// et réglages imposés quand il y en a. `wanted` : le branchement voulu (`desired`).
+/// Les sous-agents chez un outil branché. `None` quand le dossier n'en contient aucun.
+fn subagents_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Option<Content> {
+    let known = subagents::list(&paths.agents);
+    if known.is_empty() {
+        return None;
+    }
+    let reading = coverage::subagents(tool);
+    let source = Some(reading.source).filter(|source| !source.is_empty());
+    let location = match tool {
+        "claude" => Some(display(paths, &paths.claude.join("agents"))),
+        "cursor" => Some(display(paths, &paths.home.join(".cursor/agents"))),
+        _ => None,
+    };
+    if !matches!(tool, "claude" | "cursor") {
+        return Some(Content {
+            kind: "subagents",
+            state: reading.state,
+            location: None,
+            detail: reading.detail,
+            action: reading.action.map(String::from),
+            source,
+        });
+    }
+    let written = manifest
+        .entries
+        .iter()
+        .filter(|entry| {
+            matches!(entry, Entry::SubagentFile { tool: t, path, .. } if t == tool && path.is_file())
+        })
+        .count();
+    let (state, detail) = if written < known.len() {
+        (
+            State::NotWritten,
+            Some(format!(
+                "{} of {} in place: the rest could not be written (file already exists or edited by hand).",
+                written,
+                known.len()
+            )),
+        )
+    } else {
+        (reading.state, reading.detail)
+    };
+    Some(Content {
+        kind: "subagents",
+        state,
+        location,
+        detail,
+        action: reading.action.map(String::from),
+        source,
+    })
+}
+
+/// Ce qu'un outil branché reçoit, par type de contenu : règles et skills toujours, sous-agents,
+/// plugins et réglages imposés quand il y en a. `wanted` : le branchement voulu (`desired`).
 fn tool_contents(
     paths: &Paths,
     manifest: &Manifest,
@@ -3682,6 +3824,7 @@ fn tool_contents(
         rules_content(paths, manifest, tool),
         skills_content(paths, manifest, wanted, tool),
     ];
+    contents.extend(subagents_content(paths, manifest, tool));
     contents.extend(plugins_content(paths, manifest, tool));
     contents.extend(enforced.and_then(|enforced| enforced_content(enforced, tool)));
     contents
@@ -4498,5 +4641,70 @@ mod tests {
             parse_tools(&args).unwrap(),
             Some(vec!["cursor".to_string(), "codex".to_string()])
         );
+    }
+
+    #[test]
+    fn subagents_sync_adapt_protect_and_uninstall() {
+        let root = std::env::temp_dir().join(format!(
+            "mcphub-sync-subagents-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            home: root.clone(),
+            agents: root.join("agents"),
+            claude: root.join(".claude"),
+            codex: root.join(".codex"),
+            gemini: root.join(".gemini"),
+            opencode: root.join(".config/opencode"),
+            hub_config: root.join(".McpHub/config.json"),
+        };
+        let sub_dir = paths.agents.join(subagents::DIR_NAME);
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(root.join(".cursor/agents")).unwrap();
+
+        let raw = "---\nname: checker\ndescription: Checks translations.\nmodel: composer-2.5[fast=false]\nreadonly: true\n---\n\nCheck all locales.\n";
+        std::fs::write(sub_dir.join("checker.md"), raw).unwrap();
+        // Existing identical file in Cursor must be adopted cleanly.
+        std::fs::write(root.join(".cursor/agents/checker.md"), raw).unwrap();
+
+        let tools = vec!["claude".to_string(), "cursor".to_string()];
+        let mut ctx = Ctx {
+            paths: &paths,
+            dry_run: false,
+            report: Report::default(),
+        };
+        let kept = ctx.reconcile(&[], &tools);
+        assert!(ctx.report.errors.is_empty(), "{:?}", ctx.report.errors);
+        assert!(ctx.report.skipped.is_empty(), "{:?}", ctx.report.skipped);
+
+        let claude_file = paths.claude.join("agents/checker.md");
+        let cursor_file = root.join(".cursor/agents/checker.md");
+        assert!(claude_file.is_file());
+        assert!(cursor_file.is_file());
+        let claude_text = std::fs::read_to_string(&claude_file).unwrap();
+        assert!(!claude_text.contains("composer-2.5"));
+        assert!(claude_text.contains("disallowedTools: Edit, Write, NotebookEdit"));
+        assert_eq!(std::fs::read_to_string(&cursor_file).unwrap(), raw);
+
+        // Hand-edited target is protected on uninstall; untouched target is removed cleanly.
+        std::fs::write(&cursor_file, "edited by hand\n").unwrap();
+        let mut ctx2 = Ctx {
+            paths: &paths,
+            dry_run: false,
+            report: Report::default(),
+        };
+        for entry in &kept {
+            ctx2.remove(entry);
+        }
+        assert!(!claude_file.exists(), "untouched claude copy removed");
+        assert!(cursor_file.is_file(), "hand-edited cursor copy preserved");
+        assert!(ctx2
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.contains("edited by hand")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

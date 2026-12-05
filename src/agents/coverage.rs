@@ -344,6 +344,31 @@ fn plugins_delivered(tool: &str, with_claude: bool) -> Reading {
     }
 }
 
+/// Les sous-agents (`subagents/*.md`), générés dans `~/.claude/agents/` et `~/.cursor/agents/`.
+/// Relu le 2026-12-05 : Claude Code surveille `~/.claude/agents/` en direct
+/// (code.claude.com/docs/en/sub-agents), Cursor lit `~/.cursor/agents/` (cursor.com/docs/subagents)
+/// avec priorité sur `~/.claude/agents/` en cas de même nom.
+pub fn subagents(tool: &str) -> Reading {
+    match tool {
+        "claude" => noted(
+            "https://code.claude.com/docs/en/sub-agents",
+            "Generated in ~/.claude/agents/ with Claude-compatible frontmatter (Cursor-only models omitted, readonly mapped to disallowedTools). Claude Code detects changes within seconds.",
+        ),
+        "cursor" => noted(
+            "https://cursor.com/docs/subagents",
+            "Generated in ~/.cursor/agents/, which takes precedence over ~/.claude/agents/ in Cursor.",
+        ),
+        _ => Reading {
+            state: State::Unsupported,
+            detail: Some(
+                "McpHub delivers subagents to Claude Code and Cursor only.".to_string(),
+            ),
+            action: None,
+            source: "",
+        },
+    }
+}
+
 /// « Project skills » (`profiles.rs`) : ne lister que le nom des skills qui ne servent pas
 /// dans un projet. Natif et documenté chez Claude Code (`skillOverrides`, valeur
 /// `"name-only"`, « Override skill visibility from settings »). Relu le 2026-12-02 : Codex

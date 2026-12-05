@@ -43,6 +43,7 @@ pub mod profiles;
 pub mod relocate;
 pub mod skill_overrides;
 pub mod skills;
+pub mod subagents;
 pub mod sync;
 pub mod vendor;
 
@@ -342,6 +343,38 @@ pub fn run_cli(args: &[String]) -> i32 {
         Some("move") => relocate::move_cli(rest),
         Some("enforced") => manage::enforced_cli(rest),
         Some("profiles") => profiles::profiles_cli(rest, false),
+        Some("import-subagents") => {
+            let Some(agents) = agents_dir() else {
+                eprintln!("Cannot find home directory.");
+                return 1;
+            };
+            let Some(home) = dirs::home_dir() else {
+                eprintln!("Cannot find home directory.");
+                return 1;
+            };
+            let claude = std::env::var("CLAUDE_CONFIG_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".claude"));
+            match subagents::import_existing(&agents, &home, &claude) {
+                Ok(outcome) => {
+                    if outcome.imported.is_empty() {
+                        println!("No unmanaged subagents found in ~/.cursor/agents or ~/.claude/agents.");
+                    } else {
+                        println!("Imported {} subagent(s): {}", outcome.imported.len(), outcome.imported.join(", "));
+                        if sync::is_set_up() {
+                            sync::sync_agents();
+                        }
+                    }
+                    0
+                }
+                Err(error) => {
+                    eprintln!("Error: {}", error);
+                    1
+                }
+            }
+        }
         Some("help") | Some("--help") | Some("-h") => {
             print_usage();
             0

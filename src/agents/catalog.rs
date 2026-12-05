@@ -407,12 +407,58 @@ impl Ctx<'_> {
         out
     }
 
+    fn subagents(&self) -> Vec<Value> {
+        let mut out: Vec<Value> = super::subagents::list(self.agents)
+            .into_iter()
+            .map(|sub| {
+                let claude_path = self.claude.join("agents").join(&sub.file_name);
+                let cursor_path = self.home.join(".cursor/agents").join(&sub.file_name);
+                let claude_code = claude_path.is_file();
+                let cursor = cursor_path.is_file();
+                let targets = json!({
+                    "claude_code": claude_code,
+                    "cursor": cursor,
+                    "claude_app": false,
+                });
+                let extra = json!({
+                    "description": (!sub.description.is_empty()).then_some(sub.description.clone()),
+                    "model": sub.model.clone(),
+                    "claude_model": sub.claude_model.clone(),
+                    "readonly": sub.readonly,
+                });
+                self.entry("subagent", &sub.name, "perso", &sub.path, targets, extra)
+            })
+            .collect();
+        for ext in super::subagents::external(self.agents, self.home, self.claude) {
+            let targets = json!({
+                "claude_code": ext.in_claude,
+                "cursor": ext.in_cursor,
+                "claude_app": false,
+            });
+            let extra = json!({
+                "description": (!ext.subagent.description.is_empty()).then_some(ext.subagent.description.clone()),
+                "model": ext.subagent.model.clone(),
+                "readonly": ext.subagent.readonly,
+            });
+            out.push(self.entry(
+                "subagent",
+                &ext.subagent.name,
+                "external",
+                &ext.subagent.path,
+                targets,
+                extra,
+            ));
+        }
+        out
+    }
+
     pub fn render(&self) -> String {
         let app = self.claude_app_reads_skills();
         let mut items: Vec<Value> = self.rule().into_iter().collect();
         items.extend(self.skills("skills", "perso", app));
         items.extend(self.skills("vendor", "vendor", app));
         items.extend(self.external_skills());
+        items.extend(self.subagents());
         // Un plugin entier n'arrive pas dans Claude Desktop : McpHub n'y sert que ses skills.
         items.extend(self.plugins(app && self.beside_memorypilot));
         items.extend(self.mcp_servers());
