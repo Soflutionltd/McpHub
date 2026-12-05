@@ -564,6 +564,44 @@ impl ProjectsState {
             .unwrap_or_default()
     }
 
+    /// Returns declared pinned `(argument, value)` pairs for `(server, tool)` that are missing
+    /// from `args`. Never returns an argument whose normalized key is already present in `args`
+    /// (so an explicit mismatched value is still refused by `enforce_project_policy`).
+    pub fn missing_pinned_args(
+        &self,
+        project: Option<(&str, &ProjectConfig)>,
+        server: &str,
+        tool: &str,
+        args: &Map<String, Value>,
+    ) -> Vec<(String, Value)> {
+        let Some((_, cfg)) = project else {
+            return Vec::new();
+        };
+        let Some(server_pins) = cfg.pins_by_server.get(&server_key(server)) else {
+            return Vec::new();
+        };
+        let tool_k = server_key(tool);
+        let present: HashSet<String> = args.keys().map(|k| argument_key(k)).collect();
+        let mut missing = Vec::new();
+        for pin in &server_pins.pins {
+            if !pin.declared {
+                continue;
+            }
+            let Some(val) = &pin.value else {
+                continue;
+            };
+            if let Some(tools) = pin.tools {
+                if !tools.iter().any(|name| server_key(name) == tool_k) {
+                    continue;
+                }
+            }
+            if !present.contains(&pin.key) {
+                missing.push((pin.argument.clone(), val.clone()));
+            }
+        }
+        missing
+    }
+
     pub fn tenant_of(
         &self,
         working_dir: Option<&str>,
@@ -986,6 +1024,37 @@ fn pin_refusal(
     )
 }
 
+/// Injects missing pinned arguments into `args` only when the tool's `inputSchema` declares a
+/// matching property (exact normalized key). Uses the schema's exact property name so camelCase
+/// and snake_case tools both accept the injected value.
+pub fn inject_missing_pinned_args(
+    args: &mut Map<String, Value>,
+    missing: &[(String, Value)],
+    schema: &super::ordered_json::OrderedValue,
+) -> Vec<String> {
+    let super::ordered_json::OrderedValue::Object(root) = schema else {
+        return Vec::new();
+    };
+    let Some(super::ordered_json::OrderedValue::Object(props)) = root
+        .iter()
+        .find(|(k, _)| k == "properties")
+        .map(|(_, v)| v)
+    else {
+        return Vec::new();
+    };
+    let mut injected = Vec::new();
+    for (pin_arg, pin_val) in missing {
+        let pin_k = argument_key(pin_arg);
+        if let Some((prop_name, _)) = props.iter().find(|(k, _)| argument_key(k) == pin_k) {
+            if !args.contains_key(prop_name) {
+                args.insert(prop_name.clone(), pin_val.clone());
+                injected.push(prop_name.clone());
+            }
+        }
+    }
+    injected
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1078,6 +1147,34 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("not allowed for project \"acme\""));
+
+        // Missing declared pinned arg is auto-injected only when the tool schema declares it.
+        let mut args = Map::new();
+        let missing = state.missing_pinned_args(Some(resolved), "supabase", "list_tables", &args);
+        assert_eq!(missing, vec![("project_id".to_string(), json!("proj-1"))]);
+        let schema_with_prop: super::super::ordered_json::OrderedValue =
+            serde_json::from_str(r#"{"type":"object","properties":{"projectId":{"type":"string"}}}"#)
+                .unwrap();
+        let injected = inject_missing_pinned_args(&mut args, &missing, &schema_with_prop);
+        assert_eq!(injected, vec!["projectId".to_string()]);
+        assert_eq!(args.get("projectId"), Some(&json!("proj-1")));
+
+        // Tool without that property in its schema receives nothing.
+        let mut no_prop_args = Map::new();
+        let schema_without_prop: super::super::ordered_json::OrderedValue =
+            serde_json::from_str(r#"{"type":"object","properties":{"schemas":{"type":"array"}}}"#)
+                .unwrap();
+        let injected_none =
+            inject_missing_pinned_args(&mut no_prop_args, &missing, &schema_without_prop);
+        assert!(injected_none.is_empty());
+        assert!(no_prop_args.is_empty());
+
+        // Already-present key (even camelCase) is never listed as missing.
+        let mut present_args = Map::new();
+        present_args.insert("projectId".to_string(), json!("wrong"));
+        assert!(state
+            .missing_pinned_args(Some(resolved), "supabase", "list_tables", &present_args)
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

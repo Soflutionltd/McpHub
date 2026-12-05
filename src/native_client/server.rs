@@ -758,7 +758,8 @@ impl NativeClientServer {
             return self.ctx.pending.read_pending(handle).await;
         }
 
-        let project_config = {
+        let mut inner_args = inner_args;
+        let (project_config, missing_pins) = {
             let guard = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
             let resolved = match guard.resolve_project(project_arg, working_dir, &cwd) {
                 Ok(res) => res,
@@ -775,8 +776,26 @@ impl NativeClientServer {
             ) {
                 return error_value(&err, "error");
             }
-            resolved.map(|(_, cfg)| cfg.clone())
+            let missing = guard.missing_pinned_args(resolved, &child_server, &tool, &inner_args);
+            (resolved.map(|(_, cfg)| cfg.clone()), missing)
         };
+        if !missing_pins.is_empty() {
+            let schema = {
+                let mut cache = self
+                    .ctx
+                    .schema_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                cache.cached_input_schema(&child_server, &tool)
+            };
+            if let Some(schema) = schema {
+                super::projects::inject_missing_pinned_args(
+                    &mut inner_args,
+                    &missing_pins,
+                    &schema,
+                );
+            }
+        }
 
         {
             let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
@@ -881,6 +900,7 @@ impl NativeClientServer {
                 let server_for_task = server_clone.clone();
 
                 let work = async move {
+                    let mut child_args = child_args;
                     let policy_check = {
                         let guard = server_for_task
                             .ctx
@@ -889,22 +909,51 @@ impl NativeClientServer {
                             .unwrap_or_else(|e| e.into_inner());
                         let proj_ref = pname.as_deref().zip(pcfg.as_ref());
                         let args_val = Value::Object(child_args.clone());
-                        guard.enforce_project_policy(
-                            proj_ref,
-                            &child_server,
-                            &child_tool,
-                            &args_val,
-                            wdir.as_deref(),
-                            &cwd_clone,
-                        )
+                        guard
+                            .enforce_project_policy(
+                                proj_ref,
+                                &child_server,
+                                &child_tool,
+                                &args_val,
+                                wdir.as_deref(),
+                                &cwd_clone,
+                            )
+                            .map(|()| {
+                                guard.missing_pinned_args(
+                                    proj_ref,
+                                    &child_server,
+                                    &child_tool,
+                                    &child_args,
+                                )
+                            })
                     };
-                    if let Err(err) = policy_check {
-                        return json!({
-                            "id": id_for_task,
-                            "ok": false,
-                            "status": "error",
-                            "error": err
-                        });
+                    let missing_pins = match policy_check {
+                        Ok(m) => m,
+                        Err(err) => {
+                            return json!({
+                                "id": id_for_task,
+                                "ok": false,
+                                "status": "error",
+                                "error": err
+                            });
+                        }
+                    };
+                    if !missing_pins.is_empty() {
+                        let schema = {
+                            let mut cache = server_for_task
+                                .ctx
+                                .schema_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            cache.cached_input_schema(&child_server, &child_tool)
+                        };
+                        if let Some(schema) = schema {
+                            super::projects::inject_missing_pinned_args(
+                                &mut child_args,
+                                &missing_pins,
+                                &schema,
+                            );
+                        }
                     }
 
                     let raw_result = match server_for_task
