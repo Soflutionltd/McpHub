@@ -130,32 +130,6 @@ fn collect() -> Report {
         },
     });
 
-    let client_dir = mcphub_dir().join("client");
-    let client_file = client_dir.join(crate::update::CLIENT_ASSET);
-    checks.push(match crate::update::client_version(&client_dir) {
-        Some(version) if version == env!("CARGO_PKG_VERSION") => Check {
-            name: "client",
-            status: "ok",
-            detail: format!("{} (v{})", client_file.display(), version),
-        },
-        Some(version) => Check {
-            name: "client",
-            status: "warn",
-            detail: format!(
-                "{} comes from v{}: the daemon replaces it at its next start",
-                client_file.display(),
-                version
-            ),
-        },
-        None => Check {
-            name: "client",
-            status: "warn",
-            detail: format!(
-                "{} missing or of unknown version: the daemon installs it at its next start",
-                client_file.display()
-            ),
-        },
-    });
     checks.push(Check {
         name: "telemetry",
         status: "ok",

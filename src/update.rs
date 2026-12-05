@@ -23,7 +23,6 @@ use sha2::{Digest, Sha256};
 const REPO: &str = "Soflutionltd/McpHub";
 const UPDATE_PUBLIC_KEY: &str = "RWRD5ojsqnn9eHCnHVV//elN1FbXq0QpiQZ/PhpAahl0JCdH0z0VjR4Q";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const CLIENT_ASSET: &str = "mcphub-client.mjs";
 
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_ASSET_BYTES: usize = 200 * 1024 * 1024;
@@ -67,10 +66,7 @@ pub enum Outcome {
     },
     /// Version revenue en arrière sur cette machine après un plantage.
     Rejected(String),
-    Installed {
-        version: String,
-        client_error: Option<String>,
-    },
+    Installed(String),
 }
 
 /// `McpHub update [--check]`.
@@ -105,14 +101,8 @@ async fn run_inner(check_only: bool) -> Result<(), String> {
             println!("v{} is not served to this machine yet.", version)
         }
         Outcome::Rejected(v) => println!("v{} was rolled back on this machine, skipped.", v),
-        Outcome::Installed {
-            version,
-            client_error,
-        } => {
+        Outcome::Installed(version) => {
             println!("Updated to v{}.", version);
-            if let Some(e) = client_error {
-                println!("! Node client not updated: {}", e);
-            }
             if crate::install::is_installed() {
                 println!("The daemon switches to v{} as soon as it is idle.", version);
             } else {
@@ -164,16 +154,7 @@ pub async fn check_and_install(trigger: Trigger) -> Result<Outcome, String> {
         return Err("the downloaded binary does not start or reports another version".into());
     }
     install_binary(&exe, &new_binary, &manifest.version)?;
-
-    let client_error = if manifest.assets.contains_key(CLIENT_ASSET) {
-        install_client(&manifest).await.err()
-    } else {
-        None
-    };
-    Ok(Outcome::Installed {
-        version: manifest.version,
-        client_error,
-    })
+    Ok(Outcome::Installed(manifest.version))
 }
 
 // ---------------------------------------------------------------------------
@@ -425,69 +406,6 @@ fn install_binary(exe: &Path, new_binary: &Path, version: &str) -> Result<(), St
     Ok(())
 }
 
-async fn install_client(manifest: &Manifest) -> Result<(), String> {
-    let bytes = download_verified(manifest, CLIENT_ASSET).await?;
-    write_client(
-        &crate::instance::hub_dir().join("client"),
-        &bytes,
-        &manifest.version,
-    )
-}
-
-/// Le client Node installé : l'endroit fixe que lancent les agents (`McpHub client`).
-pub fn client_path() -> PathBuf {
-    crate::instance::hub_dir().join("client").join(CLIENT_ASSET)
-}
-
-/// Version de McpHub dont vient le client installé dans `dir` (fichier `version` posé à côté).
-pub fn client_version(dir: &Path) -> Option<String> {
-    if !dir.join(CLIENT_ASSET).is_file() {
-        return None;
-    }
-    fs::read_to_string(dir.join("version"))
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-}
-
-/// Pose le client et note sa version. Le fichier est remplacé d'un seul geste : un agent qui le
-/// lance au même instant lit l'ancien ou le nouveau, jamais un fichier à moitié écrit.
-pub fn write_client(dir: &Path, bytes: &[u8], version: &str) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let target = dir.join(CLIENT_ASSET);
-    let tmp = dir.join(format!("{}.tmp.{}", CLIENT_ASSET, std::process::id()));
-    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, &target).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        e.to_string()
-    })?;
-    fs::write(dir.join("version"), version).map_err(|e| e.to_string())
-}
-
-/// Le client installé est-il celui de cette version de McpHub ? Sinon (absent, ou posé par une
-/// autre version : installation par `get.sh`, binaire remplacé à la main), celui de la release
-/// de cette version est téléchargé, vérifié contre son manifeste signé. `true` s'il a été posé.
-pub async fn ensure_client() -> Result<bool, String> {
-    let dir = crate::instance::hub_dir().join("client");
-    if client_version(&dir).as_deref() == Some(VERSION) {
-        return Ok(false);
-    }
-    let manifest = fetch_manifest_from(&format!(
-        "https://github.com/{}/releases/download/v{}",
-        REPO, VERSION
-    ))
-    .await?;
-    if manifest.version != VERSION {
-        return Err(format!(
-            "the manifest of v{} announces v{}",
-            VERSION, manifest.version
-        ));
-    }
-    let bytes = download_verified(&manifest, CLIENT_ASSET).await?;
-    write_client(&dir, &bytes, VERSION)?;
-    Ok(true)
-}
-
 // ---------------------------------------------------------------------------
 // Période d'essai et retour arrière
 // ---------------------------------------------------------------------------
@@ -617,22 +535,6 @@ pub fn spawn_daemon_tasks(proxy: Arc<crate::proxy::ProxyServer>) {
     let Ok(exe) = env::current_exe() else { return };
     let fingerprint = binary_fingerprint(&exe);
 
-    // Jamais depuis un binaire de développement (son client est celui du dépôt), ni quand
-    // l'utilisateur a coupé les mises à jour : aucun téléchargement qu'il n'a pas voulu.
-    let dev_build = cfg!(debug_assertions) || exe.components().any(|c| c.as_os_str() == "target");
-    let opted_out =
-        env::var("MCPHUB_AUTO_UPDATE").is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
-    tokio::spawn(async move {
-        if dev_build || opted_out || !auto_update_enabled() {
-            return;
-        }
-        match ensure_client().await {
-            Ok(true) => eprintln!("[McpHub][UPDATE] Node client v{} installed", VERSION),
-            Ok(false) => {}
-            Err(e) => eprintln!("[McpHub][UPDATE] Node client not installed: {}", e),
-        }
-    });
-
     if crate::instance::current().name.is_none() {
         let healthy_exe = exe.clone();
         tokio::spawn(async move {
@@ -662,14 +564,8 @@ pub fn spawn_daemon_tasks(proxy: Arc<crate::proxy::ProxyServer>) {
         loop {
             if auto_update_enabled() {
                 match check_and_install(Trigger::Automatic).await {
-                    Ok(Outcome::Installed {
-                        version,
-                        client_error,
-                    }) => {
+                    Ok(Outcome::Installed(version)) => {
                         eprintln!("[McpHub][UPDATE] v{} installed", version);
-                        if let Some(e) = client_error {
-                            eprintln!("[McpHub][UPDATE] Node client not updated: {}", e);
-                        }
                     }
                     Ok(Outcome::NotYet { version, full_at }) => eprintln!(
                         "[McpHub][UPDATE] v{} available, served here from {} at the latest",
@@ -891,27 +787,6 @@ mod tests {
     const FIXTURE_KEY: &str = include_str!("../tests/fixtures/update-test-key.pub");
 
     #[test]
-    fn client_pose_avec_sa_version() {
-        let dir = env::temp_dir().join(format!("mcphub-client-pose-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        assert_eq!(client_version(&dir), None);
-        write_client(&dir, b"// client", "5.14.0").expect("pose");
-        assert_eq!(
-            fs::read(dir.join(CLIENT_ASSET)).expect("client"),
-            b"// client"
-        );
-        assert_eq!(client_version(&dir).as_deref(), Some("5.14.0"));
-        // Un client sans numéro (posé par une ancienne version) est à remplacer.
-        fs::remove_file(dir.join("version")).expect("version");
-        assert_eq!(client_version(&dir), None);
-        // Un numéro sans client ne vaut rien.
-        fs::write(dir.join("version"), "5.14.0").expect("version");
-        fs::remove_file(dir.join(CLIENT_ASSET)).expect("client");
-        assert_eq!(client_version(&dir), None);
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn jamais_de_retour_en_arriere() {
         assert!(is_newer("5.10.0", "5.9.1"));
         assert!(is_newer("6.0.0", "5.9.1"));
@@ -929,7 +804,8 @@ mod tests {
         assert!(manifest
             .assets
             .contains_key("McpHub-macos-universal.tar.gz"));
-        assert!(manifest.assets.contains_key(CLIENT_ASSET));
+        // Manifests of releases up to 5.21 still list the Node client: it is ignored now.
+        assert!(manifest.assets.contains_key("mcphub-client.mjs"));
         check_sha256(
             b"universal",
             &manifest.assets["McpHub-macos-universal.tar.gz"],

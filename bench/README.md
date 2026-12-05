@@ -33,7 +33,7 @@ bench/.venv/bin/python bench/report.py bench/results/raw-<date>.jsonl
 ```
 
 Options : `--tasks 1-lookup,4-big-filter`, `--modes direct,mcphub`, `--effort medium`,
-`--mcphub <binaire>`, `--client-js <client/index.js>`.
+`--mcphub <binaire>` (le client est celui du binaire : `McpHub client`).
 
 ## Limites
 

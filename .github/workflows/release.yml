@@ -1,7 +1,7 @@
 name: Release
 
 # Un tag vX.Y.Z publie la release : binaires macOS signés (Developer ID) et notarisés, Linux,
-# Windows, client Node en un fichier, puis latest.json signé avec minisign, que les démons
+# Windows (le client des agents est dans le binaire), puis latest.json signé avec minisign, que les démons
 # installés lisent pour se mettre à jour. L'extension Claude Desktop (.mcpb) est construite
 # ensuite par mcp-registry.yml à partir de .mcp/.
 #
@@ -163,34 +163,8 @@ jobs:
           name: ${{ matrix.asset }}
           path: dist/*
 
-  client:
-    if: github.event_name == 'push'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Bundle and test
-        working-directory: client
-        run: |
-          npm ci
-          npm audit --omit=dev --audit-level=high
-          npm run -s test:tokens
-          npm run -s test:offline
-          npm run -s test:skills
-          npm run -s test:routing
-          npm run -s bundle
-          MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:offline
-          MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:skills
-          MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:routing
-      - uses: actions/upload-artifact@v4
-        with:
-          name: client
-          path: client/dist/mcphub-client.mjs
-
   publish:
-    needs: [build-macos, build-other, client]
+    needs: [build-macos, build-other]
     runs-on: ubuntu-latest
     environment: release
     env:
@@ -205,7 +179,7 @@ jobs:
       - name: Collect assets
         run: |
           mkdir -p dist
-          find artifacts -type f \( -name 'McpHub-*' -o -name 'mcphub-client.mjs' \) -exec cp {} dist/ \;
+          find artifacts -type f -name 'McpHub-*' -exec cp {} dist/ \;
           (cd dist && for f in McpHub-*; do sha256sum "$f" > "$f.sha256"; done)
           ls -la dist
 

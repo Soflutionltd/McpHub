@@ -1,29 +1,22 @@
 {
-  "name": "mcphub-client",
+  "name": "mcphub-client-tests",
   "version": "1.10.0",
-  "description": "McpHub client for Cursor and Claude: MemoryPilot bootstrap, per-project policy, batching",
+  "description": "Test suites that drive the McpHub native client (McpHub client) as an agent does",
   "type": "module",
-  "main": "index.js",
   "scripts": {
-    "check": "node --check index.js && node --check skills.js && node --check routing.js",
     "test": "node test.js",
     "test:offline": "node test-offline.js",
-    "test:tokens": "node test-tokens.js",
     "test:skills": "node test-skills.js",
-    "test:routing": "node test-routing.js",
-    "bundle": "esbuild index.js --bundle --platform=node --target=node20 --format=esm --banner:js=\"import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\" --outfile=dist/mcphub-client.mjs"
+    "test:routing": "node test-routing.js"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "dependencies": {
+  "devDependencies": {
     "@modelcontextprotocol/client": "^2.4.0",
     "@modelcontextprotocol/server": "^2.4.0",
-    "@toon-format/toon": "4.4.0",
-    "zod": "^4.4.3"
+    "zod": "^4.4.3",
+    "@modelcontextprotocol/server-legacy": "^2.4.0"
   },
-  "devDependencies": {
-    "@modelcontextprotocol/server-legacy": "^2.4.0",
-    "esbuild": "0.28.2"
-  }
+  "private": true
 }

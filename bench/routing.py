@@ -92,7 +92,7 @@ class Hub:
     """An isolated McpHub daemon over the replayed servers, as a fresh install sees them: each
     server's `intent` in the config, no usage history. The real installation is never read."""
 
-    def __init__(self, label: str, binary: str, client_js: str):
+    def __init__(self, label: str, binary: str):
         self.label = label
         self.root = Path(tempfile.mkdtemp(prefix=f"mcphub-routing-{label}-"))
         hub = self.root / "hub"
@@ -125,13 +125,13 @@ class Hub:
         with socket.create_connection(("127.0.0.1", port), timeout=5) as probe:
             probe.sendall(b"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
             probe.recv(1024)
-        self.config = {"mcpServers": {"McpHub": {"command": shutil.which("node") or "node",
-                                                  "args": [client_js], "env": self.env}}}
-        self._wait_indexed(client_js)
+        self.config = {"mcpServers": {"McpHub": {"command": binary,
+                                                  "args": ["client"], "env": self.env}}}
+        self._wait_indexed(binary)
 
-    def _wait_indexed(self, client_js: str) -> None:
+    def _wait_indexed(self, binary: str) -> None:
         expected = sum(len(entry["tools"]) for entry in CATALOG.values())
-        client = subprocess.Popen([shutil.which("node") or "node", client_js], env=self.env, text=True,
+        client = subprocess.Popen([binary, "client"], env=self.env, text=True,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
         def request(ident: int, method: str, params: dict) -> dict:
@@ -244,7 +244,6 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--hub", action="append", default=[], metavar="LABEL=BINARY",
                         help="a McpHub binary to measure, as label=path (repeat for several)")
-    parser.add_argument("--client-js", default=str(HERE.parent / "client" / "index.js"))
     parser.add_argument("--no-direct", action="store_true", help="skip the servers plugged in directly")
     parser.add_argument("--needs", help="only these needs, separated by |")
     args = parser.parse_args()
@@ -257,7 +256,7 @@ def main() -> None:
     try:
         for spec in args.hub:
             label, binary = spec.split("=", 1)
-            hubs.append(Hub(label, os.path.expanduser(binary), args.client_js))
+            hubs.append(Hub(label, os.path.expanduser(binary)))
             configs[label] = hubs[-1].config
         paths = {}
         for setup, config in configs.items():

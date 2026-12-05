@@ -109,9 +109,9 @@ USAGE:
                       add-skill, update-skills, update-plugins, auto-update, rollback-update
   McpHub update       Install the latest signed release now (--check: only report it)
   McpHub telemetry    Anonymous usage reports: status, show (the exact next report), on, off, reset-id
-  McpHub client       Run the Node client of the agents from its installed location
-                      path: print it; migrate [--dry-run]: point Claude Code, Cursor and
-                      Claude Desktop at 'McpHub client' instead of a file inside a clone
+  McpHub client       The MCP client of an agent conversation (what agents start)
+                      migrate [--dry-run]: point Claude Code, Cursor and Claude Desktop
+                      at 'McpHub client' instead of the former Node client file
   McpHub version      Show version
   McpHub help         Show this help
 
@@ -386,12 +386,9 @@ fn main() {
     // Seul élément toujours actif des rapports d'usage : rien n'est fait tant que rien ne plante.
     telemetry::install_panic_hook();
 
-    // `McpHub client` en mode natif tourne sur un runtime Tokio monothread pour limiter le RSS
-    // par conversation (sans démarrer le pool multithread par défaut).
-    if args.get(1).map(String::as_str) == Some("client")
-        && args.get(2).is_none()
-        && native_client::is_native_requested()
-    {
+    // `McpHub client` runs on a single-threaded Tokio runtime to keep each conversation's memory
+    // low (the default multi-threaded pool is never started).
+    if args.get(1).map(String::as_str) == Some("client") && args.get(2).is_none() {
         std::process::exit(native_client::run());
     }
 

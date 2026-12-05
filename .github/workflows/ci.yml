@@ -38,22 +38,22 @@ jobs:
         run: cargo test --locked --bin McpHub -- vault::sealed_file
 
   client:
+    # The JS suites drive the native client built into the binary, as an agent does.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Build
+        run: cargo build --locked
       - name: Test
         working-directory: client
+        env:
+          MCPHUB_TEST_BINARY: ${{ github.workspace }}/target/debug/McpHub
         run: |
           npm ci
-          npm audit --omit=dev --audit-level=high
-          npm run -s test:tokens
           npm run -s test:offline
           npm run -s test:skills
           npm run -s test:routing
-          npm run -s bundle
-          MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:offline
-          MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:skills
-          MCPHUB_CLIENT_ENTRY=dist/mcphub-client.mjs npm run -s test:routing

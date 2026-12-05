@@ -1,181 +1,30 @@
-//! `McpHub client` : le client Node des agents, lancé depuis un endroit fixe.
+//! `McpHub client` : the MCP client each agent conversation starts, built into the binary
+//! (`src/native_client`). An agent's config names only `{"command": ".../McpHub", "args":
+//! ["client"]}`: no Node, no file to keep in step with the daemon.
 //!
-//! La config d'un agent ne cite plus ni Node ni un fichier : `{"command": ".../McpHub", "args":
-//! ["client"]}`. Cette commande trouve Node et lance le client installé avec le démon
-//! (`~/.McpHub/client/mcphub-client.mjs`). Le chemin de Node peut changer (nvm, mise à jour), le
-//! client aussi : la config de l'agent, elle, ne bouge plus.
-//!
-//! `McpHub client migrate` réécrit les configs qui lancent encore le client depuis un dépôt cloné
-//! (`node /chemin/McpHub/client/index.js`) : un tel client change dès qu'on y change de branche.
+//! `McpHub client migrate` rewrites the configs that still start the former Node client
+//! (`node .../mcphub-client.mjs`, or `node /path/McpHub/client/index.js` from a clone).
 
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-/// Node 20 : la cible du client en un fichier (`--target=node20`).
-const MIN_NODE_MAJOR: u32 = 20;
+/// The file of the former Node client, as releases up to 5.21 installed it.
+const LEGACY_CLIENT_FILE: &str = "mcphub-client.mjs";
 
-/// `McpHub client [path | migrate [--dry-run]]`. Sans argument : lance le client (ne rend la main
-/// qu'en cas d'échec). Rien n'est écrit sur stdout hors des sous-commandes : c'est le canal MCP.
+/// `McpHub client migrate [--dry-run]`. `McpHub client` alone runs the native client, started
+/// from `main` before the multi-threaded runtime.
 pub async fn run_cli(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
-        None => launch().await,
-        Some("path") => {
-            println!("{}", crate::update::client_path().display());
-            0
-        }
         Some("migrate") => migrate(args.iter().skip(1).any(|a| a == "--dry-run")),
-        Some(other) => {
+        other => {
             eprintln!(
-                "Unknown subcommand: client {}\nUsage: McpHub client [path | migrate [--dry-run]]",
-                other
+                "Unknown subcommand: client {}\nUsage: McpHub client [migrate [--dry-run]]",
+                other.unwrap_or_default()
             );
             2
         }
     }
-}
-
-// ---------------------------------------------------------------------------
-// Lancement
-// ---------------------------------------------------------------------------
-
-async fn launch() -> i32 {
-    // Pour développer le client : le fichier d'un dépôt cloné, choisi explicitement.
-    let entry = match std::env::var_os("MCPHUB_CLIENT_ENTRY").filter(|v| !v.is_empty()) {
-        Some(path) => PathBuf::from(path),
-        None => {
-            let path = crate::update::client_path();
-            if !path.is_file() {
-                if let Err(e) = crate::update::ensure_client().await {
-                    eprintln!(
-                        "[McpHub] The Node client is not installed ({}) and could not be downloaded: {}",
-                        path.display(),
-                        e
-                    );
-                    return 1;
-                }
-            }
-            path
-        }
-    };
-    if !entry.is_file() {
-        eprintln!("[McpHub] Node client not found: {}", entry.display());
-        return 1;
-    }
-    let Some(node) = find_node() else {
-        eprintln!(
-            "[McpHub] Node.js {} or later was not found. Install it, or set MCPHUB_NODE to the path of the node program.",
-            MIN_NODE_MAJOR
-        );
-        return 1;
-    };
-    let mut command = std::process::Command::new(&node);
-    command.arg(&entry);
-    run_and_replace(command, &node)
-}
-
-/// Unix : Node remplace ce processus (même PID, mêmes stdin et stdout, signaux reçus par Node).
-#[cfg(unix)]
-fn run_and_replace(mut command: std::process::Command, node: &Path) -> i32 {
-    use std::os::unix::process::CommandExt;
-    let error = command.exec();
-    eprintln!("[McpHub] cannot start {}: {}", node.display(), error);
-    1
-}
-
-/// Windows n'a pas d'`exec` : Node est un enfant qui hérite de stdin et stdout, et son code de
-/// sortie devient celui de cette commande.
-#[cfg(not(unix))]
-fn run_and_replace(mut command: std::process::Command, node: &Path) -> i32 {
-    match command.status() {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(error) => {
-            eprintln!("[McpHub] cannot start {}: {}", node.display(), error);
-            1
-        }
-    }
-}
-
-fn node_name() -> &'static str {
-    if cfg!(windows) {
-        "node.exe"
-    } else {
-        "node"
-    }
-}
-
-/// `v25.0.0` → (25, 0, 0), pour classer les versions installées par nvm.
-fn version_of_dir(path: &Path) -> (u32, u32, u32) {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let mut parts = name
-        .trim_start_matches('v')
-        .split('.')
-        .map(|p| p.parse::<u32>().unwrap_or(0));
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
-}
-
-/// Où chercher Node, par ordre de préférence : le choix explicite (`MCPHUB_NODE`), le `PATH`
-/// (souvent réduit quand l'agent est une application lancée depuis le Dock), puis les endroits
-/// où les gestionnaires de versions et les installateurs le posent.
-fn node_candidates(
-    explicit: Option<PathBuf>,
-    path_env: Option<&std::ffi::OsStr>,
-    home: Option<&Path>,
-) -> Vec<PathBuf> {
-    let node = node_name();
-    let mut candidates: Vec<PathBuf> = explicit.into_iter().collect();
-    if let Some(path_env) = path_env {
-        candidates.extend(std::env::split_paths(path_env).map(|dir| dir.join(node)));
-    }
-    if let Some(home) = home {
-        let mut nvm: Vec<PathBuf> = std::fs::read_dir(home.join(".nvm/versions/node"))
-            .map(|entries| entries.flatten().map(|e| e.path()).collect())
-            .unwrap_or_default();
-        nvm.sort_by_key(|dir| std::cmp::Reverse(version_of_dir(dir)));
-        candidates.extend(nvm.into_iter().map(|dir| dir.join("bin").join(node)));
-        for dir in [
-            ".volta/bin",
-            ".local/share/fnm/aliases/default/bin",
-            "Library/Application Support/fnm/aliases/default/bin",
-            ".local/share/mise/shims",
-            ".asdf/shims",
-        ] {
-            candidates.push(home.join(dir).join(node));
-        }
-    }
-    if cfg!(windows) {
-        for var in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(root) = std::env::var_os(var) {
-                candidates.push(PathBuf::from(root).join("nodejs").join(node));
-            }
-        }
-    } else {
-        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"] {
-            candidates.push(Path::new(dir).join(node));
-        }
-    }
-    candidates
-}
-
-fn find_node() -> Option<PathBuf> {
-    let explicit = std::env::var_os("MCPHUB_NODE")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from);
-    node_candidates(
-        explicit,
-        std::env::var_os("PATH").as_deref(),
-        dirs::home_dir().as_deref(),
-    )
-    .into_iter()
-    .filter(|path| path.is_file())
-    .find(|path| crate::codemode::node_version(path).is_some_and(|v| v.0 >= MIN_NODE_MAJOR))
 }
 
 // ---------------------------------------------------------------------------
@@ -261,7 +110,7 @@ fn file_stem_is(path: &str, expected: &str) -> bool {
 fn names_client(arg: &str) -> bool {
     let parts: Vec<&str> = arg.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
     match parts.as_slice() {
-        [.., file] if *file == crate::update::CLIENT_ASSET => true,
+        [.., file] if *file == LEGACY_CLIENT_FILE => true,
         [.., repo, "client", "index.js"] => {
             let package = Path::new(arg).with_file_name("package.json");
             match std::fs::read_to_string(package) {
@@ -871,13 +720,8 @@ pub fn setup(args: &[String]) -> i32 {
             }
         }
     }
-    // Avec Node, le client partage le démon entre tous les agents ; sans Node, chaque agent lance
-    // McpHub lui-même (mêmes serveurs, mêmes protections, un processus par agent).
-    let mode = if find_node().is_some() {
-        "client"
-    } else {
-        "stdio"
-    };
+    // Every agent shares the daemon through the native client.
+    let mode = "client";
     let entry = serde_json::json!({ "command": hub_binary, "args": [mode] });
     let mut connected: Vec<&str> = Vec::new();
     let mut found = false;
@@ -956,9 +800,6 @@ pub fn setup(args: &[String]) -> i32 {
             "Restart {} to load McpHub. Then add servers: McpHub dashboard (Library tab), or ask your agent.",
             connected.join(", ")
         );
-    }
-    if mode == "stdio" && (dry_run || !connected.is_empty()) {
-        println!("Node {} or later was not found: each agent runs its own McpHub. Install Node and run `McpHub setup` again to share one.", MIN_NODE_MAJOR);
     }
     i32::from(failed)
 }
@@ -1111,30 +952,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).expect("lu"), "nouveau");
         assert_eq!(std::fs::read_dir(&dir).expect("dossier").count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn ordre_de_recherche_de_node() {
-        let home = std::env::temp_dir().join(format!("mcphub-client-node-{}", std::process::id()));
-        for version in ["v20.11.0", "v25.0.0", "v22.3.1"] {
-            std::fs::create_dir_all(home.join(".nvm/versions/node").join(version)).expect("nvm");
-        }
-        let path_env = std::env::join_paths(["/premier", "/second"]).expect("PATH");
-        let candidates = node_candidates(
-            Some(PathBuf::from("/choisi/node")),
-            Some(path_env.as_os_str()),
-            Some(&home),
-        );
-        let node = node_name();
-        assert_eq!(candidates[0], PathBuf::from("/choisi/node"));
-        assert_eq!(candidates[1], Path::new("/premier").join(node));
-        assert_eq!(candidates[2], Path::new("/second").join(node));
-        let nvm: Vec<_> = candidates[3..6]
-            .iter()
-            .map(|p| version_of_dir(p.parent().and_then(Path::parent).expect("version")))
-            .collect();
-        assert_eq!(nvm, vec![(25, 0, 0), (22, 3, 1), (20, 11, 0)]);
-        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn hub_entry() -> Value {

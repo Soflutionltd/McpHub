@@ -1,11 +1,6 @@
-//! Native Rust MCP client (`McpHub client` when `MCPHUB_CLIENT=native`).
-//!
-//! Replaces the per-conversation Node.js MCP client (`client/index.js`, `client/skills.js`,
-//! `client/routing.js`, `client/tokens.js`) with a single-threaded Tokio runtime inside the
-//! existing `McpHub` binary.
-//!
-//! Node remains the default client until every JS test suite passes against `MCPHUB_CLIENT=native`
-//! and `x86_64-pc-windows-msvc` compiles cleanly in CI.
+//! The MCP client each agent conversation starts (`McpHub client`): a single-threaded Tokio
+//! runtime inside the `McpHub` binary, relaying to the daemon. It replaced the Node.js client of
+//! releases up to 5.21, whose behaviour it keeps (the JS suites in `client/` check it).
 
 pub mod memory;
 pub mod ordered_json;
@@ -48,30 +43,6 @@ use crate::native_client::transport::{DaemonBridge, DaemonTarget};
 use crate::native_client::usage::UsageTracker;
 
 const USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(2);
-
-/// Decides whether `McpHub client` runs the built-in native Rust client (default) or falls back
-/// to the legacy Node client (`MCPHUB_CLIENT=node`, or `MCPHUB_CLIENT_ENTRY` pointing to a JS
-/// entry point when `MCPHUB_CLIENT` is unset).
-fn should_use_native(client_env: Option<&str>, entry_env: Option<&str>) -> bool {
-    if let Some(raw) = client_env {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("node") {
-            return false;
-        }
-        if trimmed.eq_ignore_ascii_case("native") {
-            return true;
-        }
-    }
-    !entry_env.is_some_and(|v| !v.is_empty())
-}
-
-/// Returns `true` when `McpHub client` should run the built-in native Rust client (default).
-/// Set `MCPHUB_CLIENT=node` to fall back to the legacy Node client.
-pub fn is_native_requested() -> bool {
-    let client_env = std::env::var("MCPHUB_CLIENT").ok();
-    let entry_env = std::env::var("MCPHUB_CLIENT_ENTRY").ok();
-    should_use_native(client_env.as_deref(), entry_env.as_deref())
-}
 
 fn log_line(message: &str) {
     eprintln!("[McpHub client] {message}");
@@ -423,21 +394,5 @@ fn generate_session_id() -> String {
             let fallback_hex = format!("{:08x}{:024x}", std::process::id(), nanos);
             format_uuid_v4_from_hex(&fallback_hex)
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::should_use_native;
-
-    #[test]
-    fn native_client_is_default_with_node_escape_hatch() {
-        assert!(should_use_native(None, None));
-        assert!(should_use_native(Some(""), None));
-        assert!(should_use_native(Some("native"), None));
-        assert!(should_use_native(Some("NATIVE"), Some("/tmp/index.js")));
-        assert!(!should_use_native(Some("node"), None));
-        assert!(!should_use_native(Some(" NODE "), None));
-        assert!(!should_use_native(None, Some("/tmp/index.js")));
     }
 }

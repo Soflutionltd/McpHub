@@ -100,7 +100,7 @@ class Hub:
     installation n'est lu ni modifié.
     """
 
-    def __init__(self, binary: str, client_js: str, warm: bool):
+    def __init__(self, binary: str, warm: bool):
         self.root = Path(tempfile.mkdtemp(prefix="mcphub-bench-"))
         hub = self.root / "hub"
         (self.root / "home").mkdir()
@@ -136,10 +136,8 @@ class Hub:
         if not (hub / "auth-token").exists():
             self.daemon.kill()
             raise RuntimeError("le démon McpHub de test n'a pas créé son jeton")
-        node = shutil.which("node") or "node"
-        env["PATH"] = f"{Path(node).parent}:{env['PATH']}"
         env["MCPHUB_BINARY"] = binary
-        self.client = StdioMcp([node, client_js], env)
+        self.client = StdioMcp([binary, "client"], env)
         self.tools = [{
             "name": t["name"],
             "description": t.get("description", ""),
@@ -216,9 +214,9 @@ def succeeded(answer: str, expected: list[str]) -> bool:
 
 
 def run_once(api: anthropic.Anthropic, task: dict, mode: str, rep: int, binary: str,
-             client_js: str, effort: str, warm: bool) -> dict:
+             effort: str, warm: bool) -> dict:
     t_setup = time.monotonic()
-    conn = Direct() if mode == "direct" else Hub(binary, client_js, warm)
+    conn = Direct() if mode == "direct" else Hub(binary, warm)
     setup_s = time.monotonic() - t_setup
     system = SYSTEM + (f"\n\n<mcp_server_instructions>\n{conn.instructions}\n"
                        "</mcp_server_instructions>" if conn.instructions else "")
@@ -295,7 +293,6 @@ def main() -> None:
     p.add_argument("--modes", default="direct,mcphub")
     p.add_argument("--effort", default="medium")
     p.add_argument("--mcphub", default=shutil.which("McpHub") or "McpHub")
-    p.add_argument("--client-js", default=str(Path.home() / "Cursor/App/MCP/McpHub/client/index.js"))
     p.add_argument("--cold", action="store_true",
                    help="McpHub vient de démarrer, sans index (premier appel après un redémarrage)")
     p.add_argument("--out", default=None)
@@ -321,7 +318,7 @@ def main() -> None:
 
     def work(job):
         task, mode, rep = job
-        row = run_once(api, task, mode, rep, args.mcphub, args.client_js, args.effort,
+        row = run_once(api, task, mode, rep, args.mcphub, args.effort,
                        not args.cold)
         with lock:
             with out.open("a") as f:

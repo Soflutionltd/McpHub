@@ -20,19 +20,6 @@ fi
 
 echo "✓ McpHub installed to $INSTALL_DIR/McpHub"
 
-# Le client Node des agents, a son endroit fixe (celui que lance `McpHub client`).
-if command -v npm >/dev/null 2>&1; then
-  echo "Installing the Node client..."
-  CLIENT_DIR="$HOME/.McpHub/client"
-  (cd client && npm ci --silent && npm run -s bundle)
-  mkdir -p "$CLIENT_DIR"
-  cp client/dist/mcphub-client.mjs "$CLIENT_DIR/mcphub-client.mjs.new"
-  mv -f "$CLIENT_DIR/mcphub-client.mjs.new" "$CLIENT_DIR/mcphub-client.mjs"
-  printf '%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)" > "$CLIENT_DIR/version"
-  echo "✓ Node client installed to $CLIENT_DIR/mcphub-client.mjs"
-else
-  echo "! npm not found: Node client not installed (the daemon downloads the released one)"
-fi
 echo ""
 
 CACHE_FILE="$HOME/.McpHub/schema-cache.json"
@@ -54,7 +41,7 @@ echo ""
 echo "========================================="
 echo "✅ McpHub installation complete!"
 echo "========================================="
-echo "Add this to your agent's MCP settings (Cursor: ~/.cursor/mcp.json), with Node 20 or later:"
+echo "Add this to your agent's MCP settings (Cursor: ~/.cursor/mcp.json):"
 echo ""
 cat <<EOF
 {
@@ -64,7 +51,7 @@ cat <<EOF
 }
 EOF
 echo ""
-echo "Or, without Node, straight to the daemon:"
+echo "Or, for a client that speaks Streamable HTTP, straight to the daemon:"
 echo ""
 
 AUTH_TOKEN=""
