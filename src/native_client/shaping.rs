@@ -18,6 +18,10 @@ pub const DEFAULT_RESULT_MAX_CHARS: usize = 60_000;
 pub const RESULT_MAX_CHARS_FLOOR: usize = 1_000;
 pub const STORED_RESULT_LIMIT: usize = 16;
 pub const SHAPING_HINT_MIN_CHARS: usize = 8_000;
+/// Minimum JSON size (UTF-16 chars) before a homogeneous tabular array is automatically
+/// formatted as TOON when `format` is omitted.
+pub const AUTO_TOON_MIN_CHARS: usize = 4_096;
+const AUTO_TOON_MIN_ROWS: usize = 5;
 
 const REPEATED_LINE_MIN: usize = 5;
 const REPEATED_LINE_MIN_CHARS: usize = 20;
@@ -121,6 +125,52 @@ fn bounded_shaping(
         notes.push(format!("{name} {raw} raised to {floor}, its minimum."));
         Some(floor)
     }
+}
+
+fn is_primitive_scalar(value: &OrderedValue) -> bool {
+    !matches!(value, OrderedValue::Array(_) | OrderedValue::Object(_))
+}
+
+/// Returns `true` when `value` is (or wraps) a homogeneous tabular list of at least
+/// `AUTO_TOON_MIN_ROWS` flat objects sharing the exact same keys — the shape where TOON
+/// tabular encoding achieves large token savings with lossless readability.
+fn is_homogeneous_tabular(value: &OrderedValue) -> bool {
+    let rows: &[OrderedValue] = match value {
+        OrderedValue::Array(items) => items.as_slice(),
+        OrderedValue::Object(entries) => {
+            let lists: Vec<&[OrderedValue]> = entries
+                .iter()
+                .filter_map(|(_, v)| match v {
+                    OrderedValue::Array(items) if items.iter().any(is_row) => {
+                        Some(items.as_slice())
+                    }
+                    _ => None,
+                })
+                .collect();
+            if lists.len() != 1 {
+                return false;
+            }
+            lists[0]
+        }
+        _ => return false,
+    };
+    if rows.len() < AUTO_TOON_MIN_ROWS {
+        return false;
+    }
+    let Some(OrderedValue::Object(first)) = rows.first() else {
+        return false;
+    };
+    if first.len() < 2 {
+        return false;
+    }
+    let expected_keys: Vec<&str> = first.iter().map(|(k, _)| k.as_str()).collect();
+    rows.iter().all(|row| match row {
+        OrderedValue::Object(entries) if entries.len() == expected_keys.len() => entries
+            .iter()
+            .zip(&expected_keys)
+            .all(|((k, v), exp)| k.as_str() == *exp && is_primitive_scalar(v)),
+        _ => false,
+    })
 }
 
 fn is_row(value: &OrderedValue) -> bool {
@@ -464,8 +514,26 @@ pub fn shape_text(
                     json = None;
                 }
             },
-            _ => {
+            Some(OutputFormat::Json) => {
                 json = Some(current);
+            }
+            None => {
+                if shaped_u16_len >= AUTO_TOON_MIN_CHARS && is_homogeneous_tabular(&current) {
+                    let toon = encode_toon(&current);
+                    let toon_u16_len = utf16_len(&toon);
+                    if toon_u16_len * 100 <= shaped_u16_len * 85 {
+                        let saved_pct = 100 - (toon_u16_len * 100 / shaped_u16_len);
+                        notes.push(format!(
+                            "Formatted as TOON (saved {saved_pct}% chars). Pass format: \"json\" or raw: true for JSON."
+                        ));
+                        shaped = toon;
+                        json = None;
+                    } else {
+                        json = Some(current);
+                    }
+                } else {
+                    json = Some(current);
+                }
             }
         }
     } else if text.trim_start().starts_with(['{', '[']) {
@@ -1189,5 +1257,64 @@ mod tests {
             &mut store,
         );
         assert_eq!(raw_kept.result["content"][0]["text"], json!("{\"a\":null}"));
+    }
+
+    #[test]
+    fn auto_toon_formats_large_homogeneous_tables_only() {
+        let mut store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
+        let rows: Vec<Value> = (0..120)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "status": "active",
+                    "owner": "alice",
+                    "email": format!("user{i}@example.com")
+                })
+            })
+            .collect();
+        let large = json!({ "items": rows }).to_string();
+        assert!(large.len() >= AUTO_TOON_MIN_CHARS);
+
+        // Default format (None) auto-formats homogeneous large tables as TOON.
+        let mut notes = Vec::new();
+        let auto = shape_text(&large, &ShapingOptions::default(), &mut notes, "fake", &mut store);
+        assert!(
+            auto.text.starts_with("items[120]{email,id,owner,status}:"),
+            "unexpected TOON header: {}",
+            &auto.text[..auto.text.len().min(80)]
+        );
+        assert!(auto.text.len() < large.len());
+        assert!(notes.iter().any(|n| n.contains("Formatted as TOON")));
+
+        // Explicit format: "json" preserves JSON verbatim.
+        let mut notes_json = Vec::new();
+        let explicit = shape_text(
+            &large,
+            &ShapingOptions {
+                format: Some(OutputFormat::Json),
+                ..Default::default()
+            },
+            &mut notes_json,
+            "fake",
+            &mut store,
+        );
+        assert_eq!(explicit.text, large);
+        assert!(!notes_json.iter().any(|n| n.contains("Formatted as TOON")));
+
+        // Small tables (< 4 KB) stay JSON.
+        let small = json!({ "items": (0..6).map(|i| json!({"id": i, "name": "a"})).collect::<Vec<_>>() }).to_string();
+        let mut notes_small = Vec::new();
+        let kept = shape_text(&small, &ShapingOptions::default(), &mut notes_small, "fake", &mut store);
+        assert_eq!(kept.text, small);
+        assert!(notes_small.is_empty());
+
+        // Nested / non-flat objects stay JSON.
+        let nested = json!({
+            "items": (0..100).map(|i| json!({"id": i, "meta": {"a": 1, "b": 2}, "label": "x".repeat(30)})).collect::<Vec<_>>()
+        })
+        .to_string();
+        let mut notes_nested = Vec::new();
+        let kept_nested = shape_text(&nested, &ShapingOptions::default(), &mut notes_nested, "fake", &mut store);
+        assert_eq!(kept_nested.text, nested);
     }
 }

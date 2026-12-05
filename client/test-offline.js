@@ -540,12 +540,18 @@ try {
   assert.equal((await searchLocal({ handle: hayHandle, query: '  ' })).isError, true);
   assert.equal((await searchLocal({ handle: hayHandle, query: 'x', context: 5 })).isError, true);
 
-  // A large list answered without fields or max_rows reminds the agent of them; a shaped one does not.
+  // A large list answered without fields or max_rows reminds the agent of them and auto-formats
+  // homogeneous tables as TOON; explicit format: "json" keeps exact JSON; a shaped call drops the reminder.
   const manyRows = JSON.stringify({ rows: Array.from({ length: 200 }, (_, id) => ({ id, label: 'x'.repeat(40) })) });
   const hinted = await fixed(manyRows);
-  assert.equal(text(hinted), manyRows);
+  assert.match(text(hinted), /^rows\[200\]\{id,label\}:/);
+  assert.ok(text(hinted).length < manyRows.length, 'auto-TOON shrinks homogeneous tables');
   assert.match(hinted.content[1].text, /Large result: \d+ chars for 200 rows\. Next time pass fields/);
-  assert.equal((await fixed(manyRows, { max_rows: 150 })).content[1].text, '[McpHub] rows: kept 150 of 200 rows (max_rows).');
+  assert.match(hinted.content[1].text, /Formatted as TOON/);
+  const hintedJson = await fixed(manyRows, { format: 'json' });
+  assert.equal(text(hintedJson), manyRows);
+  assert.match(hintedJson.content[1].text, /Large result: \d+ chars for 200 rows\. Next time pass fields/);
+  assert.equal((await fixed(manyRows, { max_rows: 150, format: 'json' })).content[1].text, '[McpHub] rows: kept 150 of 200 rows (max_rows).');
 
   // The advice reaches every client at startup.
   assert.match(client.getInstructions() ?? '', /pass fields .* and max_rows/);
