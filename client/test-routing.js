@@ -1,5 +1,5 @@
-// Routing table: the pure builder, then index.js started on throwaway hub homes. No daemon, no
-// real servers, no user files. Run with `npm run test:routing`.
+// Routing table: the McpHub client started on throwaway hub homes. No daemon, no real servers,
+// no user files. Run with `MCPHUB_TEST_BINARY=/path/to/McpHub node test-routing.js`.
 import assert from 'node:assert/strict';
 import { copyFile, mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -9,191 +9,17 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { clientTarget } from './test-target.js';
 
-import {
-  announceRoutingInTools,
-  buildRoutingTable,
-  intentMaxChars,
-  intentOf,
-  readsInstructions,
-  routingLead,
-  routingServers,
-  routingTextLimit,
-  toolNamesPerServer
-} from './routing.js';
+// The routing table as the client tells it, word for word (ROUTING_LEAD and ROUTING_TEXT_LIMIT
+// in src/native_client/routing.rs, whose unit tests cover the builder itself).
+const routingLead =
+  'Servers connected through McpHub, called with mcphub_call. When one covers the task, use it instead of a built-in web tool or a CLI. If none seems to, run mcphub_search before concluding that a capability is missing.';
+const routingTextLimit = 2000;
 
 const bytes = (text) => Buffer.byteLength(text);
 const lines = (...parts) => parts.join('\n');
 
-// --- The builder -----------------------------------------------------------------------------
+// --- The client on a hub home ----------------------------------------------------------------
 
-assert.equal(buildRoutingTable([], 2000), '');
-
-const servers = [
-  { name: 'supabase', intent: 'Postgres databases: SQL, migrations, logs', calls: 3000 },
-  { name: 'deepcrawl', intent: 'crawl a site and extract its pages', calls: 2 },
-  { name: 'Exa', intent: 'web search', calls: 0 },
-  { name: 'stripe', calls: 40 },
-  { name: 'github' }
-];
-// One line per described server, then the names of the others: by name, whatever the usage, so
-// the text stays the same from one conversation to the next.
-const whole = lines(
-  routingLead,
-  'deepcrawl: crawl a site and extract its pages',
-  'Exa: web search',
-  'supabase: Postgres databases: SQL, migrations, logs',
-  'Also connected: github, stripe.'
-);
-assert.equal(buildRoutingTable(servers, 2000), whole);
-assert.equal(buildRoutingTable([...servers].reverse(), bytes(whole)), whole);
-
-// Without any description, the names alone.
-assert.equal(
-  buildRoutingTable([{ name: 'stripe' }, { name: 'github' }], 2000),
-  lines(routingLead, 'Connected: github, stripe.')
-);
-
-// One byte short: the most called server keeps only its name, agents already reach it. The one
-// never called keeps its line.
-assert.equal(
-  buildRoutingTable(servers, bytes(whole) - 1),
-  lines(
-    routingLead,
-    'deepcrawl: crawl a site and extract its pages',
-    'Exa: web search',
-    'Also connected: github, stripe, supabase.'
-  )
-);
-// Equal usage: by name.
-assert.equal(
-  buildRoutingTable(
-    [
-      { name: 'beta', intent: 'second of the two servers here', calls: 7 },
-      { name: 'alpha', intent: 'first of the two servers here', calls: 7 }
-    ],
-    bytes(lines(routingLead, 'alpha: first of the two servers here', 'beta: second of the two servers here')) - 1
-  ),
-  lines(routingLead, 'beta: second of the two servers here', 'Also connected: alpha.')
-);
-
-// Names that do not fit either leave the list, most called first, and the table says how many.
-const many = Array.from({ length: 60 }, (_, index) => ({
-  name: `server-${String(index).padStart(2, '0')}`,
-  calls: index
-}));
-const tightBudget = bytes(routingLead) + 400;
-const tight = buildRoutingTable(many, tightBudget);
-assert.ok(bytes(tight) <= tightBudget, tight);
-const kept = many.filter(({ name }) => tight.includes(name));
-assert.ok(kept.length > 0 && kept.length < many.length, tight);
-assert.deepEqual(
-  kept.map(({ name }) => name),
-  many.slice(0, kept.length).map(({ name }) => name)
-);
-assert.ok(
-  tight.endsWith(` and ${many.length - kept.length} more (mcphub_status lists them all).`),
-  tight
-);
-// A place too small for anything but the lead: no table rather than a lead about nothing.
-assert.equal(buildRoutingTable(many, bytes(routingLead) + 10), '');
-assert.equal(buildRoutingTable(servers, 10), '');
-
-// The place is counted in bytes: an accent takes two.
-const accented = [{ name: 'notes', intent: 'carnets et mémos' }];
-const accentedTable = lines(routingLead, 'notes: carnets et mémos');
-assert.equal(buildRoutingTable(accented, bytes(accentedTable)), accentedTable);
-assert.equal(buildRoutingTable(accented, accentedTable.length), lines(routingLead, 'Connected: notes.'));
-
-// Tool names fill the room left, one per described server in turn, by name; never on a server
-// with no intent, never more than toolNamesPerServer, never past the budget.
-const withTools = [
-  { name: 'pdf', intent: 'PDF files', tools: ['pdf_merge', 'pdf_split', 'a', 'b', 'c', 'd', 'e'] },
-  { name: 'db', intent: 'SQL', tools: ['execute_sql'] },
-  { name: 'plain', tools: ['hidden_tool'] }
-];
-const roomy = buildRoutingTable(withTools, 2000);
-assert.equal(
-  roomy,
-  lines(
-    routingLead,
-    'db: SQL (tools: execute_sql)',
-    `pdf: PDF files (tools: pdf_merge, pdf_split, a, b, ${'c'})`,
-    'Also connected: plain.'
-  )
-);
-assert.equal(toolNamesPerServer, 5);
-const bare = lines(routingLead, 'db: SQL', 'pdf: PDF files', 'Also connected: plain.');
-assert.equal(buildRoutingTable(withTools, bytes(bare)), bare);
-// Room for one name: the first server by name gets it.
-const oneName = lines(routingLead, 'db: SQL (tools: execute_sql)', 'pdf: PDF files', 'Also connected: plain.');
-assert.equal(buildRoutingTable(withTools, bytes(oneName)), oneName);
-assert.equal(
-  buildRoutingTable(withTools, bytes(oneName) + bytes(' (tools: pdf_merge)')),
-  lines(routingLead, 'db: SQL (tools: execute_sql)', 'pdf: PDF files (tools: pdf_merge)', 'Also connected: plain.')
-);
-
-// --- What config.json gives ------------------------------------------------------------------
-
-assert.equal(intentOf({ intent: '  web search  ' }), 'web search');
-assert.equal(intentOf({ intent: 'x'.repeat(intentMaxChars) }), 'x'.repeat(intentMaxChars));
-for (const invalid of [undefined, '', '   ', 42, ['web'], 'two\nlines', 'x'.repeat(intentMaxChars + 1)]) {
-  assert.equal(intentOf({ intent: invalid }), undefined, String(invalid));
-}
-assert.equal(intentOf(undefined), undefined);
-
-const hubConfig = {
-  mcpServers: {
-    supabase: { command: 'x', intent: 'Postgres databases' },
-    exa: { url: 'https://example.com/mcp' },
-    retired: { command: 'x', intent: 'gone', disabled: true },
-    _note: { command: 'x', intent: 'a comment' },
-    McpHub: { command: 'McpHub', intent: 'the hub itself' },
-    broken: 'not an entry',
-    secret: { command: 'x', intent: 'closed to this folder' }
-  }
-};
-const usageOf = (name) => ({ supabase: 12 })[name] ?? 0;
-const toolsOf = (name) => ({ supabase: ['execute_sql', 'list_tables'] })[name] ?? [];
-assert.deepEqual(routingServers(hubConfig, (name) => name !== 'secret', usageOf, toolsOf), [
-  { name: 'supabase', intent: 'Postgres databases', calls: 12, tools: ['execute_sql', 'list_tables'] },
-  { name: 'exa', intent: undefined, calls: 0, tools: [] }
-]);
-// The other key the daemon reads, and a config without servers; no tool list: none named.
-assert.deepEqual(routingServers({ servers: { exa: { command: 'x' } } }, () => true, usageOf), [
-  { name: 'exa', intent: undefined, calls: 0, tools: [] }
-]);
-for (const empty of [{}, undefined, { mcpServers: [] }, { mcpServers: 'none' }]) {
-  assert.deepEqual(routingServers(empty, () => true, usageOf), []);
-}
-
-// --- Which app gets it where -----------------------------------------------------------------
-
-assert.equal(readsInstructions('claude-code'), true);
-for (const app of ['claude-ai', 'cursor-vscode', 'some-new-app', '', undefined]) {
-  assert.equal(readsInstructions(app), false, String(app));
-}
-const tools = [
-  { name: 'mcphub_search', description: 'Find.' },
-  { name: 'mcphub_call', description: 'Call.' }
-];
-// The table is the one that fits beside the description it follows.
-const beside = [];
-const tableBeside = (text) => {
-  beside.push(text);
-  return whole;
-};
-assert.deepEqual(announceRoutingInTools(tools, tableBeside, 'claude-ai'), [
-  { name: 'mcphub_search', description: 'Find.' },
-  { name: 'mcphub_call', description: `Call.\n\n${whole}` }
-]);
-assert.deepEqual(beside, ['Call.']);
-// Claude Code reads the table in the instructions; without a table nothing changes.
-assert.equal(announceRoutingInTools(tools, tableBeside, 'claude-code'), tools);
-assert.deepEqual(announceRoutingInTools(tools, () => '', 'claude-ai'), tools);
-
-// --- index.js on a hub home ------------------------------------------------------------------
-
-const clientEntry = join(new URL('.', import.meta.url).pathname, process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js');
 // macOS resolves its temporary folder through a link: the project is matched on the real path.
 const root = await realpath(await mkdtemp(join(tmpdir(), 'mcphub-routing-')));
 const home = join(root, 'hub');
@@ -230,7 +56,7 @@ await writeFile(
 async function connect(name, cwd, hubHome = home) {
   const client = new Client({ name, version: '1.0.0' });
   const logs = [];
-  const target = clientTarget(clientEntry);
+  const target = clientTarget();
   const transport = new StdioClientTransport({
     command: target.command,
     args: target.args,

@@ -1847,4 +1847,90 @@ mod tests {
 
         let _ = fs::remove_dir_all(&root);
     }
+
+    // Ported from client/test-offline.js: the notice and the mcphub_call note, on the agents
+    // folder that suite builds (3 skills once the shadowed one is counted once).
+    #[test]
+    fn skills_notice_and_tool_note_match_client_test_offline_js() {
+        const NOTICE: &str = "The user has 3 agent skills (playbooks) this app does not load by itself. List them: mcphub_call server \"mcphub\", tool \"skills_list\". Before a task one of them covers, read it: tool \"skill_read\", arguments {\"name\":\"<skill>\"}.";
+        const CALL_DESCRIPTION: &str = "Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the tool's signature. For a list result, pass fields and max_rows to keep it small.";
+
+        let root = temp_dir("notice");
+        let agents = root.join("agents");
+        let no_agents = root.join("no-agents");
+        for skill in [
+            "skills/deploy",
+            "vendor/deploy",
+            "vendor/audit",
+            "plugins/kit/skills/polish",
+        ] {
+            let dir = agents.join(skill);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("SKILL.md"), "---\nname: x\ndescription: y\n---\n").unwrap();
+        }
+        fs::create_dir_all(agents.join("skills").join("draft")).unwrap();
+        fs::write(agents.join(".manifest.json"), r#"{"tools":["claude"]}"#).unwrap();
+
+        // Only a connected tool is left out.
+        assert_eq!(
+            skills_notice(&agents, Some("claude-ai")).as_deref(),
+            Some(NOTICE)
+        );
+        assert_eq!(
+            skills_notice(&agents, Some("cursor-vscode")).as_deref(),
+            Some(NOTICE)
+        );
+        assert_eq!(skills_notice(&agents, Some("claude-code")), None);
+        fs::write(
+            agents.join(".manifest.json"),
+            r#"{"tools":["claude","cursor"]}"#,
+        )
+        .unwrap();
+        assert_eq!(skills_notice(&agents, Some("cursor-vscode")), None);
+        assert_eq!(
+            skills_notice(&agents, Some("claude-ai")).as_deref(),
+            Some(NOTICE)
+        );
+        assert_eq!(skills_notice(&no_agents, Some("claude-ai")), None);
+
+        assert_eq!(
+            SKILLS_TOOL_NOTE,
+            " Also serves the user's agent skills (playbooks, how-tos) this app does not load: server \"mcphub\", tool \"skills_list\" lists them, tool \"skill_read\" with arguments {\"name\":\"<skill>\"} reads one before a task it covers."
+        );
+        let schema = Arc::new(serde_json::Map::new());
+        let plain_tools = vec![
+            Tool::new("mcphub_search", "Find.", Arc::clone(&schema)),
+            Tool::new("mcphub_call", CALL_DESCRIPTION, Arc::clone(&schema)),
+            Tool::new("mcphub_run", "Run.", Arc::clone(&schema)),
+        ];
+        let mut listed_tools = plain_tools.clone();
+        listed_tools[1].description = Some(format!("{CALL_DESCRIPTION}{SKILLS_TOOL_NOTE}").into());
+        for app in [Some("claude-ai"), Some("some-new-app"), Some(""), None] {
+            let mut tools = plain_tools.clone();
+            announce_skills_in_tools(&mut tools, &agents, app);
+            assert_eq!(tools, listed_tools, "{app:?}");
+        }
+        for app in ["claude-code", "cursor", "cursor-vscode"] {
+            let mut tools = plain_tools.clone();
+            announce_skills_in_tools(&mut tools, &agents, Some(app));
+            assert_eq!(tools, plain_tools, "{app}");
+        }
+        let mut tools = plain_tools.clone();
+        announce_skills_in_tools(&mut tools, &no_agents, Some("claude-ai"));
+        assert_eq!(tools, plain_tools);
+
+        // One skill: the singular.
+        let single = root.join("single");
+        fs::create_dir_all(single.join("skills").join("deploy")).unwrap();
+        fs::write(
+            single.join("skills").join("deploy").join("SKILL.md"),
+            "---\nname: deploy\ndescription: Ship it.\n---\n",
+        )
+        .unwrap();
+        assert!(skills_notice(&single, Some("claude-ai"))
+            .unwrap()
+            .starts_with("The user has 1 agent skill (playbooks) this app"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

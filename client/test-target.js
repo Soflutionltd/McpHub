@@ -1,21 +1,17 @@
-// Shared target selector for the client test suites.
-// By default every suite runs the Node client (`index.js` or `MCPHUB_CLIENT_ENTRY`).
-// Setting `MCPHUB_TEST_BINARY=/path/to/McpHub` runs the same suite against the native Rust client
-// (`McpHub client` with `MCPHUB_CLIENT=native`).
+// Shared target selector for the client test suites: the native client of the McpHub binary
+// (`McpHub client`), named by `MCPHUB_TEST_BINARY=/path/to/McpHub`.
 
-export const nativeBinary = process.env.MCPHUB_TEST_BINARY || '';
+const binary = process.env.MCPHUB_TEST_BINARY;
+if (!binary) {
+  throw new Error(
+    'MCPHUB_TEST_BINARY is not set: point it at the McpHub binary to test, e.g. MCPHUB_TEST_BINARY=$PWD/../target/debug/McpHub node test-offline.js'
+  );
+}
 
-export function clientTarget(defaultEntry = process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js') {
-  if (nativeBinary) {
-    return {
-      command: nativeBinary,
-      args: ['client'],
-      env: { MCPHUB_CLIENT: 'native' }
-    };
-  }
+export function clientTarget() {
   return {
-    command: process.execPath,
-    args: [defaultEntry],
+    command: binary,
+    args: ['client'],
     env: {}
   };
 }

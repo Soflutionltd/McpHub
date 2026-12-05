@@ -12,7 +12,7 @@ import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { clientTarget } from './test-target.js';
 
-const testClient = clientTarget('index.js');
+const testClient = clientTarget();
 
 const sandbox = await mkdtemp(join(tmpdir(), 'mcphub-client-test-'));
 const demoWorkspace = join(sandbox, 'demo');

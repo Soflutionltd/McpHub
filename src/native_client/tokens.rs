@@ -359,6 +359,10 @@ mod tests {
             result_tokens(Some(&plain)),
             serde_json::to_string(&plain).unwrap().len() as f64 / 4.0
         );
+        assert_eq!(
+            result_tokens(Some(&plain)),
+            r#"{"content":[{"type":"text","text":"abcd"}]}"#.len() as f64 / 4.0
+        );
         assert_eq!(result_tokens(None), 0.0);
     }
 }

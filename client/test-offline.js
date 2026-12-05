@@ -1,4 +1,4 @@
-// Offline tests: index.js against a fake McpHub daemon (SSE), no real servers,
+// Offline tests: the McpHub client against a fake McpHub daemon (SSE), no real servers,
 // no user files. Run with `npm run test:offline`.
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
@@ -15,7 +15,6 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { SSEServerTransport } from '@modelcontextprotocol/server-legacy/sse';
 import { z } from 'zod';
 
-import { announceSkillsInTools, skillsNotice, skillsToolNote } from './skills.js';
 
 const token = 'mcphub_test_token';
 const received = [];
@@ -555,26 +554,14 @@ try {
   // app) is told once, after the advice, how many there are and how to ask for them.
   assert.ok(client.getInstructions().endsWith(` ${skillsNoticeLine}`), client.getInstructions());
   assert.ok(client.getInstructions().length < 4096);
-  // Only a connected tool is left out: the Claude desktop app and a tool that is not connected
-  // are told; with Cursor connected too, Cursor is not.
-  const agentsFolder = join(home, 'agents');
-  assert.equal(await skillsNotice(agentsFolder, 'claude-ai'), skillsNoticeLine);
-  assert.equal(await skillsNotice(agentsFolder, 'cursor-vscode'), skillsNoticeLine);
-  assert.equal(await skillsNotice(agentsFolder, 'claude-code'), undefined);
-  await writeFile(join(agentsFolder, '.manifest.json'), JSON.stringify({ tools: ['claude', 'cursor'] }));
-  assert.equal(await skillsNotice(agentsFolder, 'cursor-vscode'), undefined);
-  assert.equal(await skillsNotice(agentsFolder, 'claude-ai'), skillsNoticeLine);
-  assert.equal(await skillsNotice(join(home, 'no-agents'), 'claude-ai'), undefined);
-
-  // The Claude desktop app shows its model the tools, not the instructions: the same apps are
-  // also told in the description of mcphub_call, the tool that lists and reads the skills. Every
-  // other tool, and everything for a connected tool, is left as it is.
+  // Which app is told, for which agents folder, is checked by the unit tests of
+  // src/native_client/skills.rs. The Claude desktop app shows its model the tools, not the
+  // instructions: the same apps are also told in the description of mcphub_call, the tool that
+  // lists and reads the skills. Every other tool is left as it is.
   const callDescription =
     'Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the tool\'s signature. For a list result, pass fields and max_rows to keep it small.';
-  assert.equal(
-    skillsToolNote,
-    ' Also serves the user\'s agent skills (playbooks, how-tos) this app does not load: server "mcphub", tool "skills_list" lists them, tool "skill_read" with arguments {"name":"<skill>"} reads one before a task it covers.'
-  );
+  const skillsToolNote =
+    ' Also serves the user\'s agent skills (playbooks, how-tos) this app does not load: server "mcphub", tool "skills_list" lists them, tool "skill_read" with arguments {"name":"<skill>"} reads one before a task it covers.';
   const listedTools = (await client.listTools()).tools;
   assert.equal(
     listedTools.find((tool) => tool.name === 'mcphub_call').description,
@@ -584,16 +571,6 @@ try {
     listedTools.filter((tool) => /skill/i.test(tool.description)).map((tool) => tool.name),
     ['mcphub_call']
   );
-  const plainTools = listedTools.map((tool) =>
-    tool.name === 'mcphub_call' ? { ...tool, description: callDescription } : tool
-  );
-  for (const app of ['claude-ai', 'some-new-app', '']) {
-    assert.deepEqual(await announceSkillsInTools(plainTools, agentsFolder, app), listedTools, app);
-  }
-  for (const app of ['claude-code', 'cursor', 'cursor-vscode']) {
-    assert.equal(await announceSkillsInTools(plainTools, agentsFolder, app), plainTools, app);
-  }
-  assert.equal(await announceSkillsInTools(plainTools, join(home, 'no-agents'), 'claude-ai'), plainTools);
 
   // A skill read through the hub is cut like any long result, and read on with its handle.
   const skill = await client.callTool({

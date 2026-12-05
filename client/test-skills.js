@@ -1,6 +1,6 @@
-// Skills over MCP (extension io.modelcontextprotocol/skills): index.js against a throwaway
+// Skills over MCP (extension io.modelcontextprotocol/skills): the McpHub client against a throwaway
 // agents folder and a fake daemon that only answers its HTTP API. No real servers, no user
-// files. Run with `npm run test:skills`.
+// files. Run with `MCPHUB_TEST_BINARY=/path/to/McpHub node test-skills.js`.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { Client } from '@modelcontextprotocol/client';
 import { SkillsClient } from '@modelcontextprotocol/client/ext/skills';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
-import { clientTarget, nativeBinary } from './test-target.js';
+import { clientTarget } from './test-target.js';
 
 const skillsExtension = 'io.modelcontextprotocol/skills';
 const modernRevision = '2026-07-28';
@@ -26,7 +26,6 @@ const hubToolNames = [
   'mcphub_search',
   'mcphub_status'
 ];
-const clientEntry = process.env.MCPHUB_CLIENT_ENTRY ?? 'index.js';
 const clientDirectory = new URL('.', import.meta.url).pathname;
 const token = 'mcphub_test_token';
 
@@ -143,7 +142,7 @@ function resourceEntry(uri, content) {
 class RawConnection {
   constructor(env) {
     this.startedAt = performance.now();
-    const target = clientTarget(clientEntry);
+    const target = clientTarget();
     this.child = spawn(target.command, target.args, {
       cwd: clientDirectory,
       env: { ...env, ...target.env },
@@ -511,7 +510,7 @@ try {
     { name: 'sdk-host', version: '1.0.0' },
     { versionNegotiation: { mode: 'auto' } }
   );
-  const sdkTarget = clientTarget(clientEntry);
+  const sdkTarget = clientTarget();
   await sdkClient.connect(
     new StdioClientTransport({
       command: sdkTarget.command,
@@ -739,8 +738,8 @@ try {
   provenance.close();
 
   // -------------------------------------------------------------------------
-  // A slow first read: the server starts at once, a skills/list sent before the end waits for
-  // it, and the change is announced. The disk is slowed down from outside the client.
+  // A first read of several skills: the server starts at once, a skills/list sent before the end
+  // waits for it, and the change is announced.
   // -------------------------------------------------------------------------
   const slow = join(sandbox, 'agents-slow');
   for (const name of ['slow-a', 'slow-b', 'slow-c', 'slow-d']) {
@@ -749,11 +748,7 @@ try {
       'guide.md': `Guide of ${name}.\n`
     });
   }
-  const slowEnv = clientEnv(slow, {
-    NODE_OPTIONS: `--import=${new URL('test-fixtures/slow-skill-files.mjs', import.meta.url).href}`,
-    MCPHUB_TEST_SLOW_PATH: 'agents-slow',
-    MCPHUB_TEST_SLOW_MS: '300'
-  });
+  const slowEnv = clientEnv(slow);
   const patient = open(RawConnection, slowEnv);
   const patientInitialized = await patient.request('initialize', {
     protocolVersion: '2025-11-25',
@@ -763,15 +758,11 @@ try {
   assert.ok(patientInitialized.result.capabilities.extensions[skillsExtension]);
   patient.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   const patientList = patient.request('skills/list', {});
-  const patientListSentAt = performance.now();
   const patientTools = await patient.request('tools/list');
-  // The tools answer while the skills are still being read: 8 files, 300 ms each.
+  // The tools answer without waiting for the skills.
   assert.equal(patientTools.result.tools.length, hubToolNames.length);
   assert.ok(performance.now() - patient.startedAt < 1_500, 'the server did not wait for the skills');
   assert.deepEqual(skillNames(await patientList), ['slow-a', 'slow-b', 'slow-c', 'slow-d']);
-  if (!nativeBinary) {
-    assert.ok(performance.now() - patientListSentAt > 1_500, 'skills/list waited for the first read');
-  }
   await eventually(
     () => patient.notifications.some((m) => m.method === 'notifications/resources/list_changed'),
     'resources/list_changed once the slow read is over'
