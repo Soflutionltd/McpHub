@@ -3,11 +3,17 @@
 //!
 //! Direct port of `client/index.js` lines 1818-2150.
 
+use std::collections::HashMap;
+use std::fmt;
+use std::io::BufReader;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use regex::Regex;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{json, Map, Value};
+
+use super::usage::{SchemaCatalogMetrics, CURSOR_CATALOG_DESCRIPTION_LIMIT};
 
 const UNKNOWN_SUGGESTION_COUNT: usize = 5;
 const ARGUMENT_SCHEMA_MAX_CHARS: usize = 6_000;
@@ -70,12 +76,23 @@ pub fn split_qualified_tool(server: Option<&str>, tool: &str) -> Result<(String,
 }
 
 /// Cached reader for `schema-cache.json` keyed by mtime.
-#[derive(Debug)]
+/// Compact summary of one tool from `schema-cache.json` kept in RAM (~40 bytes instead of
+/// retaining multi-megabyte JSON Schema DOM trees).
+#[derive(Debug, Clone)]
+pub struct SlimTool {
+    pub name: String,
+    pub short_description: String,
+}
+
+/// Streaming reader over `schema-cache.json` that keeps only compact `(name, short_description)`
+/// entries and precomputed `SchemaCatalogMetrics` in RAM, loading individual `inputSchema`
+/// definitions on demand.
 pub struct SchemaCacheReader {
     path: PathBuf,
     last_mtime_nanos: Option<u128>,
-    servers: Map<String, Value>,
-    ordered_servers: Option<super::ordered_json::OrderedValue>,
+    servers: HashMap<String, Vec<SlimTool>>,
+    metrics_mtime_nanos: Option<u128>,
+    catalog_metrics: SchemaCatalogMetrics,
 }
 
 impl SchemaCacheReader {
@@ -83,34 +100,55 @@ impl SchemaCacheReader {
         Self {
             path,
             last_mtime_nanos: None,
-            servers: Map::new(),
-            ordered_servers: None,
+            servers: HashMap::new(),
+            metrics_mtime_nanos: None,
+            catalog_metrics: SchemaCatalogMetrics::default(),
         }
     }
 
-    pub fn read_servers(&mut self) -> Result<&Map<String, Value>, std::io::Error> {
+    fn file_mtime_nanos(&self) -> Result<u128, std::io::Error> {
         let meta = std::fs::metadata(&self.path)?;
-        let mtime = meta
+        Ok(meta
             .modified()
             .ok()
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_nanos())
-            .unwrap_or(0);
+            .unwrap_or(0))
+    }
+
+    fn reload_slim_if_needed(&mut self) -> Result<(), std::io::Error> {
+        let mtime = self.file_mtime_nanos()?;
         if self.last_mtime_nanos != Some(mtime) {
-            let text = std::fs::read_to_string(&self.path)?;
-            let parsed: Value = serde_json::from_str(&text)
+            let file = std::fs::File::open(&self.path)?;
+            let mut de = serde_json::Deserializer::from_reader(BufReader::new(file));
+            let servers = SlimSchemaCacheSeed
+                .deserialize(&mut de)
                 .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-            self.servers = parsed
-                .get("servers")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            self.ordered_servers = super::ordered_json::OrderedValue::parse(&text)
-                .ok()
-                .and_then(|v| v.get("servers").cloned());
+            self.servers = servers;
             self.last_mtime_nanos = Some(mtime);
         }
+        Ok(())
+    }
+
+    pub fn read_servers(&mut self) -> Result<&HashMap<String, Vec<SlimTool>>, std::io::Error> {
+        self.reload_slim_if_needed()?;
         Ok(&self.servers)
+    }
+
+    pub fn catalog_metrics(&mut self) -> Result<SchemaCatalogMetrics, std::io::Error> {
+        let mtime = self.file_mtime_nanos()?;
+        if self.metrics_mtime_nanos != Some(mtime) {
+            let file = std::fs::File::open(&self.path)?;
+            let mut de = serde_json::Deserializer::from_reader(BufReader::new(file));
+            let (servers, metrics) = StreamSchemaCacheSeed
+                .deserialize(&mut de)
+                .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+            self.servers = servers;
+            self.last_mtime_nanos = Some(mtime);
+            self.catalog_metrics = metrics;
+            self.metrics_mtime_nanos = Some(mtime);
+        }
+        Ok(self.catalog_metrics)
     }
 
     pub fn cached_input_schema(
@@ -118,25 +156,332 @@ impl SchemaCacheReader {
         server: &str,
         tool: &str,
     ) -> Option<super::ordered_json::OrderedValue> {
-        let _ = self.read_servers().ok()?;
-        let servers = self.ordered_servers.as_ref()?.as_object()?;
-        let target_key = super::projects::server_key(server);
-        let (_, tools_val) = servers
-            .iter()
-            .find(|(name, _)| super::projects::server_key(name) == target_key)?;
-        let tools = tools_val.as_array()?;
-        let found = tools
-            .iter()
-            .find(|item| item.get("name").and_then(|v| v.as_str()) == Some(tool))
-            .or_else(|| {
-                let lower = tool.to_lowercase();
-                tools.iter().find(|item| {
-                    item.get("name")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|n| n.to_lowercase() == lower)
-                })
-            })?;
-        found.get("inputSchema").cloned()
+        let file = std::fs::File::open(&self.path).ok()?;
+        let mut de = serde_json::Deserializer::from_reader(BufReader::new(file));
+        let seed = FindToolSchemaSeed {
+            target_server_key: super::projects::server_key(server),
+            target_tool: tool,
+            target_tool_lower: tool.to_lowercase(),
+        };
+        seed.deserialize(&mut de).ok().flatten()
+    }
+}
+
+/// Fast zero-DOM streaming reader used at startup and for unknown-tool suggestions:
+/// skips `inputSchema` / `outputSchema` in-place via `IgnoredAny` without allocating `Value`s.
+struct SlimSchemaCacheSeed;
+
+impl<'de> DeserializeSeed<'de> for SlimSchemaCacheSeed {
+    type Value = HashMap<String, Vec<SlimTool>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct RootVisitor;
+        impl<'de> Visitor<'de> for RootVisitor {
+            type Value = HashMap<String, Vec<SlimTool>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("schema-cache.json root object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut servers = HashMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "servers" {
+                        servers = map.next_value_seed(SlimServersSeed)?;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(servers)
+            }
+        }
+        deserializer.deserialize_any(RootVisitor)
+    }
+}
+
+struct SlimServersSeed;
+
+impl<'de> DeserializeSeed<'de> for SlimServersSeed {
+    type Value = HashMap<String, Vec<SlimTool>>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        #[derive(serde::Deserialize)]
+        struct SlimToolDe {
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            description: Option<String>,
+        }
+        struct ServersVisitor;
+        impl<'de> Visitor<'de> for ServersVisitor {
+            type Value = HashMap<String, Vec<SlimTool>>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("servers map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut servers = HashMap::new();
+                while let Some(server_name) = map.next_key::<String>()? {
+                    let entries: Vec<SlimToolDe> = map.next_value().unwrap_or_default();
+                    let slim = entries
+                        .into_iter()
+                        .filter(|e| !e.name.is_empty())
+                        .map(|e| SlimTool {
+                            name: e.name,
+                            short_description: short_description(e.description.as_deref()),
+                        })
+                        .collect();
+                    servers.insert(server_name, slim);
+                }
+                Ok(servers)
+            }
+        }
+        deserializer.deserialize_any(ServersVisitor)
+    }
+}
+
+struct StreamSchemaCacheSeed;
+
+impl<'de> DeserializeSeed<'de> for StreamSchemaCacheSeed {
+    type Value = (HashMap<String, Vec<SlimTool>>, SchemaCatalogMetrics);
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct RootVisitor;
+        impl<'de> Visitor<'de> for RootVisitor {
+            type Value = (HashMap<String, Vec<SlimTool>>, SchemaCatalogMetrics);
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("schema-cache.json root object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut result = (HashMap::new(), SchemaCatalogMetrics::default());
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "servers" {
+                        result = map.next_value_seed(StreamServersSeed)?;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(result)
+            }
+        }
+        deserializer.deserialize_any(RootVisitor)
+    }
+}
+
+struct StreamServersSeed;
+
+impl<'de> DeserializeSeed<'de> for StreamServersSeed {
+    type Value = (HashMap<String, Vec<SlimTool>>, SchemaCatalogMetrics);
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct ServersVisitor;
+        impl<'de> Visitor<'de> for ServersVisitor {
+            type Value = (HashMap<String, Vec<SlimTool>>, SchemaCatalogMetrics);
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("servers map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut servers = HashMap::new();
+                let mut metrics = SchemaCatalogMetrics::default();
+                while let Some(server_name) = map.next_key::<String>()? {
+                    metrics.server_count += 1;
+                    let tools = map.next_value_seed(StreamToolsSeed {
+                        server_name: &server_name,
+                        metrics: &mut metrics,
+                    })?;
+                    servers.insert(server_name, tools);
+                }
+                Ok((servers, metrics))
+            }
+        }
+        deserializer.deserialize_any(ServersVisitor)
+    }
+}
+
+struct StreamToolsSeed<'a> {
+    server_name: &'a str,
+    metrics: &'a mut SchemaCatalogMetrics,
+}
+
+impl<'de> DeserializeSeed<'de> for StreamToolsSeed<'_> {
+    type Value = Vec<SlimTool>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct ToolsVisitor<'a> {
+            server_name: &'a str,
+            metrics: &'a mut SchemaCatalogMetrics,
+        }
+        impl<'de> Visitor<'de> for ToolsVisitor<'_> {
+            type Value = Vec<SlimTool>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("array of tool entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut slim = Vec::new();
+                // Deserialize one tool at a time and immediately drop its Value so peak RAM stays
+                // under a few KB even for multi-megabyte schema-cache.json files.
+                while let Some(tool) = seq.next_element::<Value>()? {
+                    self.metrics.tool_count += 1;
+                    let tool_name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+                    self.metrics.claude_code_name_bytes +=
+                        format!("mcp__{}__{tool_name}\n", self.server_name).len();
+                    self.metrics.full_schema_bytes +=
+                        serde_json::to_string(&tool).map(|s| s.len()).unwrap_or(0);
+                    let description = tool
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let desc_bytes =
+                        if description.chars().count() > CURSOR_CATALOG_DESCRIPTION_LIMIT {
+                            let prefix: String = description
+                                .chars()
+                                .take(CURSOR_CATALOG_DESCRIPTION_LIMIT)
+                                .collect();
+                            format!("{prefix}... [truncated]").len()
+                        } else {
+                            description.len()
+                        };
+                    self.metrics.cursor_catalog_bytes += tool_name.len() + desc_bytes + 24;
+                    if !tool_name.is_empty() {
+                        slim.push(SlimTool {
+                            name: tool_name.to_string(),
+                            short_description: short_description(Some(description)),
+                        });
+                    }
+                }
+                Ok(slim)
+            }
+
+            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+                Ok(Vec::new())
+            }
+        }
+        deserializer.deserialize_any(ToolsVisitor {
+            server_name: self.server_name,
+            metrics: self.metrics,
+        })
+    }
+}
+
+struct FindToolSchemaSeed<'a> {
+    target_server_key: String,
+    target_tool: &'a str,
+    target_tool_lower: String,
+}
+
+impl<'de> DeserializeSeed<'de> for FindToolSchemaSeed<'_> {
+    type Value = Option<super::ordered_json::OrderedValue>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct RootVisitor<'a>(FindToolSchemaSeed<'a>);
+        impl<'de> Visitor<'de> for RootVisitor<'_> {
+            type Value = Option<super::ordered_json::OrderedValue>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("schema-cache.json root object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut found = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "servers" && found.is_none() {
+                        found = map.next_value_seed(FindServerSchemaSeed {
+                            target_server_key: &self.0.target_server_key,
+                            target_tool: self.0.target_tool,
+                            target_tool_lower: &self.0.target_tool_lower,
+                        })?;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(found)
+            }
+        }
+        deserializer.deserialize_any(RootVisitor(self))
+    }
+}
+
+struct FindServerSchemaSeed<'a> {
+    target_server_key: &'a str,
+    target_tool: &'a str,
+    target_tool_lower: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for FindServerSchemaSeed<'_> {
+    type Value = Option<super::ordered_json::OrderedValue>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct ServersVisitor<'a>(FindServerSchemaSeed<'a>);
+        impl<'de> Visitor<'de> for ServersVisitor<'_> {
+            type Value = Option<super::ordered_json::OrderedValue>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("servers map")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut found = None;
+                while let Some(server_name) = map.next_key::<String>()? {
+                    if found.is_none()
+                        && super::projects::server_key(&server_name) == self.0.target_server_key
+                    {
+                        found = map.next_value_seed(FindToolInArraySeed {
+                            target_tool: self.0.target_tool,
+                            target_tool_lower: self.0.target_tool_lower,
+                        })?;
+                    } else {
+                        let _: IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(found)
+            }
+        }
+        deserializer.deserialize_any(ServersVisitor(self))
+    }
+}
+
+struct FindToolInArraySeed<'a> {
+    target_tool: &'a str,
+    target_tool_lower: &'a str,
+}
+
+impl<'de> DeserializeSeed<'de> for FindToolInArraySeed<'_> {
+    type Value = Option<super::ordered_json::OrderedValue>;
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Self::Value, D::Error> {
+        struct ArrayVisitor<'a>(FindToolInArraySeed<'a>);
+        impl<'de> Visitor<'de> for ArrayVisitor<'_> {
+            type Value = Option<super::ordered_json::OrderedValue>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("array of tool entries")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut exact = None;
+                let mut case_fold = None;
+                while let Some(entry) = seq.next_element::<super::ordered_json::OrderedValue>()? {
+                    let Some(name) = entry.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    if name == self.0.target_tool {
+                        exact = entry.get("inputSchema").cloned();
+                    } else if case_fold.is_none() && name.to_lowercase() == self.0.target_tool_lower
+                    {
+                        case_fold = entry.get("inputSchema").cloned();
+                    }
+                }
+                Ok(exact.or(case_fold))
+            }
+        }
+        deserializer.deserialize_any(ArrayVisitor(self))
     }
 }
 
@@ -282,17 +627,15 @@ pub fn with_unknown_suggestions(
     let suggestions = if unknown_tool {
         let raw = servers
             .get(server)
-            .and_then(Value::as_array)
             .map(|items| {
                 items
                     .iter()
-                    .filter_map(|item| {
-                        let name = item.get("name")?.as_str()?;
-                        Some((
+                    .map(|item| {
+                        (
                             server.to_string(),
-                            name.to_string(),
-                            short_description(item.get("description").and_then(Value::as_str)),
-                        ))
+                            item.name.clone(),
+                            item.short_description.clone(),
+                        )
                     })
                     .collect()
             })
@@ -314,17 +657,13 @@ pub fn with_unknown_suggestions(
         payload.insert("similarServers".to_string(), Value::Array(similar));
 
         let mut all = Vec::new();
-        for (srv_name, tools_val) in servers {
-            if let Some(items) = tools_val.as_array() {
-                for item in items {
-                    if let Some(name) = item.get("name").and_then(Value::as_str) {
-                        all.push((
-                            srv_name.clone(),
-                            name.to_string(),
-                            short_description(item.get("description").and_then(Value::as_str)),
-                        ));
-                    }
-                }
+        for (srv_name, items) in servers {
+            for item in items {
+                all.push((
+                    srv_name.clone(),
+                    item.name.clone(),
+                    item.short_description.clone(),
+                ));
             }
         }
         rank(all)

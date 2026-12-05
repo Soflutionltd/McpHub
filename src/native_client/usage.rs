@@ -26,7 +26,7 @@ const USAGE_DAYS_KEPT: usize = 400;
 const SESSIONS_PER_DAY_KEPT: usize = 500;
 const USAGE_LOCK_WAIT_MS: u64 = 2_000;
 const USAGE_LOCK_STALE_MS: u64 = 5_000;
-const CURSOR_CATALOG_DESCRIPTION_LIMIT: usize = 200;
+pub const CURSOR_CATALOG_DESCRIPTION_LIMIT: usize = 200;
 pub const RUN_USAGE_KEY: &str = "mcphub_run";
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -576,47 +576,13 @@ pub fn shaping_savings(raw_bytes: u64, delivered_bytes: u64) -> Map<String, Valu
     map
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct SchemaCatalogMetrics {
     pub server_count: usize,
     pub tool_count: usize,
     pub full_schema_bytes: usize,
     pub cursor_catalog_bytes: usize,
     pub claude_code_name_bytes: usize,
-}
-
-/// Computes direct-catalog byte sizes from `schema-cache.json` for `mcphub_savings`.
-pub fn measure_schema_catalog(servers: &Map<String, Value>) -> SchemaCatalogMetrics {
-    let mut metrics = SchemaCatalogMetrics {
-        server_count: servers.len(),
-        ..Default::default()
-    };
-    for (server_name, tools_val) in servers {
-        let Some(tools) = tools_val.as_array() else {
-            continue;
-        };
-        for tool in tools {
-            metrics.tool_count += 1;
-            let tool_name = tool.get("name").and_then(Value::as_str).unwrap_or("");
-            metrics.claude_code_name_bytes += format!("mcp__{server_name}__{tool_name}\n").len();
-            metrics.full_schema_bytes += serde_json::to_string(tool).map(|s| s.len()).unwrap_or(0);
-            let description = tool
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            let desc_bytes = if description.chars().count() > CURSOR_CATALOG_DESCRIPTION_LIMIT {
-                let prefix: String = description
-                    .chars()
-                    .take(CURSOR_CATALOG_DESCRIPTION_LIMIT)
-                    .collect();
-                format!("{prefix}... [truncated]").len()
-            } else {
-                description.len()
-            };
-            metrics.cursor_catalog_bytes += tool_name.len() + desc_bytes + 24;
-        }
-    }
-    metrics
 }
 
 fn count_u64(val: Option<&Value>) -> u64 {

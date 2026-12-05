@@ -305,7 +305,7 @@ fn read_routing_entries(
         }
     };
     let calls = normalize_server_calls(usage.read_calls_by_server());
-    let empty_schemas = serde_json::Map::new();
+    let empty_schemas = HashMap::new();
     let schemas = match schema_cache.read_servers() {
         Ok(s) => s,
         Err(_) => &empty_schemas,
@@ -313,16 +313,7 @@ fn read_routing_entries(
     let tool_names_map: HashMap<String, Vec<String>> = schemas
         .iter()
         .map(|(srv, tools)| {
-            let names = tools
-                .as_array()
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|t| t.get("name").and_then(Value::as_str))
-                        .filter(|n| !n.is_empty())
-                        .map(ToOwned::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let names = tools.iter().map(|t| t.name.clone()).collect();
             (srv.clone(), names)
         })
         .collect();

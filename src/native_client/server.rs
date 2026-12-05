@@ -52,7 +52,7 @@ use crate::native_client::suggestions::{
 use crate::native_client::tokens::result_tokens;
 use crate::native_client::transport::{HubCallError, SharedBridge};
 use crate::native_client::usage::{
-    approximate_tokens, measure_schema_catalog, shaping_savings, HubCatalogSize, UsageTracker,
+    approximate_tokens, shaping_savings, HubCatalogSize, UsageTracker,
 };
 
 const HUB_LOCAL_SERVER: &str = "mcphub";
@@ -1244,8 +1244,8 @@ impl NativeClientServer {
                 .schema_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match reader.read_servers() {
-                Ok(servers) => measure_schema_catalog(servers),
+            match reader.catalog_metrics() {
+                Ok(metrics) => metrics,
                 Err(err) => return text_result(err.to_string(), true),
             }
         };
