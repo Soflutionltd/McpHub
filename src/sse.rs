@@ -87,21 +87,10 @@ impl SseManager {
             return;
         }
 
-        // Send endpoint event — tells client where to POST messages
-        let endpoint_event = format!(
-            "event: endpoint\ndata: /message?sessionId={}\n\n",
-            session_id
-        );
-        if write_and_flush(&mut stream, endpoint_event.as_bytes())
-            .await
-            .is_err()
-        {
-            return;
-        }
-
-        eprintln!("[McpHub][SSE] Client connected: {}", session_id);
-
-        // Create channel for this session (bounded: backpressure if client is slow)
+        // Register the session BEFORE emitting `event: endpoint`: a fast client (such as the
+        // native Rust client) can POST `/message?sessionId=...` within sub-millisecond latency
+        // after reading the endpoint event, which would otherwise race with the map insert and
+        // receive a spurious 404.
         let (tx, mut rx) = mpsc::channel::<String>(64);
         // La conversation déclarée à la connexion : un client reconnecté la porte tout de suite,
         // sans attendre son prochain appel d'outil.
@@ -125,6 +114,21 @@ impl SseManager {
                 },
             );
         }
+
+        // Send endpoint event — tells client where to POST messages
+        let endpoint_event = format!(
+            "event: endpoint\ndata: /message?sessionId={}\n\n",
+            session_id
+        );
+        if write_and_flush(&mut stream, endpoint_event.as_bytes())
+            .await
+            .is_err()
+        {
+            self.sessions.lock().await.remove(&session_id);
+            return;
+        }
+
+        eprintln!("[McpHub][SSE] Client connected: {}", session_id);
 
         // Stream events until disconnect.
         // Keepalive every 15s to detect dead connections faster than TCP keepalive alone.
