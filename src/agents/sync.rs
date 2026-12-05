@@ -1362,9 +1362,7 @@ impl Ctx<'_> {
                 name,
                 sha256,
             } => {
-                let Some(sub) = subagents::find(&self.paths.agents, &name) else {
-                    return None;
-                };
+                let sub = subagents::find(&self.paths.agents, &name)?;
                 let wanted = subagents::render_for_tool(&sub, &tool);
                 if let Ok(current) = std::fs::read_to_string(&path) {
                     if current == wanted {
@@ -4645,10 +4643,8 @@ mod tests {
 
     #[test]
     fn subagents_sync_adapt_protect_and_uninstall() {
-        let root = std::env::temp_dir().join(format!(
-            "mcphub-sync-subagents-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("mcphub-sync-subagents-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let paths = Paths {
             home: root.clone(),

@@ -1277,7 +1277,13 @@ mod tests {
 
         // Default format (None) auto-formats homogeneous large tables as TOON.
         let mut notes = Vec::new();
-        let auto = shape_text(&large, &ShapingOptions::default(), &mut notes, "fake", &mut store);
+        let auto = shape_text(
+            &large,
+            &ShapingOptions::default(),
+            &mut notes,
+            "fake",
+            &mut store,
+        );
         assert!(
             auto.text.starts_with("items[120]{email,id,owner,status}:"),
             "unexpected TOON header: {}",
@@ -1302,9 +1308,17 @@ mod tests {
         assert!(!notes_json.iter().any(|n| n.contains("Formatted as TOON")));
 
         // Small tables (< 4 KB) stay JSON.
-        let small = json!({ "items": (0..6).map(|i| json!({"id": i, "name": "a"})).collect::<Vec<_>>() }).to_string();
+        let small =
+            json!({ "items": (0..6).map(|i| json!({"id": i, "name": "a"})).collect::<Vec<_>>() })
+                .to_string();
         let mut notes_small = Vec::new();
-        let kept = shape_text(&small, &ShapingOptions::default(), &mut notes_small, "fake", &mut store);
+        let kept = shape_text(
+            &small,
+            &ShapingOptions::default(),
+            &mut notes_small,
+            "fake",
+            &mut store,
+        );
         assert_eq!(kept.text, small);
         assert!(notes_small.is_empty());
 
@@ -1314,7 +1328,13 @@ mod tests {
         })
         .to_string();
         let mut notes_nested = Vec::new();
-        let kept_nested = shape_text(&nested, &ShapingOptions::default(), &mut notes_nested, "fake", &mut store);
+        let kept_nested = shape_text(
+            &nested,
+            &ShapingOptions::default(),
+            &mut notes_nested,
+            "fake",
+            &mut store,
+        );
         assert_eq!(kept_nested.text, nested);
     }
 }

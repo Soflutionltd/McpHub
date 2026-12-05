@@ -548,14 +548,14 @@ impl ProxyServer {
             let allowed: HashSet<String> = cfg
                 .servers
                 .keys()
-                .cloned()
-                .filter(|name| {
+                .filter(|&name| {
                     let lower = name.to_ascii_lowercase();
                     lower != failing_lower
                         && !cooled.contains(&lower)
                         && crate::tenant::route(ctx, name, &open).is_ok()
                         && crate::toolguard::server_visible(name, profile.as_deref())
                 })
+                .cloned()
                 .collect();
             (intent, allowed)
         };
@@ -569,9 +569,7 @@ impl ProxyServer {
             .map(|t| t.tool_def.description.clone())
             .unwrap_or_default();
         // Strip the failing server's own prefix from the tool name so BM25 doesn't bias toward it.
-        let clean_tool = tool
-            .replace(['_', '-'], " ")
-            .replace(failing_server, " ");
+        let clean_tool = tool.replace(['_', '-'], " ").replace(failing_server, " ");
         let query = format!("{} {} {}", clean_tool, intent, tool_desc);
         let ranked = engine.search_scored(&query, Some(&allowed_servers), &usage);
         for (score, candidate) in ranked {
@@ -4529,9 +4527,8 @@ impl ProxyServer {
                                 kind.label()
                             ),
                         };
-                        if let Some(content) = normalized
-                            .get_mut("content")
-                            .and_then(|c| c.as_array_mut())
+                        if let Some(content) =
+                            normalized.get_mut("content").and_then(|c| c.as_array_mut())
                         {
                             content.push(serde_json::json!({ "type": "text", "text": note }));
                         }
@@ -8524,7 +8521,9 @@ done
     #[test]
     fn cooldown_classifies_quota_and_rate_limit_errors() {
         assert_eq!(
-            classify_cooldown_error("HTTP 402 Payment Required: Insufficient credits to perform this request"),
+            classify_cooldown_error(
+                "HTTP 402 Payment Required: Insufficient credits to perform this request"
+            ),
             Some(CooldownKind::QuotaExhausted)
         );
         assert_eq!(

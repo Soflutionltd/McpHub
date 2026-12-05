@@ -420,8 +420,7 @@ pub fn import_existing(
     if found.is_empty() {
         return Ok(ImportOutcome::default());
     }
-    std::fs::create_dir_all(&target_dir)
-        .map_err(|e| format!("{}: {}", target_dir.display(), e))?;
+    std::fs::create_dir_all(&target_dir).map_err(|e| format!("{}: {}", target_dir.display(), e))?;
     let mut outcome = ImportOutcome::default();
     for ext in found {
         let dest = target_dir.join(&ext.subagent.file_name);
@@ -573,9 +572,11 @@ Body.
         assert!(outcome.skipped.is_empty());
         assert!(agents.join(DIR_NAME).join("verifier.md").is_file());
         assert!(agents.join(DIR_NAME).join("auditor.md").is_file());
-        assert!(std::fs::read_to_string(agents.join(DIR_NAME).join("existing.md"))
-            .unwrap()
-            .contains("Mine."));
+        assert!(
+            std::fs::read_to_string(agents.join(DIR_NAME).join("existing.md"))
+                .unwrap()
+                .contains("Mine.")
+        );
 
         // Second import finds nothing left to import.
         assert!(external(&agents, &home, &claude).is_empty());

@@ -1035,10 +1035,8 @@ pub fn inject_missing_pinned_args(
     let super::ordered_json::OrderedValue::Object(root) = schema else {
         return Vec::new();
     };
-    let Some(super::ordered_json::OrderedValue::Object(props)) = root
-        .iter()
-        .find(|(k, _)| k == "properties")
-        .map(|(_, v)| v)
+    let Some(super::ordered_json::OrderedValue::Object(props)) =
+        root.iter().find(|(k, _)| k == "properties").map(|(_, v)| v)
     else {
         return Vec::new();
     };
@@ -1152,9 +1150,10 @@ mod tests {
         let mut args = Map::new();
         let missing = state.missing_pinned_args(Some(resolved), "supabase", "list_tables", &args);
         assert_eq!(missing, vec![("project_id".to_string(), json!("proj-1"))]);
-        let schema_with_prop: super::super::ordered_json::OrderedValue =
-            serde_json::from_str(r#"{"type":"object","properties":{"projectId":{"type":"string"}}}"#)
-                .unwrap();
+        let schema_with_prop: super::super::ordered_json::OrderedValue = serde_json::from_str(
+            r#"{"type":"object","properties":{"projectId":{"type":"string"}}}"#,
+        )
+        .unwrap();
         let injected = inject_missing_pinned_args(&mut args, &missing, &schema_with_prop);
         assert_eq!(injected, vec!["projectId".to_string()]);
         assert_eq!(args.get("projectId"), Some(&json!("proj-1")));
