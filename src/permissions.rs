@@ -403,14 +403,14 @@ impl ConfirmStore {
     }
 }
 
-/// Empreinte stable d'un appel. serde_json trie les clés des objets (pas de preserve_order),
-/// donc deux arguments identiques donnent la même chaîne.
+/// Stable call fingerprint with recursively sorted JSON keys, independent of
+/// `serde_json/preserve_order`.
 pub fn fingerprint(server: &str, tool: &str, arguments: &Value) -> String {
     format!(
         "{}\u{1f}{}\u{1f}{}",
         server.to_lowercase(),
         tool,
-        serde_json::to_string(arguments).unwrap_or_default()
+        crate::util::canonical_json(arguments)
     )
 }
 
@@ -603,10 +603,22 @@ mod tests {
     #[test]
     fn tokens_are_single_use_and_bound_to_the_call() {
         let store = ConfirmStore::new();
-        let fp = fingerprint("github", "delete_repo", &json!({"name": "x", "a": 1}));
-        let same = fingerprint("GitHub", "delete_repo", &json!({"a": 1, "name": "x"}));
+        let fp = fingerprint(
+            "github",
+            "delete_repo",
+            &json!({"name": "x", "nested": {"z": 2, "a": 1}, "a": 1}),
+        );
+        let same = fingerprint(
+            "GitHub",
+            "delete_repo",
+            &json!({"a": 1, "nested": {"a": 1, "z": 2}, "name": "x"}),
+        );
         assert_eq!(fp, same);
-        let other = fingerprint("github", "delete_repo", &json!({"name": "y", "a": 1}));
+        let other = fingerprint(
+            "github",
+            "delete_repo",
+            &json!({"name": "y", "nested": {"z": 2, "a": 1}, "a": 1}),
+        );
         let token = store.issue(&fp, 300).expect("alea du systeme");
         assert_eq!(token.len(), 32);
         assert!(token.chars().all(|c| c.is_ascii_hexdigit()));

@@ -990,7 +990,8 @@ pub fn simulate_auto(servers: &BTreeMap<String, Vec<ToolDef>>) -> Vec<(String, S
 
 pub fn tool_hash(def: &ToolDef) -> String {
     use sha2::{Digest, Sha256};
-    // serde_json trie les clés des objets : la sérialisation est stable.
+    // Recursive key sorting keeps the digest identical to historical BTreeMap serialization even
+    // when a dependency activates `serde_json/preserve_order`.
     let canonical = serde_json::json!({
         "name": def.name,
         "title": def.title,
@@ -999,7 +1000,7 @@ pub fn tool_hash(def: &ToolDef) -> String {
         "outputSchema": def.output_schema,
         "annotations": def.annotations,
     });
-    let digest = Sha256::digest(canonical.to_string().as_bytes());
+    let digest = Sha256::digest(crate::util::canonical_json(&canonical).as_bytes());
     digest.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
@@ -3009,5 +3010,60 @@ mod tests {
         assert!(profile_reason(p, "cursor", "github", None).is_none());
         assert!(profile_reason(p, "cursor", "supabase", Some(("execute_sql", None))).is_some());
         assert!(profile_reason(p, "cursor", "supabase", Some(("list_tables", None))).is_none());
+    }
+
+    #[test]
+    fn tool_hash_frozen_digest_ignores_json_key_order() {
+        // Frozen SHA-256 computed with historical BTreeMap key sorting (pre-preserve_order).
+        // Must remain identical even when serde_json/preserve_order is active in the workspace.
+        const EXPECTED_DIGEST: &str =
+            "0073e05074301e965d21db964fc59699917bf3038df1c68773c765f1756f7f6e";
+
+        let def_sorted = ToolDef {
+            name: "list_rows".to_string(),
+            title: Some("List Rows".to_string()),
+            description: "List rows".to_string(),
+            input_schema: json!({
+                "properties": {
+                    "limit": { "type": "integer" },
+                    "table": { "description": "Name", "type": "string" }
+                },
+                "required": ["table"],
+                "type": "object"
+            }),
+            output_schema: Some(json!({
+                "properties": { "rows": { "type": "array" } },
+                "type": "object"
+            })),
+            annotations: Some(json!({
+                "destructiveHint": false,
+                "readOnlyHint": true
+            })),
+        };
+
+        let def_reversed = ToolDef {
+            name: "list_rows".to_string(),
+            title: Some("List Rows".to_string()),
+            description: "List rows".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["table"],
+                "properties": {
+                    "table": { "type": "string", "description": "Name" },
+                    "limit": { "type": "integer" }
+                }
+            }),
+            output_schema: Some(json!({
+                "type": "object",
+                "properties": { "rows": { "type": "array" } }
+            })),
+            annotations: Some(json!({
+                "readOnlyHint": true,
+                "destructiveHint": false
+            })),
+        };
+
+        assert_eq!(tool_hash(&def_sorted), EXPECTED_DIGEST);
+        assert_eq!(tool_hash(&def_reversed), EXPECTED_DIGEST);
     }
 }

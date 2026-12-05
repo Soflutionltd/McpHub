@@ -9,9 +9,70 @@ pub fn truncate_chars(text: &str, max: usize, suffix: &str) -> String {
     }
 }
 
+/// Compact JSON with every object's keys sorted lexicographically, recursively.
+/// Independent of `serde_json`'s `preserve_order` feature, so hashes and cache keys stay stable
+/// even when a dependency enables `preserve_order`.
+pub fn canonical_json(value: &serde_json::Value) -> String {
+    fn write_canonical(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    write_canonical(item, out);
+                }
+                out.push(']');
+            }
+            serde_json::Value::Object(map) => {
+                let mut entries: Vec<(&str, &serde_json::Value)> =
+                    map.iter().map(|(key, val)| (key.as_str(), val)).collect();
+                entries.sort_unstable_by_key(|(key, _)| *key);
+                out.push('{');
+                for (index, (key, val)) in entries.into_iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    if let Ok(encoded_key) = serde_json::to_string(key) {
+                        out.push_str(&encoded_key);
+                    }
+                    out.push(':');
+                    write_canonical(val, out);
+                }
+                out.push('}');
+            }
+            scalar => {
+                if let Ok(encoded) = serde_json::to_string(scalar) {
+                    out.push_str(&encoded);
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    write_canonical(value, &mut out);
+    out
+}
+
 #[cfg(test)]
 mod tests {
-    use super::truncate_chars;
+    use super::{canonical_json, truncate_chars};
+    use serde_json::json;
+
+    #[test]
+    fn canonical_json_sorts_nested_keys_regardless_of_insertion_order() {
+        let first = json!({
+            "z": 1,
+            "a": { "d": true, "b": [ { "y": 2, "x": 1 }, "ok" ] }
+        });
+        let second = json!({
+            "a": { "b": [ { "x": 1, "y": 2 }, "ok" ], "d": true },
+            "z": 1
+        });
+        let expected = r#"{"a":{"b":[{"x":1,"y":2},"ok"],"d":true},"z":1}"#;
+        assert_eq!(canonical_json(&first), expected);
+        assert_eq!(canonical_json(&second), expected);
+    }
 
     #[test]
     fn coupe_en_caracteres_avec_suffixe_si_coupe() {

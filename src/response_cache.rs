@@ -307,10 +307,10 @@ fn default_key_hash(server: &str, tool: &str, args_canonical: &str) -> u64 {
     hasher.finish()
 }
 
-/// serde_json trie les clés d'objet (pas de `preserve_order`) : deux objets égaux donnent le
-/// même texte, quel que soit l'ordre d'écriture des clés par l'appelant.
+/// Canonical JSON with recursively sorted keys, independent of `serde_json/preserve_order`,
+/// so two equal argument objects always produce the same cache key.
 fn canonical_args(args: &Value) -> String {
-    serde_json::to_string(args).unwrap_or_else(|_| "null".to_string())
+    crate::util::canonical_json(args)
 }
 
 pub struct ResponseCache {
@@ -959,5 +959,24 @@ mod tests {
             .filter(|t| cache.get("s", t, &json!({}), 0).is_some())
             .count();
         assert_eq!(kept, 2, "100 octets au plus : deux entrees de 42 octets");
+    }
+
+    #[test]
+    fn cache_key_ignores_nested_json_key_order() {
+        let cache = small(16);
+        cache.put(
+            "s",
+            "get_rows",
+            &json!({"filter": {"z": 2, "a": 1}, "limit": 10}),
+            json!({"ok": true}),
+            0,
+        );
+        let hit = cache.get(
+            "s",
+            "get_rows",
+            &json!({"limit": 10, "filter": {"a": 1, "z": 2}}),
+            0,
+        );
+        assert_eq!(hit.map(|c| c.value), Some(json!({"ok": true})));
     }
 }
