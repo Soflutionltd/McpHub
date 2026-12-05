@@ -2,9 +2,18 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
-## Unreleased
+## 5.23.0 (2026-12-05)
 
-- **See what McpHub costs your computer.** A new Resources tab under Statistics shows the memory and processor of the daemon, of each local server it started, and of the McpHub client each agent conversation runs, grouped by Claude Code, Claude and Cursor. A server counts every process it opened, such as the hidden browser a crawler starts. The figures come from `ps` every 5 seconds while the tab is open, and through `GET /api/resources`.
+- **Code mode (`mcphub_run`) no longer needs Node.js and now works on macOS, Linux and Windows.** Scripts run in a dedicated `McpHub _codemode` child process powered by an embedded QuickJS-NG engine (`rquickjs`, MIT) with no filesystem, network or subprocess APIs, a 64 MB memory cap, a 512 KB stack cap, a hard CPU timeout interrupt, cleared environment, and macOS `sandbox-exec` wrapping. McpHub itself now has zero Node.js dependency anywhere.
+- **Sync subagents between Claude Code and Cursor.** Store subagent markdown files once in `~/.McpHub/agents/subagents/` and McpHub syncs them to `~/.claude/agents/` and `~/.cursor/agents/`, adapting frontmatter per tool (drops Cursor-only model IDs for Claude Code, honors optional `claude_model`, maps `readonly: true` to `disallowedTools` and `is_background: true` to `background: true`). Includes a new **Subagents** tab in the dashboard with rendered Claude Code preview and one-click import (`POST /api/agents/subagents/import`, `McpHub agents import-subagents`).
+- **Route guard hook is about twice as fast.** Synchronous subcommands (`hook`, `git-credential`, `status`, `agents`, `sync`, `pins`, `vault`, `audit`, `search`, `setup`, `version`) no longer boot a multi-threaded Tokio runtime, and `McpHub hook pre-tool-use` only compiles route and dictionary regexes that match the invoked tool and leading command.
+- **Smarter calls, fewer wasted round trips.**
+  - Argument auto-repair unwraps nullable `anyOf`/`oneOf` schemas, matches `camelCase`/`snake_case` variants and additional argument families (`kind`/`type`/`memory_type`/`category`, `org`/`organization`/`owner`, `project_id`/`project_ref`/`project_slug`), and safely renames exact spelling mismatches.
+  - Missing project-pinned identifiers are auto-injected from `schema-cache.json` on `mcphub_call` and `mcphub_batch` when the tool declares a matching property (explicit wrong IDs are still refused).
+  - Rate-limit (429, 60 s) and quota-exhausted (402, 300 s) circuit-breaker fails fast and suggests a connected alternative server respecting tenant, profile and `toolguard` rules (`bypass_cache: true` bypasses the cooldown).
+  - Large (> 4 KB) homogeneous JSON tables automatically switch to TOON when it saves at least 15 % (`format: "json"` or `raw: true` returns JSON; `mcphub_run` is unaffected).
+- **See what McpHub costs your computer.** A new Resources tab under Statistics shows the memory and processor of the daemon, of each local server it started, and of the native McpHub client each agent conversation runs, grouped by Claude Code, Claude and Cursor (`GET /api/resources`).
+- **Automatic `mcphub.log` rotation.** The daemon copy-truncates `mcphub.log` to `mcphub.log.1` (mode `0600`) once it passes 5 MB, keeping `launchd`'s log file descriptor valid; `McpHub logs` follows across rotations.
 
 ## 5.22.0 (2026-12-05)
 
