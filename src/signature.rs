@@ -246,25 +246,44 @@ fn coerced(path: &str, detail: String) -> Coerced {
 }
 
 /// The one type a schema declares (`null` aside), or `None` for a union, an enum or no type.
+/// Recognizes both JSON Schema `"type": ["integer", "null"]` and Pydantic/Zod nullable unions
+/// `"anyOf": [{"type": "integer"}, {"type": "null"}]` (and `oneOf`).
 fn single_type(schema: &Value) -> Option<&str> {
     if schema.get("enum").is_some() || schema.get("const").is_some() {
         return None;
     }
-    match schema.get("type")? {
-        Value::String(name) => Some(name.as_str()),
-        Value::Array(names) => {
-            let named: Vec<&str> = names
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|name| *name != "null")
-                .collect();
-            match named.as_slice() {
-                [only] => Some(only),
-                _ => None,
+    if let Some(ty) = schema.get("type") {
+        return match ty {
+            Value::String(name) => Some(name.as_str()),
+            Value::Array(names) => {
+                let named: Vec<&str> = names
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|name| *name != "null")
+                    .collect();
+                match named.as_slice() {
+                    [only] => Some(only),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+    }
+    for combiner in ["anyOf", "oneOf"] {
+        if let Some(variants) = schema.get(combiner).and_then(Value::as_array) {
+            let mut non_null: Vec<&Value> = Vec::new();
+            for variant in variants {
+                if variant.get("type").and_then(Value::as_str) == Some("null") {
+                    continue;
+                }
+                non_null.push(variant);
+            }
+            if let [only] = non_null.as_slice() {
+                return single_type(only);
             }
         }
-        _ => None,
     }
+    None
 }
 
 /// Note added to a result whose arguments were fixed.
@@ -446,6 +465,26 @@ mod tests {
             coerce_note(&changes[1..2]),
             "Note: 'memories[0].importance' \"5\" read as 5. Send the declared types next time."
         );
+    }
+
+    #[test]
+    fn coerce_handles_nullable_anyof_and_oneof_schemas() {
+        let schema = json!({"properties": {
+            "limit": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+            "dry_run": {"oneOf": [{"type": "boolean"}, {"type": "null"}]},
+            "ambiguous": {"anyOf": [{"type": "string"}, {"type": "integer"}, {"type": "null"}]}
+        }});
+        let mut arguments = json!({
+            "limit": "25",
+            "dry_run": "false",
+            "ambiguous": "10"
+        });
+        let changes = coerce(&schema, &mut arguments);
+        assert_eq!(
+            arguments,
+            json!({"limit": 25, "dry_run": false, "ambiguous": "10"})
+        );
+        assert_eq!(changes.len(), 2);
     }
 
     #[test]

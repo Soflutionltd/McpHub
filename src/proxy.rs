@@ -5472,7 +5472,8 @@ fn accepted_arguments(schema: &serde_json::Value) -> Vec<String> {
 }
 
 /// Noms d'arguments qu'un agent emploie l'un pour l'autre : `path` pour `project`, `url` pour
-/// `uri`, `limit` pour `max_results`.
+/// `uri`, `limit` pour `max_results`, `type` pour `kind`. Comparés par `argument_key` pour
+/// couvrir aussi camelCase / snake_case (`maxResults`, `filePath`, `memoryType`).
 const ARGUMENT_FAMILIES: &[&[&str]] = &[
     &[
         "path",
@@ -5501,22 +5502,38 @@ const ARGUMENT_FAMILIES: &[&[&str]] = &[
         "per_page",
     ],
     &["id", "identifier", "key", "name"],
+    &["kind", "type", "memory_type", "category"],
+    &["org", "organization", "owner"],
+    &["project_id", "project_ref", "project_slug"],
 ];
 
 /// Les arguments acceptés qu'un agent voulait sans doute écrire à la place de `name` : d'abord
+/// une correspondance exacte à la casse/séparateurs près (`max_results` → `maxResults`), puis
 /// ceux de la même famille de noms quand `name` en fait partie (`path` → `project`, jamais
-/// `paths` à une lettre près), sinon le seul qui en est à une ou deux fautes de frappe, sinon
-/// toutes les fautes de frappe possibles. Vide : rien à proposer (l'agent lit la liste des
-/// arguments acceptés). Plusieurs : ambigu, tous nommés.
+/// `paths` à une lettre près), sinon les fautes de frappe à 1 ou 2 lettres. Vide : rien à
+/// proposer (l'agent lit la liste des arguments acceptés). Plusieurs : ambigu, tous nommés.
 fn closest_argument(name: &str, accepted: &[String]) -> Vec<String> {
-    let lower = name.to_lowercase();
+    let key = argument_key(name);
+    if !key.is_empty() {
+        let exact: Vec<String> = accepted
+            .iter()
+            .filter(|candidate| argument_key(candidate) == key)
+            .cloned()
+            .collect();
+        if !exact.is_empty() {
+            return exact;
+        }
+    }
     let family: Vec<String> = ARGUMENT_FAMILIES
         .iter()
-        .find(|family| family.contains(&lower.as_str()))
+        .find(|family| family.iter().any(|entry| argument_key(entry) == key))
         .map(|family| {
             accepted
                 .iter()
-                .filter(|candidate| family.contains(&candidate.to_lowercase().as_str()))
+                .filter(|candidate| {
+                    let ck = argument_key(candidate);
+                    family.iter().any(|entry| argument_key(entry) == ck)
+                })
                 .cloned()
                 .collect()
         })
@@ -5524,6 +5541,7 @@ fn closest_argument(name: &str, accepted: &[String]) -> Vec<String> {
     if !family.is_empty() {
         return family;
     }
+    let lower = name.to_lowercase();
     accepted
         .iter()
         .filter(|candidate| crate::child::edit_distance(&candidate.to_lowercase(), &lower) <= 2)
@@ -5557,16 +5575,17 @@ fn pinned_argument_keys(args: &serde_json::Value) -> HashSet<String> {
 }
 
 /// Renommages sûrs des arguments inconnus (`candidates` : nom reçu → candidats), ou `None`
-/// s'il faut refuser. Sûr : outil déclaré en lecture seule (`readOnlyHint: true`), un seul
-/// candidat par nom inconnu, candidat absent des arguments reçus, jamais deux noms vers le
-/// même candidat, et aucun candidat épinglé par le projet de l'appelant.
+/// s'il faut refuser. Sûr : un seul candidat par nom inconnu, candidat absent des arguments
+/// reçus, jamais deux noms vers le même candidat, aucun candidat épinglé par le projet de
+/// l'appelant, et soit l'outil est déclaré en lecture seule (`readOnlyHint: true`), soit chaque
+/// renommage est une écriture strictement équivalente (casse/séparateurs : `projectId` → `project_id`).
 fn safe_renames(
     candidates: &[(String, Vec<String>)],
     arguments: &serde_json::Value,
     read_only_hint: Option<bool>,
     pinned: &HashSet<String>,
 ) -> Option<Vec<(String, String)>> {
-    if read_only_hint != Some(true) || candidates.is_empty() {
+    if candidates.is_empty() {
         return None;
     }
     let received = arguments.as_object()?;
@@ -5575,6 +5594,10 @@ fn safe_renames(
         let [target] = guesses.as_slice() else {
             return None;
         };
+        let same_spelling = argument_key(name) == argument_key(target);
+        if read_only_hint != Some(true) && !same_spelling {
+            return None;
+        }
         if received.contains_key(target)
             || renames.iter().any(|(_, taken)| taken == target)
             || pinned.contains(&argument_key(target))
@@ -6461,6 +6484,46 @@ mod tests {
             &json!({ "_mcphub_context": { "pinned_arguments": ["Project"] } }),
         );
         assert!(safe_renames(&one("path", &["project"]), &args, Some(true), &pinned).is_none());
+        // Écriture strictement équivalente (casse/séparateurs) : sûre même sans readOnlyHint,
+        // mais toujours refusée si la cible est épinglée.
+        let camel_args = json!({ "maxResults": 10 });
+        assert_eq!(
+            safe_renames(
+                &one("maxResults", &["max_results"]),
+                &camel_args,
+                None,
+                &none
+            ),
+            Some(vec![("maxResults".to_string(), "max_results".to_string())])
+        );
+        let pinned_max = pinned_argument_keys(
+            &json!({ "_mcphub_context": { "pinned_arguments": ["max_results"] } }),
+        );
+        assert!(safe_renames(
+            &one("maxResults", &["max_results"]),
+            &camel_args,
+            None,
+            &pinned_max
+        )
+        .is_none());
+        // Nouvelles familles normalisées (camelCase / snake_case).
+        let accepted = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            closest_argument("limit", &accepted(&["market", "maxResults", "query"])),
+            vec!["maxResults".to_string()]
+        );
+        assert_eq!(
+            closest_argument("memory_type", &accepted(&["content", "kind", "project"])),
+            vec!["kind".to_string()]
+        );
+        assert_eq!(
+            closest_argument("type", &accepted(&["content", "kind"])),
+            vec!["kind".to_string()]
+        );
+        assert_eq!(
+            closest_argument("organization", &accepted(&["name", "org", "private"])),
+            vec!["org".to_string()]
+        );
     }
 
     #[test]
