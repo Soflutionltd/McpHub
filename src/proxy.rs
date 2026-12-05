@@ -274,6 +274,114 @@ pub struct DiscoverRoutingInfo {
     pub reason: String,
 }
 
+/// Cooldown after a rate-limit (HTTP 429 / too many requests) error on a server.
+const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+/// Cooldown after a quota/credit exhaustion (HTTP 402 / insufficient credits) error on a server.
+const QUOTA_EXHAUSTED_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CooldownKind {
+    RateLimit,
+    QuotaExhausted,
+}
+
+impl CooldownKind {
+    fn duration(self) -> std::time::Duration {
+        match self {
+            Self::RateLimit => RATE_LIMIT_COOLDOWN,
+            Self::QuotaExhausted => QUOTA_EXHAUSTED_COOLDOWN,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::RateLimit => "rate-limited",
+            Self::QuotaExhausted => "out of credits / quota exceeded",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ServerCooldown {
+    until: Instant,
+    kind: CooldownKind,
+    reason: String,
+}
+
+/// Classifies an upstream error message as quota exhaustion or rate-limiting.
+fn classify_cooldown_error(text: &str) -> Option<CooldownKind> {
+    let lower = text.to_ascii_lowercase();
+    let quota_markers = [
+        "insufficient credits",
+        "out of credits",
+        "no credits remaining",
+        "credit balance",
+        "credits exhausted",
+        "quota exceeded",
+        "quota_exceeded",
+        "monthly limit",
+        "usage limit exceeded",
+        "payment required",
+        "http 402",
+        "status 402",
+        "error 402",
+        "402 payment",
+    ];
+    if quota_markers.iter().any(|m| lower.contains(m)) {
+        return Some(CooldownKind::QuotaExhausted);
+    }
+    let rate_markers = [
+        "too many requests",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "throttl",
+        "http 429",
+        "status 429",
+        "error 429",
+        "429 too many",
+    ];
+    if rate_markers.iter().any(|m| lower.contains(m)) {
+        return Some(CooldownKind::RateLimit);
+    }
+    None
+}
+
+/// Extracts joined text from an MCP tool result when `isError` is `true`.
+fn extract_tool_error_text(value: &serde_json::Value) -> Option<String> {
+    if value.get("isError").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let parts: Vec<&str> = value
+        .get("content")
+        .and_then(|c| c.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
+}
+
+fn short_cooldown_reason(text: &str) -> String {
+    let first_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(text.trim());
+    let mut out = String::new();
+    for ch in first_line.chars().take(160) {
+        out.push(ch);
+    }
+    if first_line.chars().count() > 160 {
+        out.push_str("...");
+    }
+    out
+}
+
 pub struct ProxyServer {
     config: Arc<Mutex<ProxyConfig>>,
     child_manager: Arc<ChildManager>,
@@ -291,6 +399,8 @@ pub struct ProxyServer {
     tenants: Arc<crate::tenant::Registry>,
     /// Dernière relecture des outils d'un serveur après un argument inconnu (par serveur).
     schema_relists: Arc<std::sync::Mutex<HashMap<String, Instant>>>,
+    /// Serveurs mis en pause brièvement après un refus de quota ou de limite de débit.
+    server_cooldowns: Arc<std::sync::Mutex<HashMap<String, ServerCooldown>>>,
 }
 
 struct InFlight(Arc<AtomicUsize>);
@@ -360,7 +470,129 @@ impl ProxyServer {
             in_flight: Arc::new(AtomicUsize::new(0)),
             tenants: Arc::new(crate::tenant::Registry::new(crate::tenant::projects_path())),
             schema_relists: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            server_cooldowns: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    fn active_cooldown(&self, process_key: &str) -> Option<(u64, CooldownKind, String)> {
+        let now = Instant::now();
+        let mut map = self
+            .server_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match map.get(process_key) {
+            Some(entry) if entry.until > now => {
+                let remaining = (entry.until - now).as_secs().max(1);
+                Some((remaining, entry.kind, entry.reason.clone()))
+            }
+            Some(_) => {
+                map.remove(process_key);
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn record_cooldown(&self, process_key: &str, kind: CooldownKind, reason: &str) {
+        let mut map = self
+            .server_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.insert(
+            process_key.to_string(),
+            ServerCooldown {
+                until: Instant::now() + kind.duration(),
+                kind,
+                reason: short_cooldown_reason(reason),
+            },
+        );
+    }
+
+    fn clear_cooldown(&self, process_key: &str) {
+        let mut map = self
+            .server_cooldowns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.remove(process_key);
+    }
+
+    /// Finds an enabled, visible, non-cooled-down alternative server/tool for the same task
+    /// when `failing_server/tool` hits a quota or rate-limit error.
+    async fn find_alternative_server(
+        &self,
+        failing_server: &str,
+        tool: &str,
+        ctx: &Context,
+    ) -> Option<(String, String)> {
+        let open = self.tenants.open_servers();
+        let profile = current_profile();
+        let now = Instant::now();
+        let cooled: HashSet<String> = {
+            let map = self
+                .server_cooldowns
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.iter()
+                .filter(|(_, entry)| entry.until > now)
+                .map(|(k, _)| k.split('@').next().unwrap_or(k).to_ascii_lowercase())
+                .collect()
+        };
+        let (intent, allowed_servers) = {
+            let cfg = self.config.lock().await;
+            let intent = cfg
+                .routing
+                .get(failing_server)
+                .and_then(|r| r.intent.clone())
+                .unwrap_or_default();
+            let failing_lower = failing_server.to_ascii_lowercase();
+            let allowed: HashSet<String> = cfg
+                .servers
+                .keys()
+                .cloned()
+                .filter(|name| {
+                    let lower = name.to_ascii_lowercase();
+                    lower != failing_lower
+                        && !cooled.contains(&lower)
+                        && crate::tenant::route(ctx, name, &open).is_ok()
+                        && crate::toolguard::server_visible(name, profile.as_deref())
+                })
+                .collect();
+            (intent, allowed)
+        };
+        if allowed_servers.is_empty() {
+            return None;
+        }
+        let usage = self.metrics.lock().await.tool_calls.clone();
+        let engine = self.search_engine.lock().await;
+        let tool_desc = engine
+            .find_tool_case_insensitive(failing_server, tool)
+            .map(|t| t.tool_def.description.clone())
+            .unwrap_or_default();
+        // Strip the failing server's own prefix from the tool name so BM25 doesn't bias toward it.
+        let clean_tool = tool
+            .replace(['_', '-'], " ")
+            .replace(failing_server, " ");
+        let query = format!("{} {} {}", clean_tool, intent, tool_desc);
+        let ranked = engine.search_scored(&query, Some(&allowed_servers), &usage);
+        for (score, candidate) in ranked {
+            if score <= 0.0 {
+                break;
+            }
+            if crate::toolguard::block_reason(
+                &candidate.server_name,
+                &candidate.original_name,
+                Some(&candidate.tool_def),
+                profile.as_deref(),
+            )
+            .is_none()
+            {
+                return Some((
+                    candidate.server_name.clone(),
+                    candidate.original_name.clone(),
+                ));
+            }
+        }
+        None
     }
 
     /// Contexte d'un appel (McpHub ou tenant), déduit par le démon du dossier transmis.
@@ -4124,6 +4356,52 @@ impl ProxyServer {
             }
         }
 
+        // Short circuit-breaker: if this server recently returned a quota/rate-limit error,
+        // fail fast (0 ms) with an alternative connected server instead of burning round trips.
+        if !bypass_cache {
+            if let Some((remaining, kind, reason)) = self.active_cooldown(&process_key) {
+                let alt = self
+                    .find_alternative_server(&indexed_server_name, &tool, &ctx)
+                    .await;
+                let alt_hint = match &alt {
+                    Some((alt_srv, alt_tool)) => format!(
+                        " Alternative connected server for this task: {}/{} (mcphub_call server=\"{}\", tool=\"{}\").",
+                        alt_srv, alt_tool, alt_srv, alt_tool
+                    ),
+                    None => String::new(),
+                };
+                let message = format!(
+                    "Server '{}' is temporarily paused ({}s remaining) because it is {}: {}.{} Pass bypass_cache: true to retry immediately.",
+                    server,
+                    remaining,
+                    kind.label(),
+                    reason,
+                    alt_hint
+                );
+                self.record_audit(AuditEntry {
+                    policy: "cooldown".into(),
+                    status: "error",
+                    duration_ms: Some(0),
+                    error: Some(message.clone()),
+                    ..audit_base.clone()
+                })
+                .await;
+                let mut data = serde_json::json!({
+                    "server": server,
+                    "tool": tool,
+                    "cooldown_remaining_secs": remaining,
+                    "reason": kind.label(),
+                });
+                if let Some((alt_srv, alt_tool)) = alt {
+                    data["alternative"] = serde_json::json!({
+                        "server": alt_srv,
+                        "tool": alt_tool,
+                    });
+                }
+                return JsonRpcResponse::error_with_data(id, -32004, message, data);
+            }
+        }
+
         // Avant et après : une lecture lancée pendant l'écriture ne doit pas survivre à celle-ci.
         if mutating {
             self.response_cache.invalidate_server(&process_key);
@@ -4228,7 +4506,39 @@ impl ProxyServer {
 
         match res {
             Ok(result) => {
-                let normalized = self.normalize_result_for_profile(result).await;
+                let mut normalized = self.normalize_result_for_profile(result).await;
+                if let Some(err_text) = extract_tool_error_text(&normalized) {
+                    if let Some(kind) = classify_cooldown_error(&err_text) {
+                        self.record_cooldown(&process_key, kind, &err_text);
+                        let alt = self
+                            .find_alternative_server(&indexed_server_name, &tool, &ctx)
+                            .await;
+                        let note = match alt {
+                            Some((alt_srv, alt_tool)) => format!(
+                                "[McpHub] Server '{}' paused for {}s ({}). Try connected alternative: {}/{} instead.",
+                                server,
+                                kind.duration().as_secs(),
+                                kind.label(),
+                                alt_srv,
+                                alt_tool
+                            ),
+                            None => format!(
+                                "[McpHub] Server '{}' paused for {}s ({}).",
+                                server,
+                                kind.duration().as_secs(),
+                                kind.label()
+                            ),
+                        };
+                        if let Some(content) = normalized
+                            .get_mut("content")
+                            .and_then(|c| c.as_array_mut())
+                        {
+                            content.push(serde_json::json!({ "type": "text", "text": note }));
+                        }
+                    }
+                } else {
+                    self.clear_cooldown(&process_key);
+                }
                 if let Some(ttl) = cache_ttl {
                     self.response_cache.put_if_current(
                         &process_key,
@@ -4254,6 +4564,36 @@ impl ProxyServer {
                     "tool": tool,
                     "args_received": arguments,
                 });
+                if let Some(kind) = classify_cooldown_error(&e) {
+                    self.record_cooldown(&process_key, kind, &e);
+                    let alt = self
+                        .find_alternative_server(&indexed_server_name, &tool, &ctx)
+                        .await;
+                    let note = match &alt {
+                        Some((alt_srv, alt_tool)) => format!(
+                            "[McpHub] Server '{}' paused for {}s ({}). Try connected alternative: {}/{} instead.",
+                            server,
+                            kind.duration().as_secs(),
+                            kind.label(),
+                            alt_srv,
+                            alt_tool
+                        ),
+                        None => format!(
+                            "[McpHub] Server '{}' paused for {}s ({}).",
+                            server,
+                            kind.duration().as_secs(),
+                            kind.label()
+                        ),
+                    };
+                    e = format!("{}\n\n{}", e, note);
+                    data["cooldown_secs"] = serde_json::json!(kind.duration().as_secs());
+                    if let Some((alt_srv, alt_tool)) = alt {
+                        data["alternative"] = serde_json::json!({
+                            "server": alt_srv,
+                            "tool": alt_tool,
+                        });
+                    }
+                }
                 if let Some(note) = &rename_note {
                     e = format!("{}\n\n{}", e, note);
                     data["arguments_renamed"] = serde_json::json!(note);
@@ -8179,5 +8519,111 @@ done
         }
         hub.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cooldown_classifies_quota_and_rate_limit_errors() {
+        assert_eq!(
+            classify_cooldown_error("HTTP 402 Payment Required: Insufficient credits to perform this request"),
+            Some(CooldownKind::QuotaExhausted)
+        );
+        assert_eq!(
+            classify_cooldown_error("Error: monthly limit reached for this API key"),
+            Some(CooldownKind::QuotaExhausted)
+        );
+        assert_eq!(
+            classify_cooldown_error("HTTP 429 Too Many Requests: rate limit exceeded"),
+            Some(CooldownKind::RateLimit)
+        );
+        assert_eq!(classify_cooldown_error("Unknown argument 'foo'"), None);
+        assert_eq!(
+            classify_cooldown_error("Fetched 429 rows from table users"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn cooldown_suggests_connected_alternative_and_respects_clear() {
+        let entry = |name: &str| {
+            crate::config::parse_server_entry(
+                name,
+                &json!({ "command": "/bin/sh" }),
+                None,
+                &|value: &str| Ok(value.to_string()),
+            )
+            .expect("valid server")
+        };
+        let hub = ProxyServer::new(ProxyConfig {
+            servers: HashMap::from([
+                ("firecrawl".to_string(), entry("firecrawl")),
+                ("deepcrawl".to_string(), entry("deepcrawl")),
+            ]),
+            audit: crate::audit::AuditConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        {
+            let mut engine = hub.search_engine.lock().await;
+            engine.build_index(vec![
+                IndexedTool {
+                    name: "firecrawl__firecrawl_scrape".into(),
+                    description: "Scrape a web page URL into clean markdown".into(),
+                    server_name: "firecrawl".into(),
+                    original_name: "firecrawl_scrape".into(),
+                    untrusted_output: false,
+                    tool_def: ToolDef {
+                        name: "firecrawl_scrape".into(),
+                        title: None,
+                        description: "Scrape a web page URL into clean markdown".into(),
+                        input_schema: json!({"type": "object", "properties": {"url": {"type": "string"}}}),
+                        annotations: None,
+                        output_schema: None,
+                    },
+                },
+                IndexedTool {
+                    name: "deepcrawl__deepcrawl_scrape".into(),
+                    description: "Scrape a web page URL into clean markdown".into(),
+                    server_name: "deepcrawl".into(),
+                    original_name: "deepcrawl_scrape".into(),
+                    untrusted_output: false,
+                    tool_def: ToolDef {
+                        name: "deepcrawl_scrape".into(),
+                        title: None,
+                        description: "Scrape a web page URL into clean markdown".into(),
+                        input_schema: json!({"type": "object", "properties": {"url": {"type": "string"}}}),
+                        annotations: None,
+                        output_schema: None,
+                    },
+                },
+            ]);
+        }
+
+        hub.record_cooldown(
+            "firecrawl",
+            CooldownKind::QuotaExhausted,
+            "Insufficient credits",
+        );
+        let active = hub.active_cooldown("firecrawl").expect("cooldown active");
+        assert_eq!(active.1, CooldownKind::QuotaExhausted);
+
+        let alt = hub
+            .find_alternative_server("firecrawl", "firecrawl_scrape", &Context::Hub)
+            .await;
+        assert_eq!(
+            alt,
+            Some(("deepcrawl".to_string(), "deepcrawl_scrape".to_string()))
+        );
+
+        // If the alternative is also cooled down, no alternative is suggested.
+        hub.record_cooldown("deepcrawl", CooldownKind::RateLimit, "HTTP 429");
+        assert!(hub
+            .find_alternative_server("firecrawl", "firecrawl_scrape", &Context::Hub)
+            .await
+            .is_none());
+
+        hub.clear_cooldown("firecrawl");
+        assert!(hub.active_cooldown("firecrawl").is_none());
     }
 }
