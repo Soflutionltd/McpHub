@@ -564,7 +564,7 @@ return unhealthy.map(p => p.name);
 ```
 
 - `mcp.call(server, tool, args)` returns the tool result, `mcp.search(query)` finds tools, `console.log` is captured.
-- The program runs in a separate Node.js process (22.13 or newer) started with `--permission`: no files, no network, no subprocesses, inside a macOS sandbox. Code mode needs Node and is macOS only for now: without `sandbox-exec` (Linux, Windows) `mcphub_run` is refused.
+- The program runs in a separate `McpHub _codemode` child process powered by an embedded QuickJS-NG engine (no Node.js required, works on macOS, Linux and Windows): no files, no network, no subprocesses, 64 MB memory cap, 512 KB stack cap, hard CPU timeout interrupt, and additionally wrapped in macOS `sandbox-exec`.
 - Its only way out is `mcp.call`, which goes through every McpHub guard (permissions, quarantine, profiles, audit).
 - Limits: `settings.codeMode` → `{ "timeoutSecs": 60, "maxCalls": 100 }`, output capped at 1 MB.
 

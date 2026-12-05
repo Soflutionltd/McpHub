@@ -381,6 +381,11 @@ async fn cmd_serve() {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // Internal isolated code-mode worker (`mcphub_run`): runs under `env_clear()` and (on macOS)
+    // `sandbox-exec`, so it must start before `instance::init()` or telemetry hooks touch HOME.
+    if args.get(1).map(String::as_str) == Some("_codemode") {
+        std::process::exit(codemode::run_worker_cli());
+    }
     if let Err(error) = instance::init() {
         eprintln!("[McpHub] {}", error);
         std::process::exit(2);

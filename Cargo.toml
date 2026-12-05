@@ -3,7 +3,7 @@ name = "mcp-hub"
 version = "5.22.0"
 edition = "2021"
 authors = ["Soflution"]
-description = "Local MCP hub: BM25 tool discovery, SSE transport, auto-start. Single binary; code mode needs Node."
+description = "Local MCP hub: BM25 tool discovery, SSE transport, auto-start, embedded QuickJS code mode. Single binary."
 license = "MIT"
 repository = "https://github.com/Soflutionltd/McpHub"
 keywords = ["mcp", "cursor", "proxy", "ai", "llm"]
@@ -38,6 +38,8 @@ regex = "1.13.2"
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "client", "transport-io", "transport-child-process", "base64"] }
 yaml_serde = "0.10.7"
 notify = "9.0.0"
+# Embedded QuickJS-NG engine for `mcphub_run` (isolated child process, zero Node.js dependency).
+rquickjs = { version = "0.15.0", default-features = false, features = ["futures"] }
 
 # Notifications natives de Windows et Linux ; macOS passe par osascript (health.rs).
 [target.'cfg(not(target_os = "macos"))'.dependencies]

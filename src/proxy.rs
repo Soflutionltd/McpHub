@@ -141,8 +141,8 @@ fn remote_client_label() -> Option<String> {
     REMOTE_CLIENT.try_with(|c| c.clone()).ok().flatten()
 }
 
-/// Outils internes refusés aux clients distants : `mcphub_run` lance Node à chaque appel,
-/// `crawl` consomme le jeton Cloudflare du propriétaire.
+/// Outils internes refusés aux clients distants : `mcphub_run` exécute du JavaScript dans
+/// un sous-processus, `crawl` consomme le jeton Cloudflare du propriétaire.
 const REMOTE_DENIED_TOOLS: &[&str] = &["mcphub_run", "crawl"];
 
 /// Profil actif : celui de la requête HTTP, sinon la variable MCPHUB_PROFILE (mode stdio).
@@ -2523,14 +2523,7 @@ impl ProxyServer {
             .and_then(|v| v.as_u64())
             .unwrap_or(cfg.timeout_secs)
             .clamp(5, 300);
-        let Some(node) = crate::codemode::find_node(&cfg) else {
-            return JsonRpcResponse::error(
-                id,
-                -32000,
-                "Code mode : Node.js >= 20 introuvable (settings.codeMode.node)".into(),
-            );
-        };
-        let mut child = match crate::codemode::spawn(&node) {
+        let mut child = match crate::codemode::spawn() {
             Ok(c) => c,
             Err(e) => {
                 return JsonRpcResponse::error(
@@ -2540,13 +2533,15 @@ impl ProxyServer {
                 )
             }
         };
-        let (Some(mut stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
+        let Some(stdout) = child.stdout.take() else {
             return JsonRpcResponse::error(id, -32000, "Code mode : flux indisponibles".into());
         };
         let mut lines = tokio::io::BufReader::new(stdout);
+        let stderr = child.stderr.take();
         let stderr_task = tokio::spawn(async move {
+            let Some(stderr) = stderr else {
+                return String::new();
+            };
             let mut buf = String::new();
             let mut r = tokio::io::BufReader::new(stderr).lines();
             while let Ok(Some(l)) = r.next_line().await {
@@ -2557,14 +2552,20 @@ impl ProxyServer {
             }
             buf
         });
-        let start = serde_json::json!({ "t": "start", "code": code }).to_string() + "\n";
-        let sent = tokio::time::timeout(
-            std::time::Duration::from_secs(timeout_secs),
-            stdin.write_all(start.as_bytes()),
-        )
+        let start = serde_json::json!({
+            "t": "start",
+            "code": code,
+            "timeout_secs": timeout_secs,
+        })
+        .to_string()
+            + "\n";
+        let sent = tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), async {
+            child.stdin.write_all(start.as_bytes()).await?;
+            child.stdin.flush().await
+        })
         .await;
         if !matches!(sent, Ok(Ok(()))) {
-            let _ = child.kill().await;
+            child.kill().await;
             return JsonRpcResponse::error(
                 id,
                 -32000,
@@ -2761,7 +2762,12 @@ impl ProxyServer {
             let line = reply.to_string() + "\n";
             // Sous la même échéance que le reste : un programme qui ne lit plus son entrée ne
             // bloque pas mcphub_run pour toujours (il est arrêté juste après la boucle).
-            match tokio::time::timeout_at(deadline, stdin.write_all(line.as_bytes())).await {
+            match tokio::time::timeout_at(deadline, async {
+                child.stdin.write_all(line.as_bytes()).await?;
+                child.stdin.flush().await
+            })
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => break,
                 Err(_) => {
@@ -2773,7 +2779,7 @@ impl ProxyServer {
                 }
             }
         }
-        let _ = child.kill().await;
+        child.kill().await;
         let stderr_text = stderr_task.await.unwrap_or_default();
         let elapsed = started.elapsed().as_millis() as u64;
         self.record_audit(AuditEntry {
@@ -7400,9 +7406,6 @@ done
             crate::config::Preload::None,
             300_000,
         );
-        if crate::codemode::find_node(&hub.config.lock().await.code_mode).is_none() {
-            return;
-        }
         let response = hub
             .handle_run(
                 Some(json!(1)),
@@ -7421,7 +7424,6 @@ done
         hub.shutdown().await;
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn code_mode_refuse_un_argument_sans_valeur_declaree() {
         let hub = preload_hub(
@@ -7430,9 +7432,6 @@ done
             crate::config::Preload::None,
             300_000,
         );
-        if crate::codemode::find_node(&hub.config.lock().await.code_mode).is_none() {
-            return;
-        }
         let response = hub
             .handle_run(
                 Some(json!(1)),
