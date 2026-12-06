@@ -712,6 +712,55 @@ impl NativeClientServer {
         filtered
     }
 
+    /// Answers the client-local virtual tools (`mcphub/read_result`, `mcphub/search_result`,
+    /// `mcphub/call_result`). Their handles live in this client process, so they must never be
+    /// forwarded to the daemon. Returns `None` for any other tool.
+    async fn call_local_hub_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        inner_args: &Map<String, Value>,
+        working_dir: Option<&str>,
+        cwd: &str,
+    ) -> Option<Value> {
+        if server != HUB_LOCAL_SERVER {
+            return None;
+        }
+        match tool {
+            "read_result" => {
+                let projects = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
+                let store = self.ctx.results.lock().unwrap_or_else(|e| e.into_inner());
+                let handle = inner_args.get("handle").and_then(Value::as_str);
+                let offset = inner_args.get("offset").and_then(Value::as_i64);
+                let length = inner_args.get("length").and_then(Value::as_i64);
+                Some(read_stored_result(&store, handle, offset, length, |srv| {
+                    projects.owner_allows(srv, working_dir, cwd)
+                }))
+            }
+            "search_result" => {
+                let projects = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
+                let store = self.ctx.results.lock().unwrap_or_else(|e| e.into_inner());
+                let handle = inner_args.get("handle").and_then(Value::as_str);
+                let query = inner_args.get("query").and_then(Value::as_str);
+                let context = inner_args.get("context").and_then(Value::as_i64);
+                let max_matches = inner_args.get("max_matches").and_then(Value::as_i64);
+                Some(search_stored_result(
+                    &store,
+                    handle,
+                    query,
+                    context,
+                    max_matches,
+                    |srv| projects.owner_allows(srv, working_dir, cwd),
+                ))
+            }
+            "call_result" => {
+                let handle = inner_args.get("handle").and_then(Value::as_str);
+                Some(self.ctx.pending.read_pending(handle).await)
+            }
+            _ => None,
+        }
+    }
+
     async fn handle_call(&self, args: Map<String, Value>) -> Value {
         let named_server = args.get("server").and_then(Value::as_str);
         let named_tool = args.get("tool").and_then(Value::as_str).unwrap_or("");
@@ -732,30 +781,11 @@ impl NativeClientServer {
             Err(err) => return error_value(&err, "error"),
         };
 
-        if child_server == HUB_LOCAL_SERVER && tool == "read_result" {
-            let projects = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
-            let store = self.ctx.results.lock().unwrap_or_else(|e| e.into_inner());
-            let handle = inner_args.get("handle").and_then(Value::as_str);
-            let offset = inner_args.get("offset").and_then(Value::as_i64);
-            let length = inner_args.get("length").and_then(Value::as_i64);
-            return read_stored_result(&store, handle, offset, length, |srv| {
-                projects.owner_allows(srv, working_dir, &cwd)
-            });
-        }
-        if child_server == HUB_LOCAL_SERVER && tool == "search_result" {
-            let projects = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
-            let store = self.ctx.results.lock().unwrap_or_else(|e| e.into_inner());
-            let handle = inner_args.get("handle").and_then(Value::as_str);
-            let query = inner_args.get("query").and_then(Value::as_str);
-            let context = inner_args.get("context").and_then(Value::as_i64);
-            let max_matches = inner_args.get("max_matches").and_then(Value::as_i64);
-            return search_stored_result(&store, handle, query, context, max_matches, |srv| {
-                projects.owner_allows(srv, working_dir, &cwd)
-            });
-        }
-        if child_server == HUB_LOCAL_SERVER && tool == "call_result" {
-            let handle = inner_args.get("handle").and_then(Value::as_str);
-            return self.ctx.pending.read_pending(handle).await;
+        if let Some(local) = self
+            .call_local_hub_tool(&child_server, &tool, &inner_args, working_dir, &cwd)
+            .await
+        {
+            return local;
         }
 
         let mut inner_args = inner_args;
@@ -900,6 +930,30 @@ impl NativeClientServer {
                 let server_for_task = server_clone.clone();
 
                 let work = async move {
+                    let (child_server, child_tool) =
+                        match split_qualified_tool(Some(child_server.as_str()), &child_tool) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                return json!({
+                                    "id": id_for_task,
+                                    "ok": false,
+                                    "status": "error",
+                                    "error": err
+                                });
+                            }
+                        };
+                    if let Some(local) = server_for_task
+                        .call_local_hub_tool(
+                            &child_server,
+                            &child_tool,
+                            &child_args,
+                            wdir.as_deref(),
+                            &cwd_clone,
+                        )
+                        .await
+                    {
+                        return local_batch_entry(id_for_task, &local);
+                    }
                     let mut child_args = child_args;
                     let policy_check = {
                         let guard = server_for_task
@@ -2087,6 +2141,17 @@ fn error_value(message: &str, status: &str) -> Value {
     val
 }
 
+/// Turns a local virtual tool result into a `mcphub_batch` entry, shaped like a child call's.
+fn local_batch_entry(id: String, result: &Value) -> Value {
+    let status = call_status(result);
+    let text = extract_text(result);
+    if status == "ok" {
+        json!({ "id": id, "ok": true, "status": status, "result": text })
+    } else {
+        json!({ "id": id, "ok": false, "status": status, "error": text })
+    }
+}
+
 fn call_status(result: &Value) -> String {
     if let Some(s) = result
         .get("_meta")
@@ -2315,6 +2380,76 @@ mod tests {
             base_tools,
             hub_catalog,
         })
+    }
+
+    #[tokio::test]
+    async fn batch_answers_read_result_and_search_result_locally() {
+        let ctx = test_context(false);
+        let full = format!("{}needle here{}", "a".repeat(100), "b".repeat(100));
+        let handle = {
+            let mut store = ctx.results.lock().unwrap();
+            store.store(full, "brandcheck".to_string())
+        };
+        let server = NativeClientServer::new(ctx);
+        let args = json!({
+            "calls": [
+                {
+                    "id": "read",
+                    "server": "mcphub",
+                    "tool": "read_result",
+                    "arguments": { "handle": handle, "offset": 100, "length": 11 }
+                },
+                {
+                    "id": "search",
+                    "tool": "mcphub/search_result",
+                    "arguments": { "handle": handle, "query": "needle" }
+                },
+                {
+                    "id": "missing",
+                    "server": "mcphub",
+                    "tool": "read_result",
+                    "arguments": { "handle": "r-unknown" }
+                }
+            ]
+        });
+        let out = server.handle_batch(args.as_object().unwrap().clone()).await;
+        let text = extract_text(&out);
+        let parsed: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|_| panic!("batch output is not JSON: {text}"));
+        let results = parsed
+            .get("results")
+            .and_then(Value::as_array)
+            .unwrap_or_else(|| panic!("no results array: {parsed}"));
+        let by_id = |id: &str| {
+            results
+                .iter()
+                .find(|r| r.get("id").and_then(Value::as_str) == Some(id))
+                .unwrap_or_else(|| panic!("no entry {id}: {parsed}"))
+                .clone()
+        };
+
+        let read = by_id("read");
+        assert_eq!(read["ok"], json!(true), "{read}");
+        let read_text = read["result"].as_str().unwrap();
+        assert!(read_text.starts_with("needle here"), "{read_text}");
+        assert!(!read_text.contains("unknown McpHub tool"), "{read_text}");
+
+        let search = by_id("search");
+        assert_eq!(search["ok"], json!(true), "{search}");
+        assert!(
+            search["result"].as_str().unwrap().contains("needle"),
+            "{search}"
+        );
+
+        let missing = by_id("missing");
+        assert_eq!(missing["ok"], json!(false), "{missing}");
+        assert!(
+            missing["error"]
+                .as_str()
+                .unwrap()
+                .contains("Unknown result handle"),
+            "{missing}"
+        );
     }
 
     #[tokio::test]
