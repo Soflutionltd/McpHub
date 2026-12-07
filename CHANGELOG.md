@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## Unreleased
+
+- **A server that lacks a macOS permission gets the real prompt shown, instead of only an error.** Screen Recording and Accessibility are granted by a person, in a prompt that macOS shows only when the program that needs it asks. When a tool's error starts with `macos_permission_missing:` (followed by a JSON object naming the `permissions` and the `program`), McpHub runs the command written in that server's new `permissionRequest` entry (`{"command": ["phonesimulator", "helper", "request"]}`, the default for a server whose command is `phonesimulator`, `false` to turn it off), and returns the original error with a note telling the agent that the person must click Allow, then retry. Only the configured command ever runs, never anything from the error text; macOS only, no shell, at most once every 10 minutes per server, waited 15 s and stopped after 3 minutes. A missing or failing command, or unreadable JSON, is said in the note. Applies to `mcphub_call`, `mcphub_batch` and `mcphub_run`.
+
 ## 5.23.0 (2026-12-05)
 
 - **Code mode (`mcphub_run`) no longer needs Node.js and now works on macOS, Linux and Windows.** Scripts run in a dedicated `McpHub _codemode` child process powered by an embedded QuickJS-NG engine (`rquickjs`, MIT) with no filesystem, network or subprocess APIs, a 64 MB memory cap, a 512 KB stack cap, a hard CPU timeout interrupt, cleared environment, and macOS `sandbox-exec` wrapping. McpHub itself now has zero Node.js dependency anywhere.

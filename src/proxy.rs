@@ -493,6 +493,19 @@ impl ProxyServer {
         }
     }
 
+    /// Erreur `macos_permission_missing:` : McpHub lance la commande `permissionRequest` de la
+    /// config de ce serveur (jamais rien tiré du message) et rend une note pour l'agent.
+    async fn permission_note(&self, process_key: &str, error_text: &str) -> Option<String> {
+        if !error_text
+            .trim_start()
+            .starts_with(crate::permission_request::ERROR_CODE)
+        {
+            return None;
+        }
+        let config = self.child_manager.permission_request(process_key).await;
+        crate::permission_request::handle(process_key, error_text, config.as_ref()).await
+    }
+
     fn record_cooldown(&self, process_key: &str, kind: CooldownKind, reason: &str) {
         let mut map = self
             .server_cooldowns
@@ -4555,6 +4568,16 @@ impl ProxyServer {
                         },
                     );
                 }
+                // Après le cache : la note dépend de l'instant (demande faite ou déjà faite).
+                if let Some(err_text) = extract_tool_error_text(&normalized) {
+                    if let Some(note) = self.permission_note(&process_key, &err_text).await {
+                        if let Some(content) =
+                            normalized.get_mut("content").and_then(|c| c.as_array_mut())
+                        {
+                            content.push(serde_json::json!({ "type": "text", "text": note }));
+                        }
+                    }
+                }
                 let normalized = present_result(normalized, tool_untrusted, &process_key);
                 JsonRpcResponse::success(
                     id,
@@ -4596,6 +4619,10 @@ impl ProxyServer {
                             "tool": alt_tool,
                         });
                     }
+                }
+                if let Some(note) = self.permission_note(&process_key, &e).await {
+                    e = format!("{}\n\n{}", e, note);
+                    data["permission_request"] = serde_json::json!(note);
                 }
                 if let Some(note) = &rename_note {
                     e = format!("{}\n\n{}", e, note);
@@ -7346,6 +7373,7 @@ done
             launch: Default::default(),
             vault_write: Vec::new(),
             serve_skills: false,
+            permission_request: None,
         };
         let mut servers: HashMap<String, crate::config::ServerConfig> = names
             .iter()

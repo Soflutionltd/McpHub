@@ -36,6 +36,9 @@ pub struct ServerConfig {
     /// aux agents par le client (`serveSkills`). Faux par défaut : ce sont des consignes d'un
     /// tiers, qui n'entrent dans un agent qu'avec l'accord de l'utilisateur, serveur par serveur.
     pub serve_skills: bool,
+    /// Commande qui fait apparaître la demande d'autorisation de macOS quand un outil répond
+    /// `macos_permission_missing:` (`permissionRequest`), None = aucune.
+    pub permission_request: Option<crate::permission_request::PermissionRequest>,
 }
 
 /// `idleTimeout` d'un serveur : un serveur qui garde un état en mémoire (onglets d'un navigateur
@@ -435,6 +438,8 @@ pub(crate) fn parse_server_entry(
             &command,
             &args,
         )?;
+        let permission_request =
+            crate::permission_request::parse(name, config.get("permissionRequest"), &command)?;
         Ok(ServerConfig {
             command,
             args,
@@ -465,6 +470,7 @@ pub(crate) fn parse_server_entry(
             )?,
             vault_write: crate::vault_bridge::parse(name, config.get("vaultWrite"))?,
             serve_skills: serve_skills(name, config)?,
+            permission_request,
         })
     } else if let Some(url) = config.get("url").and_then(|v| v.as_str()) {
         // Serveur distant natif : {"url": "...", "headers": {...}, "auth": "oauth" | "none"}
@@ -493,6 +499,8 @@ pub(crate) fn parse_server_entry(
             launch: crate::launcher::LaunchConfig::new(),
             vault_write: Vec::new(),
             serve_skills: serve_skills(name, config)?,
+            // Un serveur distant ne tourne pas sur ce Mac : rien à y demander.
+            permission_request: None,
         })
     } else {
         Err(format!("{} : ni \"command\" ni \"url\"", name))

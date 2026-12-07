@@ -1302,6 +1302,18 @@ impl ChildManager {
         self.stop_server(name).await;
     }
 
+    /// Commande `permissionRequest` de la config de ce serveur (ou de cette instance).
+    pub async fn permission_request(
+        &self,
+        name: &str,
+    ) -> Option<crate::permission_request::PermissionRequest> {
+        self.configs
+            .lock()
+            .await
+            .get(name)
+            .and_then(|config| config.permission_request.clone())
+    }
+
     pub async fn has_config(&self, name: &str) -> bool {
         self.configs.lock().await.contains_key(name)
     }
@@ -2517,6 +2529,7 @@ done
             launch: Default::default(),
             vault_write: Vec::new(),
             serve_skills: false,
+            permission_request: None,
         }
     }
 
@@ -2646,6 +2659,7 @@ done
             launch: Default::default(),
             vault_write: Vec::new(),
             serve_skills: false,
+            permission_request: None,
         }
     }
 

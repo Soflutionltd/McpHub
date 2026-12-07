@@ -986,6 +986,32 @@ To choose what to list, look at the figures: `GET /api/metrics` returns, under `
 | `intent` | one line that says what the server is for, given to agents before their first call |
 | `searchAliases` | search words added to a tool whose name and description do not say what it can do |
 | `routes` | agent tools (Bash commands, WebFetch, another browser…) the route guard sends to this server instead |
+| `permissionRequest` | macOS only: the command McpHub runs to show the macOS permission prompt when a tool answers `macos_permission_missing:` (see below); `false` turns it off |
+
+### macOS permission prompts for a server
+
+Screen Recording and Accessibility can only be granted by a person, and macOS shows its prompt only when the program that needs the permission asks for it. A server running inside the daemon (often sandboxed, with no window) can only fail. When a tool's error text starts with the stable code `macos_permission_missing:`, followed by a JSON object and a sentence:
+
+```
+macos_permission_missing: {"permissions":["screen_recording","accessibility"],"program":"PhoneSimulator Helper"} Screen Recording is not allowed for PhoneSimulator Helper.
+```
+
+McpHub runs the command written in that server's own entry, so that macOS shows the real prompt:
+
+```json
+"phonesimulator": {
+  "command": "/Users/me/.local/bin/phonesimulator",
+  "args": ["mcp"],
+  "permissionRequest": { "command": ["phonesimulator", "helper", "request"] }
+}
+```
+
+- A server whose command is `phonesimulator` gets `phonesimulator helper request` without writing anything; `"permissionRequest": false` turns it off. Other servers get nothing unless their entry says so.
+- A program written without a folder that has the same name as the server's own command is run from that command's path (the daemon does not have a terminal's `PATH`).
+- Only the command from the config is ever run: nothing in the error text (program, permissions, any path or command it contains) is executed. The JSON only names the program and permissions in the note. No shell, no input, its own process group; McpHub waits up to 15 seconds for it to finish and stops it after 3 minutes.
+- At most once every 10 minutes per server: a loop of calls never stacks prompts.
+- On macOS only. Elsewhere the error is returned unchanged.
+- The agent always gets the original error, followed by a note: macOS was asked to show the prompt for the program and the person must click Allow then retry; or the prompt was already requested a moment ago; or the command failed, with the reason; or no command is configured for this server. When the JSON after the code cannot be read, the command still runs and the note says so. This applies to `mcphub_call`, every call of `mcphub_batch` and the calls made inside `mcphub_run` scripts.
 
 ### Telling agents what a server is for
 

@@ -25,6 +25,7 @@ mod logs;
 mod metrics;
 mod native_client;
 mod oauth;
+mod permission_request;
 mod permissions;
 mod protocol;
 mod proxy;
