@@ -287,59 +287,261 @@ pub fn iso_utc(secs: u64, millis: u32) -> String {
     )
 }
 
-/// `McpHub audit [--tail N] [--server S] [--tool T] [--decision D] [--tenant ID] [--agent A] [--json]`
-pub fn run_cli(args: &[String]) {
-    let mut tail = 30usize;
-    let mut server: Option<String> = None;
-    let mut tool: Option<String> = None;
-    let mut decision: Option<String> = None;
-    let mut tenant: Option<String> = None;
-    let mut agent: Option<String> = None;
+/// Query filters shared by `McpHub audit` and `GET /api/audit`.
+#[derive(Debug, Clone, Default)]
+pub struct AuditQuery {
+    pub server: Option<String>,
+    pub tool: Option<String>,
+    pub decision: Option<String>,
+    pub tenant: Option<String>,
+    pub agent: Option<String>,
+    /// Exact status (`ok`, `error`, `tool_error`, `blocked`, ...), or alias `failed` (server
+    /// failures shown in Statistics > Failures) or `mistake` (caller mistakes shown in Measures).
+    pub status: Option<String>,
+    /// Server failure kind (`tool`, `timeout`, `connection`, `rate_limit`, `auth`).
+    pub kind: Option<String>,
+    /// Normalized failure cause (as returned by `quality::cause_of` or `(no message logged)`).
+    pub cause: Option<String>,
+    /// Normalized lower bound (`YYYY-MM-DD` or ISO-8601 UTC timestamp, inclusive).
+    pub since: Option<String>,
+    pub limit: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct AuditQueryResult {
+    /// Matching entries, ordered newest-first.
+    pub entries: Vec<Value>,
+    pub has_more: bool,
+}
+
+/// Parses a `since` filter: a day (`YYYY-MM-DD`), an ISO-8601 UTC timestamp, or a relative
+/// duration (`30m`, `1h`, `24h`, `7d`).
+pub fn parse_since(raw: &str) -> Result<String, String> {
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    parse_since_at(raw, now_secs)
+}
+
+fn parse_since_at(raw: &str, now_secs: u64) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("since cannot be empty".into());
+    }
+    if crate::stats::is_day(trimmed) {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.len() >= 19
+        && crate::stats::is_day(&trimmed[..10])
+        && trimmed.as_bytes()[10] == b'T'
+        && trimmed[11..]
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'.' | b'Z' | b'+' | b'-'))
+    {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.len() >= 2 {
+        let (num_part, unit) = trimmed.split_at(trimmed.len() - 1);
+        if !num_part.is_empty() && num_part.bytes().all(|b| b.is_ascii_digit()) {
+            let n: u64 = num_part
+                .parse()
+                .map_err(|_| "since duration is too large".to_string())?;
+            let secs = match unit.to_ascii_lowercase().as_str() {
+                "m" if (1..=52_560_000).contains(&n) => Some(n.saturating_mul(60)),
+                "h" if (1..=876_000).contains(&n) => Some(n.saturating_mul(3600)),
+                "d" if (1..=36_500).contains(&n) => Some(n.saturating_mul(86_400)),
+                _ => None,
+            };
+            if let Some(delta) = secs {
+                return Ok(iso_utc(now_secs.saturating_sub(delta), 0));
+            }
+        }
+    }
+    Err("since must be YYYY-MM-DD, an ISO timestamp, or a duration like 1h or 7d".into())
+}
+
+fn matches_entry(v: &Value, q: &AuditQuery) -> bool {
+    let eq_opt = |key: &str, want: &Option<String>| match want {
+        Some(w) => v
+            .get(key)
+            .and_then(Value::as_str)
+            .is_some_and(|x| x.eq_ignore_ascii_case(w)),
+        None => true,
+    };
+    if !eq_opt("server", &q.server)
+        || !eq_opt("tool", &q.tool)
+        || !eq_opt("decision", &q.decision)
+        || !eq_opt("tenant", &q.tenant)
+    {
+        return false;
+    }
+    if let Some(want_agent) = &q.agent {
+        let actual = v
+            .get("agent")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if want_agent == crate::quality::UNKNOWN_CLIENT {
+            if actual.is_some() {
+                return false;
+            }
+        } else if !actual.is_some_and(|a| a.eq_ignore_ascii_case(want_agent)) {
+            return false;
+        }
+    }
+    let status = v.get("status").and_then(Value::as_str).unwrap_or("");
+    let error = v
+        .get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if let Some(want_status) = &q.status {
+        let matched = if want_status.eq_ignore_ascii_case("failed") {
+            crate::quality::failure_kind(status, error).is_some()
+        } else if want_status.eq_ignore_ascii_case("mistake") {
+            !error.is_empty() && crate::quality::mistake_of(error).is_some()
+        } else {
+            status.eq_ignore_ascii_case(want_status)
+        };
+        if !matched {
+            return false;
+        }
+    }
+    if let Some(want_kind) = &q.kind {
+        let actual = crate::quality::failure_kind(status, error);
+        if !actual.is_some_and(|k| k.eq_ignore_ascii_case(want_kind)) {
+            return false;
+        }
+    }
+    if let Some(want_cause) = &q.cause {
+        if crate::quality::failure_kind(status, error).is_none() {
+            return false;
+        }
+        let actual_cause = if error.is_empty() {
+            crate::quality::NO_MESSAGE.to_string()
+        } else {
+            crate::quality::cause_of(error)
+        };
+        if actual_cause != *want_cause {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads `audit.jsonl` and its rotated files newest-first, stopping as soon as `q.limit`
+/// matching entries are found or timestamps fall before `q.since`.
+pub fn query(hub_dir: &Path, q: &AuditQuery) -> AuditQueryResult {
+    let limit = q.limit.max(1);
+    let live = hub_dir.join("audit.jsonl");
+    let mut files = Vec::new();
+    if live.is_file() {
+        files.push(live.clone());
+    }
+    for n in 1..=50 {
+        let rotated = rotated_name(&live, n);
+        if rotated.is_file() {
+            files.push(rotated);
+        }
+    }
+
+    let mut entries = Vec::new();
+    let mut has_more = false;
+    'files: for file in files {
+        let Ok(content) = fs::read_to_string(&file) else {
+            continue;
+        };
+        for line in content.lines().rev() {
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            if let Some(since) = &q.since {
+                let Some(ts) = v.get("ts").and_then(Value::as_str) else {
+                    continue;
+                };
+                if ts < since.as_str() {
+                    break 'files;
+                }
+            }
+            if !matches_entry(&v, q) {
+                continue;
+            }
+            if entries.len() < limit {
+                entries.push(v);
+            } else {
+                has_more = true;
+                break 'files;
+            }
+        }
+    }
+
+    AuditQueryResult { entries, has_more }
+}
+
+/// `McpHub audit [--tail N] [--server S] [--tool T] [--status S] [--kind K] [--since S] [--decision D] [--tenant ID] [--agent A] [--json]`
+pub fn run_cli(args: &[String]) -> i32 {
+    let mut q = AuditQuery {
+        limit: 30,
+        ..Default::default()
+    };
     let mut raw = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--tail" | "-n" => {
-                tail = it.next().and_then(|v| v.parse().ok()).unwrap_or(tail);
+                q.limit = it
+                    .next()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|n| *n > 0)
+                    .unwrap_or(q.limit);
             }
-            "--server" => server = it.next().cloned(),
-            "--tool" => tool = it.next().cloned(),
-            "--decision" => decision = it.next().cloned(),
-            "--tenant" => tenant = it.next().cloned(),
-            "--agent" => agent = it.next().cloned(),
+            "--server" => q.server = it.next().cloned(),
+            "--tool" => q.tool = it.next().cloned(),
+            "--decision" => q.decision = it.next().cloned(),
+            "--tenant" => q.tenant = it.next().cloned(),
+            "--agent" => q.agent = it.next().cloned(),
+            "--status" => q.status = it.next().cloned(),
+            "--kind" => match it.next() {
+                Some(k)
+                    if crate::quality::VALID_FAILURE_KINDS
+                        .iter()
+                        .any(|valid| valid.eq_ignore_ascii_case(k)) =>
+                {
+                    q.kind = Some(k.to_ascii_lowercase());
+                }
+                _ => {
+                    eprintln!(
+                        "Invalid --kind (expected one of: {}).",
+                        crate::quality::VALID_FAILURE_KINDS.join(", ")
+                    );
+                    return 2;
+                }
+            },
+            "--since" => match it.next().map(|s| parse_since(s)) {
+                Some(Ok(ts)) => q.since = Some(ts),
+                Some(Err(err)) => {
+                    eprintln!("Invalid --since: {}.", err);
+                    return 2;
+                }
+                None => {
+                    eprintln!("--since requires a value (e.g. 1h, 24h, 7d, 2026-12-07).");
+                    return 2;
+                }
+            },
             "--json" => raw = true,
             _ => {}
         }
     }
-    let path = default_path();
-    let content = match fs::read_to_string(&path) {
-        Ok(c) => c,
-        Err(_) => {
-            println!("Aucun journal d'audit pour l'instant ({}).", path.display());
-            return;
-        }
-    };
-    let matches = |v: &Value, key: &str, want: &Option<String>| match want {
-        Some(w) => v
-            .get(key)
-            .and_then(|x| x.as_str())
-            .map(|x| x.eq_ignore_ascii_case(w))
-            .unwrap_or(false),
-        None => true,
-    };
-    let rows: Vec<Value> = content
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| {
-            matches(v, "server", &server)
-                && matches(v, "tool", &tool)
-                && matches(v, "decision", &decision)
-                && matches(v, "tenant", &tenant)
-                && matches(v, "agent", &agent)
-        })
-        .collect();
-    let start = rows.len().saturating_sub(tail);
-    for v in &rows[start..] {
+    let hub_dir = crate::instance::hub_dir();
+    let path = hub_dir.join("audit.jsonl");
+    if !path.exists() && !rotated_name(&path, 1).exists() {
+        println!("Aucun journal d'audit pour l'instant ({}).", path.display());
+        return 0;
+    }
+    let mut rows = query(&hub_dir, &q).entries;
+    rows.reverse();
+    for v in &rows {
         if raw {
             println!("{}", v);
             continue;
@@ -381,6 +583,7 @@ pub fn run_cli(args: &[String]) {
     if rows.is_empty() {
         println!("Aucune entree ne correspond.");
     }
+    0
 }
 
 #[cfg(test)]
@@ -466,6 +669,131 @@ mod tests {
         assert!(!rotated_name(&path, 3).exists());
         let last = fs::read_to_string(&path).unwrap();
         assert!(last.contains("tool_19"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_since_accepts_days_iso_and_durations_and_rejects_garbage() {
+        let now = 1_796_662_800u64; // 2026-12-07T17:00:00Z
+        assert_eq!(parse_since_at("2026-12-01", now).unwrap(), "2026-12-01");
+        assert_eq!(
+            parse_since_at("2026-12-07T10:30:00Z", now).unwrap(),
+            "2026-12-07T10:30:00Z"
+        );
+        assert_eq!(
+            parse_since_at("1h", now).unwrap(),
+            iso_utc(now - 3600, 0)
+        );
+        assert_eq!(
+            parse_since_at("30m", now).unwrap(),
+            iso_utc(now - 1800, 0)
+        );
+        assert_eq!(
+            parse_since_at("7d", now).unwrap(),
+            iso_utc(now - 7 * 86_400, 0)
+        );
+        assert!(parse_since_at("", now).is_err());
+        assert!(parse_since_at("0h", now).is_err());
+        assert!(parse_since_at("yesterday", now).is_err());
+        assert!(parse_since_at("2026-12-07;rm", now).is_err());
+    }
+
+    #[test]
+    fn query_reads_rotated_files_newest_first_and_filters() {
+        let dir = std::env::temp_dir().join(format!("mcphub-audit-query-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let rotated = [
+            r#"{"ts":"2026-12-01T10:00:00.000Z","server":"db","tool":"sql","status":"ok","duration_ms":10,"agent":"cursor"}"#,
+            r#"{"ts":"2026-12-02T10:00:00.000Z","server":"crawl","tool":"scrape","status":"tool_error","error":"HTTP 429 Too Many Requests","agent":"claude-code"}"#,
+        ];
+        let live = [
+            r#"{"ts":"2026-12-03T09:00:00.000Z","server":"pay","tool":"charge","status":"error","error":"HTTP 401 Unauthorized","agent":"cursor"}"#,
+            r#"{"ts":"2026-12-03T10:00:00.000Z","server":"db","tool":"sql","status":"blocked","error":"Unknown argument 'x' for db/sql"}"#,
+            r#"{"ts":"2026-12-03T11:00:00.000Z","server":"web","tool":"open","status":"tool_error","error":"Error: Tab t42 not found","agent":"cursor"}"#,
+        ];
+        fs::write(dir.join("audit.1.jsonl"), rotated.join("\n")).unwrap();
+        fs::write(dir.join("audit.jsonl"), live.join("\n")).unwrap();
+
+        // Limit + newest-first order across live and rotated files.
+        let page = query(
+            &dir,
+            &AuditQuery {
+                limit: 3,
+                ..Default::default()
+            },
+        );
+        assert!(page.has_more);
+        assert_eq!(page.entries.len(), 3);
+        assert_eq!(page.entries[0]["server"], "web");
+        assert_eq!(page.entries[2]["server"], "pay");
+
+        // Failure kinds: rate_limit comes from rotated audit.1.jsonl; auth from live.
+        let rl = query(
+            &dir,
+            &AuditQuery {
+                kind: Some("rate_limit".into()),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert!(!rl.has_more);
+        assert_eq!(rl.entries.len(), 1);
+        assert_eq!(rl.entries[0]["server"], "crawl");
+
+        // status=failed excludes mistakes and ok.
+        let failed = query(
+            &dir,
+            &AuditQuery {
+                status: Some("failed".into()),
+                since: Some("2026-12-02".into()),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(failed.entries.len(), 3);
+        assert_eq!(failed.entries[0]["server"], "web");
+        assert_eq!(failed.entries[1]["server"], "pay");
+        assert_eq!(failed.entries[2]["server"], "crawl");
+
+        // status=mistake matches only caller mistake.
+        let mistakes = query(
+            &dir,
+            &AuditQuery {
+                status: Some("mistake".into()),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(mistakes.entries.len(), 1);
+        assert_eq!(mistakes.entries[0]["tool"], "sql");
+
+        // agent=(unknown) matches entries without an agent field.
+        let unknown = query(
+            &dir,
+            &AuditQuery {
+                agent: Some(crate::quality::UNKNOWN_CLIENT.into()),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(unknown.entries.len(), 1);
+        assert_eq!(unknown.entries[0]["status"], "blocked");
+
+        // cause filter matches normalized failure cause.
+        let by_cause = query(
+            &dir,
+            &AuditQuery {
+                server: Some("web".into()),
+                cause: Some(crate::quality::cause_of("Error: Tab t9 not found")),
+                limit: 10,
+                ..Default::default()
+            },
+        );
+        assert_eq!(by_cause.entries.len(), 1);
+        assert_eq!(by_cause.entries[0]["tool"], "open");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

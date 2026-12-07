@@ -27,7 +27,14 @@ const CAUSE_CHARS: usize = 80;
 const EXAMPLE_CHARS: usize = 200;
 
 /// The cause given to failures logged before McpHub kept the tool's error message.
-const NO_MESSAGE: &str = "(no message logged)";
+pub(crate) const NO_MESSAGE: &str = "(no message logged)";
+
+/// Label given to calls logged without a client application (`agent`) field.
+pub(crate) const UNKNOWN_CLIENT: &str = "(unknown)";
+
+/// Allowed failure kinds for filtering (`GET /api/audit?kind=` and `McpHub audit --kind`).
+pub(crate) const VALID_FAILURE_KINDS: &[&str] =
+    &["tool", "timeout", "connection", "rate_limit", "auth"];
 
 /// A mistake of the caller that cost a round trip: the call never reached the tool, or the
 /// tool refused its arguments.
@@ -85,17 +92,76 @@ pub fn mistake_of(error: &str) -> Option<Mistake> {
         .then_some(Mistake::Format)
 }
 
-/// How a well-formed call failed.
-fn failure_kind(status: &str, error: &str) -> Option<&'static str> {
+/// How a well-formed call failed. Caller mistakes (`mistake_of`) are excluded before calling
+/// this or checked first so caller-side validation errors are never reported as server failures.
+pub(crate) fn failure_kind(status: &str, error: &str) -> Option<&'static str> {
+    if !error.is_empty() && mistake_of(error).is_some() {
+        return None;
+    }
     let lower = error.to_lowercase();
     let timed_out = ["timeout", "timed out", "did not respond", "délai"]
         .iter()
         .any(|needle| lower.contains(needle));
+    let rate_limited = [
+        "quota exceeded",
+        "quota_exceeded",
+        "insufficient credits",
+        "insufficient_quota",
+        "out of credits",
+        "credit balance",
+        "monthly limit",
+        "usage limit",
+        "billing limit",
+        "http 402",
+        "status 402",
+        "error 402",
+        "402 payment",
+        "rate limit",
+        "rate_limit",
+        "ratelimit",
+        "too many requests",
+        "http 429",
+        "status 429",
+        "error 429",
+        "429 too many",
+        "throttl",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let auth_failed = [
+        "unauthorized",
+        "unauthenticated",
+        "forbidden",
+        "invalid_grant",
+        "invalid_token",
+        "expired token",
+        "token expired",
+        "token has expired",
+        "authentication failed",
+        "auth failed",
+        "access denied",
+        "permission denied",
+        "http 401",
+        "status 401",
+        "error 401",
+        "401 unauthorized",
+        "http 403",
+        "status 403",
+        "error 403",
+        "403 forbidden",
+        "bad credentials",
+        "invalid api key",
+        "invalid_api_key",
+        "missing api key",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
     match status {
         "unknown_outcome" | "not_executed" => Some("timeout"),
-        "error" if timed_out => Some("timeout"),
+        "error" | "tool_error" if timed_out => Some("timeout"),
+        "error" | "tool_error" if rate_limited => Some("rate_limit"),
+        "error" | "tool_error" if auth_failed => Some("auth"),
         "error" => Some("connection"),
-        "tool_error" if timed_out => Some("timeout"),
         "tool_error" => Some("tool"),
         _ => None,
     }
@@ -165,6 +231,8 @@ struct Line {
     renamed_arguments: Option<Vec<String>>,
     #[serde(default)]
     coerced_arguments: Option<Vec<String>>,
+    #[serde(default)]
+    agent: Option<String>,
 }
 
 #[derive(Default)]
@@ -183,11 +251,22 @@ struct ToolCount {
     mistakes: u64,
 }
 
+#[derive(Default)]
+struct ClientStats {
+    attempts: u64,
+    mistakes: u64,
+    failures: u64,
+    renamed: u64,
+    coerced: u64,
+    durations: Vec<u64>,
+}
+
 /// What the audit log holds from `since` (a `YYYY-MM-DD` day, included) on.
 #[derive(Default)]
 struct Audit {
     days: BTreeMap<String, Day>,
     tools: BTreeMap<String, ToolCount>,
+    clients: BTreeMap<String, ClientStats>,
     /// Keyed by server, kind and cause: the same cause can come back as two kinds (a failure
     /// logged without its message, for one).
     failures: BTreeMap<(String, &'static str, String), FailureGroup>,
@@ -232,29 +311,52 @@ fn add_line(audit: &mut Audit, line: Line, since: Option<&str>) {
         return;
     }
     let mistake = line.error.as_deref().and_then(mistake_of);
+    let was_renamed = line
+        .renamed_arguments
+        .is_some_and(|names| !names.is_empty());
+    let was_coerced = line
+        .coerced_arguments
+        .is_some_and(|names| !names.is_empty());
+    let timed_ms = (!matches!(line.status.as_str(), "blocked" | "deferred"))
+        .then_some(line.duration_ms)
+        .flatten();
     let entry = audit.days.entry(day.to_string()).or_default();
     entry.attempts += 1;
     if let Some(mistake) = mistake {
         *entry.mistakes.entry(mistake.key()).or_default() += 1;
     }
-    if line
-        .renamed_arguments
-        .is_some_and(|names| !names.is_empty())
-    {
+    if was_renamed {
         entry.renamed += 1;
     }
-    if line
-        .coerced_arguments
-        .is_some_and(|names| !names.is_empty())
-    {
+    if was_coerced {
         entry.coerced += 1;
     }
     // A refused call took no time; a deferred one only says when it was put aside.
-    if !matches!(line.status.as_str(), "blocked" | "deferred") {
-        if let Some(ms) = line.duration_ms {
-            entry.durations.push(ms);
-        }
+    if let Some(ms) = timed_ms {
+        entry.durations.push(ms);
     }
+
+    let client_name = line
+        .agent
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(UNKNOWN_CLIENT);
+    let client = audit.clients.entry(client_name.to_string()).or_default();
+    client.attempts += 1;
+    if mistake.is_some() {
+        client.mistakes += 1;
+    }
+    if was_renamed {
+        client.renamed += 1;
+    }
+    if was_coerced {
+        client.coerced += 1;
+    }
+    if let Some(ms) = timed_ms {
+        client.durations.push(ms);
+    }
+
     let tool = audit
         .tools
         .entry(format!("{}/{}", line.server, line.tool))
@@ -271,6 +373,7 @@ fn add_line(audit: &mut Audit, line: Line, since: Option<&str>) {
         return;
     };
     entry.failures += 1;
+    client.failures += 1;
     let cause = if message.is_empty() {
         NO_MESSAGE.to_string()
     } else {
@@ -401,6 +504,23 @@ pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
         })
         .collect();
 
+    let mut clients: Vec<(String, ClientStats)> = audit.clients.into_iter().collect();
+    clients.sort_by(|a, b| b.1.attempts.cmp(&a.1.attempts).then(a.0.cmp(&b.0)));
+    let clients: Vec<Value> = clients
+        .into_iter()
+        .map(|(name, stats)| {
+            json!({
+                "client": name,
+                "attempts": stats.attempts,
+                "firstTry": stats.attempts - stats.mistakes,
+                "mistakes": stats.mistakes,
+                "failures": stats.failures,
+                "fixed": stats.renamed + stats.coerced,
+                "durations": durations(stats.durations),
+            })
+        })
+        .collect();
+
     json!({
         "since": since,
         "auditSince": audit.first_day,
@@ -417,6 +537,7 @@ pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
         },
         "days": days,
         "tools": tools,
+        "clients": clients,
     })
 }
 
@@ -580,26 +701,31 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mcphub-failures-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let lines = [
-            r#"{"ts":"2026-12-03T10:00:00Z","server":"deps","tool":"audit","status":"unknown_outcome","error":"[issue inconnue] deps/audit : transmise"}"#,
-            r#"{"ts":"2026-12-03T10:00:01Z","server":"deps","tool":"check","status":"not_executed","error":"[non transmis] Timeout after 60s"}"#,
-            r#"{"ts":"2026-12-03T10:00:02Z","server":"web","tool":"open","status":"tool_error","error":"Error: Tab t1 not found"}"#,
-            r#"{"ts":"2026-12-03T10:00:03Z","server":"web","tool":"act","status":"tool_error","error":"Error: Tab t22 not found"}"#,
+            r#"{"ts":"2026-12-03T10:00:00Z","server":"deps","tool":"audit","status":"unknown_outcome","error":"[issue inconnue] deps/audit : transmise","agent":"cursor"}"#,
+            r#"{"ts":"2026-12-03T10:00:01Z","server":"deps","tool":"check","status":"not_executed","error":"[non transmis] Timeout after 60s","agent":"cursor"}"#,
+            r#"{"ts":"2026-12-03T10:00:02Z","server":"web","tool":"open","status":"tool_error","error":"Error: Tab t1 not found","agent":"claude-code"}"#,
+            r#"{"ts":"2026-12-03T10:00:03Z","server":"web","tool":"act","status":"tool_error","error":"Error: Tab t22 not found","agent":"claude-code"}"#,
             r#"{"ts":"2026-12-03T10:00:04Z","server":"db","tool":"sql","status":"tool_error"}"#,
             r#"{"ts":"2026-12-03T10:00:04Z","server":"db","tool":"sql","status":"unknown_outcome"}"#,
-            r#"{"ts":"2026-12-03T10:00:05Z","server":"pay","tool":"refund","status":"error","error":"HTTP 403 Forbidden"}"#,
-            r#"{"ts":"2026-12-03T10:00:06Z","server":"pay","tool":"refund","status":"error","error":"Server did not respond within 30s"}"#,
-            r#"{"ts":"2026-12-03T10:00:07Z","server":"web","tool":"act","status":"tool_error","error":"Input validation error: bad"}"#,
+            r#"{"ts":"2026-12-03T10:00:05Z","server":"pay","tool":"refund","status":"error","error":"HTTP 403 Forbidden","agent":"cursor"}"#,
+            r#"{"ts":"2026-12-03T10:00:06Z","server":"pay","tool":"refund","status":"error","error":"Server did not respond within 30s","agent":"cursor"}"#,
+            r#"{"ts":"2026-12-03T10:00:06Z","server":"net","tool":"fetch","status":"error","error":"connection refused","agent":"cursor"}"#,
+            r#"{"ts":"2026-12-03T10:00:06Z","server":"crawl","tool":"scrape","status":"tool_error","error":"HTTP 429 Too Many Requests: rate limit exceeded","agent":"claude-code"}"#,
+            r#"{"ts":"2026-12-03T10:00:07Z","server":"web","tool":"act","status":"tool_error","error":"Input validation error: bad","agent":"claude-code"}"#,
             r#"{"ts":"2026-12-03T10:00:08Z","server":"db","tool":"drop","status":"blocked","error":"refused by rule #2"}"#,
-            r#"{"ts":"2026-12-03T10:00:09Z","server":"db","tool":"sql","status":"ok"}"#,
+            r#"{"ts":"2026-12-03T10:00:09Z","server":"db","tool":"sql","status":"ok","duration_ms":42,"agent":"cursor"}"#,
         ];
         std::fs::write(dir.join("audit.jsonl"), lines.join("\n")).unwrap();
-        let failures = report(&dir, None)["failures"].clone();
+        let full = report(&dir, None);
+        let failures = full["failures"].clone();
         std::fs::remove_dir_all(&dir).unwrap();
 
-        assert_eq!(failures["total"], 8);
+        assert_eq!(failures["total"], 10);
         assert_eq!(failures["kinds"]["timeout"], 4);
         assert_eq!(failures["kinds"]["tool"], 3);
         assert_eq!(failures["kinds"]["connection"], 1);
+        assert_eq!(failures["kinds"]["auth"], 1);
+        assert_eq!(failures["kinds"]["rate_limit"], 1);
         // Two servers with two failures each: the tie goes by name.
         assert_eq!(failures["servers"][0], json!({"server": "db", "count": 2}));
         assert_eq!(
@@ -618,5 +744,44 @@ mod tests {
         assert!(silent
             .iter()
             .all(|g| g["cause"] == NO_MESSAGE && g["count"] == 1));
+
+        // Clients breakdown: cursor (6), claude-code (4), (unknown) (3).
+        let clients = full["clients"].as_array().unwrap();
+        assert_eq!(clients.len(), 3);
+        assert_eq!(clients[0]["client"], "cursor");
+        assert_eq!(clients[0]["attempts"], 6);
+        assert_eq!(clients[0]["failures"], 5);
+        assert_eq!(clients[0]["mistakes"], 0);
+        assert_eq!(clients[0]["durations"]["medianMs"], 42);
+        assert_eq!(clients[1]["client"], "claude-code");
+        assert_eq!(clients[1]["attempts"], 4);
+        assert_eq!(clients[1]["mistakes"], 1);
+        assert_eq!(clients[1]["failures"], 3);
+        assert_eq!(clients[2]["client"], UNKNOWN_CLIENT);
+        assert_eq!(clients[2]["attempts"], 3);
+    }
+
+    #[test]
+    fn failure_kind_avoids_bare_numeric_false_positives() {
+        assert_eq!(
+            failure_kind("tool_error", "Fetched 429 rows from table users"),
+            Some("tool")
+        );
+        assert_eq!(
+            failure_kind("tool_error", "Order #401 not found"),
+            Some("tool")
+        );
+        assert_eq!(
+            failure_kind("tool_error", "HTTP 401 Unauthorized: token expired"),
+            Some("auth")
+        );
+        assert_eq!(
+            failure_kind("tool_error", "Insufficient credits for scrape"),
+            Some("rate_limit")
+        );
+        assert_eq!(
+            failure_kind("tool_error", "Input validation error: bad"),
+            None
+        );
     }
 }

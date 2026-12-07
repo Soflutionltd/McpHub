@@ -817,6 +817,67 @@ fn from_dashboard_page(req: &HttpRequest) -> bool {
     crate::http_guard::bearer_token(&req.headers).is_some_and(crate::http_guard::session_matches)
 }
 
+/// Lecture filtrée du journal d'audit (`audit.jsonl` + fichiers tournés), du plus récent au plus
+/// ancien, pour le drill-down dans Measures / Failures. Bornée à 200 entrées par requête.
+async fn handle_get_audit(full_path: &str) -> Vec<u8> {
+    let opt = |key: &str| query_param(full_path, key).filter(|v| !v.is_empty());
+    let limit = match opt("limit") {
+        None => 50usize,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(n) if (1..=200).contains(&n) => n,
+            _ => return json_err(400, "limit must be a whole number between 1 and 200"),
+        },
+    };
+    let since = match opt("since") {
+        None => None,
+        Some(raw) => match crate::audit::parse_since(&raw) {
+            Ok(parsed) => Some(parsed),
+            Err(e) => return json_err(400, &e),
+        },
+    };
+    let kind = match opt("kind") {
+        None => None,
+        Some(k) => {
+            if crate::quality::VALID_FAILURE_KINDS
+                .iter()
+                .any(|valid| valid.eq_ignore_ascii_case(&k))
+            {
+                Some(k.to_ascii_lowercase())
+            } else {
+                return json_err(
+                    400,
+                    &format!(
+                        "kind must be one of: {}",
+                        crate::quality::VALID_FAILURE_KINDS.join(", ")
+                    ),
+                );
+            }
+        }
+    };
+    let query = crate::audit::AuditQuery {
+        server: opt("server"),
+        tool: opt("tool"),
+        decision: opt("decision"),
+        tenant: opt("tenant"),
+        agent: opt("agent"),
+        status: opt("status"),
+        kind,
+        cause: opt("cause"),
+        since: since.clone(),
+        limit,
+    };
+    let hub_dir = crate::instance::hub_dir();
+    match tokio::task::spawn_blocking(move || crate::audit::query(&hub_dir, &query)).await {
+        Ok(res) => json_ok(json!({
+            "entries": res.entries,
+            "hasMore": res.has_more,
+            "limit": limit,
+            "since": since,
+        })),
+        Err(e) => json_err(500, &format!("audit log could not be read: {}", e)),
+    }
+}
+
 /// Qualité des appels (onglet Statistiques, Mesures) depuis `since` (`YYYY-MM-DD`, inclus),
 /// ou depuis le début du journal d'audit.
 async fn handle_get_quality(since: Option<String>) -> Vec<u8> {
@@ -2849,6 +2910,7 @@ async fn route(
         },
         ("GET", "/api/savings") => handle_get_savings(query_param(&req.path, "since")).await,
         ("GET", "/api/quality") => handle_get_quality(query_param(&req.path, "since")).await,
+        ("GET", "/api/audit") => handle_get_audit(&req.path).await,
         ("GET", "/api/settings/view") => handle_settings_view(),
         ("GET", "/api/telemetry/preview") => handle_telemetry_preview().await,
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
@@ -3454,5 +3516,29 @@ mod cache_summary_tests {
         let summary = summarize_cache(&json!({}));
         assert!(summary.servers.is_empty());
         assert!(summary.errors.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod audit_api_tests {
+    use super::*;
+
+    fn status_line(resp: &[u8]) -> String {
+        String::from_utf8_lossy(resp)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn handle_get_audit_validates_query_parameters() {
+        assert!(status_line(&handle_get_audit("/api/audit?limit=0").await).contains("400"));
+        assert!(status_line(&handle_get_audit("/api/audit?limit=201").await).contains("400"));
+        assert!(status_line(&handle_get_audit("/api/audit?limit=abc").await).contains("400"));
+        assert!(status_line(&handle_get_audit("/api/audit?since=nope").await).contains("400"));
+        assert!(status_line(&handle_get_audit("/api/audit?kind=bogus").await).contains("400"));
+        let ok = handle_get_audit("/api/audit?limit=10&kind=auth&since=7d").await;
+        assert!(status_line(&ok).contains("200"));
     }
 }

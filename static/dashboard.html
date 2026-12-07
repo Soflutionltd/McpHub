@@ -229,7 +229,8 @@
   .stats dd { margin-top: 2px; font-size: 1.0625rem; font-weight: 600; letter-spacing: -0.01em; }
   .stats dd small { font-size: 0.8125rem; font-weight: 400; color: var(--ink-muted); }
   .stats.stats-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-  @media (max-width: 640px) { .stats.stats-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  .stats.stats-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 640px) { .stats.stats-4, .stats.stats-3 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .stats-price { display: inline-flex; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--ink-muted); }
   .stats-price input.inp { width: 88px; }
   #view-stats h3 { margin: 28px 0 0; font-size: 0.9375rem; font-weight: 600; }
@@ -398,6 +399,17 @@
   th { padding: 8px; border-bottom: 1px solid var(--hairline-strong); color: var(--ink-muted); font-weight: 500; white-space: nowrap; }
   td { padding: 10px 8px; border-bottom: 1px solid var(--hairline); vertical-align: top; }
   tbody tr:hover { background: var(--row-hover); }
+  tbody tr.is-click { cursor: pointer; }
+  tbody tr.is-click:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .audit-list { margin-top: 12px; display: grid; gap: 10px; }
+  .audit-item { padding: 10px 12px; border: 1px solid var(--hairline); border-radius: var(--radius); background: var(--panel); font-size: 0.8125rem; }
+  .audit-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+  .audit-head .mono { font-family: var(--mono); font-weight: 600; overflow-wrap: anywhere; }
+  .audit-meta { margin-left: auto; font-size: 0.75rem; color: var(--ink-muted); font-variant-numeric: tabular-nums; }
+  .audit-err { margin-top: 6px; padding: 6px 8px; border-radius: 6px; background: var(--ground); border: 1px solid var(--bad-line); color: var(--bad); font: 0.75rem/1.5 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+  .audit-args { margin-top: 6px; }
+  .audit-args summary { cursor: pointer; font-size: 0.75rem; color: var(--ink-muted); user-select: none; }
+  .audit-args pre { margin: 6px 0 0; padding: 8px 10px; border-radius: 6px; background: var(--ground); border: 1px solid var(--hairline); font: 0.75rem/1.45 var(--mono); color: var(--ink-soft); overflow-x: auto; max-height: 220px; }
   th.r, td.r { text-align: right; }
   td .mono { overflow-wrap: anywhere; }
   .tools .row { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); padding: 10px 8px; }
@@ -1021,6 +1033,20 @@
     <div id="agent-m-body"></div>
     <div class="error hidden" id="agent-m-error" role="alert"></div>
     <div id="agent-m-actions"></div>
+  </div>
+</div>
+
+<!-- Matching audit calls (drill-down from Measures and Failures) -->
+<div class="overlay hidden" id="audit-modal" onclick="auditClose()">
+  <div class="modal reader" role="dialog" aria-modal="true" aria-labelledby="audit-m-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="audit-m-title">Matching calls</h2><button type="button" class="x" aria-label="Close" onclick="auditClose()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <p class="note" id="audit-m-sub" style="margin:0"></p>
+    <div class="controls" id="audit-m-controls" style="margin-top:12px"></div>
+    <div id="audit-m-body"></div>
+    <div class="modal-actions">
+      <button type="button" class="btn hidden" id="audit-m-more" onclick="auditLoadMore()">Load up to 200</button>
+      <button type="button" class="btn" onclick="auditClose()">Close</button>
+    </div>
   </div>
 </div>
 
@@ -2778,7 +2804,7 @@ function checkWelcome(){
 }
 
 // Escape closes the dialog on top, the way its Close button does.
-const DIALOGS={'telemetry-modal':()=>telemetryClose(),'add-modal':hideAddModal,'edit-modal':hideEditModal,'lib-modal':()=>libClose(),'client-add-modal':()=>clientHide('client-add-modal'),'client-servers-modal':()=>clientHide('client-servers-modal'),'key-modal':()=>keyClose(),'device-modal':()=>deviceClose(),'client-oauth-modal':()=>clientOauthClose(),'agent-modal':()=>agentClose(),'welcome-modal':dismissWelcome};
+const DIALOGS={'telemetry-modal':()=>telemetryClose(),'add-modal':hideAddModal,'edit-modal':hideEditModal,'lib-modal':()=>libClose(),'client-add-modal':()=>clientHide('client-add-modal'),'client-servers-modal':()=>clientHide('client-servers-modal'),'key-modal':()=>keyClose(),'device-modal':()=>deviceClose(),'client-oauth-modal':()=>clientOauthClose(),'agent-modal':()=>agentClose(),'audit-modal':()=>auditClose(),'welcome-modal':dismissWelcome};
 document.addEventListener('keydown',e=>{
   if(e.key!=='Escape')return;
   const open=[...document.querySelectorAll('.overlay:not(.hidden)')].pop();
@@ -3060,10 +3086,22 @@ async function fetchMeasures(){
 }
 function pct(part,whole){return whole?(part/whole*100).toFixed(1)+'<small> %</small>':'<span class="muted">-</span>'}
 function ms(v){v=statsNum(v);return v>=1e3?(v/1e3).toFixed(1)+'<small> s</small>':count(Math.round(v))+'<small> ms</small>'}
+let measuresAuditTargets=[],failuresAuditTargets=[];
+function auditRowAttrs(bucket,idx){
+  return `class="is-click" tabindex="0" onclick="openAuditTarget('${bucket}',${idx})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();openAuditTarget('${bucket}',${idx})}"`;
+}
+function openAuditTarget(bucket,idx){
+  const list=bucket==='failures'?failuresAuditTargets:measuresAuditTargets;
+  const spec=list[idx];
+  if(spec)openAuditModal(spec);
+}
+
 function renderMeasures(){
   const box=document.getElementById('measures-body');
   if(measuresError){box.innerHTML=problemPanel('Measures unavailable',measuresError);return}
   if(!measuresData){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
+  measuresAuditTargets=[];
+  const since=measuresSince(measuresPeriod);
   const d=measuresData,t=d.totals,m=t.mistakes||{},mistakes=Object.values(m).reduce((a,n)=>a+statsNum(n),0);
   const kinds=[['argument','unknown argument'],['format','wrong type or format'],['tool','unknown tool'],['server','unknown server']]
     .filter(([k])=>statsNum(m[k])>0).map(([k,label])=>`${count(m[k])} ${label}`).join(', ');
@@ -3088,18 +3126,34 @@ function renderMeasures(){
     <div class="bars" role="img" aria-label="Share of calls that were mistakes, from ${esc(days[0].day)} to ${esc(days[days.length-1].day)}, at most ${(peak*100).toFixed(1)} % in a day">${bars}</div>
     <div class="bars-axis"><span>${esc(days[0].day)}</span><span>${esc(days[days.length-1].day)} (UTC)</span></div>
   </div>`:'';
+  const clientList=Array.isArray(d.clients)?d.clients:[];
+  const clients=clientList.length?`<div class="tbl-wrap"><table>
+      <thead><tr><th scope="col">Client</th><th scope="col" class="r">Calls</th><th scope="col" class="r">Worked 1st time</th><th scope="col" class="r">Mistakes</th><th scope="col" class="r">Failures</th><th scope="col" class="r">Median</th><th scope="col" class="r">P95</th></tr></thead>
+      <tbody>${clientList.map(c=>{
+        const idx=measuresAuditTargets.push({title:`Calls from ${c.client}`,agent:c.client,since,allowPivot:true})-1;
+        const dur=c.durations||{};
+        return `<tr ${auditRowAttrs('measures',idx)}><td>${esc(c.client)}</td><td class="r">${count(c.attempts)}</td><td class="r">${pct(c.firstTry,c.attempts)}</td><td class="r${c.mistakes>0?' is-bad':''}">${count(c.mistakes)}</td><td class="r${c.failures>0?' is-bad':''}">${count(c.failures)}</td><td class="r">${dur.count?ms(dur.medianMs):'<span class="muted">-</span>'}</td><td class="r">${dur.count?ms(dur.p95Ms):'<span class="muted">-</span>'}</td></tr>`;
+      }).join('')}</tbody>
+    </table></div>`:'';
   const tools=d.tools.length?`<div class="tbl-wrap"><table>
       <thead><tr><th scope="col">Tool</th><th scope="col" class="r">Calls</th><th scope="col" class="r">Mistakes</th><th scope="col" class="r">Share</th></tr></thead>
-      <tbody>${d.tools.map(x=>`<tr><td>${esc(x.tool)}</td><td class="r">${count(x.attempts)}</td><td class="r is-bad">${count(x.mistakes)}</td><td class="r">${(x.mistakes/x.attempts*100).toFixed(1)} %</td></tr>`).join('')}</tbody>
+      <tbody>${d.tools.map(x=>{
+        const slash=String(x.tool||'').indexOf('/');
+        const server=slash>0?x.tool.slice(0,slash):'';
+        const tool=slash>0?x.tool.slice(slash+1):x.tool;
+        const idx=measuresAuditTargets.push({title:`Mistakes on ${x.tool}`,server,tool,status:'mistake',since,allowPivot:true})-1;
+        return `<tr ${auditRowAttrs('measures',idx)}><td>${esc(x.tool)}</td><td class="r">${count(x.attempts)}</td><td class="r is-bad">${count(x.mistakes)}</td><td class="r">${(x.mistakes/x.attempts*100).toFixed(1)} %</td></tr>`;
+      }).join('')}</tbody>
     </table></div>`
     :`<p class="note" style="margin-top:12px">No mistake in this period.</p>`;
   const notes=[];
   if(kinds)notes.push('Mistakes: '+esc(kinds)+'.');
+  notes.push('Click any client or tool row to inspect the matching calls.');
   notes.push('Worked the first time: calls that reached the tool with names and arguments it accepts, whatever the tool then answered. A mistake is a call refused for an unknown argument, a value of the wrong type or format, or an unknown tool or server: each costs the agent a round trip. Calls refused by your rules are not mistakes; answers from the cache are not counted.');
   notes.push('Fixed by McpHub: calls that went through because McpHub renamed an argument with only one possible meaning (read-only tools) or read a number, a boolean or a single value in the type the tool declares.');
   notes.push('Searches and their tokens are counted from the first search made with this version of the McpHub client; tokens are estimated the way Usage counts them.');
   if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
-  box.innerHTML=tiles+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+  box.innerHTML=tiles+chart+(clients?'<h2>Clients</h2>'+clients:'')+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
 
 // ─── Statistics: Failures (same report and period as Measures) ───
@@ -3107,12 +3161,22 @@ function renderFailures(){
   const box=document.getElementById('failures-body');
   if(measuresError){box.innerHTML=problemPanel('Failures unavailable',measuresError);return}
   if(!measuresData){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
+  failuresAuditTargets=[];
+  const since=measuresSince(measuresPeriod);
   const d=measuresData,f=d.failures||{total:0,kinds:{},servers:[],groups:[],hiddenGroups:0},k=f.kinds||{};
   const attempts=statsNum(d.totals.attempts);
-  const kindLabel={tool:'Tool error',timeout:'No answer in time',connection:'Connection or HTTP error'};
-  const tiles=`<dl class="stats stats-4">
+  const kindLabel={
+    tool:'Tool error',
+    rate_limit:'Rate limit or quota',
+    auth:'Auth or access denied',
+    timeout:'No answer in time',
+    connection:'Connection or HTTP error'
+  };
+  const tiles=`<dl class="stats stats-3">
     <div><dt>Failures</dt><dd${f.total>0?' class="is-bad"':''}>${count(f.total)}<small> ${attempts?(f.total/attempts*100).toFixed(1):'0'} % of ${count(attempts)}</small></dd></div>
     <div><dt>${kindLabel.tool}</dt><dd>${count(statsNum(k.tool))}</dd></div>
+    <div><dt>${kindLabel.rate_limit}</dt><dd${statsNum(k.rate_limit)>0?' class="is-bad"':''}>${count(statsNum(k.rate_limit))}</dd></div>
+    <div><dt>${kindLabel.auth}</dt><dd${statsNum(k.auth)>0?' class="is-bad"':''}>${count(statsNum(k.auth))}</dd></div>
     <div><dt>${kindLabel.timeout}</dt><dd>${count(statsNum(k.timeout))}</dd></div>
     <div><dt>${kindLabel.connection}</dt><dd>${count(statsNum(k.connection))}</dd></div>
   </dl>`;
@@ -3126,19 +3190,132 @@ function renderFailures(){
   </div>`:'';
   const servers=f.servers.length?`<div class="tbl-wrap"><table>
       <thead><tr><th scope="col">Server</th><th scope="col" class="r">Failures</th><th scope="col" class="r">Share of failures</th></tr></thead>
-      <tbody>${f.servers.slice(0,10).map(x=>`<tr><td>${esc(x.server)}</td><td class="r is-bad">${count(x.count)}</td><td class="r">${(x.count/f.total*100).toFixed(1)} %</td></tr>`).join('')}</tbody>
+      <tbody>${f.servers.slice(0,10).map(x=>{
+        const idx=failuresAuditTargets.push({title:`Failures on ${x.server}`,server:x.server,status:'failed',since,allowPivot:true})-1;
+        return `<tr ${auditRowAttrs('failures',idx)}><td>${esc(x.server)}</td><td class="r is-bad">${count(x.count)}</td><td class="r">${(x.count/f.total*100).toFixed(1)} %</td></tr>`;
+      }).join('')}</tbody>
     </table></div>`:'';
   const groups=f.groups.length?`<div class="tbl-wrap"><table>
       <thead><tr><th scope="col">Server</th><th scope="col">Kind</th><th scope="col">Cause and latest message</th><th scope="col">Tools</th><th scope="col" class="r">Count</th><th scope="col">Last</th></tr></thead>
-      <tbody>${f.groups.map(g=>`<tr><td>${esc(g.server)}</td><td>${esc(kindLabel[g.kind]||g.kind)}</td><td><code>${esc(g.cause)}</code>${g.example&&g.example!==g.cause?`<br><span class="note">${esc(g.example)}</span>`:''}</td><td>${esc((g.tools||[]).join(', '))}</td><td class="r is-bad">${count(g.count)}</td><td>${esc(String(g.last||'').slice(0,16).replace('T',' '))}</td></tr>`).join('')}</tbody>
+      <tbody>${f.groups.map(g=>{
+        const idx=failuresAuditTargets.push({title:`${g.server} (${kindLabel[g.kind]||g.kind})`,server:g.server,kind:g.kind,cause:g.cause,since,allowPivot:false})-1;
+        return `<tr ${auditRowAttrs('failures',idx)}><td>${esc(g.server)}</td><td>${esc(kindLabel[g.kind]||g.kind)}</td><td><code>${esc(g.cause)}</code>${g.example&&g.example!==g.cause?`<br><span class="note">${esc(g.example)}</span>`:''}</td><td>${esc((g.tools||[]).join(', '))}</td><td class="r is-bad">${count(g.count)}</td><td>${esc(String(g.last||'').slice(0,16).replace('T',' '))}</td></tr>`;
+      }).join('')}</tbody>
     </table></div>`:`<p class="note" style="margin-top:12px">No failure in this period.</p>`;
   const notes=[];
+  notes.push('Click any server or cause row to inspect the matching calls.');
   if(f.servers.length>10)notes.push(`${plural(f.servers.length-10,'other server')} with fewer failures not listed.`);
   if(f.hiddenGroups)notes.push(`${plural(f.hiddenGroups,'other cause')} not listed: the table shows the ${f.groups.length} most frequent.`);
   notes.push('A cause is the error message with its numbers and ids masked, so the same failure on different calls counts once. Messages are kept by the audit log without secrets and cut at 500 characters; they never leave this Mac.');
   notes.push('Failures logged before McpHub kept the tool\'s error message (28 November 2026) are grouped as "(no message logged)".');
   if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
   box.innerHTML=tiles+chart+(servers?'<h2>Servers</h2>'+servers:'')+'<h2>Causes</h2>'+groups+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+}
+
+// ─── Audit drill-down modal (Measures & Failures) ───
+let auditState=null,auditRequest=0;
+function openAuditModal(spec){
+  auditState={...spec,limit:50,entries:null,hasMore:false,error:null};
+  document.getElementById('audit-modal').classList.remove('hidden');
+  renderAuditModal();
+  fetchAuditModal();
+}
+function auditClose(){
+  auditRequest++;
+  document.getElementById('audit-modal').classList.add('hidden');
+}
+function auditSetStatus(status){
+  if(!auditState)return;
+  auditState.status=status||null;
+  auditState.limit=50;
+  auditState.entries=null;
+  auditState.error=null;
+  renderAuditModal();
+  fetchAuditModal();
+}
+function auditLoadMore(){
+  if(!auditState)return;
+  auditState.limit=200;
+  fetchAuditModal();
+}
+async function fetchAuditModal(){
+  if(!auditState)return;
+  const req=++auditRequest;
+  const qs=new URLSearchParams();
+  if(auditState.server)qs.set('server',auditState.server);
+  if(auditState.tool)qs.set('tool',auditState.tool);
+  if(auditState.agent)qs.set('agent',auditState.agent);
+  if(auditState.status)qs.set('status',auditState.status);
+  if(auditState.kind)qs.set('kind',auditState.kind);
+  if(auditState.cause)qs.set('cause',auditState.cause);
+  if(auditState.since)qs.set('since',auditState.since);
+  qs.set('limit',String(auditState.limit||50));
+  try{
+    const r=await fetch('/api/audit?'+qs.toString());
+    const d=await r.json();
+    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    if(req!==auditRequest)return;
+    auditState.entries=Array.isArray(d.entries)?d.entries:[];
+    auditState.hasMore=Boolean(d.hasMore);
+    auditState.error=null;
+  }catch(e){
+    if(req!==auditRequest)return;
+    auditState.error=e.message;
+    auditState.entries=[];
+    auditState.hasMore=false;
+  }
+  renderAuditModal();
+}
+function renderAuditModal(){
+  if(!auditState)return;
+  document.getElementById('audit-m-title').textContent=auditState.title||'Matching calls';
+  const parts=[];
+  if(auditState.since)parts.push(`Since ${auditState.since}`);
+  if(auditState.cause)parts.push(`Cause: ${auditState.cause}`);
+  document.getElementById('audit-m-sub').textContent=parts.join(' · ');
+
+  const controls=document.getElementById('audit-m-controls');
+  if(auditState.allowPivot){
+    const cur=auditState.status||'';
+    const opts=[['','All'],['failed','Failures'],['mistake','Mistakes'],['ok','OK']];
+    controls.innerHTML=`<div class="segmented" role="group" aria-label="Status filter">${opts.map(([val,label])=>`<button type="button" aria-checked="${String(cur===val)}" onclick="auditSetStatus('${val}')">${label}</button>`).join('')}</div>`;
+  }else{
+    controls.innerHTML='';
+  }
+
+  const moreBtn=document.getElementById('audit-m-more');
+  moreBtn.classList.toggle('hidden',!(auditState.hasMore&&(auditState.limit||50)<200));
+
+  const box=document.getElementById('audit-m-body');
+  if(auditState.error){box.innerHTML=problemPanel('Calls unavailable',auditState.error);return}
+  if(auditState.entries===null){box.innerHTML='<ul class="rows">'+skeleton(3)+'</ul>';return}
+  if(!auditState.entries.length){box.innerHTML='<p class="note" style="margin-top:12px">No matching call found in the audit log.</p>';return}
+
+  const badgeClass=st=>st==='ok'?'':(st==='blocked'||st==='deferred'?' fair':' bad');
+  const summary=`<p class="note" style="margin-top:8px">Showing ${count(auditState.entries.length)} most recent call${auditState.entries.length>1?'s':''}${auditState.hasMore?' (more available)':''}.</p>`;
+  const items=auditState.entries.map(e=>{
+    const ts=String(e.ts||'').slice(0,19).replace('T',' ');
+    const st=String(e.status||'');
+    const dur=typeof e.duration_ms==='number'?`${count(e.duration_ms)} ms`:'';
+    const agent=e.agent?`<span class="tag">${esc(e.agent)}</span>`:'';
+    const fixes=[];
+    if(Array.isArray(e.renamed_arguments)&&e.renamed_arguments.length)fixes.push('renamed: '+e.renamed_arguments.join(', '));
+    if(Array.isArray(e.coerced_arguments)&&e.coerced_arguments.length)fixes.push('retyped: '+e.coerced_arguments.join(', '));
+    const fixHtml=fixes.length?`<p class="note" style="margin-top:6px">Auto-fixed by McpHub (${esc(fixes.join(' · '))})</p>`:'';
+    const errHtml=e.error?`<div class="audit-err">${esc(e.error)}</div>`:'';
+    const args=e.args!==undefined?e.args:e.arguments;
+    const argsHtml=args!==undefined&&args!==null?`<details class="audit-args"><summary>Arguments (secrets redacted)</summary><pre>${esc(JSON.stringify(args,null,2))}</pre></details>`:'';
+    return `<div class="audit-item">
+      <div class="audit-head">
+        <span class="mono">${esc((e.server||'')+(e.tool?'/'+e.tool:''))}</span>
+        <span class="tag${badgeClass(st)}">${esc(st)}</span>
+        ${agent}
+        <span class="audit-meta">${esc(ts)}${dur?' · '+dur:''}</span>
+      </div>
+      ${fixHtml}${errHtml}${argsHtml}
+    </div>`;
+  }).join('');
+  box.innerHTML=summary+`<div class="audit-list">${items}</div>`;
 }
 
 // ─── Statistics: Savings ───

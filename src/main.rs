@@ -98,7 +98,7 @@ USAGE:
   McpHub git-credential install   Inside a client repository: git uses the GitHub token of its tenant
   McpHub hook         Route guard for Claude Code: install [--global], uninstall, status
   McpHub policy       Show tool permissions; 'policy test SERVER TOOL' to check one
-  McpHub audit        Show the audit log (--tail N, --server S, --tool T, --decision D, --tenant ID, --agent A, --json)
+  McpHub audit        Show the audit log (--tail N, --server S, --tool T, --status S, --kind K, --since S, --decision D, --tenant ID, --agent A, --json)
   McpHub sandbox      Server isolation (macOS sandbox): list, or 'sandbox show SERVER'
   McpHub oauth        Remote servers: status, login SERVER, logout SERVER, migrate [--apply] (from mcp-remote)
                       --tenant ID: tokens of a tenant (login prints the URL, never opens your browser)
@@ -425,10 +425,7 @@ fn main() {
         Some("pins") => std::process::exit(toolguard::cmd_pins(&args[2..])),
         Some("sync") => std::process::exit(sync::run_cli(&args[2..])),
         Some("agents") => std::process::exit(mcp_hub::agents::run_cli(&args[2..])),
-        Some("audit") => {
-            audit::run_cli(&args[2..]);
-            return;
-        }
+        Some("audit") => std::process::exit(audit::run_cli(&args[2..])),
         Some("search") => {
             let query = args.get(2).map(|s| s.as_str()).unwrap_or("*");
             cmd_search(query);
