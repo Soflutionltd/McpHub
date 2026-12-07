@@ -56,7 +56,12 @@ const RUNNER_JS: &str = r#"(function(rpc) {
     return reply.result;
   }
 
-  const mcp = Object.freeze({
+  const RESERVED_PROPS = new Set([
+    "then", "catch", "finally", "toJSON", "valueOf", "toString",
+    "constructor", "prototype", "__proto__"
+  ]);
+
+  const mcpBase = Object.freeze({
     call: (server, tool, args = {}) => {
       if (typeof server !== "string" || typeof tool !== "string") {
         return Promise.reject(new Error("mcp.call(server, tool, args) : server et tool doivent etre des chaines"));
@@ -68,6 +73,21 @@ const RUNNER_JS: &str = r#"(function(rpc) {
         ? { query: String(query ?? "") }
         : { query: String(query ?? ""), server };
       return request("search", payload);
+    },
+  });
+
+  const serverProxy = (server) => new Proxy(Object.create(null), {
+    get(_, tool) {
+      if (typeof tool !== "string" || RESERVED_PROPS.has(tool)) return undefined;
+      return (args = {}) => mcpBase.call(server, tool, args);
+    },
+  });
+
+  const mcp = new Proxy(mcpBase, {
+    get(target, prop, receiver) {
+      if (prop in target) return Reflect.get(target, prop, receiver);
+      if (typeof prop !== "string" || RESERVED_PROPS.has(prop)) return undefined;
+      return serverProxy(prop);
     },
   });
 
@@ -875,12 +895,22 @@ fn pinned_value_respected(value: &Value, normalized_key: &str, expected: &Value)
 }
 
 /// Résultat de `mcphub_run` renvoyé à l'appelant. `"policy": "enforced"` n'apparaît que si une
-/// règle de projet a été fournie et appliquée à cette exécution.
-pub fn run_payload(calls: usize, duration_ms: u64, logs: Value, policy_enforced: bool) -> Value {
+/// règle de projet a été fournie et appliquée à cette exécution. `"raw_child_bytes"` cumule la
+/// taille brute des réponses enfants consommées dans la sandbox (pour mesurer les économies).
+pub fn run_payload(
+    calls: usize,
+    duration_ms: u64,
+    logs: Value,
+    policy_enforced: bool,
+    raw_child_bytes: u64,
+) -> Value {
     let mut payload =
         serde_json::json!({ "calls": calls, "duration_ms": duration_ms, "logs": logs });
     if policy_enforced {
         payload["policy"] = serde_json::json!("enforced");
+    }
+    if raw_child_bytes > 0 {
+        payload["raw_child_bytes"] = serde_json::json!(raw_child_bytes);
     }
     payload
 }
@@ -888,7 +918,7 @@ pub fn run_payload(calls: usize, duration_ms: u64, logs: Value, policy_enforced:
 pub fn tool_definition() -> Value {
     serde_json::json!({
         "name": "mcphub_run",
-        "description": "Run JavaScript that chains several MCP tool calls and returns only the final result (saves tokens on multi-step or bulk work). Inside the code: `await mcp.call(server, tool, args)` returns the tool result (structuredContent, or parsed JSON text), `await mcp.search(query, server?)` finds tools, `console.log` is captured, and `return` gives the output. Async top-level code. No filesystem, network or require: only mcp.call/mcp.search. Same permissions as mcphub_call.",
+        "description": "Run JavaScript that chains several MCP tool calls and returns only the final result (saves tokens on multi-step or bulk work). Inside the code: `await mcp.call(server, tool, args)` or `await mcp.<server>.<tool>(args)` returns the tool result (structuredContent, or parsed JSON text), `await mcp.search(query, server?)` finds tools, `console.log` is captured, and `return` gives the output. Async top-level code. No filesystem, network or require. Same permissions as mcphub_call.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1215,13 +1245,14 @@ mod tests {
 
     #[test]
     fn policy_enforced_seulement_si_appliquee() {
-        let with = run_payload(2, 15, json!(["a"]), true);
+        let with = run_payload(2, 15, json!(["a"]), true, 4096);
         assert_eq!(
             with,
-            json!({"calls": 2, "duration_ms": 15, "logs": ["a"], "policy": "enforced"})
+            json!({"calls": 2, "duration_ms": 15, "logs": ["a"], "policy": "enforced", "raw_child_bytes": 4096})
         );
-        let without = run_payload(2, 15, json!([]), false);
+        let without = run_payload(2, 15, json!([]), false, 0);
         assert!(without.get("policy").is_none());
+        assert!(without.get("raw_child_bytes").is_none());
         assert_eq!(without, json!({"calls": 2, "duration_ms": 15, "logs": []}));
     }
 
@@ -1385,5 +1416,69 @@ mod tests {
             "{}",
             line
         );
+    }
+
+    #[tokio::test]
+    async fn quickjs_supports_proxy_syntax_and_guards_reserved_props() {
+        let mut proc = spawn_in_process_for_tests();
+        let start = serde_json::json!({
+            "t": "start",
+            "timeout_secs": 5,
+            "code": r#"
+                const nonThenable = (await Promise.resolve(mcp)) === mcp;
+                const serverNonThenable = mcp.supabase.then === undefined;
+                const jsonSafe = JSON.stringify(mcp) === "{}";
+                const [a, b, c] = await Promise.all([
+                    mcp.supabase.list_projects(),
+                    mcp["cf-orchestrator"].deploy({ project: "demo" }),
+                    mcp.call("github", "get_issue", { number: 7 }),
+                ]);
+                return { nonThenable, serverNonThenable, jsonSafe, a, b, c };
+            "#
+        })
+        .to_string()
+            + "\n";
+        proc.stdin.write_all(start.as_bytes()).await.unwrap();
+        proc.stdin.flush().await.unwrap();
+
+        let mut reader = tokio::io::BufReader::new(proc.stdout.take().unwrap());
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let line = read_line_limited(&mut reader, MAX_LINE)
+                .await
+                .unwrap()
+                .expect("call request");
+            let req: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(req["t"], "call");
+            seen.push((
+                req["server"].as_str().unwrap().to_string(),
+                req["tool"].as_str().unwrap().to_string(),
+                req["args"].clone(),
+            ));
+            let reply = serde_json::json!({
+                "id": req["id"],
+                "ok": true,
+                "result": { "echo": format!("{}/{}", req["server"].as_str().unwrap(), req["tool"].as_str().unwrap()) }
+            })
+            .to_string()
+                + "\n";
+            proc.stdin.write_all(reply.as_bytes()).await.unwrap();
+            proc.stdin.flush().await.unwrap();
+        }
+
+        let done_line = read_line_limited(&mut reader, MAX_LINE)
+            .await
+            .unwrap()
+            .expect("done");
+        let done: Value = serde_json::from_str(&done_line).unwrap();
+        assert_eq!(done["t"], "done", "{}", done_line);
+        assert_eq!(done["result"]["nonThenable"], true);
+        assert_eq!(done["result"]["serverNonThenable"], true);
+        assert_eq!(done["result"]["jsonSafe"], true);
+        assert_eq!(done["result"]["a"]["echo"], "supabase/list_projects");
+        assert_eq!(done["result"]["b"]["echo"], "cf-orchestrator/deploy");
+        assert_eq!(done["result"]["c"]["echo"], "github/get_issue");
+        assert!(seen.iter().any(|(s, t, a)| s == "supabase" && t == "list_projects" && *a == json!({})));
+        assert!(seen.iter().any(|(s, t, a)| s == "cf-orchestrator" && t == "deploy" && a["project"] == "demo"));
     }
 }

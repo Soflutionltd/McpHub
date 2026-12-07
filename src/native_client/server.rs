@@ -57,7 +57,6 @@ use crate::native_client::usage::{
 
 const HUB_LOCAL_SERVER: &str = "mcphub";
 const HUB_SERVER_NAME: &str = "McpHub";
-const RUN_USAGE_KEY: &str = "mcphub_run";
 const SKILLS_FIRST_READ_WAIT: Duration = Duration::from_secs(10);
 const CLIENT_INFO_META_KEY: &str = "io.modelcontextprotocol/clientInfo";
 const HUB_INSTRUCTIONS: &str = "On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back.";
@@ -1191,11 +1190,27 @@ impl NativeClientServer {
             shape_child_result(raw_result.clone(), &opts, HUB_LOCAL_SERVER, &mut store).result
         };
 
+        let raw_child_bytes = run_payload
+            .as_ref()
+            .and_then(|p| p.get("raw_child_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+
+        let delivered_bytes = serde_json::to_string(&shaped)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0);
+        let raw_payload_bytes = serde_json::to_string(&raw_result)
+            .map(|s| s.len() as u64)
+            .unwrap_or(0);
         let run_tokens = result_tokens(Some(&shaped));
-        let raw_tokens = result_tokens(Some(&raw_result)).max(run_tokens);
+        let child_raw_tokens = (raw_child_bytes as f64 / 4.0).ceil();
+        let raw_tokens = child_raw_tokens
+            .max(result_tokens(Some(&raw_result)))
+            .max(run_tokens);
+        let effective_raw_bytes = raw_child_bytes.max(raw_payload_bytes).max(delivered_bytes);
         {
             let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
-            u.record_day_usage(RUN_USAGE_KEY, run_tokens, raw_tokens);
+            u.record_run_usage(delivered_bytes, effective_raw_bytes, run_tokens, raw_tokens);
         }
         shaped
     }
@@ -1417,7 +1432,7 @@ impl NativeClientServer {
             json!({
                 "servers": per_server_list,
                 "shaping": Value::Object(shaping_savings(total_raw_bytes, total_measured_bytes)),
-                "note": "Result bytes delivered to the agent by mcphub_call and mcphub_batch, after shaping, counted since this field was added. rawBytes is what the child server returned before shaping, counted since it was added (calls recorded earlier have no raw size and are left out of the savings). Calls made inside mcphub_run scripts are not attributed to a server. approximateTokens counts text at four bytes a token and each image by its pixels, as Claude bills it (ceil(width/28) x ceil(height/28), after downscaling to 2576 px and 4784 tokens); calls recorded before images were counted that way stay at bytes divided by four."
+                "note": "Result bytes delivered to the agent by mcphub_call, mcphub_batch and mcphub_run, after shaping, counted since this field was added. rawBytes is what the child servers returned before shaping (including child results folded inside mcphub_run scripts, counted under mcphub_run). approximateTokens counts text at four bytes a token and each image by its pixels, as Claude bills it (ceil(width/28) x ceil(height/28), after downscaling to 2576 px and 4784 tokens); calls recorded before images were counted that way stay at bytes divided by four."
             }),
         );
         out.insert(
@@ -1967,7 +1982,7 @@ pub fn build_base_tools(hub_config_path: &Path, home_dir: &Path) -> Vec<Tool> {
         ),
         Tool::new(
             "mcphub_run",
-            "Run JavaScript that chains several child MCP tool calls in a sandbox and returns only the final value: use it for multi-step or bulk work instead of many mcphub_call round-trips. Inside the code: `await mcp.call(server, tool, args)` returns the tool result, `await mcp.search(query, server?)` finds tools, console.log is captured, `return` gives the output. No filesystem, network or require. Project permissions apply to every call.",
+            "Run JavaScript that chains several child MCP tool calls in a sandbox and returns only the final value: use it for multi-step or bulk work instead of many mcphub_call round-trips. Inside the code: `await mcp.call(server, tool, args)` or `await mcp.<server>.<tool>(args)` returns the tool result, `await mcp.search(query, server?)` finds tools, console.log is captured, `return` gives the output. No filesystem, network or require. Project permissions apply to every call.",
             Arc::new(run_schema),
         ),
         Tool::new(

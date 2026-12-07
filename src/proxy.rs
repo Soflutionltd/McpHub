@@ -2576,6 +2576,7 @@ impl ProxyServer {
         let run_state = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
         let mut calls = 0usize;
+        let mut raw_child_bytes = 0u64;
         let mut outcome: Result<serde_json::Value, String> =
             Err("le programme s'est arrete sans resultat".into());
         let mut logs = serde_json::Value::Array(vec![]);
@@ -2667,6 +2668,11 @@ impl ProxyServer {
                                 serde_json::json!({"id": req_id, "ok": false, "error": err.message})
                             }
                             (Some(res), None) => {
+                                raw_child_bytes = raw_child_bytes.saturating_add(
+                                    serde_json::to_string(&res)
+                                        .map(|s| s.len() as u64)
+                                        .unwrap_or(0),
+                                );
                                 if res
                                     .get("_mcphub")
                                     .and_then(|m| m.get("status"))
@@ -2799,7 +2805,8 @@ impl ProxyServer {
             remote_client: None,
         })
         .await;
-        let mut payload = crate::codemode::run_payload(calls, elapsed, logs, policy.is_some());
+        let mut payload =
+            crate::codemode::run_payload(calls, elapsed, logs, policy.is_some(), raw_child_bytes);
         let is_error = outcome.is_err();
         match outcome {
             Ok(v) => payload["result"] = v,

@@ -426,6 +426,30 @@ impl UsageTracker {
         }
     }
 
+    pub fn record_run_usage(
+        &mut self,
+        delivered_bytes: u64,
+        raw_bytes: u64,
+        delivered_tokens: f64,
+        raw_tokens: f64,
+    ) {
+        let effective_raw_bytes = raw_bytes.max(delivered_bytes);
+        let effective_raw_tokens = raw_tokens.max(delivered_tokens);
+        let entry = self
+            .pending
+            .by_server
+            .entry(RUN_USAGE_KEY.to_string())
+            .or_default();
+        entry.calls += 1;
+        entry.result_bytes += delivered_bytes;
+        entry.tokens += delivered_tokens;
+        entry.token_bytes += delivered_bytes;
+        entry.raw_bytes += effective_raw_bytes;
+        entry.measured_bytes += delivered_bytes;
+
+        self.record_day_usage(RUN_USAGE_KEY, delivered_tokens, effective_raw_tokens);
+    }
+
     pub fn record_server_usage(&mut self, server: &str, raw: &Value, delivered: &Value) {
         let raw_is_err = raw.get("isError").and_then(Value::as_bool) == Some(true);
         if raw_is_err
@@ -688,6 +712,34 @@ mod tests {
         assert!(
             totals.by_server["supabase"].raw_bytes > totals.by_server["supabase"].measured_bytes
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn record_run_usage_tracks_folded_child_bytes_in_server_and_daily_totals() {
+        let tmp = std::env::temp_dir().join(format!("mcphub-run-usage-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let path = tmp.join("client-usage-stats.json");
+
+        let mut tracker = UsageTracker::new(path, "s1".to_string());
+        tracker.record_run();
+        tracker.record_run_calls(4);
+        tracker.record_run_usage(200, 12_000, 50.0, 3_000.0);
+        tracker.flush();
+
+        let (totals, _) = tracker.read_shared_totals();
+        let run_srv = &totals.by_server[RUN_USAGE_KEY];
+        assert_eq!(run_srv.calls, 1);
+        assert_eq!(run_srv.raw_bytes, 12_000);
+        assert_eq!(run_srv.measured_bytes, 200);
+        let savings = shaping_savings(run_srv.raw_bytes, run_srv.measured_bytes);
+        assert_eq!(savings["savedBytes"], 11_800);
+        let today = today_utc();
+        let day_run = &totals.by_day[&today].servers[RUN_USAGE_KEY];
+        assert_eq!(day_run.raw_tokens, 3_000.0);
+        assert_eq!(day_run.tokens, 50.0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
