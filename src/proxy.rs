@@ -5948,7 +5948,8 @@ fn pinned_argument_keys(args: &serde_json::Value) -> HashSet<String> {
 /// s'il faut refuser. Sûr : un seul candidat par nom inconnu, candidat absent des arguments
 /// reçus, jamais deux noms vers le même candidat, aucun candidat épinglé par le projet de
 /// l'appelant, et soit l'outil est déclaré en lecture seule (`readOnlyHint: true`), soit chaque
-/// renommage est une écriture strictement équivalente (casse/séparateurs : `projectId` → `project_id`).
+/// renommage est une écriture strictement équivalente (casse/séparateurs : `projectId` → `project_id`)
+/// ou un synonyme descriptif (`type` → `kind`, voir [`DESCRIPTIVE_FAMILIES`]).
 fn safe_renames(
     candidates: &[(String, Vec<String>)],
     arguments: &serde_json::Value,
@@ -5965,7 +5966,7 @@ fn safe_renames(
             return None;
         };
         let same_spelling = argument_key(name) == argument_key(target);
-        if read_only_hint != Some(true) && !same_spelling {
+        if read_only_hint != Some(true) && !same_spelling && !describes_the_same(name, target) {
             return None;
         }
         if received.contains_key(target)
@@ -5977,6 +5978,21 @@ fn safe_renames(
         renames.push((name.clone(), target.clone()));
     }
     Some(renames)
+}
+
+/// Familles de synonymes qui qualifient ce qu'on écrit sans choisir où on l'écrit : les
+/// renommer reste sûr sur un outil qui écrit (`add_memory` reçoit `type` pour `kind`). Les
+/// familles qui désignent une cible (`path`, `project`, `id`) n'y sont pas : une écriture partie
+/// au mauvais endroit ne se rattrape pas.
+const DESCRIPTIVE_FAMILIES: &[&[&str]] = &[&["kind", "type", "memory_type", "category"]];
+
+/// Vrai si `name` et `target` sont deux noms d'une même famille descriptive.
+fn describes_the_same(name: &str, target: &str) -> bool {
+    let (name, target) = (argument_key(name), argument_key(target));
+    DESCRIPTIVE_FAMILIES.iter().any(|family| {
+        family.iter().any(|entry| argument_key(entry) == name)
+            && family.iter().any(|entry| argument_key(entry) == target)
+    })
 }
 
 /// Applique les renommages : chaque valeur passe sous le nom que le schéma déclare.
@@ -6799,6 +6815,44 @@ mod tests {
             closest_argument("cat", &accepted(&["cap", "car"])),
             names(&["cap", "car"])
         );
+    }
+
+    #[test]
+    fn un_synonyme_descriptif_est_renomme_meme_sur_un_outil_qui_ecrit() {
+        let none = HashSet::new();
+        let args = json!({ "content": "x", "type": "fact" });
+        for hint in [None, Some(false)] {
+            assert_eq!(
+                safe_renames(
+                    &[("type".to_string(), vec!["kind".to_string()])],
+                    &args,
+                    hint,
+                    &none
+                ),
+                Some(vec![("type".to_string(), "kind".to_string())])
+            );
+            // Un nom qui désigne une cible reste refusé sur un outil qui écrit.
+            assert!(safe_renames(
+                &[("path".to_string(), vec!["project".to_string()])],
+                &json!({ "path": "/x" }),
+                hint,
+                &none
+            )
+            .is_none());
+        }
+        // Le schéma le donne comme seul candidat, comme pour MemoryPilot `add_memory`.
+        let accepted: Vec<String> = ["content", "kind", "project", "tags"]
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+        for name in ["type", "category", "memory_type"] {
+            assert_eq!(
+                closest_argument(name, &accepted),
+                vec!["kind".to_string()],
+                "{name}"
+            );
+        }
+        assert!(!describes_the_same("title", "kind"));
     }
 
     #[test]
