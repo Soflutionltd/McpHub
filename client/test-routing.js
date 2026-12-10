@@ -12,7 +12,7 @@ import { clientTarget } from './test-target.js';
 // The routing table as the client tells it, word for word (ROUTING_LEAD and ROUTING_TEXT_LIMIT
 // in src/native_client/routing.rs, whose unit tests cover the builder itself).
 const routingLead =
-  'Servers connected through McpHub, called with mcphub_call. When one covers the task, use it instead of a built-in web tool or a CLI. If none seems to, run mcphub_search before concluding that a capability is missing.';
+  'Servers connected through McpHub, called with mcphub_call. When one covers the task, use it instead of a built-in web, browser, or computer-use tool or a CLI. If none seems to, run mcphub_search before concluding that a capability is missing.';
 const routingTextLimit = 2000;
 
 const bytes = (text) => Buffer.byteLength(text);

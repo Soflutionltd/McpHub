@@ -9,13 +9,16 @@ use serde_json::Value;
 /// Claude Code truncates server instructions and tool descriptions at 2048 bytes.
 pub const ROUTING_TEXT_LIMIT: usize = 2000;
 
+/// Clients without Claude Code's 2048-byte cap (such as Cursor) can carry the full routing table.
+pub const EXTENDED_ROUTING_TEXT_LIMIT: usize = 4000;
+
 /// Maximum length of a server `intent` line (matches `src/routing.rs`).
 pub const INTENT_MAX_CHARS: usize = 100;
 
 /// Maximum tool names appended to each described server when budget permits.
 pub const TOOL_NAMES_PER_SERVER: usize = 5;
 
-pub const ROUTING_LEAD: &str = "Servers connected through McpHub, called with mcphub_call. When one covers the task, use it instead of a built-in web tool or a CLI. If none seems to, run mcphub_search before concluding that a capability is missing.";
+pub const ROUTING_LEAD: &str = "Servers connected through McpHub, called with mcphub_call. When one covers the task, use it instead of a built-in web, browser, or computer-use tool or a CLI. If none seems to, run mcphub_search before concluding that a capability is missing.";
 
 pub const ROUTING_TOOL_NAME: &str = "mcphub_call";
 
@@ -44,19 +47,31 @@ struct Entry {
     shown: usize,
 }
 
-fn most_called_index(entries: &[Entry]) -> usize {
-    let mut best = 0usize;
+fn least_called_index(entries: &[Entry]) -> usize {
+    let mut victim = 0usize;
     for idx in 1..entries.len() {
         let candidate = &entries[idx];
-        let current = &entries[best];
-        if candidate.calls > current.calls
+        let current = &entries[victim];
+        if candidate.calls < current.calls
             || (candidate.calls == current.calls
-                && by_name(&candidate.name, &current.name) == Ordering::Less)
+                && by_name(&candidate.name, &current.name) == Ordering::Greater)
         {
-            best = idx;
+            victim = idx;
         }
     }
-    best
+    victim
+}
+
+pub fn routing_text_limit_for(client_name: Option<&str>) -> usize {
+    const CURSOR_PREFIX: &str = "cursor";
+    let is_cursor = client_name
+        .and_then(|name| name.get(..CURSOR_PREFIX.len()))
+        .is_some_and(|start| start.eq_ignore_ascii_case(CURSOR_PREFIX));
+    if is_cursor {
+        EXTENDED_ROUTING_TEXT_LIMIT
+    } else {
+        ROUTING_TEXT_LIMIT
+    }
 }
 
 fn tools_note(entry: &Entry) -> String {
@@ -144,12 +159,12 @@ pub fn build_routing_table(servers: &[RoutingServer], budget: usize) -> String {
 
     while render(&described, &named, left).len() > budget {
         if !described.is_empty() {
-            let idx = most_called_index(&described);
+            let idx = least_called_index(&described);
             let removed = described.remove(idx);
             named.push(removed);
             named.sort_by(|a, b| by_name(&a.name, &b.name));
         } else if !named.is_empty() {
-            let idx = most_called_index(&named);
+            let idx = least_called_index(&named);
             named.remove(idx);
             left += 1;
         } else {
@@ -157,9 +172,17 @@ pub fn build_routing_table(servers: &[RoutingServer], budget: usize) -> String {
         }
     }
 
+    // Share remaining budget for tool names, prioritizing most-called servers first.
+    let mut tool_order: Vec<usize> = (0..described.len()).collect();
+    tool_order.sort_by(|&a, &b| {
+        described[b]
+            .calls
+            .cmp(&described[a].calls)
+            .then_with(|| by_name(&described[a].name, &described[b].name))
+    });
     loop {
         let mut grew = false;
-        for idx in 0..described.len() {
+        for &idx in &tool_order {
             if described[idx].shown >= described[idx].tools.len() {
                 continue;
             }
@@ -308,19 +331,20 @@ mod tests {
             format!("{ROUTING_LEAD}\nConnected: github, stripe.")
         );
 
-        // One byte short -> most-called server (`supabase`) drops its intent line first.
+        // One byte short -> least-called server (`Exa`) drops its intent line first,
+        // preserving high-usage servers such as `supabase`.
         assert_eq!(
             build_routing_table(&servers, whole.len() - 1),
             [
                 ROUTING_LEAD,
                 "deepcrawl: crawl a site and extract its pages",
-                "Exa: web search",
-                "Also connected: github, stripe, supabase.",
+                "supabase: Postgres databases: SQL, migrations, logs",
+                "Also connected: Exa, github, stripe.",
             ]
             .join("\n")
         );
 
-        // Equal usage -> alphabetical tiebreak (`alpha` drops before `beta`).
+        // Equal usage -> reverse alphabetical tiebreak (`beta` drops before `alpha`).
         let equal_budget = [
             ROUTING_LEAD,
             "alpha: first of the two servers here",
@@ -339,13 +363,13 @@ mod tests {
             ),
             [
                 ROUTING_LEAD,
-                "beta: second of the two servers here",
-                "Also connected: alpha.",
+                "alpha: first of the two servers here",
+                "Also connected: beta.",
             ]
             .join("\n")
         );
 
-        // Many servers -> excess dropped most-called first, with count note.
+        // Many servers -> excess dropped least-called first, with count note.
         let many: Vec<_> = (0..60)
             .map(|idx| srv(&format!("server-{idx:02}"), None, idx as u64, &[]))
             .collect();
@@ -479,8 +503,8 @@ mod tests {
     // Ported from client/test-routing.js (the pure builder part), assertions the tests above did
     // not carry over yet.
     #[test]
-    fn builder_keeps_least_called_names_and_shares_tool_names_within_budget() {
-        // Names that do not fit leave the list most called first: the ones kept are the least
+    fn builder_keeps_most_called_names_and_shares_tool_names_within_budget() {
+        // Names that do not fit leave the list least called first: the ones kept are the most
         // called, in order.
         let many: Vec<_> = (0..60)
             .map(|idx| srv(&format!("server-{idx:02}"), None, idx as u64, &[]))
@@ -491,8 +515,40 @@ mod tests {
             .filter(|s| tight.contains(&s.name))
             .map(|s| s.name.as_str())
             .collect();
-        let expected: Vec<&str> = many[..kept.len()].iter().map(|s| s.name.as_str()).collect();
+        let expected: Vec<&str> = many[many.len() - kept.len()..]
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
         assert_eq!(kept, expected, "{tight}");
+
+        // Extended limit applies to Cursor clients while Claude Code / unknown clients stay at 2000.
+        assert_eq!(routing_text_limit_for(Some("cursor-vscode")), EXTENDED_ROUTING_TEXT_LIMIT);
+        assert_eq!(routing_text_limit_for(Some("Cursor")), EXTENDED_ROUTING_TEXT_LIMIT);
+        assert_eq!(routing_text_limit_for(Some("claude-code")), ROUTING_TEXT_LIMIT);
+        assert_eq!(routing_text_limit_for(Some("claude-ai")), ROUTING_TEXT_LIMIT);
+        assert_eq!(routing_text_limit_for(None), ROUTING_TEXT_LIMIT);
+
+        // Higher-call server receives tool names before a lower-call server that sorts earlier.
+        let prioritized = [
+            srv("alpha", Some("Rare tool"), 0, &["alpha_run"]),
+            srv("rocketwright", Some("Browser"), 500, &["fl_open"]),
+        ];
+        let bare_prio = [
+            ROUTING_LEAD,
+            "alpha: Rare tool",
+            "rocketwright: Browser",
+        ]
+        .join("\n");
+        let with_rw_tool = [
+            ROUTING_LEAD,
+            "alpha: Rare tool",
+            "rocketwright: Browser (tools: fl_open)",
+        ]
+        .join("\n");
+        assert_eq!(
+            build_routing_table(&prioritized, bare_prio.len() + " (tools: fl_open)".len()),
+            with_rw_tool
+        );
 
         assert_eq!(TOOL_NAMES_PER_SERVER, 5);
         assert_eq!(INTENT_MAX_CHARS, 100);

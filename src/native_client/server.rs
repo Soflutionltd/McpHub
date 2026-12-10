@@ -37,7 +37,8 @@ use crate::native_client::memory::{
 use crate::native_client::pending::PendingCallStore;
 use crate::native_client::projects::{inside_workspace, server_key, ProjectConfig, ProjectsState};
 use crate::native_client::routing::{
-    append_routing_to_call_description, build_routing_table, RoutingServer, ROUTING_TEXT_LIMIT,
+    append_routing_to_call_description, build_routing_table, routing_text_limit_for, RoutingServer,
+    ROUTING_TEXT_LIMIT,
     ROUTING_TOOL_NAME,
 };
 use crate::native_client::shaping::{
@@ -232,18 +233,18 @@ impl NativeClientServer {
             .starts_with("claude-code")
     }
 
-    fn routing_table_beside(&self, text: &str) -> String {
+    fn routing_table_beside(&self, text: &str, client_name: Option<&str>) -> String {
         let overhead = text.len() + "\n\n".len();
-        let budget = ROUTING_TEXT_LIMIT.saturating_sub(overhead);
+        let budget = routing_text_limit_for(client_name).saturating_sub(overhead);
         build_routing_table(&self.ctx.routing_entries, budget)
     }
 
-    fn hub_instructions_with(&self, notice: Option<&str>) -> String {
+    fn hub_instructions_with(&self, notice: Option<&str>, client_name: Option<&str>) -> String {
         let advice = match notice {
             Some(n) if !n.is_empty() => format!("{HUB_INSTRUCTIONS} {n}"),
             _ => HUB_INSTRUCTIONS.to_string(),
         };
-        let table = self.routing_table_beside(&advice);
+        let table = self.routing_table_beside(&advice, client_name);
         if table.is_empty() {
             advice
         } else {
@@ -267,7 +268,7 @@ impl NativeClientServer {
                 .build()
         };
         let notice = skills_notice(&self.ctx.agents_directory, client_name);
-        let instructions = self.hub_instructions_with(notice.as_deref());
+        let instructions = self.hub_instructions_with(notice.as_deref(), client_name);
         ServerConfig::new(capabilities)
             .with_server_info(Implementation::new(HUB_SERVER_NAME, "1.4.0"))
             .with_instructions(instructions)
@@ -1821,7 +1822,7 @@ impl ServerHandler for NativeClientServer {
                 let desc = tool.description.as_deref().unwrap_or("");
                 let updated = append_routing_to_call_description(
                     desc,
-                    |text| self.routing_table_beside(text),
+                    |text| self.routing_table_beside(text, name_opt),
                     name_opt,
                 );
                 tool.description = Some(updated.into());
