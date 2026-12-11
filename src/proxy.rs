@@ -20,6 +20,9 @@ use crate::search::{IndexedTool, SearchEngine};
 use crate::tenant::{CallOrigin, Context, Route};
 use crate::untrusted;
 
+mod execution;
+use execution::{Presentation, ToolReply};
+
 tokio::task_local! {
     /// Profil du client à l'origine de la requête en cours (ex. /mcp/cursor).
     static REQUEST_PROFILE: Option<String>;
@@ -198,7 +201,7 @@ impl GlobalMetrics {
         elapsed: u64,
         error: Option<String>,
         boost: bool,
-    ) -> bool {
+    ) -> Option<String> {
         self.total_requests += 1;
         let server = self.servers.entry(process_key.to_owned()).or_default();
         server.call_count += 1;
@@ -215,10 +218,14 @@ impl GlobalMetrics {
             .or_default()
             .record_call(elapsed, failed);
         if boost && !failed {
-            *self.tool_calls.entry(key).or_insert(0) += 1;
-            return true;
+            if let Some(count) = self.tool_calls.get_mut(&key) {
+                *count += 1;
+            } else {
+                self.tool_calls.insert(key.clone(), 1);
+            }
+            return Some(key);
         }
-        false
+        None
     }
 
     pub fn new() -> Self {
@@ -784,20 +791,16 @@ impl ProxyServer {
         // l'instance du tenant le cas échéant.
         let server = route.server();
         // Toujours partir de la définition EN DIRECT : le serveur est démarré (ou réveillé)
-        // avant le contrôle, donc épinglé et analysé avant que l'appel parte. Démarrer un
-        // serveur déjà actif ne coûte qu'un verrou.
-        let live = self.child_manager.start_server(route.key()).await;
-        let (tool_def, live_block) = match &live {
-            Ok(tools) => match tools.iter().find(|t| t.name == tool) {
-                Some(def) => (Some(def.clone()), None),
-                None => (
-                    None,
-                    Some(format!(
-                        "outil '{}' non annonce par le serveur (verifier le nom avec mcphub_search)",
-                        tool
-                    )),
-                ),
-            },
+        // avant le contrôle, donc épinglé et analysé avant que l'appel parte.
+        let (tool_def, live_block) = match self.child_manager.live_tool(route.key(), tool).await {
+            Ok(Some(def)) => (Some(def), None),
+            Ok(None) => (
+                None,
+                Some(format!(
+                    "outil '{}' non annonce par le serveur (verifier le nom avec mcphub_search)",
+                    tool
+                )),
+            ),
             Err(e) => (None, Some(format!("serveur indisponible : {}", e))),
         };
         let reason = live_block.or_else(|| {
@@ -3944,7 +3947,7 @@ impl ProxyServer {
     async fn handle_execute_in(
         &self,
         id: Option<serde_json::Value>,
-        args: serde_json::Value,
+        mut args: serde_json::Value,
         ctx: Context,
     ) -> JsonRpcResponse {
         let named_tool = match args.get("tool").and_then(|v| v.as_str()) {
@@ -3968,9 +3971,9 @@ impl ProxyServer {
         };
 
         let arguments = args
-            .get("arguments")
-            .cloned()
-            .unwrap_or(serde_json::json!({}));
+            .get_mut("arguments")
+            .map(serde_json::Value::take)
+            .unwrap_or_else(|| serde_json::json!({}));
         // Résultat d'un appel long : relu par le compte qui l'a lancé, tenant compris.
         if server.eq_ignore_ascii_case("mcphub") && tool == "job_result" {
             return self
@@ -4010,7 +4013,8 @@ impl ProxyServer {
         }
         // Nom mal tapé (`supabaze`) : jamais exécuté sous un autre nom (les règles du projet ont
         // été vérifiées sur le nom reçu) ; le serveur proche est seulement suggéré.
-        if self.child_manager.resolve_name(&server).await.is_none() {
+        let resolved = self.child_manager.resolve_name(&server).await;
+        if resolved.is_none() {
             // Seulement un serveur que ce contexte peut utiliser : un compte client ne doit
             // pas découvrir par approximation un serveur qui ne lui est pas ouvert.
             let open = self.tenants.open_servers();
@@ -4040,11 +4044,7 @@ impl ProxyServer {
             }
         }
         // Cloisonnement des tenants : décidé avant tout le reste, sur le nom canonique.
-        let canonical = self
-            .child_manager
-            .resolve_name(&server)
-            .await
-            .unwrap_or_else(|| server.clone());
+        let canonical = resolved.unwrap_or_else(|| server.clone());
         let route = match self.route_call(&ctx, &canonical).await {
             Ok(route) => route,
             Err(reason) => {
@@ -4059,12 +4059,17 @@ impl ProxyServer {
             .unwrap_or(false);
         let (indexed_server_name, cache_settings) = {
             let config = self.config.lock().await;
-            let configured_server_names: Vec<String> = config.servers.keys().cloned().collect();
-            (
-                resolve_server_name(&server, &configured_server_names)
-                    .unwrap_or_else(|| server.clone()),
-                config.response_cache.clone(),
-            )
+            let indexed = if config.servers.contains_key(&canonical) {
+                canonical.clone()
+            } else {
+                config
+                    .servers
+                    .keys()
+                    .find(|name| server_matches_filter(name, &server))
+                    .cloned()
+                    .unwrap_or_else(|| server.clone())
+            };
+            (indexed, config.response_cache.clone())
         };
         // La durée suit la config en cours (rechargée à chaud).
         self.response_cache.set_ttl_secs(cache_settings.ttl_secs);
@@ -4301,11 +4306,7 @@ impl ProxyServer {
         // Le contrôle et l'appel portent sur le même nom canonique, celui que le
         // gestionnaire de processus utilisera réellement (pas de contournement par la casse,
         // les tirets ou les underscores).
-        let server = self
-            .child_manager
-            .resolve_name(&server)
-            .await
-            .unwrap_or(server);
+        let server = canonical;
         let (gate_decision, gate_policy) = match self
             .policy_gate(
                 &id,
@@ -4335,9 +4336,6 @@ impl ProxyServer {
             }),
             coerced_arguments: (!coerced.is_empty())
                 .then(|| coerced.iter().map(|c| c.argument.clone()).collect()),
-            agent: call_agent(),
-            // L'entrée finale est écrite depuis une autre tâche : le client y est noté ici.
-            remote_client: remote_client_label(),
             ..Default::default()
         };
 
@@ -4451,105 +4449,31 @@ impl ProxyServer {
             }
         }
 
-        // Avant et après : une lecture lancée pendant l'écriture ne doit pas survivre à celle-ci.
-        if mutating {
-            self.response_cache.invalidate_server(&process_key);
-        }
-        let start_time = Instant::now();
-        // L'appel tourne dans sa propre tâche, suivie jusqu'au bout quoi qu'il arrive au client
-        // (annulation, délai) : cache invalidé après une écriture, métriques et audit final.
-        // Au-delà de `deferAfterSecs`, l'agent reçoit un numéro et relit le résultat ensuite.
         let defer_after = self.config.lock().await.defer_after_secs;
-        let tenant = CALL_TENANT.try_with(|t| t.clone()).ok().flatten();
-        let follow: Arc<std::sync::Mutex<Follow>> =
-            Arc::new(std::sync::Mutex::new(Follow::default()));
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        {
-            let manager = self.child_manager.clone();
-            let (key, name, args) = (process_key.clone(), tool.clone(), arguments.clone());
-            let root = crate::child::call_root();
-            let session = crate::child::call_session();
-            let call = tokio::spawn(crate::child::CALL_ROOT.scope(
-                root,
-                crate::child::CALL_SESSION.scope(session, async move {
-                    manager.call_tool(&key, &name, args).await
-                }),
-            ));
-            let tracker = CallTracker {
-                audit: self.audit.clone(),
-                config: self.config.clone(),
-                cache: self.response_cache.clone(),
-                metrics: self.metrics.clone(),
-                usage_writer: self.usage_writer.clone(),
-                process_key: process_key.clone(),
+        let delivery = self
+            .execute_authorized(
+                &process_key,
+                arguments.clone(),
+                audit_base,
                 mutating,
-                tenant: tenant.clone(),
-                base: audit_base.clone(),
-                started: start_time,
-                follow: follow.clone(),
-            };
-            tokio::spawn(async move {
-                let res = joined_result(call.await, &tracker.base.server, &tracker.base.tool);
-                tracker.finish(&res).await;
-                let _ = done_tx.send(res);
-            });
-        }
-        let waited = if defer_after == 0 {
-            Some(done_rx.await)
-        } else {
-            tokio::time::timeout(std::time::Duration::from_secs(defer_after), done_rx)
-                .await
-                .ok()
-        };
+                Presentation::Discover {
+                    untrusted: tool_untrusted,
+                    defer_after,
+                },
+            )
+            .await;
         self.record_execute_route(execute_strategy).await;
-        let res = match waited {
-            Some(Ok(res)) => res,
-            Some(Err(_)) => Err(format!(
-                "{} {}/{} : suivi de l'appel interrompu dans McpHub ; verifier s'il a eu lieu avant de relancer",
-                crate::child::UNKNOWN_OUTCOME,
-                server,
-                tool
-            )),
-            None => {
-                let finished = {
-                    let mut state = follow.lock().unwrap_or_else(|e| e.into_inner());
-                    match state.done.take() {
-                        Some(res) => Ok(res),
-                        None => {
-                            let handle = crate::jobs::register(crate::jobs::NewJob {
-                                tenant: tenant.clone(),
-                                server: server.clone(),
-                                tool: tool.clone(),
-                                process_key: process_key.clone(),
-                                untrusted: tool_untrusted,
-                            });
-                            state.handle = Some(handle.clone());
-                            Err(handle)
-                        }
-                    }
-                };
-                match finished {
-                    // Terminé à l'instant : réponse normale.
-                    Ok(res) => res,
-                    Err(handle) => {
-                        self.record_audit(AuditEntry {
-                            status: "deferred",
-                            duration_ms: Some(start_time.elapsed().as_millis() as u64),
-                            ..audit_base
-                        })
-                        .await;
-                        let reply =
-                            crate::jobs::running_value(&handle, &server, &tool, defer_after);
-                        return JsonRpcResponse::success(
-                            id,
-                            with_argument_notes(
-                                serde_json::json!({ "content": [{ "type": "text", "text": reply.to_string() }] }),
-                                rename_note.as_deref(),
-                                coerce_note.as_deref(),
-                            ),
-                        );
-                    }
-                }
+        let res = match delivery {
+            ToolReply::Complete(res) => res,
+            ToolReply::Deferred(reply) => {
+                return JsonRpcResponse::success(
+                    id,
+                    with_argument_notes(
+                        serde_json::json!({ "content": [{ "type": "text", "text": reply.to_string() }] }),
+                        rename_note.as_deref(),
+                        coerce_note.as_deref(),
+                    ),
+                )
             }
         };
 
@@ -4774,37 +4698,28 @@ impl ProxyServer {
             PolicyGate::Proceed { decision, policy } => (decision, policy),
             PolicyGate::Respond(response) => return response,
         };
-        let audit_arguments = arguments.clone();
-
-        let start_time = Instant::now();
-        let res = self.child_manager.call_tool(server, tool, arguments).await;
-        if !ResponseCache::is_cacheable(tool) {
-            self.response_cache.invalidate_server(server);
-        }
-        let elapsed = start_time.elapsed().as_millis() as u64;
-
-        self.record_audit(AuditEntry {
-            renamed_arguments: None,
-            coerced_arguments: None,
+        let base = AuditEntry {
             server: server.to_string(),
             tool: tool.to_string(),
             mode: "passthrough",
             decision: gate_decision,
             policy: gate_policy,
-            status: audit_status(&res),
-            duration_ms: Some(elapsed),
-            arguments: Some(audit_arguments),
-            error: audit_error(&res),
-            tenant: None,
-            agent: None,
-            remote_client: None,
-        })
-        .await;
-
-        self.metrics
-            .lock()
+            arguments: Some(arguments.clone()),
+            ..Default::default()
+        };
+        let res = match self
+            .execute_authorized(
+                server,
+                arguments,
+                base,
+                !ResponseCache::is_cacheable(tool),
+                Presentation::Passthrough,
+            )
             .await
-            .record_outcome(server, tool, elapsed, audit_error(&res), false);
+        {
+            ToolReply::Complete(res) => res,
+            ToolReply::Deferred(reply) => return JsonRpcResponse::success(id, reply),
+        };
 
         match res {
             Ok(result) => {
@@ -5127,69 +5042,6 @@ fn audit_status(res: &Result<serde_json::Value, String>) -> &'static str {
         Err(e) => failure_status(e),
         Ok(v) if v.get("isError").and_then(|b| b.as_bool()).unwrap_or(false) => "tool_error",
         Ok(_) => "ok",
-    }
-}
-
-/// Suivi d'un appel : son numéro s'il a été différé, sinon son résultat s'il vient de finir.
-#[derive(Default)]
-struct Follow {
-    handle: Option<String>,
-    done: Option<Result<serde_json::Value, String>>,
-}
-
-/// Ce que la tâche de suivi fait à la fin de l'appel, que le client attende encore ou non.
-struct CallTracker {
-    audit: Arc<AuditLogger>,
-    config: Arc<Mutex<ProxyConfig>>,
-    cache: Arc<ResponseCache>,
-    metrics: Arc<Mutex<GlobalMetrics>>,
-    usage_writer: Arc<crate::metrics::UsageWriter>,
-    process_key: String,
-    mutating: bool,
-    tenant: Option<String>,
-    base: AuditEntry,
-    started: Instant,
-    follow: Arc<std::sync::Mutex<Follow>>,
-}
-
-impl CallTracker {
-    async fn finish(self, res: &Result<serde_json::Value, String>) {
-        // Avant et après : une lecture lancée pendant l'écriture ne doit pas survivre à celle-ci.
-        if self.mutating {
-            self.cache.invalidate_server(&self.process_key);
-        }
-        let elapsed = self.started.elapsed().as_millis() as u64;
-        let error = audit_error(res);
-        let usage_snapshot = {
-            let mut m = self.metrics.lock().await;
-            m.record_outcome(
-                &self.process_key,
-                &self.base.tool,
-                elapsed,
-                error.clone(),
-                true,
-            )
-            .then(|| m.tool_calls.clone())
-        };
-        if let Some(snapshot) = usage_snapshot {
-            self.usage_writer.schedule(snapshot);
-        }
-        let cfg = self.config.lock().await.audit.clone();
-        self.audit.record(
-            &cfg,
-            AuditEntry {
-                status: audit_status(res),
-                duration_ms: Some(elapsed),
-                error,
-                tenant: self.tenant.clone(),
-                ..self.base.clone()
-            },
-        );
-        let mut state = self.follow.lock().unwrap_or_else(|e| e.into_inner());
-        match &state.handle {
-            Some(handle) => crate::jobs::finish(handle, res.clone()),
-            None => state.done = Some(res.clone()),
-        }
     }
 }
 
@@ -5757,13 +5609,13 @@ fn indexed_tools_from_servers(servers: &HashMap<String, Vec<ToolDef>>) -> Vec<In
             // Pas de revue ici : le cache peut être périmé. Seules les définitions annoncées
             // en direct (démarrage d'un serveur) mettent à jour les épingles.
             let tools = crate::toolguard::present_tools(&server_name, raw_tools);
-            for tool in &tools {
+            for tool in tools {
                 all_tools.push(IndexedTool {
                     name: format!("{}__{}", server_name, tool.name),
                     original_name: tool.name.clone(),
                     server_name: server_name.clone(),
                     description: tool.description.clone(),
-                    tool_def: tool.clone(),
+                    tool_def: tool,
                     untrusted_output: false,
                 });
             }
@@ -6793,7 +6645,9 @@ mod tests {
             let success = audit_status(&response) == "ok";
             for (server, boost) in [("direct", false), ("discovery", true)] {
                 assert_eq!(
-                    metrics.record_outcome(server, "read", 3, audit_error(&response), boost),
+                    metrics
+                        .record_outcome(server, "read", 3, audit_error(&response), boost)
+                        .is_some(),
                     success && boost
                 );
             }

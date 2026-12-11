@@ -19,6 +19,8 @@ pub use crate::config::ServerConfig;
 use crate::protocol::ToolDef;
 use crate::redaction::redact_text;
 
+mod pressure;
+
 /// Préfixe d'une erreur où la requête n'a jamais atteint le serveur : la relancer est sans risque.
 pub const NOT_SENT: &str = "[non transmis]";
 
@@ -765,14 +767,41 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// Immutable snapshot: the index and definitions are always replaced together.
+struct LiveTools {
+    definitions: Vec<ToolDef>,
+    by_name: HashMap<String, usize>,
+}
+
+impl LiveTools {
+    fn new(definitions: Vec<ToolDef>) -> Self {
+        let mut by_name = HashMap::with_capacity(definitions.len());
+        for (index, tool) in definitions.iter().enumerate() {
+            // Preserve the first match of the original linear lookup, even across pages.
+            by_name.entry(tool.name.clone()).or_insert(index);
+        }
+        Self {
+            definitions,
+            by_name,
+        }
+    }
+
+    fn get(&self, name: &str) -> Option<&ToolDef> {
+        self.by_name
+            .get(name)
+            .map(|&index| &self.definitions[index])
+    }
+}
+
 struct ServerPool {
     procs: Vec<Arc<Instance>>,
     handles: Vec<KillHandle>,
     /// Outils annoncés, relus quand le serveur signale un changement (`tools/list_changed`).
-    tools: std::sync::Mutex<Vec<ToolDef>>,
+    tools: std::sync::Mutex<Arc<LiveTools>>,
     request_timeout_secs: u64,
     next_idx: AtomicUsize,
     last_used_ms: AtomicU64,
+    hot_until_ms: AtomicU64,
     /// `idleTimeout` du serveur, None = le délai des réglages.
     idle_timeout: Option<crate::config::IdleTimeout>,
     /// Conversations qui ont appelé ce serveur et dont il attend d'apprendre la fin.
@@ -780,7 +809,7 @@ struct ServerPool {
 }
 
 impl ServerPool {
-    fn tools(&self) -> Vec<ToolDef> {
+    fn tools(&self) -> Arc<LiveTools> {
         self.tools
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -839,6 +868,21 @@ impl ServerPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(id)
+    }
+
+    fn has_sessions(&self) -> bool {
+        !self
+            .sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+    }
+
+    fn process_groups(&self) -> impl Iterator<Item = u32> + '_ {
+        self.handles.iter().filter_map(|handle| match handle {
+            KillHandle::Pid(pid) => Some(*pid),
+            KillHandle::Remote(_) => None,
+        })
     }
 
     /// Une instance au moins a déclaré garder un état en mémoire.
@@ -1410,10 +1454,17 @@ impl ChildManager {
     async fn remove_if_idle(&self, name: &str, pool: &Arc<ServerPool>, timeout: Duration) -> bool {
         let mut pools = self.pools.lock().await;
         match pools.get(name) {
+            // Only the table and this reaper may own the pool. An exchange that has
+            // acquired its pool but has not yet incremented in_flight also protects it.
             Some(current)
-                if Arc::ptr_eq(current, pool) && !pool.busy() && pool.idle_for() > timeout =>
+                if Arc::ptr_eq(current, pool)
+                    && Arc::strong_count(pool) == 2
+                    && !pool.busy()
+                    && pool.idle_for() > timeout
+                    && self.kept_alive(name, pool).is_none() =>
             {
                 pools.remove(name);
+                self.bump_epoch();
                 true
             }
             _ => false,
@@ -1434,14 +1485,17 @@ impl ChildManager {
             return name.to_string();
         };
         let mut configs = self.configs.lock().await;
-        let Some(config) = configs.get(name).cloned() else {
+        let Some(config) = configs.get(name) else {
             return name.to_string();
         };
-        if is_root_instance(name) || !uses_roots(name, &config) {
+        if is_root_instance(name) || !uses_roots(name, config) {
             return name.to_string();
         }
         let key = format!("{}#{}", name, root_tag(&root));
-        configs.entry(key.clone()).or_insert(config);
+        if !configs.contains_key(&key) {
+            let instance = config.clone();
+            configs.insert(key.clone(), instance);
+        }
         key
     }
 
@@ -1450,26 +1504,55 @@ impl ChildManager {
     pub async fn refresh_tools(&self, name: &str) -> Option<Result<Vec<ToolDef>, String>> {
         let pool = self.pool(name).await?;
         let proc = pool.pick();
+        let _in_flight = InFlight::enter(&proc.in_flight);
         let result = list_tools(&proc, name, pool.request_timeout_secs).await;
-        if let Ok(tools) = &result {
+        Some(result.map(|definitions| {
+            let tools = Arc::new(LiveTools::new(definitions));
             *pool
                 .tools
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = tools.clone();
-        }
-        Some(result)
+            tools.definitions.clone()
+        }))
     }
 
+    /// Only callers that explicitly request the entire owned list pay for a copy.
     pub async fn start_server(&self, name: &str) -> Result<Vec<ToolDef>, String> {
-        let name_resolved = self
+        Ok(self.start_pool(name).await?.tools().definitions.clone())
+    }
+
+    async fn tool_server(&self, name: &str) -> Result<String, String> {
+        let resolved = self
             .resolve_internal(name)
             .await
             .ok_or_else(|| format!("Unknown server: {}", name))?;
-        let name = name_resolved.as_str();
+        Ok(self.root_instance(&resolved).await)
+    }
 
+    /// Check the actual tenant/project instance, not a persisted discovery snapshot.
+    pub async fn live_tool(&self, name: &str, tool: &str) -> Result<Option<ToolDef>, String> {
+        let resolved = self.tool_server(name).await?;
+        Ok(self
+            .ensure_pool(&resolved)
+            .await?
+            .tools()
+            .get(tool)
+            .cloned())
+    }
+
+    async fn start_pool(&self, name: &str) -> Result<Arc<ServerPool>, String> {
+        let resolved = self
+            .resolve_internal(name)
+            .await
+            .ok_or_else(|| format!("Unknown server: {}", name))?;
+        self.ensure_pool(&resolved).await
+    }
+
+    /// The caller has already resolved the exact process name.
+    async fn ensure_pool(&self, name: &str) -> Result<Arc<ServerPool>, String> {
         if let Some(pool) = self.pool(name).await {
             pool.touch();
-            return Ok(pool.tools());
+            return Ok(pool);
         }
 
         let gate = {
@@ -1479,7 +1562,7 @@ impl ChildManager {
         let mut last_failure = gate.lock().await;
         if let Some(pool) = self.pool(name).await {
             pool.touch();
-            return Ok(pool.tools());
+            return Ok(pool);
         }
         if let Some((at, error)) = last_failure.as_ref() {
             if at.elapsed() < START_FAILURE_MEMORY {
@@ -1508,9 +1591,9 @@ impl ChildManager {
             }
 
             match self.try_start_pool(name).await {
-                Ok(tools) => {
+                Ok(pool) => {
                     *last_failure = None;
-                    return Ok(tools);
+                    return Ok(pool);
                 }
                 Err(e) => {
                     last_error = e;
@@ -1540,7 +1623,7 @@ impl ChildManager {
         Err(error)
     }
 
-    async fn try_start_pool(&self, name: &str) -> Result<Vec<ToolDef>, String> {
+    async fn try_start_pool(&self, name: &str) -> Result<Arc<ServerPool>, String> {
         let config = {
             let configs = self.configs.lock().await;
             configs
@@ -1579,10 +1662,11 @@ impl ChildManager {
         let pool = Arc::new(ServerPool {
             procs,
             handles,
-            tools: std::sync::Mutex::new(first_tools.clone()),
+            tools: std::sync::Mutex::new(Arc::new(LiveTools::new(first_tools))),
             request_timeout_secs,
             next_idx: AtomicUsize::new(0),
             last_used_ms: AtomicU64::new(now_ms()),
+            hot_until_ms: AtomicU64::new(0),
             idle_timeout: config.idle_timeout,
             sessions: std::sync::Mutex::new(HashSet::new()),
         });
@@ -1600,13 +1684,16 @@ impl ChildManager {
                     name
                 ));
             }
-            self.pools.lock().await.insert(name.to_string(), pool)
+            self.pools
+                .lock()
+                .await
+                .insert(name.to_string(), pool.clone())
         };
         if let Some(previous) = previous {
             previous.kill_now().await;
         }
 
-        Ok(first_tools)
+        Ok(pool)
     }
 
     /// Un échange sur une instance du pool, sous une seule échéance qui couvre aussi
@@ -1621,6 +1708,7 @@ impl ChildManager {
         let instance = pool.pick();
         let _in_flight = InFlight::enter(&instance.in_flight);
         if method == "tools/call" {
+            pool.note_tool_use(now_ms());
             if let Some(root) = call_root() {
                 instance.note_root(&root).await;
             }
@@ -1663,15 +1751,7 @@ impl ChildManager {
 
     /// Démarre le serveur s'il ne tourne pas et dit s'il a déclaré l'extension des skills.
     pub async fn offers_skills(&self, server_name: &str) -> Result<bool, String> {
-        self.start_server(server_name).await?;
-        let resolved = self
-            .resolve_internal(server_name)
-            .await
-            .ok_or_else(|| format!("Unknown server: {}", server_name))?;
-        let pool = self
-            .pool(&resolved)
-            .await
-            .ok_or_else(|| format!("Server not running: {}", server_name))?;
+        let pool = self.start_pool(server_name).await?;
         Ok(pool
             .procs
             .iter()
@@ -1704,11 +1784,7 @@ impl ChildManager {
                     server_name, e
                 );
                 self.discard(server_name, &pool).await;
-                self.start_server(server_name).await?;
-                let pool = self
-                    .pool(server_name)
-                    .await
-                    .ok_or_else(|| format!("Server not running: {}", server_name))?;
+                let pool = self.ensure_pool(server_name).await?;
                 self.exchange(&pool, method, arguments)
                     .await
                     .map_err(CallError::into_message)
@@ -1725,14 +1801,10 @@ impl ChildManager {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
-        let resolved = self
-            .resolve_internal(server_name)
-            .await
-            .ok_or_else(|| format!("Unknown server: {}", server_name))?;
-        let resolved = self.root_instance(&resolved).await;
+        let resolved = self.tool_server(server_name).await?;
         let server_name = resolved.as_str();
 
-        self.start_server(server_name).await?;
+        let pool = self.ensure_pool(server_name).await?;
         // Le processus servi (instance de dossier ou de tenant) a pu démarrer à l'instant et
         // annoncer une autre définition que celle contrôlée par le proxy : re-contrôle avant
         // l'envoi, toujours.
@@ -1744,10 +1816,6 @@ impl ChildManager {
                 reason
             ));
         }
-        let pool = self
-            .pool(server_name)
-            .await
-            .ok_or_else(|| format!("Server not running: {}", server_name))?;
         let mut params = serde_json::json!({ "name": tool_name, "arguments": arguments });
         let (remote, sandbox) = {
             let configs = self.configs.lock().await;
@@ -1760,8 +1828,9 @@ impl ChildManager {
         if let Some(meta) = call_meta(remote) {
             params["_meta"] = meta;
         }
-        if let Some(session) = call_session().filter(|_| !remote) {
-            pool.note_session(&session);
+        let session = call_session().filter(|_| !remote);
+        if let Some(session) = &session {
+            pool.note_session(session);
         }
 
         let outcome = match self.exchange(&pool, "tools/call", params.clone()).await {
@@ -1772,7 +1841,7 @@ impl ChildManager {
                     server_name, e
                 );
                 self.discard(server_name, &pool).await;
-                self.start_server(server_name).await?;
+                let pool = self.ensure_pool(server_name).await?;
                 // Le serveur relancé a pu changer ses définitions : re-contrôle avant l'envoi.
                 if let Some(reason) = crate::toolguard::quarantined(pin_key(server_name), tool_name)
                 {
@@ -1781,10 +1850,9 @@ impl ChildManager {
                         server_name, tool_name, reason
                     ));
                 }
-                let pool = self
-                    .pool(server_name)
-                    .await
-                    .ok_or_else(|| format!("Server not running: {}", server_name))?;
+                if let Some(session) = &session {
+                    pool.note_session(session);
+                }
                 self.exchange(&pool, "tools/call", params)
                     .await
                     .map_err(|e| self.describe_tool_error(server_name, tool_name, e))
@@ -1849,17 +1917,7 @@ impl ChildManager {
             .lock()
             .await
             .iter()
-            .map(|(name, pool)| {
-                let groups = pool
-                    .handles
-                    .iter()
-                    .filter_map(|h| match h {
-                        KillHandle::Pid(pid) => Some(*pid),
-                        KillHandle::Remote(_) => None,
-                    })
-                    .collect();
-                (name.clone(), groups)
-            })
+            .map(|(name, pool)| (name.clone(), pool.process_groups().collect()))
             .collect()
     }
 
@@ -1953,6 +2011,7 @@ impl ChildManager {
             Some(IdleTimeout::AfterSecs(_)) => None,
             None if self.kept_warm(name) => Some("preloaded"),
             None if pool.holds_state() => Some("holds state"),
+            None if pool.has_sessions() => Some("active session"),
             None => None,
         }
     }
@@ -1981,6 +2040,9 @@ impl ChildManager {
                 pool.kill_now().await;
                 eprintln!("[McpHub][INFO] Idle-stopped server: {}", name);
             }
+        }
+        if let Some(pressure) = crate::resources::memory_pressure() {
+            self.reap_under_pressure(pressure).await;
         }
     }
 
@@ -2051,8 +2113,7 @@ impl ChildManager {
             self.discard(name, &pool).await;
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
-        let tools = self.start_server(name).await?;
-        Ok(tools.len())
+        Ok(self.start_pool(name).await?.tools().definitions.len())
     }
 }
 
@@ -2267,11 +2328,12 @@ async fn list_tools(
             Some(c) => serde_json::json!({ "cursor": c }),
             None => serde_json::json!({}),
         };
-        let tools_result = send_request(proc, "tools/list", params, request_timeout_secs).await?;
-        if let Some(arr) = tools_result.get("tools").and_then(|v| v.as_array()) {
+        let mut tools_result =
+            send_request(proc, "tools/list", params, request_timeout_secs).await?;
+        if let Some(serde_json::Value::Array(arr)) = tools_result.get_mut("tools") {
             for t in arr {
                 // Un outil mal formé n'empêche plus de lire les autres.
-                match serde_json::from_value::<ToolDef>(t.clone()) {
+                match serde_json::from_value::<ToolDef>(t.take()) {
                     Ok(def) => tools.push(def),
                     Err(e) => eprintln!(
                         "[McpHub][WARN] {} : outil ignore (definition invalide : {})",
@@ -2815,6 +2877,10 @@ done
         let timeout = Duration::from_millis(1);
         // Contrôle passé (inactif, pas occupé), puis un appel entre avant le retrait.
         assert!(pool.idle_for() > timeout && !pool.busy());
+        // A caller already owns the pool, but has not picked an instance yet.
+        let reserved = manager.pool("course").await.unwrap();
+        assert!(!manager.remove_if_idle("course", &pool, timeout).await);
+        drop(reserved);
         let instance = pool.pick();
         let call = InFlight::enter(&instance.in_flight);
         assert!(!manager.remove_if_idle("course", &pool, timeout).await);
@@ -2835,6 +2901,95 @@ done
         tokio::time::sleep(Duration::from_millis(5)).await;
         assert!(manager.remove_if_idle("course", &pool, timeout).await);
         pool.kill_now().await;
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn pression_memoire_prefere_le_gros_pool_froid_et_limite_les_arrets() {
+        let mut heavy = fake_config(&fake_dir("pressure-heavy"), &[], 10);
+        heavy.pool = 3;
+        let manager = ChildManager::new(
+            HashMap::from([
+                ("heavy".into(), heavy),
+                (
+                    "small".into(),
+                    fake_config(&fake_dir("pressure-small"), &[], 10),
+                ),
+            ]),
+            300_000,
+            10,
+        );
+        for name in ["heavy", "small"] {
+            manager.start_server(name).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        manager
+            .reap_under_pressure(crate::resources::MemoryPressure::Critical)
+            .await;
+        assert!(
+            manager.is_running("heavy").await,
+            "too recent even under critical pressure"
+        );
+        let epoch = manager.epoch();
+        manager.trim_cold(Duration::ZERO, 1).await;
+        assert!(!manager.is_running("heavy").await);
+        assert!(manager.is_running("small").await);
+        assert_eq!(manager.epoch(), epoch + 1);
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn pression_memoire_epargne_etat_sessions_activite_et_reglages() {
+        use crate::config::IdleTimeout;
+        let names = [
+            "held", "session", "warm", "never", "explicit", "busy", "frequent",
+        ];
+        let mut configs = HashMap::new();
+        for name in names {
+            let mut config = fake_config(&fake_dir(&format!("pressure-{name}")), &[], 10);
+            match name {
+                "never" => config.idle_timeout = Some(IdleTimeout::Never),
+                "explicit" => config.idle_timeout = Some(IdleTimeout::AfterSecs(3600)),
+                "session" => {
+                    config.env.insert("FAKE_SESSION_EVENTS".into(), "1".into());
+                }
+                _ => {}
+            }
+            configs.insert(name.into(), config);
+        }
+        let manager = ChildManager::new(configs, 300_000, 10);
+        manager.set_keep_warm(["warm".into()]);
+        for name in names {
+            manager.start_server(name).await.unwrap();
+        }
+        manager
+            .call_tool("held", "hold", serde_json::json!({}))
+            .await
+            .unwrap();
+        manager
+            .pool("held")
+            .await
+            .unwrap()
+            .hot_until_ms
+            .store(0, Ordering::Relaxed);
+        let instance = manager.pool("busy").await.unwrap().pick();
+        let _call = InFlight::enter(&instance.in_flight);
+        {
+            let pool = manager.pool("frequent").await.unwrap();
+            let now = now_ms();
+            for _ in 0..20 {
+                pool.note_tool_use(now);
+            }
+            assert_eq!(pool.hot_until_ms.load(Ordering::Relaxed), now + 300_000);
+            pool.note_tool_use(now + 400_000);
+            assert_eq!(pool.hot_until_ms.load(Ordering::Relaxed), now + 430_000);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        manager.trim_cold(Duration::ZERO, names.len()).await;
+        for name in names {
+            assert!(manager.is_running(name).await, "{name} was evicted");
+        }
+        drop(_call);
         manager.stop_all().await;
     }
 
@@ -3001,9 +3156,15 @@ done
                 .await
                 .unwrap();
         }
+        assert_eq!(
+            manager.kept_alive_reason("oui").await,
+            Some("active session")
+        );
+        assert_eq!(manager.kept_alive_reason("non").await, None);
         // Une conversation que ces serveurs n'ont jamais vue : rien n'est envoyé.
         manager.session_closed(&session("conv-autre")).await;
         manager.session_closed(&session("conv-1")).await;
+        assert_eq!(manager.kept_alive_reason("oui").await, None);
         let closed = wait_lines(&dir_asks.join("closed"), 1).await;
         assert!(
             closed[0].contains(r#""method":"notifications/com.soflution.mcphub/session/closed","params":{"client":"claude-code","id":"conv-1"}"#),
@@ -3484,6 +3645,23 @@ done
         let manager = started(&dir, "fake-outils", 10);
         let mut changes = subscribe_tools_changed();
         assert_eq!(manager.start_server("fake-outils").await.unwrap().len(), 3);
+        let pool = manager.pool("fake-outils").await.unwrap();
+        let before = pool.tools();
+        assert!(manager
+            .live_tool("FAKE_OUTILS", "extra")
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            manager
+                .live_tool("fake-outils", "read_x")
+                .await
+                .unwrap()
+                .unwrap()
+                .name,
+            "read_x"
+        );
+        assert!(Arc::ptr_eq(&before, &pool.tools()));
         // Le démarrage seul fait comparer le catalogue aux outils annoncés (serveur mis à jour sur
         // place), sans annonce du serveur.
         // Le canal est commun au processus : les serveurs des autres tests s'y annoncent aussi.
@@ -3509,7 +3687,15 @@ done
             .await
             .unwrap();
         next_for(&mut changes, "fake-outils").await;
+        assert!(Arc::ptr_eq(&before, &pool.tools()));
         let tools = manager.refresh_tools("fake-outils").await.unwrap().unwrap();
+        assert!(!Arc::ptr_eq(&before, &pool.tools()));
+        assert!(before.get("extra").is_none());
+        assert!(manager
+            .live_tool("fake-outils", "extra")
+            .await
+            .unwrap()
+            .is_some());
         assert!(
             tools.iter().any(|t| t.name == "extra"),
             "outil ajoute non relu"
@@ -3645,6 +3831,22 @@ done
         // Le serveur a demandé son dossier : chaque projet a désormais son propre processus,
         // dont le dossier ne change jamais (deux conversations en parallèle ne s'emmêlent pas).
         let before = lines(&dir.join("pids")).len();
+        // Only newly started instances advertise the extra tool. The policy lookup
+        // must target the same project instance as the next call.
+        std::fs::write(dir.join("grown"), "").unwrap();
+        assert!(manager
+            .live_tool("fake-racines", "extra")
+            .await
+            .unwrap()
+            .is_none());
+        let project_tool = CALL_ROOT
+            .scope(
+                Some(PathBuf::from("/tmp/Mon projet")),
+                manager.live_tool("fake-racines", "extra"),
+            )
+            .await
+            .unwrap();
+        assert!(project_tool.is_some());
         call(Some("/tmp/Mon projet")).await;
         call(Some("/tmp/autre")).await;
         call(Some("/tmp/Mon projet")).await;

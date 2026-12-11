@@ -9,3 +9,7 @@ description = "Transport-independent MCP catalog, search, execution and cache pr
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "sync", "test-util"] }

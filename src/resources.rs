@@ -2,11 +2,99 @@
 //! (its whole process group: `npx` and its `node`, or the browser a crawler opens) and the McpHub
 //! client each agent conversation starts (one process per conversation of Claude Code, Claude, Cursor).
 //!
-//! Read from `ps` at each request: nothing is sampled in the background, so the counter costs
-//! nothing while nobody looks at it. `%cpu` is the share of one core over the last moments, as
-//! `ps` reports it.
+//! The dashboard reads `ps` on demand. Under memory pressure the reaper separately reads
+//! only group IDs and resident sizes, never command lines. No continuous process sampler.
+//! `%cpu` is the share of one core over the last moments, as `ps` reports it.
 
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MemoryPressure {
+    Warning,
+    Critical,
+}
+
+#[cfg(target_os = "macos")]
+fn pressure_level() -> Option<libc::c_int> {
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of_val(&level);
+    // SAFETY: read-only sysctl with a NUL-terminated name and an int-sized output buffer.
+    let status = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            std::ptr::from_mut(&mut level).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (status == 0 && size == std::mem::size_of_val(&level)).then_some(level)
+}
+
+/// Unknown or unavailable signals never trigger early eviction. These are the macOS
+/// DISPATCH_MEMORYPRESSURE levels, not a guess based on the amount of free memory.
+pub(crate) fn memory_pressure() -> Option<MemoryPressure> {
+    #[cfg(target_os = "macos")]
+    let level = pressure_level();
+    #[cfg(not(target_os = "macos"))]
+    let level: Option<i32> = None;
+    match level {
+        Some(2) => Some(MemoryPressure::Warning),
+        Some(4) => Some(MemoryPressure::Critical),
+        _ => None,
+    }
+}
+
+fn sum_groups(out: &str, groups: &HashSet<u32>) -> HashMap<u32, u64> {
+    let mut totals = HashMap::new();
+    for line in out.lines() {
+        let mut columns = line.split_whitespace();
+        let Some(group) = columns.next().and_then(|value| value.parse::<u32>().ok()) else {
+            continue;
+        };
+        if !groups.contains(&group) {
+            continue;
+        }
+        if let Some(rss) = columns.next().and_then(|value| value.parse::<u64>().ok()) {
+            *totals.entry(group).or_default() += rss;
+        }
+    }
+    totals
+}
+
+/// Each local instance leads its own process group. One bounded read for all leader PIDs,
+/// in KiB, including descendants in the same group. Missing groups have no entry.
+pub async fn rss_by_group_kb(pids: &[u32]) -> Result<HashMap<u32, u64>, String> {
+    if pids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    if cfg!(windows) {
+        return Err("process group RSS requires Unix ps".into());
+    }
+    let out = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("/bin/ps")
+            .args(["-A", "-o", "pgid=,rss="])
+            .env("LC_ALL", "C")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| "ps timed out reading process group RSS".to_string())?
+    .map_err(|error| format!("ps could not run: {error}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "ps failed reading process group RSS: {}",
+            out.status
+        ));
+    }
+    Ok(sum_groups(
+        &String::from_utf8_lossy(&out.stdout),
+        &pids.iter().copied().collect(),
+    ))
+}
 
 /// One line of `ps`.
 #[derive(Debug, Clone, PartialEq)]
@@ -216,6 +304,25 @@ pub async fn current(servers: &[(String, Vec<u32>)]) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_rss_counts_descendants_once_and_ignores_other_groups() {
+        let sample = "  42   100\n42 200\n77 10\n42 invalid\n98 1024\n";
+        assert_eq!(
+            sum_groups(sample, &HashSet::from([42, 42, 77, 13])),
+            HashMap::from([(42, 300), (77, 10)])
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn group_rss_reads_the_current_group() {
+        // SAFETY: getpgrp has no arguments or memory requirements.
+        let group = unsafe { libc::getpgrp() } as u32;
+        let rss = rss_by_group_kb(&[group]).await.unwrap();
+        assert!(rss[&group] > 0);
+        assert!(rss_by_group_kb(&[]).await.unwrap().is_empty());
+    }
 
     #[test]
     fn elapsed_times_of_ps_read_in_seconds() {

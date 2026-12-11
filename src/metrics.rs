@@ -159,12 +159,22 @@ impl UsageWriter {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Retient le dernier état et programme une écriture dans `interval` s'il n'y en a pas
-    /// déjà une en attente.
-    pub fn schedule(self: &Arc<Self>, snapshot: HashMap<String, u64>) {
+    /// The first success of a burst snapshots all routing counters. While
+    /// pending, only the counter just changed needs replacing. Callers hold
+    /// the metrics lock so two updates cannot arrive in reverse order.
+    pub fn schedule(self: &Arc<Self>, snapshot: &HashMap<String, u64>, changed: &str) {
         {
             let mut state = self.state();
-            state.pending = Some(snapshot);
+            if let Some(pending) = state.pending.as_mut() {
+                let count = snapshot[changed];
+                if let Some(previous) = pending.get_mut(changed) {
+                    *previous = count;
+                } else {
+                    pending.insert(changed.to_string(), count);
+                }
+            } else {
+                state.pending = Some(snapshot.clone());
+            }
             if state.flush_scheduled {
                 return;
             }
@@ -350,7 +360,7 @@ mod tests {
         let (dir, path) = temp_stats("burst");
         let writer = Arc::new(UsageWriter::new(path.clone(), Duration::from_millis(150)));
         for n in 1..=20u64 {
-            writer.schedule(HashMap::from([("s__get_x".to_string(), n)]));
+            writer.schedule(&HashMap::from([("s__get_x".to_string(), n)]), "s__get_x");
         }
         assert_eq!(writer.writes(), 0, "rien n'est ecrit pendant la rafale");
         assert!(!path.exists());
@@ -364,12 +374,27 @@ mod tests {
         // Ecriture atomique : aucun fichier temporaire ne reste a cote.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         // Une nouvelle rafale apres l'intervalle donne une nouvelle ecriture, pas plus.
-        writer.schedule(HashMap::from([("s__get_x".to_string(), 21)]));
-        writer.schedule(HashMap::from([("s__get_x".to_string(), 22)]));
+        writer.schedule(&HashMap::from([("s__get_x".to_string(), 21)]), "s__get_x");
+        writer.schedule(&HashMap::from([("s__get_x".to_string(), 22)]), "s__get_x");
         tokio::time::sleep(Duration::from_millis(600)).await;
         assert_eq!(writer.writes(), 2);
         assert_eq!(read_stats(&path)["s__get_x"], 22);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn burst_keeps_prior_counts_and_new_keys() {
+        let (dir, path) = temp_stats("many-tools");
+        let writer = Arc::new(UsageWriter::new(path.clone(), Duration::from_secs(3600)));
+        let mut counts = HashMap::from([("s__a".into(), 12), ("s__b".into(), 1)]);
+        writer.schedule(&counts, "s__b");
+        counts.insert("s__c".into(), 1);
+        writer.schedule(&counts, "s__c");
+        counts.insert("s__a".into(), 13);
+        writer.schedule(&counts, "s__a");
+        writer.flush();
+        assert_eq!(read_stats(&path), counts);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -379,7 +404,7 @@ mod tests {
         writer.flush();
         assert_eq!(writer.writes(), 0, "rien en attente : rien d'ecrit");
         assert!(!path.exists());
-        writer.schedule(HashMap::from([("s__get_x".to_string(), 3)]));
+        writer.schedule(&HashMap::from([("s__get_x".to_string(), 3)]), "s__get_x");
         assert!(!path.exists(), "l'ecriture differee n'a pas encore eu lieu");
         writer.flush();
         assert_eq!(writer.writes(), 1);

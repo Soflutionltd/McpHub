@@ -3,11 +3,28 @@ use crate::proxy::{infer_discover_server_filter, DiscoverFilterSource};
 use crate::search::{IndexedTool, SearchEngine};
 use std::time::Instant;
 
+async fn server_memory(manager: &crate::child::ChildManager, name: &str) -> String {
+    let groups = manager.process_groups().await;
+    let Some((_, pids)) = groups.iter().find(|(server, _)| server == name) else {
+        return "stopped".into();
+    };
+    if pids.is_empty() {
+        return "remote".into();
+    }
+    match crate::resources::rss_by_group_kb(pids).await {
+        Ok(sizes) if sizes.len() == pids.len() => {
+            format!("{:.1} MiB", sizes.values().sum::<u64>() as f64 / 1024.0)
+        }
+        Ok(_) => "incomplete".into(),
+        Err(reason) => format!("unavailable: {reason}"),
+    }
+}
+
 pub async fn run() {
     let config = auto_detect();
     println!(
         "{:<15} | {:<10} | {:<10} | {:<8} | {:<8}",
-        "Server", "Start", "Ping", "Tools", "RAM"
+        "Server", "Start", "Ping", "Tools", "RSS"
     );
     println!(
         "{:-<15}-|-{:-<10}-|-{:-<10}-|-{:-<8}-|-{:-<8}",
@@ -30,16 +47,17 @@ pub async fn run() {
 
         if let Ok(tools) = tools_res {
             let ping_start = Instant::now();
-            let _ = manager
+            let ping = manager
                 .call_method(&name, "ping", serde_json::json!({}))
                 .await;
-            let ping_duration = ping_start.elapsed().as_millis();
-
-            // Placeholder for RAM since accurate process tree measuring is complex in Rust without sysinfo crate
-            let ram = "N/A";
+            let ping_duration = match ping {
+                Ok(_) => format!("{:.2}ms", ping_start.elapsed().as_secs_f64() * 1000.0),
+                Err(_) => "FAILED".into(),
+            };
+            let ram = server_memory(&manager, &name).await;
 
             println!(
-                "{:<15} | {:<8}ms | {:<8}ms | {:<8} | {:<8}",
+                "{:<15} | {:<8}ms | {:<10} | {:<8} | {:<8}",
                 name,
                 start_duration,
                 ping_duration,

@@ -1,0 +1,107 @@
+//! Common post-authorization path. Discovery (including HTTP, batch and
+//! Code Mode) and passthrough keep their own wire formats and permissions.
+use super::{
+    audit_error, audit_status, call_agent, joined_result, remote_client_label, AuditEntry,
+    ProxyServer, CALL_TENANT,
+};
+use mcphub_core::execution::{execute, Delivery, WriteFence};
+use serde_json::Value;
+use std::time::{Duration, Instant};
+
+pub(super) enum Presentation {
+    Discover { untrusted: bool, defer_after: u64 },
+    Passthrough,
+}
+
+pub(super) enum ToolReply {
+    Complete(Result<Value, String>),
+    Deferred(Value),
+}
+
+impl ProxyServer {
+    pub(super) async fn execute_authorized(
+        &self,
+        process_key: &str,
+        arguments: Value,
+        mut base: AuditEntry,
+        mutating: bool,
+        presentation: Presentation,
+    ) -> ToolReply {
+        let started = Instant::now();
+        let (defer_after, untrusted, boost) = match presentation {
+            Presentation::Discover {
+                defer_after,
+                untrusted,
+            } => (defer_after, untrusted, true),
+            Presentation::Passthrough => (0, false, false),
+        };
+        let timeout = (defer_after != 0).then(|| Duration::from_secs(defer_after));
+        // Task locals must be captured before spawning, including for callers
+        // that time out or disconnect while an operation is still running.
+        base.agent = call_agent();
+        base.remote_client = remote_client_label();
+        base.tenant = CALL_TENANT.try_with(|t| t.clone()).ok().flatten();
+        let server = base.server.clone();
+        let tool = base.tool.clone();
+        let key = process_key.to_owned();
+        let name = tool.clone();
+        let manager = self.child_manager.clone();
+        let call = crate::child::CALL_ROOT.scope(
+            crate::child::call_root(),
+            crate::child::CALL_SESSION.scope(crate::child::call_session(), async move {
+                manager.call_tool(&key, &name, arguments).await
+            }),
+        );
+        let key = process_key.to_owned();
+        let fence = mutating.then(|| WriteFence::begin(self.response_cache.clone(), key.clone()));
+        let audit = self.audit.clone();
+        let config = self.config.clone();
+        let metrics = self.metrics.clone();
+        let usage = self.usage_writer.clone();
+        let mut final_entry = base.clone();
+        let delivery = execute(call, fence, timeout, move |joined, elapsed| async move {
+            let outcome = joined_result(joined, &final_entry.server, &final_entry.tool);
+            let elapsed = elapsed.as_millis() as u64;
+            final_entry.status = audit_status(&outcome);
+            final_entry.duration_ms = Some(elapsed);
+            final_entry.error = audit_error(&outcome);
+            {
+                let mut metrics = metrics.lock().await;
+                if let Some(changed) = metrics.record_outcome(
+                    &key,
+                    &final_entry.tool,
+                    elapsed,
+                    final_entry.error.clone(),
+                    boost,
+                ) {
+                    usage.schedule(&metrics.tool_calls, &changed);
+                }
+            }
+            let settings = config.lock().await.audit.clone();
+            audit.record(&settings, final_entry);
+            outcome
+        })
+        .await;
+
+        match delivery {
+            Delivery::Ready(joined) => ToolReply::Complete(joined_result(joined, &server, &tool)),
+            Delivery::Deferred(pending) => {
+                let handle = crate::jobs::register(crate::jobs::NewJob {
+                    tenant: base.tenant.clone(),
+                    server: server.clone(),
+                    tool: tool.clone(),
+                    process_key: process_key.to_owned(),
+                    untrusted,
+                });
+                let reply = crate::jobs::running_value(&handle, &server, &tool, defer_after);
+                tokio::spawn(async move {
+                    crate::jobs::finish(&handle, joined_result(pending.await, &server, &tool));
+                });
+                base.status = "deferred";
+                base.duration_ms = Some(started.elapsed().as_millis() as u64);
+                self.record_audit(base).await;
+                ToolReply::Deferred(reply)
+            }
+        }
+    }
+}
