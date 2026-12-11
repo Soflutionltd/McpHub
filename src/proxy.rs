@@ -4436,13 +4436,6 @@ impl ProxyServer {
                 config.defer_after_secs,
             )
         };
-        let shareable = cache_ttl.is_some()
-            && opted_in
-            && gate_decision == "allow"
-            && confirmation_token.is_none()
-            && shared_reads::safe_read(&tool, &live)
-            && self.stateless_instance(&server, &process_key).await;
-        let cache_ttl = cache_ttl.filter(|_| !opted_in || shareable);
         let scoped_args = cache_ttl.map(|_| {
             let mut scoped = shared_reads::scoped_args(&audit_base, &arguments, media_profile);
             scoped["project"] = serde_json::json!(project_digest);
@@ -4455,7 +4448,7 @@ impl ProxyServer {
         // Cache, processus et métriques : par instance (`serveur@tenant`), jamais partagés
         // entre McpHub et un tenant.
         // Relevée avant l'appel : une écriture concurrente la fait avancer.
-        let cache_generation = if shareable && bypass_cache {
+        let cache_generation = if cache_ttl.is_some() && bypass_cache {
             self.response_cache.begin_refresh(&process_key)
         } else {
             self.response_cache.generation(&process_key)
@@ -4552,9 +4545,17 @@ impl ProxyServer {
             }
         }
 
+        // A cache hit needs no in-flight reader. The stricter checks for
+        // sharing a live exchange never disable an explicitly configured cache.
+        let shareable = cache_read_ttl.is_some()
+            && opted_in
+            && gate_decision == "allow"
+            && confirmation_token.is_none()
+            && shared_reads::safe_read(&tool, &live)
+            && self.stateless_instance(&server, &process_key).await;
         let shared_read = scoped_args
             .as_ref()
-            .filter(|_| shareable && !bypass_cache)
+            .filter(|_| shareable)
             .map(|scoped| {
                 shared_reads::ReadKey::new(&process_key, &tool, scoped, epoch, cache_generation)
             });

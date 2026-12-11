@@ -423,6 +423,23 @@ mod tests {
         })
         .await
         .unwrap();
+        // A forced idle policy disallows joining live requests, but does
+        // not revoke the ordinary cache policy for this read.
+        hub.config
+            .lock()
+            .await
+            .servers
+            .get_mut("fixture")
+            .unwrap()
+            .idle_timeout = Some(crate::config::IdleTimeout::Never);
+        assert!(!hub.stateless_instance("fixture", "fixture").await);
+        hub.response_cache.invalidate_server("fixture");
+        let miss = read(14, false).await.unwrap().result.unwrap();
+        assert_eq!(miss["content"][0]["text"], "5");
+        let hit = read(15, false).await.unwrap().result.unwrap();
+        assert_eq!(hit["_cache"]["hit"], true);
+        assert_eq!(hit["content"][0]["text"], "5");
+        assert_eq!(hub.metrics.lock().await.tools["fixture__get_page"].calls, 5);
         hub.child_manager.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }
