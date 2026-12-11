@@ -21,6 +21,15 @@ use crate::tenant::{CallOrigin, Context, Route};
 use crate::untrusted;
 
 mod execution;
+mod project_gate;
+
+struct AuthorizedTool {
+    decision: &'static str,
+    policy: String,
+    live: ToolDef,
+    project_digest: Option<[u8; 32]>,
+}
+mod shared_reads;
 use execution::{Presentation, ToolReply};
 
 tokio::task_local! {
@@ -140,7 +149,7 @@ pub fn is_remote_call() -> bool {
     REMOTE_CLIENT.try_with(|c| c.is_some()).unwrap_or(false)
 }
 
-fn remote_client_label() -> Option<String> {
+pub(crate) fn remote_client_label() -> Option<String> {
     REMOTE_CLIENT.try_with(|c| c.clone()).ok().flatten()
 }
 
@@ -422,12 +431,14 @@ fn short_cooldown_reason(text: &str) -> String {
 }
 
 pub struct ProxyServer {
+    projects: Arc<project_gate::ProjectGate>,
     config: Arc<Mutex<ProxyConfig>>,
     child_manager: Arc<ChildManager>,
     search_engine: Arc<Mutex<SearchEngine>>,
     pub metrics: Arc<Mutex<GlobalMetrics>>,
     catalog_refresh_in_progress: Arc<AtomicBool>,
     response_cache: Arc<ResponseCache>,
+    shared_reads: Arc<shared_reads::SharedReads>,
     /// Écriture différée de usage-stats.json (au plus une toutes les 2 secondes).
     usage_writer: Arc<crate::metrics::UsageWriter>,
     confirmations: Arc<ConfirmStore>,
@@ -494,12 +505,14 @@ impl ProxyServer {
         ));
 
         Self {
+            projects: Arc::new(project_gate::ProjectGate::local()),
             config: Arc::new(Mutex::new(config)),
             child_manager,
             search_engine: Arc::new(Mutex::new(search_engine)),
             metrics: Arc::new(Mutex::new(GlobalMetrics::new())),
             catalog_refresh_in_progress: Arc::new(AtomicBool::new(false)),
             response_cache: Arc::new(response_cache),
+            shared_reads: Arc::default(),
             usage_writer: Arc::new(crate::metrics::UsageWriter::new(
                 usage_stats_path(),
                 crate::metrics::USAGE_WRITE_INTERVAL,
@@ -785,61 +798,89 @@ impl ProxyServer {
         tool: &str,
         arguments: &serde_json::Value,
         confirmation_token: Option<&str>,
-    ) -> PolicyGate {
+    ) -> Result<AuthorizedTool, Box<JsonRpcResponse>> {
         let permissions = self.config.lock().await.permissions.clone();
         // Permissions et épinglage portent sur le serveur de base ; le processus démarré est
         // l'instance du tenant le cas échéant.
         let server = route.server();
+        let checked_project = self.projects.check(
+            server,
+            tool,
+            arguments,
+            crate::child::call_root().as_deref(),
+        );
+        let project_digest = match checked_project {
+            Ok(digest) => digest,
+            Err(reason) => {
+                self.record_audit(AuditEntry {
+                    server: server.to_owned(),
+                    tool: tool.to_owned(),
+                    mode,
+                    decision: "deny",
+                    status: "blocked",
+                    policy: "project".into(),
+                    ..Default::default()
+                })
+                .await;
+                let message = if is_remote_call() {
+                    "Refused by local project policy".to_string()
+                } else {
+                    reason
+                };
+                return Err(Box::new(JsonRpcResponse::error_with_data(
+                    id.clone(),
+                    -32001,
+                    message,
+                    serde_json::json!({"policy": "project"}),
+                )));
+            }
+        };
         // Toujours partir de la définition EN DIRECT : le serveur est démarré (ou réveillé)
         // avant le contrôle, donc épinglé et analysé avant que l'appel parte.
-        let (tool_def, live_block) = match self.child_manager.live_tool(route.key(), tool).await {
-            Ok(Some(def)) => (Some(def), None),
-            Ok(None) => (
-                None,
-                Some(format!(
-                    "outil '{}' non annonce par le serveur (verifier le nom avec mcphub_search)",
-                    tool
-                )),
-            ),
-            Err(e) => (None, Some(format!("serveur indisponible : {}", e))),
-        };
-        let reason = live_block.or_else(|| {
-            crate::toolguard::block_reason(
+        let checked = match self.child_manager.live_tool(route.key(), tool).await {
+            Ok(Some(def)) => match crate::toolguard::block_reason(
                 server,
                 tool,
-                tool_def.as_ref(),
+                Some(&def),
                 current_profile().as_deref(),
-            )
-        });
-        if let Some(reason) = reason {
-            self.record_audit(AuditEntry {
-                server: server.to_string(),
-                tool: tool.to_string(),
-                mode,
-                decision: "deny",
-                status: "blocked",
-                policy: "toolguard".into(),
-                arguments: Some(arguments.clone()),
-                ..Default::default()
-            })
-            .await;
-            return PolicyGate::Respond(JsonRpcResponse::error_with_data(
-                id.clone(),
-                -32001,
-                format!("Bloque par McpHub : {}/{} : {}", server, tool, reason),
-                serde_json::json!({
-                    "server": server,
-                    "tool": tool,
-                    "policy": "toolguard",
-                    "hint": "Ne pas reessayer ni chercher a contourner : le signaler a l'utilisateur."
-                }),
-            ));
-        }
-        let declared_destructive = tool_def
-            .as_ref()
-            .map(|t| t.declared_destructive())
-            .unwrap_or(false);
-        let decision = permissions.decide_with(server, tool, declared_destructive);
+            ) {
+                Some(reason) => Err(reason),
+                None => Ok(def),
+            },
+            Ok(None) => Err(format!(
+                "outil '{}' non annonce par le serveur (verifier le nom avec mcphub_search)",
+                tool
+            )),
+            Err(e) => Err(format!("serveur indisponible : {}", e)),
+        };
+        let tool_def = match checked {
+            Ok(def) => def,
+            Err(reason) => {
+                self.record_audit(AuditEntry {
+                    server: server.to_string(),
+                    tool: tool.to_string(),
+                    mode,
+                    decision: "deny",
+                    status: "blocked",
+                    policy: "toolguard".into(),
+                    arguments: Some(arguments.clone()),
+                    ..Default::default()
+                })
+                .await;
+                return Err(Box::new(JsonRpcResponse::error_with_data(
+                    id.clone(),
+                    -32001,
+                    format!("Bloque par McpHub : {}/{} : {}", server, tool, reason),
+                    serde_json::json!({
+                        "server": server,
+                        "tool": tool,
+                        "policy": "toolguard",
+                        "hint": "Ne pas reessayer ni chercher a contourner : le signaler a l'utilisateur."
+                    }),
+                )));
+            }
+        };
+        let decision = permissions.decide_with(server, tool, tool_def.declared_destructive());
         let target = GateTarget {
             mode,
             server,
@@ -847,8 +888,18 @@ impl ProxyServer {
             tool,
             arguments,
         };
-        self.permission_gate(id, target, confirmation_token, &permissions, decision)
+        match self
+            .permission_gate(id, target, confirmation_token, &permissions, decision)
             .await
+        {
+            PolicyGate::Proceed { decision, policy } => Ok(AuthorizedTool {
+                decision,
+                policy,
+                live: tool_def,
+                project_digest,
+            }),
+            PolicyGate::Respond(response) => Err(Box::new(response)),
+        }
     }
 
     /// Outils internes qui installent et lancent un programme (`server: "mcphub"`) : une règle
@@ -1256,6 +1307,7 @@ impl ProxyServer {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(tokio::time::Duration::from_secs(60)).await;
+                crate::jobs::reap();
                 manager_reap.reap_idle().await;
             }
         });
@@ -2885,12 +2937,22 @@ impl ProxyServer {
             return JsonRpcResponse::error(
                 id,
                 -32602,
-                format!(
-                    "unknown or expired job {} (results are kept 30 minutes; if McpHub restarted meanwhile, check whether the call took effect before sending it again)",
-                    handle
-                ),
+                "Unknown or expired job in this session and workspace. Results are kept 30 minutes; verify the operation before sending it again.".to_string(),
             );
         };
+        if self.projects.check(
+            &job.server,
+            &job.tool,
+            &serde_json::Value::Null,
+            crate::child::call_root().as_deref(),
+        ) != Ok(job.project_digest)
+        {
+            return JsonRpcResponse::error(
+                id,
+                -32001,
+                "Job no longer accessible in this project".into(),
+            );
+        }
         match job.state {
             crate::jobs::JobState::Running => {
                 let reply =
@@ -4057,9 +4119,9 @@ impl ProxyServer {
             .get("bypass_cache")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let (indexed_server_name, cache_settings) = {
+        let indexed_server_name = {
             let config = self.config.lock().await;
-            let indexed = if config.servers.contains_key(&canonical) {
+            if config.servers.contains_key(&canonical) {
                 canonical.clone()
             } else {
                 config
@@ -4068,11 +4130,8 @@ impl ProxyServer {
                     .find(|name| server_matches_filter(name, &server))
                     .cloned()
                     .unwrap_or_else(|| server.clone())
-            };
-            (indexed, config.response_cache.clone())
+            }
         };
-        // La durée suit la config en cours (rechargée à chaud).
-        self.response_cache.set_ttl_secs(cache_settings.ttl_secs);
         let (tool, execute_strategy, tool_schema, tool_untrusted, read_only_hint) = {
             let engine = self.search_engine.lock().await;
             if engine.has_server(&indexed_server_name) {
@@ -4307,7 +4366,12 @@ impl ProxyServer {
         // gestionnaire de processus utilisera réellement (pas de contournement par la casse,
         // les tirets ou les underscores).
         let server = canonical;
-        let (gate_decision, gate_policy) = match self
+        let AuthorizedTool {
+            decision: gate_decision,
+            policy: gate_policy,
+            live,
+            project_digest,
+        } = match self
             .policy_gate(
                 &id,
                 "discover",
@@ -4318,8 +4382,8 @@ impl ProxyServer {
             )
             .await
         {
-            PolicyGate::Proceed { decision, policy } => (decision, policy),
-            PolicyGate::Respond(response) => return response,
+            Ok(authorized) => authorized,
+            Err(response) => return *response,
         };
         let audit_base = AuditEntry {
             server: server.clone(),
@@ -4341,27 +4405,53 @@ impl ProxyServer {
 
         // Cache hit short-circuit: only for the tools listed in settings.responseCache.tools,
         // only when caller didn't bypass. Ni readOnlyHint: true ni le nom n'y admettent un outil.
-        let cache_ttl = cache_settings.cache_ttl(&server, &tool, read_only_hint);
+        let process_key = route.key().to_string();
+        let read_only_hint = if live.declared_destructive() || read_only_hint == Some(false) {
+            Some(false)
+        } else {
+            live.read_only_hint().or(read_only_hint)
+        };
+        let (cache_ttl, opted_in, mutating, media_profile, defer_after) = {
+            let config = self.config.lock().await;
+            let settings = &config.response_cache;
+            self.response_cache.set_ttl_secs(settings.ttl_secs);
+            (
+                settings.cache_ttl(&server, &tool, read_only_hint),
+                settings.shares_stateless_reads(&server, &tool),
+                !settings.is_read(&server, &tool, read_only_hint),
+                config.media_profile.as_str(),
+                config.defer_after_secs,
+            )
+        };
+        let shareable = cache_ttl.is_some()
+            && opted_in
+            && gate_decision == "allow"
+            && confirmation_token.is_none()
+            && shared_reads::safe_read(&tool, &live)
+            && self.stateless_instance(&server, &process_key).await;
+        let cache_ttl = cache_ttl.filter(|_| !opted_in || shareable);
+        let scoped_args = cache_ttl.map(|_| {
+            let mut scoped = shared_reads::scoped_args(&audit_base, &arguments, media_profile);
+            scoped["project"] = serde_json::json!(project_digest);
+            scoped
+        });
         // `bypass_cache` saute la lecture du cache, pas son rangement : la réponse fraîche
         // remplace l'ancienne, sinon l'appel suivant resservirait celle d'avant.
         let cache_read_ttl = cache_ttl.filter(|_| !bypass_cache);
-        // Règle inchangée : tout appel qui n'est pas une lecture (par le nom, par readOnlyHint
-        // ou parce qu'il est listé) vide le cache de son serveur.
-        let mutating = !cache_settings.is_read(&server, &tool, read_only_hint);
         let epoch = self.child_manager.epoch();
         // Cache, processus et métriques : par instance (`serveur@tenant`), jamais partagés
         // entre McpHub et un tenant.
-        let process_key = route.key().to_string();
         // Relevée avant l'appel : une écriture concurrente la fait avancer.
-        let cache_generation = self.response_cache.generation(&process_key);
-        if let Some(ttl) = cache_read_ttl {
-            if let Some(hit) = self.response_cache.get_within(
-                &process_key,
-                &tool,
-                &cache_args(&arguments),
-                epoch,
-                ttl,
-            ) {
+        let cache_generation = if shareable && bypass_cache {
+            self.response_cache.begin_refresh(&process_key)
+        } else {
+            self.response_cache.generation(&process_key)
+        };
+        if let (Some(ttl), Some(scoped)) = (cache_read_ttl, &scoped_args) {
+            if let Some(hit) =
+                self.response_cache
+                    .get_within(&process_key, &tool, scoped, epoch, ttl)
+            {
                 let mut value = hit.value;
                 if let Some(obj) = value.as_object_mut() {
                     obj.insert(
@@ -4449,16 +4539,23 @@ impl ProxyServer {
             }
         }
 
-        let defer_after = self.config.lock().await.defer_after_secs;
+        let shared_read = scoped_args
+            .as_ref()
+            .filter(|_| shareable && !bypass_cache)
+            .map(|scoped| {
+                shared_reads::ReadKey::new(&process_key, &tool, scoped, epoch, cache_generation)
+            });
         let delivery = self
             .execute_authorized(
                 &process_key,
                 arguments.clone(),
                 audit_base,
                 mutating,
+                shared_read,
                 Presentation::Discover {
                     untrusted: tool_untrusted,
                     defer_after,
+                    project_digest,
                 },
             )
             .await;
@@ -4511,11 +4608,11 @@ impl ProxyServer {
                 } else {
                     self.clear_cooldown(&process_key);
                 }
-                if let Some(ttl) = cache_ttl {
+                if let (Some(ttl), Some(scoped)) = (cache_ttl, &scoped_args) {
                     self.response_cache.put_if_current(
                         &process_key,
                         &tool,
-                        &cache_args(&arguments),
+                        scoped,
                         &normalized,
                         epoch,
                         crate::response_cache::Admission {
@@ -4684,7 +4781,12 @@ impl ProxyServer {
             .as_object_mut()
             .and_then(|obj| obj.remove("_mcphub_confirmation_token"))
             .and_then(|v| v.as_str().map(String::from));
-        let (gate_decision, gate_policy) = match self
+        let AuthorizedTool {
+            decision: gate_decision,
+            policy: gate_policy,
+            live,
+            ..
+        } = match self
             .policy_gate(
                 &id,
                 "passthrough",
@@ -4695,8 +4797,8 @@ impl ProxyServer {
             )
             .await
         {
-            PolicyGate::Proceed { decision, policy } => (decision, policy),
-            PolicyGate::Respond(response) => return response,
+            Ok(authorized) => authorized,
+            Err(response) => return *response,
         };
         let base = AuditEntry {
             server: server.to_string(),
@@ -4712,7 +4814,10 @@ impl ProxyServer {
                 server,
                 arguments,
                 base,
-                !ResponseCache::is_cacheable(tool),
+                live.declared_destructive()
+                    || live.read_only_hint() == Some(false)
+                    || !ResponseCache::is_cacheable(tool),
+                None,
                 Presentation::Passthrough,
             )
             .await

@@ -958,6 +958,7 @@ dependencies = [
  "chacha20poly1305",
  "dirs",
  "futures-util",
+ "getrandom 0.4.3",
  "junction",
  "libc",
  "mcphub-core",

@@ -162,6 +162,7 @@ pub struct ServerPins {
 
 #[derive(Debug, Clone)]
 pub struct ProjectConfig {
+    pub policy_digest: [u8; 32],
     pub raw: Value,
     pub workspaces: Vec<String>,
     pub allowed_servers: Vec<String>,
@@ -306,9 +307,18 @@ impl ProjectsState {
                 .cloned()
                 .unwrap_or_default();
 
+            // Bind delayed replies to the resolved rules without retaining caller arguments.
+            use sha2::{Digest, Sha256};
+            let policy_digest = Sha256::new()
+                .chain_update(name.as_bytes())
+                .chain_update([0])
+                .chain_update(entry.to_string())
+                .finalize()
+                .into();
             parsed.push((
                 name,
                 ProjectConfig {
+                    policy_digest,
                     raw: entry,
                     workspaces,
                     allowed_servers,

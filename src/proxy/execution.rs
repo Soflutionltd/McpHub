@@ -1,5 +1,6 @@
 //! Common post-authorization path. Discovery (including HTTP, batch and
 //! Code Mode) and passthrough keep their own wire formats and permissions.
+use super::shared_reads::{ReadKey, Reader};
 use super::{
     audit_error, audit_status, call_agent, joined_result, remote_client_label, AuditEntry,
     ProxyServer, CALL_TENANT,
@@ -9,7 +10,11 @@ use serde_json::Value;
 use std::time::{Duration, Instant};
 
 pub(super) enum Presentation {
-    Discover { untrusted: bool, defer_after: u64 },
+    Discover {
+        untrusted: bool,
+        defer_after: u64,
+        project_digest: Option<[u8; 32]>,
+    },
     Passthrough,
 }
 
@@ -25,15 +30,17 @@ impl ProxyServer {
         arguments: Value,
         mut base: AuditEntry,
         mutating: bool,
+        shared_read: Option<ReadKey>,
         presentation: Presentation,
     ) -> ToolReply {
         let started = Instant::now();
-        let (defer_after, untrusted, boost) = match presentation {
+        let (defer_after, untrusted, boost, project_digest) = match presentation {
             Presentation::Discover {
                 defer_after,
                 untrusted,
-            } => (defer_after, untrusted, true),
-            Presentation::Passthrough => (0, false, false),
+                project_digest,
+            } => (defer_after, untrusted, true, project_digest),
+            Presentation::Passthrough => (0, false, false, None),
         };
         let timeout = (defer_after != 0).then(|| Duration::from_secs(defer_after));
         // Task locals must be captured before spawning, including for callers
@@ -46,10 +53,16 @@ impl ProxyServer {
         let key = process_key.to_owned();
         let name = tool.clone();
         let manager = self.child_manager.clone();
+        // Register synchronously and hand ownership directly to execute's
+        // detached task. Dropping the first request cannot cancel the exchange.
+        let reader = self
+            .shared_reads
+            .join(if mutating { None } else { shared_read });
+        let waiting = matches!(reader, Reader::Waiting(_));
         let call = crate::child::CALL_ROOT.scope(
             crate::child::call_root(),
             crate::child::CALL_SESSION.scope(crate::child::call_session(), async move {
-                manager.call_tool(&key, &name, arguments).await
+                reader.run(manager.call_tool(&key, &name, arguments)).await
             }),
         );
         let key = process_key.to_owned();
@@ -65,7 +78,7 @@ impl ProxyServer {
             final_entry.status = audit_status(&outcome);
             final_entry.duration_ms = Some(elapsed);
             final_entry.error = audit_error(&outcome);
-            {
+            if !waiting {
                 let mut metrics = metrics.lock().await;
                 if let Some(changed) = metrics.record_outcome(
                     &key,
@@ -86,13 +99,18 @@ impl ProxyServer {
         match delivery {
             Delivery::Ready(joined) => ToolReply::Complete(joined_result(joined, &server, &tool)),
             Delivery::Deferred(pending) => {
-                let handle = crate::jobs::register(crate::jobs::NewJob {
+                let Some(handle) = crate::jobs::register(crate::jobs::NewJob {
+                    project_digest,
                     tenant: base.tenant.clone(),
                     server: server.clone(),
                     tool: tool.clone(),
                     process_key: process_key.to_owned(),
                     untrusted,
-                });
+                }) else {
+                    // Out of slots or entropy: wait for the original execution.
+                    // Never issue a predictable handle or repeat the operation.
+                    return ToolReply::Complete(joined_result(pending.await, &server, &tool));
+                };
                 let reply = crate::jobs::running_value(&handle, &server, &tool, defer_after);
                 tokio::spawn(async move {
                     crate::jobs::finish(&handle, joined_result(pending.await, &server, &tool));

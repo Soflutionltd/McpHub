@@ -24,6 +24,8 @@ pub enum JobState {
 struct Job {
     /// Compte qui a lancé l'appel : seul ce compte relit le résultat.
     tenant: Option<String>,
+    owner: Owner,
+    project_digest: Option<[u8; 32]>,
     server: String,
     tool: String,
     /// Processus appelé (`serveur` ou `serveur@tenant`) : avis de jeton à la relecture.
@@ -42,18 +44,44 @@ fn jobs() -> std::sync::MutexGuard<'static, HashMap<String, Job>> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
-fn new_handle() -> String {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    // Préfixe aléatoire : un numéro d'une ancienne session du démon ne désigne rien.
-    let salt = crate::http_guard::random_token()
-        .map(|t| t[..6].to_string())
-        .unwrap_or_else(|| "000000".into());
-    format!("job-{}-{}", salt, n)
+#[derive(Debug, Clone, PartialEq)]
+struct Owner {
+    session: Option<crate::child::CallSession>,
+    workspace: Option<std::path::PathBuf>,
+    profile: Option<String>,
+    remote_client: Option<String>,
+}
+
+impl Owner {
+    fn current() -> Self {
+        Self {
+            session: crate::child::call_session(),
+            workspace: crate::child::call_root(),
+            profile: crate::proxy::current_profile(),
+            remote_client: crate::proxy::remote_client_label(),
+        }
+    }
+}
+
+fn new_handle() -> Option<String> {
+    let mut random = [0; 16];
+    getrandom::fill(&mut random).ok()?;
+    Some(format!("job-{:032x}", u128::from_le_bytes(random)))
+}
+
+fn expired(job: &Job, now: Instant) -> bool {
+    job.finished
+        .is_some_and(|at| now.duration_since(at) >= KEEP_DONE)
+}
+
+pub fn reap() {
+    let now = Instant::now();
+    jobs().retain(|_, job| !expired(job, now));
 }
 
 /// Appel encore en cours à enregistrer.
 pub struct NewJob {
+    pub project_digest: Option<[u8; 32]>,
     pub tenant: Option<String>,
     pub server: String,
     pub tool: String,
@@ -63,6 +91,7 @@ pub struct NewJob {
 
 /// État d'un appel, vu par le compte qui l'a lancé.
 pub struct JobView {
+    pub project_digest: Option<[u8; 32]>,
     pub server: String,
     pub tool: String,
     pub process_key: String,
@@ -72,11 +101,11 @@ pub struct JobView {
 }
 
 /// Enregistre un appel encore en cours ; renvoie son numéro.
-pub fn register(new: NewJob) -> String {
-    let handle = new_handle();
+pub fn register(new: NewJob) -> Option<String> {
+    let handle = new_handle()?;
     let mut table = jobs();
     let now = Instant::now();
-    table.retain(|_, j| j.finished.is_none_or(|f| now.duration_since(f) < KEEP_DONE));
+    table.retain(|_, job| !expired(job, now));
     if table.len() >= MAX_JOBS {
         // Les plus anciens terminés partent d'abord ; un appel en cours n'est jamais oublié.
         let mut done: Vec<(String, Instant)> = table
@@ -88,10 +117,15 @@ pub fn register(new: NewJob) -> String {
             table.remove(&h);
         }
     }
+    if table.len() >= MAX_JOBS || table.contains_key(&handle) {
+        return None;
+    }
     table.insert(
         handle.clone(),
         Job {
             tenant: new.tenant,
+            owner: Owner::current(),
+            project_digest: new.project_digest,
             server: new.server,
             tool: new.tool,
             process_key: new.process_key,
@@ -101,7 +135,7 @@ pub fn register(new: NewJob) -> String {
             state: JobState::Running,
         },
     );
-    handle
+    Some(handle)
 }
 
 pub fn finish(handle: &str, result: Result<serde_json::Value, String>) {
@@ -113,12 +147,17 @@ pub fn finish(handle: &str, result: Result<serde_json::Value, String>) {
 
 /// État d'un appel pour le compte qui le demande (`None` : inconnu, expiré ou d'un autre compte).
 pub fn get(handle: &str, tenant: Option<&str>) -> Option<JobView> {
-    let table = jobs();
+    let mut table = jobs();
     let job = table.get(handle)?;
-    if job.tenant.as_deref() != tenant {
+    if expired(job, Instant::now()) {
+        table.remove(handle);
+        return None;
+    }
+    if job.tenant.as_deref() != tenant || job.owner != Owner::current() {
         return None;
     }
     Some(JobView {
+        project_digest: job.project_digest,
         server: job.server.clone(),
         tool: job.tool.clone(),
         process_key: job.process_key.clone(),
@@ -147,6 +186,7 @@ mod tests {
 
     fn new_job(tenant: Option<&str>, server: &str, tool: &str) -> NewJob {
         NewJob {
+            project_digest: None,
             tenant: tenant.map(String::from),
             server: server.into(),
             tool: tool.into(),
@@ -157,7 +197,7 @@ mod tests {
 
     #[test]
     fn cycle_d_un_appel_long() {
-        let h = register(new_job(None, "depsonar", "depsonar_audit"));
+        let h = register(new_job(None, "depsonar", "depsonar_audit")).unwrap();
         assert!(h.starts_with("job-"));
         let view = get(&h, None).unwrap();
         assert_eq!(view.state, JobState::Running);
@@ -177,11 +217,46 @@ mod tests {
         assert!(text.contains("must NOT be sent again") && text.contains(&h));
     }
 
+    #[tokio::test]
+    async fn jobs_require_the_same_origin_and_expire_without_another_write() {
+        use crate::child::{CallSession, CALL_ROOT, CALL_SESSION};
+        let origin = |id: &str| {
+            Some(CallSession {
+                id: id.to_string(),
+                client: Some("test".into()),
+            })
+        };
+        let handle = CALL_SESSION
+            .scope(origin("a"), async {
+                register(new_job(Some("demo"), "s", "t")).unwrap()
+            })
+            .await;
+        assert_eq!(handle.strip_prefix("job-").unwrap().len(), 32);
+        assert!(get(&handle, Some("demo")).is_none());
+        CALL_SESSION
+            .scope(origin("b"), async {
+                assert!(get(&handle, Some("demo")).is_none());
+            })
+            .await;
+        CALL_SESSION
+            .scope(origin("a"), async {
+                CALL_ROOT
+                    .scope(Some("/other".into()), async {
+                        assert!(get(&handle, Some("demo")).is_none());
+                    })
+                    .await;
+                assert!(get(&handle, Some("demo")).is_some());
+                jobs().get_mut(&handle).unwrap().finished = Some(Instant::now() - KEEP_DONE);
+                assert!(get(&handle, Some("demo")).is_none());
+            })
+            .await;
+    }
+
     #[test]
     fn table_bornee_sans_oublier_un_appel_en_cours() {
-        let running = register(new_job(Some("borne"), "s", "t"));
+        let running = register(new_job(Some("borne"), "s", "t")).unwrap();
         for _ in 0..(MAX_JOBS + 10) {
-            let h = register(new_job(Some("borne"), "s", "t"));
+            let h = register(new_job(Some("borne"), "s", "t")).unwrap();
             finish(&h, Ok(serde_json::json!({})));
         }
         assert!(jobs().len() <= MAX_JOBS);

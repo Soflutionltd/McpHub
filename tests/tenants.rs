@@ -1482,6 +1482,38 @@ fn bibliotheque_de_services_et_diagnostic() {
 }
 
 #[test]
+fn deferred_reply_requires_the_original_project_rules() {
+    let fx = Fixture::new("long-policy");
+    let workspace = fx.root.join("sofapp");
+    let config_path = fx.hub.join("config.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&config_path).unwrap()).unwrap();
+    config["servers"]["svc"]["env"]["FAKE_SLOW"] = json!("3");
+    config["settings"]["deferAfterSecs"] = json!(1);
+    std::fs::write(config_path, config.to_string()).unwrap();
+    let mut hub = fx.start();
+    let first: Value =
+        serde_json::from_str(&hub.call("svc", Some(&workspace), None).unwrap()).unwrap();
+    assert_eq!(first["status"], "running");
+    let read = json!({
+        "name": "mcphub_call",
+        "arguments": {
+            "server": "mcphub", "tool": "job_result",
+            "arguments": {"handle": first["handle"]},
+            "_mcphub_context": {"working_dir": workspace}
+        }
+    });
+    assert!(hub.request("tools/call", read.clone())["result"].is_object());
+    let path = fx.hub.join("projects.json");
+    let mut projects: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    projects["projects"]["sofapp"]["pinnedArgs"] = json!({"svc": {"account_id": "new"}});
+    std::fs::write(path, projects.to_string()).unwrap();
+    let refused = hub.request("tools/call", read);
+    assert_eq!(refused["error"]["code"], -32001, "{refused}");
+    assert!(refused.get("result").is_none());
+    hub.finish();
+}
+
+#[test]
 fn un_appel_long_continue_et_se_relit() {
     let fx = Fixture::new("long");
     // svc met 3 s à répondre ; McpHub rend la main après 1 s.

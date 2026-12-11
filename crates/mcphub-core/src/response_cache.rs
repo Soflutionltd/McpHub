@@ -20,6 +20,8 @@
 //!   entry was stored is never served from cache.
 //! - Bounded by entry count, by size per entry and by total size (LRU eviction).
 //! - Caller can force a fresh call with `bypass_cache: true` in mcphub_call args.
+//! - Sharing an unfinished call requires an additional, per-tool assertion:
+//!   `{"server":"docs","tool":"get_page","shareStatelessReads":true}`.
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -94,6 +96,8 @@ pub struct CacheSettings {
     /// Outils désignés : clé "serveur__outil", valeur = durée propre en secondes s'il y en a
     /// une, sinon `ttl_secs` s'applique.
     pub tools: HashMap<String, Option<u64>>,
+    /// Explicit opt-in, retaining the server boundary even in names containing `__`.
+    shared_reads: HashMap<String, String>,
 }
 
 impl Default for CacheSettings {
@@ -101,13 +105,14 @@ impl Default for CacheSettings {
         Self {
             ttl_secs: DEFAULT_TTL_SECS,
             tools: HashMap::new(),
+            shared_reads: HashMap::new(),
         }
     }
 }
 
 /// Une entrée de `settings.responseCache.tools` : "serveur__outil", ou
 /// `{"server": "...", "tool": "...", "ttlSecs": 300}` (durée propre facultative).
-fn listed_tool(item: &Value) -> Result<(String, Option<u64>), String> {
+fn listed_tool(item: &Value) -> Result<(String, Option<u64>, Option<String>), String> {
     let invalid = || {
         format!(
             "settings.responseCache.tools : {} n'est ni \"serveur__outil\" ni {{\"server\", \"tool\", \"ttlSecs\"}}",
@@ -118,14 +123,16 @@ fn listed_tool(item: &Value) -> Result<(String, Option<u64>), String> {
         return name
             .split_once("__")
             .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
-            .map(|_| (name.to_string(), None))
+            .map(|_| (name.to_string(), None, None))
             .ok_or_else(invalid);
     }
     let object = item.as_object().ok_or_else(invalid)?;
-    if let Some(unknown) = object
-        .keys()
-        .find(|key| !matches!(key.as_str(), "server" | "tool" | "ttlSecs"))
-    {
+    if let Some(unknown) = object.keys().find(|key| {
+        !matches!(
+            key.as_str(),
+            "server" | "tool" | "ttlSecs" | "shareStatelessReads"
+        )
+    }) {
         return Err(format!(
             "settings.responseCache.tools : cle inconnue \"{}\" dans {}",
             unknown, item
@@ -151,7 +158,17 @@ fn listed_tool(item: &Value) -> Result<(String, Option<u64>), String> {
                 })?,
         ),
     };
-    Ok((format!("{}__{}", name("server")?, name("tool")?), own_ttl))
+    let server = name("server")?;
+    let share = match object.get("shareStatelessReads") {
+        None | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(server.to_owned()),
+        Some(_) => {
+            return Err(
+                "settings.responseCache.tools : shareStatelessReads doit etre un booleen".into(),
+            )
+        }
+    };
+    Ok((format!("{}__{}", server, name("tool")?), own_ttl, share))
 }
 
 impl CacheSettings {
@@ -179,7 +196,12 @@ impl CacheSettings {
                 );
             };
             for item in list {
-                let (name, own_ttl) = listed_tool(item)?;
+                let (name, own_ttl, share) = listed_tool(item)?;
+                if let Some(server) = share {
+                    settings.shared_reads.insert(name.clone(), server);
+                } else {
+                    settings.shared_reads.remove(&name);
+                }
                 settings.tools.insert(name, own_ttl);
             }
         }
@@ -193,13 +215,28 @@ impl CacheSettings {
         listed.sort();
         listed
             .into_iter()
-            .map(|(name, own_ttl)| match (own_ttl, name.split_once("__")) {
-                (Some(ttl), Some((server, tool))) => {
+            .map(|(name, own_ttl)| match (self.shared_reads.get(name), own_ttl, name.split_once("__")) {
+                (Some(server), _, _) => {
+                    let mut entry = serde_json::json!({
+                        "server": server, "tool": &name[server.len() + 2..], "shareStatelessReads": true
+                    });
+                    if let Some(ttl) = own_ttl {
+                        entry["ttlSecs"] = Value::from(*ttl);
+                    }
+                    entry
+                }
+                (None, Some(ttl), Some((server, tool))) => {
                     serde_json::json!({"server": server, "tool": tool, "ttlSecs": ttl})
                 }
                 _ => Value::String(name.clone()),
             })
             .collect()
+    }
+
+    pub fn shares_stateless_reads(&self, server: &str, tool: &str) -> bool {
+        self.shared_reads
+            .get(&format!("{server}__{tool}"))
+            .is_some_and(|listed| listed == server)
     }
 
     /// Durée pendant laquelle la réponse de cet appel peut être servie depuis le cache, ou
@@ -440,6 +477,15 @@ impl ResponseCache {
             .unwrap_or(0)
     }
 
+    /// A forced refresh must not be overwritten by an older, still pending
+    /// response. Unlike a write, it does not evict other cached results.
+    pub fn begin_refresh(&self, server: &str) -> u64 {
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        let generation = store.generations.entry(server.to_string()).or_default();
+        *generation += 1;
+        *generation
+    }
+
     #[cfg(test)]
     pub fn put(&self, server: &str, tool: &str, args: &Value, value: Value, epoch: u64) {
         let admission = Admission {
@@ -621,6 +667,7 @@ mod tests {
         let off = CacheSettings {
             ttl_secs: 0,
             tools: [("s__get_x".to_string(), Some(300))].into(),
+            ..Default::default()
         };
         assert_eq!(off.cache_ttl("s", "get_x", Some(true)), None);
 
@@ -800,6 +847,25 @@ mod tests {
     }
 
     #[test]
+    fn sharing_is_explicit_and_preserves_the_exact_server_and_tool() {
+        let tools = json!([
+            {"server": "docs__local", "tool": "get_page", "ttlSecs": 90, "shareStatelessReads": true},
+            "wiki__get_page"
+        ]);
+        let settings = CacheSettings::from_json(&json!({"tools": tools})).unwrap();
+        assert_eq!(settings.tools_json(), tools.as_array().unwrap().clone());
+        assert!(settings.shares_stateless_reads("docs__local", "get_page"));
+        assert!(!settings.shares_stateless_reads("docs", "local__get_page"));
+        assert!(!settings.shares_stateless_reads("wiki", "get_page"));
+        let replaced = CacheSettings::from_json(&json!({"tools": [
+            {"server": "docs", "tool": "get_page", "shareStatelessReads": true},
+            "docs__get_page"
+        ]}))
+        .unwrap();
+        assert!(!replaced.shares_stateless_reads("docs", "get_page"));
+    }
+
+    #[test]
     fn reglages_invalides_refuses() {
         assert_eq!(
             CacheSettings::from_json(&json!({})).unwrap(),
@@ -833,6 +899,7 @@ mod tests {
             json!({"tools": [{"server": "docs", "tool": "get_page", "ttlSecs": 3601}]}),
             json!({"tools": [{"server": "docs", "tool": "get_page", "ttlSecs": "60"}]}),
             json!({"tools": [{"server": "docs", "tool": "get_page", "ttl": 60}]}),
+            json!({"tools": [{"server": "docs", "tool": "get_page", "shareStatelessReads": "true"}]}),
         ] {
             assert!(
                 CacheSettings::from_json(&invalid).is_err(),
