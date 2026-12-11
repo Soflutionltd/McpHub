@@ -37,6 +37,10 @@ The same 128-tool fixture runs directly (`direct`), through `McpHub stdio`
 
 Percentiles use nearest ranks. Keep `--samples` and `--agents` identical between
 runs. Compare repeated runs on the same idle machine; CI never gates on speed.
+Linux and macOS CI build the first parent (the base of a pull request merge,
+or the preceding commit on a push) and candidate in separate target directories.
+Both binaries run the candidate's fixture on the same runner. The comparison
+prints deltas, and both reports are saved as workflow artifacts.
 
 ## Content guard
 

@@ -51,6 +51,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v4
         with:
@@ -66,13 +69,24 @@ jobs:
           npm run -s test:offline
           npm run -s test:skills
           npm run -s test:routing
-      - name: Benchmark engine and check model-visible content
+      # A PR merge's first parent is its base. For pushes use the previous
+      # commit. Separate targets prevent reuse of a stale McpHub executable.
+      - name: Build parent engine
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/engine-parent" HEAD^1
+          cargo build --locked --bin McpHub --manifest-path "$RUNNER_TEMP/engine-parent/Cargo.toml" --target-dir "$RUNNER_TEMP/parent-target"
+      - name: Compare engines and check model-visible content
         timeout-minutes: 5
-        run: python3 -B scripts/engine-bench.py run target/debug/McpHub -o target/engine-bench.json --check-content
+        run: |
+          python3 -B scripts/engine-bench.py run "$RUNNER_TEMP/parent-target/debug/McpHub" -o target/engine-parent.json
+          python3 -B scripts/engine-bench.py run target/debug/McpHub -o target/engine-bench.json --check-content
+          python3 -B scripts/engine-bench.py compare target/engine-parent.json target/engine-bench.json
       - name: Upload engine report
-        if: ${{ !cancelled() && hashFiles('target/engine-bench.json') != '' }}
+        if: ${{ !cancelled() && hashFiles('target/engine-*.json') != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: engine-bench-${{ matrix.os }}
-          path: target/engine-bench.json
+          path: |
+            target/engine-bench.json
+            target/engine-parent.json
           if-no-files-found: error
