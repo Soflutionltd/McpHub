@@ -139,43 +139,82 @@ pub fn image_tokens(base64_data: Option<&str>) -> u64 {
     tokens_at(scale)
 }
 
-/// Estimates tokens for a tool result: text at 4 UTF-8 bytes/token, images by pixel dimensions.
-/// Unrounded so sums of text-only results equal `bytes / 4.0`.
-pub fn result_tokens(result: Option<&Value>) -> f64 {
-    let Some(value) = result else {
-        return 0.0;
-    };
-    let mut images = 0u64;
-    let stripped = strip_image_data(value, &mut images);
-    let text = serde_json::to_string(&stripped).unwrap_or_default();
-    text.len() as f64 / 4.0 + images as f64
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResultMetrics {
+    pub bytes: u64,
+    pub tokens: f64,
 }
 
-fn strip_image_data(value: &Value, images: &mut u64) -> Value {
+#[derive(Default)]
+struct ByteCount(u64);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len() as u64;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Count compact JSON bytes without allocating an encoded copy of the payload.
+pub fn json_bytes(value: &impl serde::Serialize) -> u64 {
+    let mut count = ByteCount::default();
+    serde_json::to_writer(&mut count, value)
+        .expect("JSON values serialize to an infallible writer");
+    count.0
+}
+
+#[derive(Default)]
+struct ImageCosts {
+    encoded_bytes: u64,
+    tokens: u64,
+}
+
+fn measure(value: &Value, images: &mut ImageCosts) -> u64 {
     match value {
-        Value::Array(items) => Value::Array(
-            items
-                .iter()
-                .map(|item| strip_image_data(item, images))
-                .collect(),
-        ),
+        Value::Array(items) => {
+            2 + items.len().saturating_sub(1) as u64
+                + items.iter().map(|item| measure(item, images)).sum::<u64>()
+        }
         Value::Object(map) => {
-            if map.get("type").and_then(Value::as_str) == Some("image") {
-                if let Some(data) = map.get("data").and_then(Value::as_str) {
-                    *images += image_tokens(Some(data));
-                    let mut cloned = map.clone();
-                    cloned.insert("data".to_string(), Value::String(String::new()));
-                    return Value::Object(cloned);
+            let image = map.get("type").and_then(Value::as_str) == Some("image")
+                && map.get("data").is_some_and(Value::is_string);
+            let mut bytes = 2 + map.len().saturating_sub(1) as u64;
+            for (key, child) in map {
+                bytes += json_bytes(key) + 1; // key and colon
+                if image {
+                    // The original estimator replaces only this image's data with "",
+                    // leaving nested metadata (including other images) untouched.
+                    let size = json_bytes(child);
+                    bytes += size;
+                    if key == "data" {
+                        images.encoded_bytes += size - 2;
+                        images.tokens += image_tokens(child.as_str());
+                    }
+                } else {
+                    bytes += measure(child, images);
                 }
             }
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k.clone(), strip_image_data(v, images));
-            }
-            Value::Object(out)
+            bytes
         }
-        other => other.clone(),
+        other => json_bytes(other),
     }
+}
+
+pub fn result_metrics(value: &Value) -> ResultMetrics {
+    let mut images = ImageCosts::default();
+    let bytes = measure(value, &mut images);
+    ResultMetrics {
+        bytes,
+        tokens: (bytes - images.encoded_bytes) as f64 / 4.0 + images.tokens as f64,
+    }
+}
+
+pub fn result_tokens(result: Option<&Value>) -> f64 {
+    result.map_or(0.0, |value| result_metrics(value).tokens)
 }
 
 #[cfg(test)]
@@ -248,6 +287,28 @@ mod tests {
         bytes[12..16].copy_from_slice(chunk);
         fill(&mut bytes);
         b64(&bytes)
+    }
+
+    #[test]
+    fn compact_bytes_and_tokens_match_escaped_json_and_nested_images() {
+        let mut payload = json!({
+            "clé\n\"": [null, true, false, -2, 0.125, 1e25, {}, [], "😀\\\r\t\u{001f}".repeat(8192)],
+            "items": [
+                {"type":"image", "data":png(400,870), "meta":{"type":"image","data":"unchanged"}},
+                {"type":"image", "data":"bad\n\"\\😀"},
+                {"type":"image", "data":{"type":"image","data":gif(28,56)}},
+                {"type":"text", "data":"not an image"}
+            ]
+        });
+        let measured = result_metrics(&payload);
+        assert_eq!(measured.bytes, payload.to_string().len() as u64);
+        payload["items"][0]["data"] = json!("");
+        payload["items"][1]["data"] = json!("");
+        payload["items"][2]["data"]["data"] = json!("");
+        assert_eq!(
+            measured.tokens,
+            payload.to_string().len() as f64 / 4.0 + 480.0 + 4784.0 + 2.0
+        );
     }
 
     #[test]

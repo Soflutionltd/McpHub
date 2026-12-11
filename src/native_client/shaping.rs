@@ -3,8 +3,9 @@
 //!
 //! Direct port of `client/index.js` lines 715-1175.
 
+use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use regex::Regex;
 use serde_json::{json, Value};
@@ -61,26 +62,30 @@ pub struct ShapingOptions {
     pub raw: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct StoredEntry {
     handle: String,
     text: String,
     server: String,
 }
 
+#[derive(Debug, Default)]
+struct StoredResults {
+    entries: VecDeque<Arc<StoredEntry>>,
+    sequence: u64,
+}
+
 /// FIFO bounded store of full cut results (`r1`, `r2`, ...), keeping the last `STORED_RESULT_LIMIT`.
 #[derive(Debug, Default)]
 pub struct ResultStore {
-    entries: VecDeque<StoredEntry>,
-    sequence: u64,
+    stored: Mutex<StoredResults>,
     default_max_chars: usize,
 }
 
 impl ResultStore {
     pub fn new(default_max_chars: usize) -> Self {
         Self {
-            entries: VecDeque::new(),
-            sequence: 0,
+            stored: Mutex::default(),
             default_max_chars,
         }
     }
@@ -89,25 +94,29 @@ impl ResultStore {
         self.default_max_chars
     }
 
-    pub fn store(&mut self, text: String, server: String) -> String {
-        self.sequence += 1;
-        let handle = format!("r{}", self.sequence);
-        self.entries.push_back(StoredEntry {
+    pub fn store(&self, text: String, server: String) -> String {
+        let mut stored = self.stored.lock().unwrap_or_else(|e| e.into_inner());
+        stored.sequence += 1;
+        let handle = format!("r{}", stored.sequence);
+        stored.entries.push_back(Arc::new(StoredEntry {
             handle: handle.clone(),
             text,
             server,
-        });
-        while self.entries.len() > STORED_RESULT_LIMIT {
-            self.entries.pop_front();
+        }));
+        if stored.entries.len() > STORED_RESULT_LIMIT {
+            stored.entries.pop_front();
         }
         handle
     }
 
-    pub fn get(&self, handle: &str) -> Option<(&str, &str)> {
-        self.entries
+    fn get(&self, handle: &str) -> Option<Arc<StoredEntry>> {
+        self.stored
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
             .iter()
             .find(|e| e.handle == handle)
-            .map(|e| (e.text.as_str(), e.server.as_str()))
+            .cloned()
     }
 }
 
@@ -217,11 +226,16 @@ fn shape_rows(
             rows = rows
                 .into_iter()
                 .map(|row| match row {
-                    OrderedValue::Object(entries) => {
+                    OrderedValue::Object(mut entries) => {
                         let mut projected = Vec::with_capacity(wanted.len());
-                        for key in wanted {
-                            if let Some((_, val)) = entries.iter().find(|(k, _)| k == key) {
-                                projected.push((key.clone(), val.clone()));
+                        for (index, key) in wanted.iter().enumerate() {
+                            if let Some((_, val)) = entries.iter_mut().find(|(k, _)| k == key) {
+                                let selected = if wanted[index + 1..].contains(key) {
+                                    val.clone()
+                                } else {
+                                    std::mem::replace(val, OrderedValue::Null)
+                                };
+                                projected.push((key.clone(), selected));
                             }
                         }
                         OrderedValue::Object(projected)
@@ -422,18 +436,18 @@ pub fn remove_terminal_noise(text: &str) -> String {
         return text.to_string();
     }
     let stripped = ansi_regex().replace_all(text, "");
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<Cow<'_, str>> = Vec::new();
     let mut run = 0usize;
 
-    let flush = |out: &mut Vec<String>, run: &mut usize| {
+    let flush = |out: &mut Vec<Cow<'_, str>>, run: &mut usize| {
         if *run >= REPEATED_LINE_MIN {
             let drop_count = *run - 1;
             let new_len = out.len().saturating_sub(drop_count);
             out.truncate(new_len);
-            out.push(format!(
+            out.push(Cow::Owned(format!(
                 "[McpHub: the line above came {} times in a row]",
                 *run
-            ));
+            )));
         }
         *run = 0;
     };
@@ -446,7 +460,7 @@ pub fn remove_terminal_noise(text: &str) -> String {
             raw_line
         };
         if run > 0
-            && out.last().map(String::as_str) == Some(line)
+            && out.last().map(Cow::as_ref) == Some(line)
             && utf16_len(line.trim()) >= REPEATED_LINE_MIN_CHARS
         {
             run += 1;
@@ -454,31 +468,32 @@ pub fn remove_terminal_noise(text: &str) -> String {
             flush(&mut out, &mut run);
             run = 1;
         }
-        out.push(line.to_string());
+        out.push(Cow::Borrowed(line));
     }
     flush(&mut out, &mut run);
     out.join("\n")
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ShapedText {
     pub text: String,
-    pub json: Option<OrderedValue>,
+    is_json: bool,
 }
 
 /// Applies JSON pruning, row shaping, TOON/CSV formatting, terminal noise removal, and UTF-16
 /// length cutting to a single text content block.
 pub fn shape_text(
-    text: &str,
+    text: impl Into<String>,
     shaping: &ShapingOptions,
     notes: &mut Vec<String>,
     server: &str,
-    store: &mut ResultStore,
+    store: &ResultStore,
 ) -> ShapedText {
-    let mut shaped = text.to_string();
-    let mut json = parse_json_container(text);
-
-    if let Some(parsed) = json.take() {
+    let mut shaped = text.into();
+    let mut is_json = false;
+    let mut total_u16;
+    if let Some(parsed) = parse_json_container(&shaped) {
+        drop(shaped);
         let mut current = prune_empty(parsed);
         if shaping.fields.is_some() || shaping.max_rows.is_some() {
             let max_rows = bounded_shaping(shaping.max_rows, 1, "max_rows", notes);
@@ -491,6 +506,8 @@ pub fn shape_text(
             count_rows(&current)
         };
         let shaped_u16_len = utf16_len(&shaped);
+        total_u16 = shaped_u16_len;
+        is_json = true;
         if rows > 1 && shaped_u16_len >= SHAPING_HINT_MIN_CHARS {
             notes.push(format!(
                 "Large result: {shaped_u16_len} chars for {rows} rows. Next time pass fields (keys to keep) and max_rows to this call."
@@ -499,7 +516,8 @@ pub fn shape_text(
         match shaping.format {
             Some(OutputFormat::Toon) => {
                 shaped = encode_toon(&current);
-                json = None;
+                total_u16 = utf16_len(&shaped);
+                is_json = false;
             }
             Some(OutputFormat::Csv) => match encode_csv(&current) {
                 None => {
@@ -507,16 +525,14 @@ pub fn shape_text(
                         "csv needs a list of rows (or an object holding one): sent as JSON."
                             .to_string(),
                     );
-                    json = Some(current);
                 }
                 Some(csv) => {
                     shaped = csv;
-                    json = None;
+                    total_u16 = utf16_len(&shaped);
+                    is_json = false;
                 }
             },
-            Some(OutputFormat::Json) => {
-                json = Some(current);
-            }
+            Some(OutputFormat::Json) => {}
             None => {
                 if shaped_u16_len >= AUTO_TOON_MIN_CHARS && is_homogeneous_tabular(&current) {
                     let toon = encode_toon(&current);
@@ -527,16 +543,14 @@ pub fn shape_text(
                             "Formatted as TOON (saved {saved_pct}% chars). Pass format: \"json\" or raw: true for JSON."
                         ));
                         shaped = toon;
-                        json = None;
-                    } else {
-                        json = Some(current);
+                        total_u16 = toon_u16_len;
+                        is_json = false;
                     }
-                } else {
-                    json = Some(current);
                 }
             }
         }
-    } else if text.trim_start().starts_with(['{', '[']) {
+    } else if shaped.trim_start().starts_with(['{', '[']) {
+        total_u16 = utf16_len(&shaped);
         if let Some(fmt) = shaping.format {
             if fmt != OutputFormat::Json {
                 notes.push(format!(
@@ -546,15 +560,18 @@ pub fn shape_text(
             }
         }
     } else {
-        let quiet = remove_terminal_noise(text);
-        let orig_u16 = utf16_len(text);
-        let quiet_u16 = utf16_len(&quiet);
-        if quiet_u16 < orig_u16 {
-            notes.push(format!(
-                "Terminal noise removed ({} chars: colour codes, progress redraws, long lines repeated in a row). raw: true gives the original.",
-                orig_u16 - quiet_u16
-            ));
-            shaped = quiet;
+        total_u16 = utf16_len(&shaped);
+        if shaped.contains(['\x1b', '\r', '\n']) {
+            let quiet = remove_terminal_noise(&shaped);
+            let quiet_u16 = utf16_len(&quiet);
+            if quiet_u16 < total_u16 {
+                notes.push(format!(
+                    "Terminal noise removed ({} chars: colour codes, progress redraws, long lines repeated in a row). raw: true gives the original.",
+                    total_u16 - quiet_u16
+                ));
+                shaped = quiet;
+                total_u16 = quiet_u16;
+            }
         }
     }
 
@@ -565,21 +582,23 @@ pub fn shape_text(
         notes,
     )
     .unwrap_or_else(|| store.default_max_chars());
-    let total_u16 = utf16_len(&shaped);
     if total_u16 <= limit {
-        return ShapedText { text: shaped, json };
+        return ShapedText {
+            text: shaped,
+            is_json,
+        };
     }
 
-    let handle = store.store(shaped.clone(), server.to_string());
     let head = truncate_utf16(&shaped, limit);
     let head_text = head.text.to_string();
     let head_u16 = head.next_utf16;
+    let handle = store.store(shaped, server.to_string());
     notes.push(format!(
         "Result cut at {head_u16} of {total_u16} chars. To find something in the rest without reading it all: mcphub_call server \"mcphub\", tool \"search_result\", arguments {{\"handle\":\"{handle}\",\"query\":\"words to find\"}}. To read on: tool \"read_result\", arguments {{\"handle\":\"{handle}\",\"offset\":{head_u16}}}."
     ));
     ShapedText {
         text: head_text,
-        json: None,
+        is_json: false,
     }
 }
 
@@ -604,125 +623,148 @@ pub fn with_structured_text(mut result: Value) -> Value {
                 .entry("content".to_string())
                 .or_insert_with(|| Value::Array(Vec::new()));
             if let Some(arr) = entry.as_array_mut() {
-                arr.push(json!({ "type": "text", "text": sc.to_string() }));
+                arr.push(text_block(sc.to_string()));
             }
         }
     }
     result
 }
 
-/// Result of shaping a complete MCP child `tools/call` response.
-#[derive(Debug, Clone)]
-pub struct ShapedChildResult {
-    pub result: Value,
+pub struct ShapedBatchResult {
     pub batch_value: Value,
     pub notes: Vec<String>,
 }
 
-/// Applies shaping across every text content block of a successful child tool result.
-/// Leaves error results and `raw: true` results untouched.
-pub fn shape_child_result(
-    result: Value,
-    shaping: &ShapingOptions,
-    server: &str,
-    store: &mut ResultStore,
-) -> ShapedChildResult {
-    let is_err = result.get("isError").and_then(Value::as_bool) == Some(true);
-    if shaping.raw || is_err {
-        let joined = extract_text(&result);
-        return ShapedChildResult {
-            result,
-            batch_value: Value::String(joined),
-            notes: Vec::new(),
-        };
-    }
-
-    let mut notes = Vec::new();
-    let mut shaped_texts: Vec<ShapedText> = Vec::new();
-    let mut out_result = result.clone();
-    let items = result
-        .get("content")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut new_content: Vec<Value> = Vec::with_capacity(items.len() + 1);
-    for mut item in items {
-        if item.get("type").and_then(Value::as_str) == Some("text") {
-            let original = item
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let shaped = shape_text(&original, shaping, &mut notes, server, store);
-            if let Some(obj) = item.as_object_mut() {
-                obj.insert("text".to_string(), Value::String(shaped.text.clone()));
-            }
-            shaped_texts.push(shaped);
-        }
-        new_content.push(item);
-    }
-
-    let batch_value = if shaped_texts.len() == 1 {
-        if let Some(ref ordered) = shaped_texts[0].json {
-            serde_json::from_str(&ordered.to_json_string())
-                .unwrap_or_else(|_| Value::String(shaped_texts[0].text.clone()))
-        } else {
-            Value::String(shaped_texts[0].text.clone())
-        }
-    } else {
-        Value::String(
-            shaped_texts
-                .iter()
-                .map(|s| s.text.as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-        )
-    };
-
-    if !notes.is_empty() {
-        new_content.push(json!({
-            "type": "text",
-            "text": format!("[McpHub] {}", notes.join(" "))
-        }));
-    }
-    if let Some(obj) = out_result.as_object_mut() {
-        obj.insert("content".to_string(), Value::Array(new_content));
-    }
-
-    ShapedChildResult {
-        result: out_result,
-        batch_value,
-        notes,
+fn take_text(item: &mut Value) -> Option<String> {
+    match item.get_mut("text")? {
+        Value::String(text) => Some(std::mem::take(text)),
+        _ => None,
     }
 }
 
-pub fn extract_text(result: &Value) -> String {
+fn is_text(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("text")
+}
+
+/// Mutate only text blocks. A standalone call never needs a parsed batch value.
+pub fn shape_child_result(
+    mut result: Value,
+    shaping: &ShapingOptions,
+    server: &str,
+    store: &ResultStore,
+) -> Value {
+    let is_err = result.get("isError").and_then(Value::as_bool) == Some(true);
+    if shaping.raw || is_err {
+        return result;
+    }
+    let Some(obj) = result.as_object_mut() else {
+        return result;
+    };
+    let content = obj
+        .entry("content")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Value::Array(items) = content else {
+        *content = Value::Array(Vec::new());
+        return result;
+    };
+    let mut notes = Vec::new();
+    for item in items.iter_mut().filter(|item| is_text(item)) {
+        let original = take_text(item).unwrap_or_default();
+        let shaped = shape_text(original, shaping, &mut notes, server, store);
+        item["text"] = Value::String(shaped.text);
+    }
+    if !notes.is_empty() {
+        items.push(text_block(format!("[McpHub] {}", notes.join(" "))));
+    }
     result
+}
+
+/// A batch delivers only the text (or a single JSON container) and separate notes.
+pub fn shape_batch_result(
+    mut result: Value,
+    shaping: &ShapingOptions,
+    server: &str,
+    store: &ResultStore,
+) -> ShapedBatchResult {
+    let bypass = shaping.raw || result.get("isError").and_then(Value::as_bool) == Some(true);
+    let mut notes = Vec::new();
+    let mut joined: Option<ShapedText> = None;
+    let items = result.get_mut("content").and_then(Value::as_array_mut);
+    for item in items.into_iter().flatten().filter(|item| is_text(item)) {
+        let original = take_text(item);
+        let shaped = if bypass {
+            let Some(text) = original else { continue };
+            ShapedText {
+                text,
+                is_json: false,
+            }
+        } else {
+            shape_text(
+                original.unwrap_or_default(),
+                shaping,
+                &mut notes,
+                server,
+                store,
+            )
+        };
+        if let Some(previous) = &mut joined {
+            previous.text.push('\n');
+            previous.text.push_str(&shaped.text);
+            previous.is_json = false;
+        } else {
+            joined = Some(shaped);
+        }
+    }
+    let batch_value = match joined {
+        Some(ShapedText {
+            text,
+            is_json: true,
+        }) => serde_json::from_str(&text).unwrap_or(Value::String(text)),
+        Some(shaped) => Value::String(shaped.text),
+        None => Value::String(String::new()),
+    };
+    ShapedBatchResult { batch_value, notes }
+}
+
+pub fn extract_text(result: &Value) -> Cow<'_, str> {
+    let mut texts = result
         .get("content")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter(|i| i.get("type").and_then(Value::as_str) == Some("text"))
-                .filter_map(|i| i.get("text").and_then(Value::as_str))
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+        .filter(|item| is_text(item))
+        .filter_map(|item| item.get("text").and_then(Value::as_str));
+    let first = texts.next().unwrap_or("");
+    let Some(second) = texts.next() else {
+        return Cow::Borrowed(first);
+    };
+    let mut joined = String::with_capacity(first.len() + second.len() + 1);
+    joined.push_str(first);
+    for text in std::iter::once(second).chain(texts) {
+        joined.push('\n');
+        joined.push_str(text);
+    }
+    Cow::Owned(joined)
+}
+
+fn text_block(text: String) -> Value {
+    let mut block = serde_json::Map::new();
+    block.insert("type".into(), Value::String("text".into()));
+    block.insert("text".into(), Value::String(text));
+    Value::Object(block)
 }
 
 /// Builds a JSON MCP tool result with text content and optional `isError: true`.
 pub fn text_result(message: impl Into<String>, is_error: bool) -> Value {
+    let mut result = serde_json::Map::new();
+    result.insert(
+        "content".into(),
+        Value::Array(vec![text_block(message.into())]),
+    );
     if is_error {
-        json!({
-            "content": [{ "type": "text", "text": message.into() }],
-            "isError": true
-        })
-    } else {
-        json!({
-            "content": [{ "type": "text", "text": message.into() }]
-        })
+        result.insert("isError".into(), Value::Bool(true));
     }
+    Value::Object(result)
 }
 
 /// Reads a slice of a previously cut result stored in `store`.
@@ -736,8 +778,9 @@ pub fn read_stored_result(
     let handle_display = handle.unwrap_or("undefined");
     let stored = handle.and_then(|h| store.get(h));
     let full = stored
-        .filter(|(_, server)| owner_allows(server))
-        .map(|(text, _)| text);
+        .as_ref()
+        .filter(|entry| owner_allows(&entry.server))
+        .map(|entry| entry.text.as_str());
     let Some(full) = full else {
         return text_result(
             format!(
@@ -807,8 +850,9 @@ pub fn search_stored_result(
     let handle_display = handle.unwrap_or("undefined");
     let stored = handle.and_then(|h| store.get(h));
     let full = stored
-        .filter(|(_, server)| owner_allows(server))
-        .map(|(text, _)| text);
+        .as_ref()
+        .filter(|entry| owner_allows(&entry.server))
+        .map(|entry| entry.text.as_str());
     let Some(full) = full else {
         return text_result(
             format!(
@@ -1243,7 +1287,7 @@ mod tests {
             "content": [],
             "structuredContent": { "id": 1, "empty": null }
         }));
-        let shaped = shape_child_result(with_sc, &ShapingOptions::default(), "fake", &mut store);
+        let shaped = shape_batch_result(with_sc, &ShapingOptions::default(), "fake", &store);
         assert_eq!(shaped.batch_value, json!({ "id": 1 }));
         assert!(shaped.notes.is_empty());
 
@@ -1254,14 +1298,85 @@ mod tests {
                 ..Default::default()
             },
             "fake",
-            &mut store,
+            &store,
         );
-        assert_eq!(raw_kept.result["content"][0]["text"], json!("{\"a\":null}"));
+        assert_eq!(raw_kept["content"][0]["text"], json!("{\"a\":null}"));
+    }
+
+    #[test]
+    fn single_and_batch_keep_distinct_content_and_notes() {
+        let store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
+        let source = json!({
+            "_meta":{"mcphub":{"status":"ok"}},
+            "structuredContent":{"unchanged":true},
+            "content":[
+                {"type":"image","data":"x".repeat(100_000),"mimeType":"image/png"},
+                {"type":"text","text":"[{\"id\":1,\"empty\":null},{\"id\":2}]","annotations":{"priority":0.5}},
+                {"type":"text","text":"tail"}
+            ]
+        });
+        let opts = ShapingOptions {
+            max_rows: Some(1),
+            ..Default::default()
+        };
+        let mut expected = source.clone();
+        expected["content"][1]["text"] = json!("[{\"id\":1}]");
+        expected["content"].as_array_mut().unwrap().push(json!({
+            "type":"text","text":"[McpHub] result: kept 1 of 2 rows (max_rows)."
+        }));
+        let batch = shape_batch_result(with_structured_text(source.clone()), &opts, "fake", &store);
+        assert_eq!(batch.batch_value, json!("[{\"id\":1}]\ntail"));
+        assert_eq!(batch.notes, ["result: kept 1 of 2 rows (max_rows)."]);
+        let image_ptr = source["content"][0]["data"].as_str().unwrap().as_ptr();
+        let shaped = shape_child_result(source, &opts, "fake", &store);
+        assert_eq!(shaped, expected);
+        assert_eq!(
+            shaped["content"][0]["data"].as_str().unwrap().as_ptr(),
+            image_ptr
+        );
+    }
+
+    #[test]
+    fn batch_preserves_raw_errors_unsafe_json_and_cut_handles() {
+        let store = ResultStore::new(6);
+        for is_error in [true, false] {
+            let opts = ShapingOptions {
+                raw: !is_error,
+                ..Default::default()
+            };
+            let input = json!({"isError":is_error,"content":[
+                {"type":"text","text":"{\"key\":null}"},{"type":"text"},{"type":"text","text":"end"}
+            ]});
+            assert_eq!(
+                shape_child_result(input.clone(), &opts, "fake", &store),
+                input
+            );
+            let batch = shape_batch_result(input, &opts, "fake", &store);
+            assert_eq!(batch.batch_value, json!("{\"key\":null}\nend"));
+            assert!(batch.notes.is_empty());
+        }
+        let opts = ShapingOptions::default();
+        let full = r#"{"a":"😀123"}"#;
+        let cut = shape_batch_result(text_result(full, false), &opts, "fake", &store);
+        assert_eq!(cut.batch_value, json!("{\"a\":\""));
+        assert!(cut.notes[0].contains(r#""handle":"r1","offset":6"#));
+        assert_eq!(
+            read_stored_result(&store, Some("r1"), Some(6), Some(20), |s| s == "fake")["content"]
+                [0]["text"],
+            json!("😀123\"}")
+        );
+        let denied = read_stored_result(&store, Some("r1"), None, None, |_| false);
+        assert_eq!(denied["isError"], true);
+        assert!(!extract_text(&denied).contains("123"));
+        let unsafe_json = "[12345678901234567]";
+        let store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
+        let batch = shape_batch_result(text_result(unsafe_json, false), &opts, "fake", &store);
+        assert_eq!(batch.batch_value, json!(unsafe_json));
     }
 
     #[test]
     fn auto_toon_formats_large_homogeneous_tables_only() {
-        let mut store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
+        let store = ResultStore::new(DEFAULT_RESULT_MAX_CHARS);
         let rows: Vec<Value> = (0..120)
             .map(|i| {
                 json!({
@@ -1282,7 +1397,7 @@ mod tests {
             &ShapingOptions::default(),
             &mut notes,
             "fake",
-            &mut store,
+            &store,
         );
         assert!(
             auto.text.starts_with("items[120]{email,id,owner,status}:"),
@@ -1302,7 +1417,7 @@ mod tests {
             },
             &mut notes_json,
             "fake",
-            &mut store,
+            &store,
         );
         assert_eq!(explicit.text, large);
         assert!(!notes_json.iter().any(|n| n.contains("Formatted as TOON")));
@@ -1317,7 +1432,7 @@ mod tests {
             &ShapingOptions::default(),
             &mut notes_small,
             "fake",
-            &mut store,
+            &store,
         );
         assert_eq!(kept.text, small);
         assert!(notes_small.is_empty());
@@ -1333,7 +1448,7 @@ mod tests {
             &ShapingOptions::default(),
             &mut notes_nested,
             "fake",
-            &mut store,
+            &store,
         );
         assert_eq!(kept_nested.text, nested);
     }

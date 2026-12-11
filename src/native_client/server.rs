@@ -41,15 +41,15 @@ use crate::native_client::routing::{
     ROUTING_TEXT_LIMIT, ROUTING_TOOL_NAME,
 };
 use crate::native_client::shaping::{
-    extract_text, read_stored_result, search_stored_result, shape_child_result, text_result,
-    with_structured_text, OutputFormat, ResultStore, ShapingOptions,
+    extract_text, read_stored_result, search_stored_result, shape_batch_result, shape_child_result,
+    text_result, with_structured_text, OutputFormat, ResultStore, ShapingOptions,
 };
 use crate::native_client::skills::{announce_skills_in_tools, skills_notice, AgentSkillsCatalog};
 use crate::native_client::suggestions::{
     is_unknown_server_text, split_qualified_tool, with_argument_schema, with_unknown_suggestions,
     SchemaCacheReader,
 };
-use crate::native_client::tokens::result_tokens;
+use crate::native_client::tokens::{json_bytes, result_metrics, result_tokens, ResultMetrics};
 use crate::native_client::transport::{HubCallError, SharedBridge};
 use crate::native_client::usage::{
     approximate_tokens, shaping_savings, HubCatalogSize, UsageTracker,
@@ -137,7 +137,7 @@ pub struct ClientContext {
     pub projects: Arc<Mutex<ProjectsState>>,
     pub usage: Arc<Mutex<UsageTracker>>,
     pub schema_cache: Arc<Mutex<SchemaCacheReader>>,
-    pub results: Arc<Mutex<ResultStore>>,
+    pub results: Arc<ResultStore>,
     pub pending: Arc<PendingCallStore>,
     pub skills: Option<Arc<AgentSkillsCatalog>>,
     pub base_tools: Vec<Tool>,
@@ -542,7 +542,7 @@ impl NativeClientServer {
                             let txt = extract_text(&res);
                             let eps = serde_json::from_str::<Value>(&txt)
                                 .ok()
-                                .and_then(|v| v.get("episodes").cloned())
+                                .and_then(|mut v| v.get_mut("episodes").map(Value::take))
                                 .unwrap_or_else(|| Value::Array(Vec::new()));
                             m.insert("episodes".into(), eps);
                         }
@@ -573,7 +573,7 @@ impl NativeClientServer {
                     memory_failure_map(&source, &txt, &self.ctx.hub_config_path)
                 } else {
                     let mut m = Map::new();
-                    m.insert("memory".into(), Value::String(txt));
+                    m.insert("memory".into(), Value::String(txt.into_owned()));
                     m
                 }
             }
@@ -614,7 +614,7 @@ impl NativeClientServer {
             .await
             .map_err(|e| e.to_string())?;
         let val = serde_json::to_value(&res).unwrap_or(Value::Null);
-        self.record_child_result_bytes(&val);
+        self.record_child_result_bytes(json_bytes(&val));
         Ok(val)
     }
 
@@ -698,16 +698,17 @@ impl NativeClientServer {
             Ok(r) => serde_json::to_value(&r).unwrap_or(Value::Null),
             Err(err) => return text_result(err.to_string(), true),
         };
-        self.record_child_result_bytes(&res);
+        self.record_child_result_bytes(json_bytes(&res));
 
         let filtered = {
             let guard = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
             let proj_ref = project_name.as_deref().zip(project_config.as_ref());
             guard.filter_search_result(res, proj_ref, working_dir.as_deref(), &cwd)
         };
+        let tokens = result_tokens(Some(&filtered));
         {
             let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
-            u.record_search_usage(&filtered);
+            u.record_search_usage(tokens);
         }
         filtered
     }
@@ -726,31 +727,38 @@ impl NativeClientServer {
         if server != HUB_LOCAL_SERVER {
             return None;
         }
+        let owner_allows = |srv: &str| {
+            self.ctx
+                .projects
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .owner_allows(srv, working_dir, cwd)
+        };
         match tool {
             "read_result" => {
-                let projects = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
-                let store = self.ctx.results.lock().unwrap_or_else(|e| e.into_inner());
                 let handle = inner_args.get("handle").and_then(Value::as_str);
                 let offset = inner_args.get("offset").and_then(Value::as_i64);
                 let length = inner_args.get("length").and_then(Value::as_i64);
-                Some(read_stored_result(&store, handle, offset, length, |srv| {
-                    projects.owner_allows(srv, working_dir, cwd)
-                }))
+                Some(read_stored_result(
+                    &self.ctx.results,
+                    handle,
+                    offset,
+                    length,
+                    owner_allows,
+                ))
             }
             "search_result" => {
-                let projects = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
-                let store = self.ctx.results.lock().unwrap_or_else(|e| e.into_inner());
                 let handle = inner_args.get("handle").and_then(Value::as_str);
                 let query = inner_args.get("query").and_then(Value::as_str);
                 let context = inner_args.get("context").and_then(Value::as_i64);
                 let max_matches = inner_args.get("max_matches").and_then(Value::as_i64);
                 Some(search_stored_result(
-                    &store,
+                    &self.ctx.results,
                     handle,
                     query,
                     context,
                     max_matches,
-                    |srv| projects.owner_allows(srv, working_dir, cwd),
+                    owner_allows,
                 ))
             }
             "call_result" => {
@@ -832,7 +840,7 @@ impl NativeClientServer {
             u.record_call_count(1);
         }
 
-        let raw_result = match self
+        let (raw_result, raw_metrics) = match self
             .call_child_with_suggestions(ChildCallParams {
                 server: &child_server,
                 tool: &tool,
@@ -848,15 +856,20 @@ impl NativeClientServer {
             Err((msg, status)) => return error_value(&msg, &status),
         };
 
-        let shaped = {
-            let mut store = self.ctx.results.lock().unwrap_or_else(|e| e.into_inner());
-            shape_child_result(raw_result.clone(), &shaping, &child_server, &mut store).result
-        };
-        self.record_server_usage(&child_server, &raw_result, &shaped);
+        let unchanged = shaping.raw || raw_result.get("isError") == Some(&Value::Bool(true));
+        let shaped = shape_child_result(raw_result, &shaping, &child_server, &self.ctx.results);
+        if let Some(raw) = raw_metrics {
+            let delivered = if unchanged {
+                raw
+            } else {
+                result_metrics(&shaped)
+            };
+            self.record_server_usage(&child_server, raw, delivered);
+        }
         shaped
     }
 
-    async fn handle_batch(&self, args: Map<String, Value>) -> Value {
+    async fn handle_batch(&self, mut args: Map<String, Value>) -> Value {
         let project_arg = args
             .get("project")
             .and_then(Value::as_str)
@@ -865,8 +878,8 @@ impl NativeClientServer {
             .get("working_dir")
             .and_then(Value::as_str)
             .map(ToOwned::to_owned);
-        let calls = match args.get("calls").and_then(Value::as_array) {
-            Some(c) if !c.is_empty() && c.len() <= 20 => c.clone(),
+        let calls = match args.remove("calls") {
+            Some(Value::Array(c)) if !c.is_empty() && c.len() <= 20 => c,
             _ => {
                 return error_value(
                     "Invalid calls: expected an array of 1 to 20 tool calls.",
@@ -1010,7 +1023,7 @@ impl NativeClientServer {
                         }
                     }
 
-                    let raw_result = match server_for_task
+                    let (raw_result, raw_metrics) = match server_for_task
                         .call_child_with_suggestions(ChildCallParams {
                             server: &child_server,
                             tool: &child_tool,
@@ -1034,32 +1047,7 @@ impl NativeClientServer {
                     };
 
                     let status = call_status(&raw_result);
-                    let structured = with_structured_text(raw_result.clone());
-                    let shaped = {
-                        let mut store = server_for_task
-                            .ctx
-                            .results
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        shape_child_result(structured, &shaping, &child_server, &mut store)
-                    };
-                    server_for_task.record_server_usage(
-                        &child_server,
-                        &raw_result,
-                        &shaped.batch_value,
-                    );
-
                     let mut entry = Map::new();
-                    entry.insert("id".into(), Value::String(id_for_task));
-                    entry.insert("ok".into(), Value::Bool(status == "ok"));
-                    entry.insert("status".into(), Value::String(status.clone()));
-                    entry.insert("result".into(), shaped.batch_value);
-                    if !shaped.notes.is_empty() {
-                        entry.insert(
-                            "notes".into(),
-                            Value::Array(shaped.notes.into_iter().map(Value::String).collect()),
-                        );
-                    }
                     if status == "confirmation_required" {
                         if let Some(tok) = raw_result
                             .get("_meta")
@@ -1073,6 +1061,29 @@ impl NativeClientServer {
                         {
                             entry.insert("confirmation_token".into(), tok.clone());
                         }
+                    }
+                    let shaped = shape_batch_result(
+                        with_structured_text(raw_result),
+                        &shaping,
+                        &child_server,
+                        &server_for_task.ctx.results,
+                    );
+                    if let Some(raw) = raw_metrics {
+                        server_for_task.record_server_usage(
+                            &child_server,
+                            raw,
+                            result_metrics(&shaped.batch_value),
+                        );
+                    }
+                    entry.insert("id".into(), Value::String(id_for_task));
+                    entry.insert("ok".into(), Value::Bool(status == "ok"));
+                    entry.insert("status".into(), Value::String(status));
+                    entry.insert("result".into(), shaped.batch_value);
+                    if !shaped.notes.is_empty() {
+                        entry.insert(
+                            "notes".into(),
+                            Value::Array(shaped.notes.into_iter().map(Value::String).collect()),
+                        );
                     }
                     Value::Object(entry)
                 };
@@ -1124,13 +1135,13 @@ impl NativeClientServer {
         }
 
         let results = futures_util::future::join_all(futs).await;
-        json_text_result(
-            &json!({
-                "project": project_name,
-                "results": results
-            }),
-            false,
-        )
+        let mut response = Map::new();
+        response.insert(
+            "project".into(),
+            project_name.map_or(Value::Null, Value::String),
+        );
+        response.insert("results".into(), Value::Array(results));
+        json_text_result(&Value::Object(response), false)
     }
 
     async fn handle_run(&self, args: Map<String, Value>) -> Value {
@@ -1202,7 +1213,8 @@ impl NativeClientServer {
             Ok(r) => serde_json::to_value(&r).unwrap_or(Value::Null),
             Err(err) => return error_value(&err.to_string(), &err.status()),
         };
-        self.record_child_result_bytes(&raw_result);
+        let raw_metrics = result_metrics(&raw_result);
+        self.record_child_result_bytes(raw_metrics.bytes);
 
         let run_text = extract_text(&raw_result);
         let run_payload = serde_json::from_str::<Value>(&run_text)
@@ -1223,6 +1235,8 @@ impl NativeClientServer {
             .and_then(Value::as_u64)
             .or_else(|| extract_script_calls_from_text(&run_text))
             .unwrap_or(0);
+        drop(run_payload);
+        drop(run_text);
 
         if !is_err && script_calls > 0 {
             let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
@@ -1240,13 +1254,13 @@ impl NativeClientServer {
             max_chars: max_chars.map(|n| n as i64),
             ..Default::default()
         };
-        let shaped = {
-            let mut store = self.ctx.results.lock().unwrap_or_else(|e| e.into_inner());
-            shape_child_result(raw_result.clone(), &opts, HUB_LOCAL_SERVER, &mut store).result
+        let shaped = shape_child_result(raw_result, &opts, HUB_LOCAL_SERVER, &self.ctx.results);
+        let run_tokens = if is_err {
+            raw_metrics.tokens
+        } else {
+            result_tokens(Some(&shaped))
         };
-
-        let run_tokens = result_tokens(Some(&shaped));
-        let raw_tokens = result_tokens(Some(&raw_result)).max(run_tokens);
+        let raw_tokens = raw_metrics.tokens.max(run_tokens);
         {
             let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
             u.record_day_usage(RUN_USAGE_KEY, run_tokens, raw_tokens);
@@ -1495,7 +1509,7 @@ impl NativeClientServer {
     async fn call_child_with_suggestions(
         &self,
         params: ChildCallParams<'_>,
-    ) -> Result<Value, (String, String)> {
+    ) -> Result<(Value, Option<ResultMetrics>), (String, String)> {
         let ChildCallParams {
             server,
             tool,
@@ -1541,8 +1555,14 @@ impl NativeClientServer {
             .await
         {
             Ok(res) => {
-                let val = serde_json::to_value(&res).unwrap_or(Value::Null);
-                self.record_child_result_bytes(&val);
+                let val = serde_json::to_value(res).unwrap_or(Value::Null);
+                if val.get("isError").and_then(Value::as_bool) != Some(true) {
+                    let metrics = result_metrics(&val);
+                    self.record_child_result_bytes(metrics.bytes);
+                    return Ok((val, Some(metrics)));
+                }
+                // Child bytes refer to the wire response, server usage to the enriched error.
+                self.record_child_result_bytes(json_bytes(&val));
                 val
             }
             Err(HubCallError::Protocol(err)) => {
@@ -1592,10 +1612,6 @@ impl NativeClientServer {
             &mut schema_reader,
         );
         drop(projects_guard);
-        if served_suggestion {
-            let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
-            u.record_suggestion_served();
-        }
         let with_schema = with_argument_schema(
             with_sugg,
             server,
@@ -1604,18 +1620,27 @@ impl NativeClientServer {
             refused_signature.as_deref(),
             &mut schema_reader,
         );
-        Ok(with_schema)
+        drop(schema_reader);
+        if served_suggestion {
+            let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
+            u.record_suggestion_served();
+        }
+        let metrics = (!is_unknown_server_text(&extract_text(&with_schema)))
+            .then(|| result_metrics(&with_schema));
+        Ok((with_schema, metrics))
     }
 
-    fn record_child_result_bytes(&self, result: &Value) {
-        let bytes = serde_json::to_string(result)
-            .map(|s| s.len() as u64)
-            .unwrap_or(0);
+    fn record_child_result_bytes(&self, bytes: u64) {
         let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
         u.record_child_result_bytes(bytes);
     }
 
-    fn record_server_usage(&self, server: &str, raw_result: &Value, delivered: &Value) {
+    fn record_server_usage(
+        &self,
+        server: &str,
+        raw_result: ResultMetrics,
+        delivered: ResultMetrics,
+    ) {
         let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
         u.record_server_usage(server, raw_result, delivered);
     }
@@ -2048,9 +2073,7 @@ pub fn measure_hub_catalog(tools: &[Tool], routing_entries: &[RoutingServer]) ->
             "description": tool.description.as_deref().unwrap_or(""),
             "inputSchema": Value::Object(tool.input_schema.as_ref().clone())
         });
-        full_bytes += serde_json::to_string(&entry)
-            .map(|s| s.len() as u64)
-            .unwrap_or(0);
+        full_bytes += json_bytes(&entry);
         name_bytes += format!("mcp__{HUB_SERVER_NAME}__{}\n", tool.name).len() as u64;
         if tool.name == ROUTING_TOOL_NAME {
             call_desc = tool.description.as_deref().unwrap_or("");
@@ -2176,8 +2199,10 @@ fn call_status(result: &Value) -> String {
 }
 
 fn value_to_call_tool_result(val: Value) -> CallToolResult {
-    let mut res = serde_json::from_value::<CallToolResult>(val.clone()).unwrap_or_else(|_| {
-        CallToolResult::success(vec![rmcp::model::ContentBlock::text(extract_text(&val))])
+    let mut res = <CallToolResult as serde::Deserialize>::deserialize(&val).unwrap_or_else(|_| {
+        CallToolResult::success(vec![rmcp::model::ContentBlock::text(
+            extract_text(&val).into_owned(),
+        )])
     });
     if res.is_error == Some(false) {
         res.is_error = None;
@@ -2374,7 +2399,7 @@ mod tests {
             projects,
             usage,
             schema_cache: Arc::new(Mutex::new(SchemaCacheReader::new(schema_path))),
-            results: Arc::new(Mutex::new(ResultStore::new(60_000))),
+            results: Arc::new(ResultStore::new(60_000)),
             pending: Arc::new(PendingCallStore::new(50_000)),
             skills,
             base_tools,
@@ -2386,10 +2411,7 @@ mod tests {
     async fn batch_answers_read_result_and_search_result_locally() {
         let ctx = test_context(false);
         let full = format!("{}needle here{}", "a".repeat(100), "b".repeat(100));
-        let handle = {
-            let mut store = ctx.results.lock().unwrap();
-            store.store(full, "brandcheck".to_string())
-        };
+        let handle = ctx.results.store(full, "brandcheck".to_string());
         let server = NativeClientServer::new(ctx);
         let args = json!({
             "calls": [

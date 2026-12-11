@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, MutexGuard, Notify};
 
 const PENDING_CALL_LIMIT: usize = 20;
 
@@ -27,16 +27,15 @@ impl PendingEntry {
         self.outcome.lock().await.is_some()
     }
 
-    async fn wait_for(&self, timeout: Duration) -> Option<Value> {
-        if let Some(val) = self.outcome.lock().await.clone() {
-            return Some(val);
-        }
+    async fn wait_for(&self, timeout: Duration) -> MutexGuard<'_, Option<Value>> {
         let notified = self.done.notified();
-        if let Some(val) = self.outcome.lock().await.clone() {
-            return Some(val);
+        let outcome = self.outcome.lock().await;
+        if outcome.is_some() {
+            return outcome;
         }
+        drop(outcome);
         let _ = tokio::time::timeout(timeout, notified).await;
-        self.outcome.lock().await.clone()
+        self.outcome.lock().await
     }
 }
 
@@ -68,7 +67,8 @@ impl PendingCallStore {
         F: Future<Output = Value> + Send + 'static,
     {
         let entry = self.spawn_tracked(name, work, Instant::now());
-        if let Some(val) = entry.wait_for(self.answer_before).await {
+        // Before registration there is no other reader, so transfer the response directly.
+        if let Some(val) = entry.wait_for(self.answer_before).await.take() {
             return val;
         }
         let handle = self.register(entry.clone()).await;
@@ -106,12 +106,19 @@ impl PendingCallStore {
                 true,
             );
         };
-        if let Some(val) = entry.wait_for(self.batch_call_before()).await {
+        let finished = entry.wait_for(self.batch_call_before()).await.is_some();
+        if finished {
             let mut guard = self.entries.lock().await;
             if let Some(pos) = guard.iter().position(|e| e.handle == entry.handle) {
                 guard.remove(pos);
             }
-            return val;
+            drop(guard);
+            // Readers already waiting for this same handle must still receive their copy.
+            let outcome = match Arc::try_unwrap(entry) {
+                Ok(owned) => owned.outcome.into_inner(),
+                Err(shared) => shared.outcome.lock().await.clone(),
+            };
+            return outcome.expect("finished pending call");
         }
         pending_notice(&entry.handle, &entry.name, entry.started_at)
     }
@@ -146,7 +153,7 @@ impl PendingCallStore {
             handle: handle.clone(),
             name: entry.name.clone(),
             started_at: entry.started_at,
-            outcome: Mutex::new(entry.outcome.lock().await.clone()),
+            outcome: Mutex::new(entry.outcome.lock().await.take()),
             done: Notify::new(),
         });
         // Forward completion from `entry` to `stored` if not already settled.
@@ -156,7 +163,7 @@ impl PendingCallStore {
             tokio::spawn(async move {
                 loop {
                     let notified = src.done.notified();
-                    if let Some(val) = src.outcome.lock().await.clone() {
+                    if let Some(val) = src.outcome.lock().await.take() {
                         *dst.outcome.lock().await = Some(val);
                         dst.done.notify_waiters();
                         return;
@@ -198,6 +205,19 @@ pub fn pending_notice(handle: &str, name: &str, started_at: Instant) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn fast_response_transfers_the_original_content() {
+        let store = PendingCallStore::new(5_000);
+        let response = super::super::shaping::text_result("large".repeat(20_000), false);
+        let original = response["content"][0]["text"].as_str().unwrap().as_ptr();
+        let delivered = store
+            .answer_in_time("call".into(), async move { response })
+            .await;
+        let text = delivered["content"][0]["text"].as_str().unwrap();
+        assert_eq!(text.len(), 100_000);
+        assert_eq!(text.as_ptr(), original);
+    }
 
     #[tokio::test]
     async fn slow_call_returns_pending_handle_then_delivers_once() {

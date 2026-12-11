@@ -222,7 +222,7 @@ async fn run_async() -> Result<(), String> {
         projects,
         usage: Arc::clone(&usage),
         schema_cache,
-        results: Arc::new(Mutex::new(ResultStore::new(default_result_max_chars))),
+        results: Arc::new(ResultStore::new(default_result_max_chars)),
         pending: Arc::new(PendingCallStore::new(answer_before_ms)),
         skills,
         base_tools,

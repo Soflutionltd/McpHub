@@ -622,7 +622,7 @@ pub fn with_unknown_suggestions(
     };
 
     let mut payload = Map::new();
-    payload.insert("error".to_string(), Value::String(text));
+    payload.insert("error".to_string(), Value::String(text.into_owned()));
 
     let suggestions = if unknown_tool {
         let raw = servers

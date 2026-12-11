@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 
-use super::tokens::result_tokens;
+use super::tokens::ResultMetrics;
 
 const USAGE_COUNTERS: &[&str] = &[
     "calls",
@@ -397,12 +397,12 @@ impl UsageTracker {
         }
     }
 
-    pub fn record_search_usage(&mut self, result: &Value) {
+    pub fn record_search_usage(&mut self, tokens: f64) {
         let day = today_utc();
         let entry = self.pending.by_day.entry(day).or_default();
         let searches = entry.searches.get_or_insert_with(DaySearches::default);
         searches.count += 1;
-        searches.tokens += result_tokens(Some(result));
+        searches.tokens += tokens;
     }
 
     pub fn record_day_usage(&mut self, server: &str, tokens: f64, raw_tokens: f64) {
@@ -426,35 +426,25 @@ impl UsageTracker {
         }
     }
 
-    pub fn record_server_usage(&mut self, server: &str, raw: &Value, delivered: &Value) {
-        let raw_is_err = raw.get("isError").and_then(Value::as_bool) == Some(true);
-        if raw_is_err
-            && super::suggestions::is_unknown_server_text(&super::shaping::extract_text(raw))
-        {
-            return;
-        }
-        let delivered_bytes = serde_json::to_string(delivered)
-            .map(|s| s.len() as u64)
-            .unwrap_or(0);
-        let raw_bytes = serde_json::to_string(raw)
-            .map(|s| s.len() as u64)
-            .unwrap_or(0);
-        let delivered_tokens = result_tokens(Some(delivered));
-        let raw_tokens = delivered_tokens.max(result_tokens(Some(raw)));
-
+    pub fn record_server_usage(
+        &mut self,
+        server: &str,
+        raw: ResultMetrics,
+        delivered: ResultMetrics,
+    ) {
         let entry = self
             .pending
             .by_server
             .entry(server.to_string())
             .or_default();
         entry.calls += 1;
-        entry.result_bytes += delivered_bytes;
-        entry.tokens += delivered_tokens;
-        entry.token_bytes += delivered_bytes;
-        entry.raw_bytes += raw_bytes;
-        entry.measured_bytes += delivered_bytes;
+        entry.result_bytes += delivered.bytes;
+        entry.tokens += delivered.tokens;
+        entry.token_bytes += delivered.bytes;
+        entry.raw_bytes += raw.bytes;
+        entry.measured_bytes += delivered.bytes;
 
-        self.record_day_usage(server, delivered_tokens, raw_tokens);
+        self.record_day_usage(server, delivered.tokens, delivered.tokens.max(raw.tokens));
     }
 
     /// Atomically merges pending counters into `client-usage-stats.json` under a stale-safe lock.
@@ -654,7 +644,26 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tokens::result_metrics;
     use super::*;
+
+    #[test]
+    fn counts_batch_value_and_keeps_the_larger_daily_token_cost() {
+        let mut tracker = UsageTracker::new(PathBuf::from("usage.json"), "session".into());
+        let raw = json!({"content":[]});
+        let delivered = json!({"rows":["é😀\n", "quoted \"text\""]});
+        tracker.record_server_usage("fake", result_metrics(&raw), result_metrics(&delivered));
+        let bytes = delivered.to_string().len() as u64;
+        let server = &tracker.pending.by_server["fake"];
+        assert_eq!(server.raw_bytes, raw.to_string().len() as u64);
+        assert_eq!(server.result_bytes, bytes);
+        assert_eq!(server.measured_bytes, bytes);
+        assert_eq!(server.token_bytes, bytes);
+        assert_eq!(server.tokens, bytes as f64 / 4.0);
+        let day = tracker.pending.by_day.values().next().unwrap();
+        assert_eq!(day.servers["fake"].raw_tokens, server.tokens);
+        assert_eq!(day.servers["fake"].tokens, server.tokens);
+    }
 
     #[test]
     fn usage_tracker_flushes_and_merges_across_windows() {
@@ -672,8 +681,8 @@ mod tests {
         win1.record_call_count(1);
         win1.record_server_usage(
             "supabase",
-            &json!({ "content": [{ "type": "text", "text": "x".repeat(400) }] }),
-            &json!({ "content": [{ "type": "text", "text": "x".repeat(100) }] }),
+            result_metrics(&json!({ "content": [{ "type": "text", "text": "x".repeat(400) }] })),
+            result_metrics(&json!({ "content": [{ "type": "text", "text": "x".repeat(100) }] })),
         );
         win1.flush();
 
