@@ -189,6 +189,38 @@ pub struct GlobalMetrics {
 }
 
 impl GlobalMetrics {
+    /// The JSON-RPC exchange may have succeeded even though the MCP tool failed.
+    /// Only actual successes contribute to the routing boost.
+    fn record_outcome(
+        &mut self,
+        process_key: &str,
+        tool: &str,
+        elapsed: u64,
+        error: Option<String>,
+        boost: bool,
+    ) -> bool {
+        self.total_requests += 1;
+        let server = self.servers.entry(process_key.to_owned()).or_default();
+        server.call_count += 1;
+        server.total_latency_ms += elapsed;
+        server.last_call_time = Some(SystemTime::now());
+        let failed = error.is_some();
+        if failed {
+            server.error_count += 1;
+            server.last_error = error;
+        }
+        let key = format!("{process_key}__{tool}");
+        self.tools
+            .entry(key.clone())
+            .or_default()
+            .record_call(elapsed, failed);
+        if boost && !failed {
+            *self.tool_calls.entry(key).or_insert(0) += 1;
+            return true;
+        }
+        false
+    }
+
     pub fn new() -> Self {
         Self {
             start_time: SystemTime::now(),
@@ -4769,18 +4801,10 @@ impl ProxyServer {
         })
         .await;
 
-        {
-            let mut m = self.metrics.lock().await;
-            m.total_requests += 1;
-            let sm = m.servers.entry(server.to_string()).or_default();
-            sm.call_count += 1;
-            sm.total_latency_ms += elapsed;
-            sm.last_call_time = Some(SystemTime::now());
-            if let Err(ref e) = res {
-                sm.error_count += 1;
-                sm.last_error = Some(e.clone());
-            }
-        }
+        self.metrics
+            .lock()
+            .await
+            .record_outcome(server, tool, elapsed, audit_error(&res), false);
 
         match res {
             Ok(result) => {
@@ -5135,28 +5159,17 @@ impl CallTracker {
             self.cache.invalidate_server(&self.process_key);
         }
         let elapsed = self.started.elapsed().as_millis() as u64;
-        let usage_key = format!("{}__{}", self.process_key, self.base.tool);
+        let error = audit_error(res);
         let usage_snapshot = {
             let mut m = self.metrics.lock().await;
-            m.total_requests += 1;
-            let sm = m.servers.entry(self.process_key.clone()).or_default();
-            sm.call_count += 1;
-            sm.total_latency_ms += elapsed;
-            sm.last_call_time = Some(SystemTime::now());
-            if let Err(e) = res {
-                sm.error_count += 1;
-                sm.last_error = Some(e.clone());
-            }
-            m.tools
-                .entry(usage_key.clone())
-                .or_default()
-                .record_call(elapsed, res.is_err());
-            if res.is_ok() {
-                *m.tool_calls.entry(usage_key).or_insert(0) += 1;
-                Some(m.tool_calls.clone())
-            } else {
-                None
-            }
+            m.record_outcome(
+                &self.process_key,
+                &self.base.tool,
+                elapsed,
+                error.clone(),
+                true,
+            )
+            .then(|| m.tool_calls.clone())
         };
         if let Some(snapshot) = usage_snapshot {
             self.usage_writer.schedule(snapshot);
@@ -5167,7 +5180,7 @@ impl CallTracker {
             AuditEntry {
                 status: audit_status(res),
                 duration_ms: Some(elapsed),
-                error: audit_error(res),
+                error,
                 tenant: self.tenant.clone(),
                 ..self.base.clone()
             },
@@ -6768,6 +6781,33 @@ async fn config_and_cache_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metrics_follow_the_audit_and_never_boost_failed_tools() {
+        let mut metrics = GlobalMetrics::new();
+        for response in [
+            Ok(serde_json::json!({"isError":true,"content":[]})),
+            Err("unreachable".to_string()),
+            Ok(serde_json::json!({"isError":false})),
+        ] {
+            let success = audit_status(&response) == "ok";
+            for (server, boost) in [("direct", false), ("discovery", true)] {
+                assert_eq!(
+                    metrics.record_outcome(server, "read", 3, audit_error(&response), boost),
+                    success && boost
+                );
+            }
+        }
+        assert_eq!(metrics.total_requests, 6);
+        for server in ["direct", "discovery"] {
+            assert_eq!(metrics.servers[server].error_count, 2);
+            assert_eq!(metrics.tools[&format!("{server}__read")].errors, 2);
+        }
+        assert_eq!(
+            metrics.tool_calls,
+            HashMap::from([("discovery__read".to_owned(), 1)])
+        );
+    }
 
     #[test]
     fn l_argument_le_plus_proche_est_propose() {
