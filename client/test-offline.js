@@ -1,6 +1,7 @@
 // Offline tests: the McpHub client against a fake McpHub daemon (SSE), no real servers,
 // no user files. Run with `npm run test:offline`.
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -1278,14 +1279,26 @@ try {
   // matching the hints. HOME is the test folder, so a trace for ~ can be tested.
   const workspace = join(home, 'workspace');
   const traces = join(home, 'memorypilot', 'session-hook-injections.json');
-  const writeTrace = (ageMs, root = workspace) =>
-    writeFile(traces, JSON.stringify({ [root]: new Date(Date.now() - ageMs).toISOString() }));
+  const conversationId = 'demo-thread';
+  const receipt = (ageMs, root = workspace) => JSON.stringify({
+    version: 2,
+    injections: [{
+      workspace: root,
+      conversation_sha256: createHash('sha256').update(`session-start:v2\0claude\0${conversationId}`).digest('hex'),
+      at_ms: Date.now() - ageMs
+    }]
+  });
+  const writeTrace = (ageMs, root = workspace) => writeFile(traces, receipt(ageMs, root));
   const recalls = () => [
     received.filter((call) => call.tool === 'recall' && !call.arguments?.episodes_only).length,
     received.filter((call) => call.tool === 'recall' && call.arguments?.episodes_only).length
   ];
-  const bootstrap = (hints) => ({
+  const bootstrap = (hints, caller = claudeCode, thread = conversationId) => ({
     name: 'mcphub_bootstrap',
+    ...(caller === claudeCode ? { _meta: {
+      'io.modelcontextprotocol/clientInfo': { name: 'claude-code', version: '2.0.0' },
+      'com.soflution.mcphub/conversationId': thread
+    } } : {}),
     arguments: { working_dir: workspace, ...(hints ? { hints } : {}) }
   });
 
@@ -1307,7 +1320,7 @@ try {
     assert.doesNotMatch(claudeCode.getInstructions(), /agent skills/);
     assert.match(claudeCode.getInstructions(), /pass fields .* and max_rows/);
     assert.equal(JSON.parse(text(await claudeCode.callTool(bootstrap()))).skills, undefined);
-    assert.equal(JSON.parse(text(await client.callTool(bootstrap()))).skills, skillsNoticeLine);
+    assert.equal(JSON.parse(text(await client.callTool(bootstrap(undefined, client)))).skills, skillsNoticeLine);
     received.length = 0;
 
     await claudeCode.callTool(bootstrap('deploy'));
@@ -1351,7 +1364,7 @@ try {
     assert.deepEqual(recalls(), [1, 1], 'fresh trace, no hints: no call');
 
     // Another client with the same fresh trace still recalls everything.
-    await client.callTool(bootstrap('deploy'));
+    await client.callTool(bootstrap('deploy', client));
     assert.deepEqual(recalls(), [2, 1], 'not Claude Code: full recall');
 
     await writeTrace(11 * 60_000);
@@ -1362,6 +1375,12 @@ try {
     await writeTrace(60_000, home);
     await claudeCode.callTool(bootstrap('deploy'));
     assert.deepEqual(recalls(), [4, 1], 'trace for ~: full recall');
+    await writeTrace(60_000);
+    await claudeCode.callTool(bootstrap('deploy', claudeCode, 'other-thread'));
+    assert.deepEqual(recalls(), [5, 1], 'different thread in the same folder: full recall');
+    await writeFile(traces, JSON.stringify({ [workspace]: new Date().toISOString() }));
+    await claudeCode.callTool(bootstrap('deploy'));
+    assert.deepEqual(recalls(), [6, 1], 'legacy workspace-only trace is not proof of delivery');
 
     // A hub without any memory server: bootstrap answers without memory and without an error.
     await rm(traces);
@@ -1381,7 +1400,7 @@ try {
     const hubConfig = join(home, 'config.json');
     const withConfig = async (config, caller = claudeCode) => {
       await writeFile(hubConfig, config);
-      return JSON.parse(text(await caller.callTool(bootstrap('deploy'))));
+      return JSON.parse(text(await caller.callTool(bootstrap('deploy', caller))));
     };
     const withMemory = (memory, caller) => withConfig(JSON.stringify({ settings: { memory } }), caller);
     // false: no memory server, nothing is called.
@@ -1407,7 +1426,7 @@ try {
     before = memoryCalls();
     assert.equal((await withMemory(tracedNotes)).memory, 'done fetch_context');
     assert.equal(memoryCalls(), before + 1, 'no trace file: recalled');
-    await writeFile(notesTrace, JSON.stringify({ [workspace]: new Date(Date.now() - 60_000).toISOString() }));
+    await writeFile(notesTrace, receipt(60_000));
     const injectedNotes = await withMemory(tracedNotes);
     assert.equal(memoryCalls(), before + 1, 'fresh trace: not recalled again');
     assert.match(
@@ -1417,7 +1436,7 @@ try {
     assert.equal('episodes' in injectedNotes, false);
     assert.equal((await withMemory(tracedNotes, client)).memory, 'done fetch_context');
     assert.equal(memoryCalls(), before + 2, 'not Claude Code: recalled');
-    await writeFile(notesTrace, JSON.stringify({ [workspace]: new Date(Date.now() - 11 * 60_000).toISOString() }));
+    await writeFile(notesTrace, receipt(11 * 60_000));
     await withMemory(tracedNotes);
     assert.equal(memoryCalls(), before + 3, 'stale trace: recalled');
     // A known server named in the settings keeps its tool, arguments and trace.
@@ -1609,23 +1628,25 @@ try {
     });
     assert.notEqual(slow.isError, true);
     assert.equal(slow._meta?.mcphub?.status, 'pending');
-    assert.equal(slow._meta.mcphub.handle, 'c1');
-    assert.match(text(slow), /Do not call it again.*"handle":"c1"/);
+    const slowHandle = slow._meta.mcphub.handle;
+    assert.match(slowHandle, /^c\d{39}$/);
+    assert.match(text(slow), new RegExp(`Do not call it again.*"handle":"${slowHandle}"`));
+    assert.equal((await callResult('c1')).isError, true, 'a predictable handle cannot read the result');
 
     // Still running: the same handle is given again, nothing is replayed.
-    const waiting = await callResult('c1');
+    const waiting = await callResult(slowHandle);
     assert.equal(waiting._meta?.mcphub?.status, 'pending');
-    assert.equal(waiting._meta.mcphub.handle, 'c1');
+    assert.equal(waiting._meta.mcphub.handle, slowHandle);
 
-    let ready = await callResult('c1');
-    while (ready._meta?.mcphub?.status === 'pending') ready = await callResult('c1');
+    let ready = await callResult(slowHandle);
+    while (ready._meta?.mcphub?.status === 'pending') ready = await callResult(slowHandle);
     assert.equal(text(ready), 'report ready');
     assert.equal(received.filter((call) => call.tool === 'slow_report').length, 1);
 
     // A result is read once.
-    const gone = await callResult('c1');
+    const gone = await callResult(slowHandle);
     assert.equal(gone.isError, true);
-    assert.match(text(gone), /No pending call for handle "c1"/);
+    assert.match(text(gone), new RegExp(`No pending call for handle "${slowHandle}"`));
 
     // A quick call is answered directly.
     const quick = await patient.callTool({

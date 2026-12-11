@@ -20,7 +20,7 @@ pub mod utf16;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::transport::io::stdio;
@@ -156,7 +156,10 @@ async fn run_async() -> Result<(), String> {
     })
     .collect();
 
-    let session_id = generate_session_id();
+    let session_id = match &handover.session_id {
+        Some(id) => id.clone(),
+        None => generate_session_id()?,
+    };
 
     let mut projects_state =
         ProjectsState::new(projects_path, hub_config_path.clone(), tenants_dir);
@@ -219,14 +222,14 @@ async fn run_async() -> Result<(), String> {
         hub_config_path,
         agents_directory,
         home_directory: home_dir,
-        session_id,
+        session_id: session_id.clone(),
         routing_entries,
         bridge: Arc::clone(&bridge),
         projects,
         usage: Arc::clone(&usage),
         schema_cache,
         results: Arc::new(ResultStore::new(default_result_max_chars)),
-        pending: Arc::new(PendingCallStore::new(answer_before_ms)),
+        pending: Arc::new(PendingCallStore::new(answer_before_ms)?),
         skills,
         base_tools,
         hub_catalog,
@@ -256,6 +259,7 @@ async fn run_async() -> Result<(), String> {
                     Arc::clone(&relaunch_state),
                     hub_dir,
                     relaunch::RelaunchHooks {
+                        session_id,
                         busy: Box::new(move || pending_calls.has_running()),
                         before_exec: Box::new(move || {
                             let mut guard = usage_on_exec.lock().unwrap_or_else(|e| e.into_inner());
@@ -387,12 +391,8 @@ fn format_uuid_v4_from_hex(hex: &str) -> String {
     }
     // RFC 4122 version 4 and variant 10xx bits.
     chars[12] = '4';
-    chars[16] = match chars[16] {
-        '0'..='3' => '8',
-        '4'..='7' => '9',
-        '8'..='b' => 'a',
-        _ => 'b',
-    };
+    let variant = chars[16].to_digit(16).expect("filtered hexadecimal digit");
+    chars[16] = char::from_digit(8 | (variant & 3), 16).expect("UUID variant");
     let s: String = chars.into_iter().collect();
     format!(
         "{}-{}-{}-{}-{}",
@@ -404,20 +404,8 @@ fn format_uuid_v4_from_hex(hex: &str) -> String {
     )
 }
 
-fn generate_session_id() -> String {
-    match crate::http_guard::random_token() {
-        Some(tok) => {
-            let hex = tok.strip_prefix("mcphub_").unwrap_or(&tok);
-            format_uuid_v4_from_hex(hex)
-        }
-        None => {
-            log_line("random_token() failed, falling back to timestamp-based session id");
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let fallback_hex = format!("{:08x}{:024x}", std::process::id(), nanos);
-            format_uuid_v4_from_hex(&fallback_hex)
-        }
-    }
+fn generate_session_id() -> Result<String, String> {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).map_err(|err| format!("Cannot create session id: {err}"))?;
+    Ok(format_uuid_v4_from_hex(&format!("{:032x}", u128::from_le_bytes(bytes))))
 }

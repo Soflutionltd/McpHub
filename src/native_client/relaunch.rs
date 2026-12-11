@@ -168,6 +168,7 @@ pub fn answered_id(item: &TxJsonRpcMessage<RoleServer>) -> Option<String> {
 
 /// What a relaunched client starts from.
 pub struct Handover {
+    pub session_id: Option<String>,
     /// The `initialize` request of the conversation, replayed to the new code.
     pub initialize: Option<RxJsonRpcMessage<RoleServer>>,
     /// The id of that request: its answer is not written out a second time.
@@ -178,7 +179,7 @@ pub struct Handover {
 
 impl Handover {
     pub fn empty() -> Self {
-        Self { initialize: None, initialize_id: None, initialized: false, pending_input: Vec::new() }
+        Self { session_id: None, initialize: None, initialize_id: None, initialized: false, pending_input: Vec::new() }
     }
 
     /// Messages to give rmcp before reading stdin.
@@ -214,6 +215,10 @@ pub fn take_handover() -> Handover {
             return Handover::empty();
         }
     };
+    decode_handover(value)
+}
+
+fn decode_handover(value: Value) -> Handover {
     let initialize: Option<RxJsonRpcMessage<RoleServer>> =
         value.get("initialize").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value(v.clone()).ok());
     let initialize_id = value.get("initialize").and_then(|v| v.get("id")).map(|id| id.to_string());
@@ -222,6 +227,9 @@ pub fn take_handover() -> Handover {
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     Handover {
+        session_id: value.get("session").and_then(Value::as_str)
+            .filter(|id| id.len() == 36 && super::format_uuid_v4_from_hex(id) == *id)
+            .map(str::to_owned),
         initialize,
         initialize_id,
         initialized: value.get("initialized").and_then(Value::as_bool).unwrap_or(false),
@@ -365,6 +373,7 @@ fn identity(path: &Path) -> Option<(BinaryIdentity, SystemTime)> {
 
 /// Hooks the watcher needs from the client.
 pub struct RelaunchHooks {
+    pub session_id: String,
     /// True while a slow call keeps running in the background.
     pub busy: Box<dyn Fn() -> bool + Send + Sync>,
     /// Saves what the client keeps in memory (usage counters) before `exec`.
@@ -442,23 +451,24 @@ fn relaunch(
     // Bytes, not text: a read may have stopped inside a UTF-8 character.
     let pending_input = lock(&state.input).bytes.clone();
     let handover = json!({
+        "session": hooks.session_id,
         "initialize": lock(&state.initialize).clone(),
         "initialized": state.initialized.load(Ordering::SeqCst),
         "pendingInput": pending_input,
     });
     let dir = hub_dir.join("relaunch");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(format!("{}.json", std::process::id()));
+    let path = dir.join(format!("{}-{}.json", std::process::id(), super::generate_session_id()?));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(handover.to_string().as_bytes())
-        .and_then(|_| file.sync_all())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Err(err) = file.write_all(handover.to_string().as_bytes()).and_then(|_| file.sync_all()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("{}: {err}", path.display()));
+    }
     drop(file);
 
     (hooks.before_exec)();
@@ -477,12 +487,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn relaunch_preserves_only_well_formed_session_ids() {
+        let id = super::super::generate_session_id().unwrap();
+        assert_eq!(decode_handover(json!({"session":id})).session_id, Some(id));
+        assert!(decode_handover(json!({"session":"id?other=1"})).session_id.is_none());
+        assert!(decode_handover(json!({})).session_id.is_none());
+    }
+
+    #[test]
     fn handover_replays_initialize_then_initialized() {
         let init = json!({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}
         }});
         let message: RxJsonRpcMessage<RoleServer> = serde_json::from_value(init.clone()).expect("initialize parses");
         let handover = Handover {
+            session_id: None,
             initialize: Some(message),
             initialize_id: Some(init["id"].to_string()),
             initialized: true,

@@ -1,16 +1,15 @@
 //! Memory source configuration, Claude Code SessionStart hook deduplication, and bootstrap
 //! description builder.
-//!
-//! Direct port of `client/index.js` lines 115-137 and 1618-1787.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 
 use super::projects::{inside_workspace, lexical_normalize, server_key};
 
-const HOOK_INJECTION_MAX_AGE_SECS: i64 = 10 * 60;
+const HOOK_INJECTION_MAX_AGE_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Debug, Clone)]
 pub struct MemorySource {
@@ -198,41 +197,71 @@ pub fn trace_covers(candidate: &str, root: &str, home_dir: &Path) -> bool {
     inside_workspace(&cand, &base)
 }
 
-/// Checks whether the Claude Code SessionStart hook injected memory for `workspace` within the
-/// last 10 minutes. Returns the ISO timestamp string if so.
-pub fn recent_hook_injection(
+/// A per-request identity, never a transport session or a tool argument.
+/// The hook and the client agree on a v2 digest, without a shared dependency.
+pub(super) struct HookConversation(String);
+
+impl HookConversation {
+    pub(super) fn claude(id: &str) -> Option<Self> {
+        if id.is_empty()
+            || id.len() > 128
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        {
+            return None;
+        }
+        let digest = Sha256::digest(format!("session-start:v2\0claude\0{id}").as_bytes());
+        Some(Self(format!("{digest:x}")))
+    }
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InjectionTrace {
+    version: u8,
+    injections: Vec<Injection>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Injection {
+    workspace: String,
+    conversation_sha256: String,
+    at_ms: u64,
+}
+
+/// Legacy workspace-only traces and ambiguous receipts are not evidence.
+pub(super) fn recent_hook_injection(
     trace_path: Option<&Path>,
     workspace: &str,
-    client_name: &str,
+    conversation: Option<&HookConversation>,
     home_dir: &Path,
 ) -> Option<String> {
-    if !super::routing::reads_instructions(Some(client_name)) {
+    let conversation = conversation?;
+    let trace: InjectionTrace = serde_json::from_slice(&std::fs::read(trace_path?).ok()?).ok()?;
+    if trace.version != 2 || !Path::new(workspace).is_absolute() {
         return None;
     }
-    let path = trace_path?;
-    let text = std::fs::read_to_string(path).ok()?;
-    let traces: Value = serde_json::from_str(&text).ok()?;
-    let map = traces.as_object()?;
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-
-    for (root, at_val) in map {
-        let Some(at_str) = at_val.as_str() else {
-            continue;
-        };
-        if !trace_covers(workspace, root, home_dir) {
-            continue;
-        }
-        if let Some(ts) = parse_iso8601_utc_secs(at_str) {
-            let age = now_secs - ts;
-            if (0..HOOK_INJECTION_MAX_AGE_SECS).contains(&age) {
-                return Some(at_str.to_string());
-            }
-        }
+    let mut receipts = trace
+        .injections
+        .iter()
+        .filter(|entry| entry.conversation_sha256 == conversation.0);
+    let receipt = receipts.next()?;
+    if receipts.next().is_some() || !Path::new(&receipt.workspace).is_absolute() {
+        return None;
     }
-    None
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()?
+        .as_millis();
+    let at = receipt.at_ms;
+    if now.checked_sub(u128::from(at))? >= u128::from(HOOK_INJECTION_MAX_AGE_MS)
+        || !trace_covers(workspace, &receipt.workspace, home_dir)
+    {
+        return None;
+    }
+    Some(crate::audit::iso_utc(at / 1000, (at % 1000) as u32))
 }
 
 /// Formats `mcphub_bootstrap`'s tool description according to the configured memory source.
@@ -282,61 +311,6 @@ pub fn memory_failure(
     ))
 }
 
-/// Minimal ISO-8601 UTC timestamp parser (`YYYY-MM-DDTHH:MM:SS[.sss]Z` or `±HH:MM`).
-fn parse_iso8601_utc_secs(raw: &str) -> Option<i64> {
-    let s = raw.trim();
-    if s.len() < 20 {
-        return None;
-    }
-    let b = s.as_bytes();
-    if b[4] != b'-'
-        || b[7] != b'-'
-        || (b[10] != b'T' && b[10] != b' ')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: u32 = s[5..7].parse().ok()?;
-    let day: u32 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    let mut rest = &s[19..];
-    if let Some(after_dot) = rest.strip_prefix('.') {
-        let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        rest = &after_dot[digits..];
-    }
-    let tz_offset_secs: i64 = if rest == "Z" || rest == "z" || rest.is_empty() {
-        0
-    } else if rest.len() >= 6 && (rest.starts_with('+') || rest.starts_with('-')) {
-        let sign = if rest.starts_with('-') { -1 } else { 1 };
-        let th: i64 = rest[1..3].parse().ok()?;
-        let tm: i64 = rest[4..6].parse().ok()?;
-        sign * (th * 3600 + tm * 60)
-    } else {
-        return None;
-    };
-
-    let days = days_from_civil(year, month, day);
-    Some(days * 86_400 + hour * 3600 + min * 60 + sec - tz_offset_secs)
-}
-
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let m = m as u64;
-    let d = d as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + (doe as i64) - 719_468
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -377,20 +351,62 @@ mod tests {
         )
         .unwrap();
 
-        assert!(recent_hook_injection(
-            Some(&trace_path),
-            &sub.to_string_lossy(),
-            "claude-code",
-            &tmp
-        )
-        .is_some());
-        assert!(recent_hook_injection(
-            Some(&trace_path),
-            &sub.to_string_lossy(),
-            "cursor-vscode",
-            &tmp
-        )
-        .is_none());
+        let first = HookConversation::claude("window-one").unwrap();
+        let second = HookConversation::claude("window-two").unwrap();
+        let read = |conversation| {
+            recent_hook_injection(
+                Some(&trace_path),
+                &sub.to_string_lossy(),
+                conversation,
+                &tmp,
+            )
+        };
+        assert_eq!(read(Some(&first)), None, "legacy timestamp alone");
+        let write = |trace: Value| std::fs::write(&trace_path, trace.to_string()).unwrap();
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // Same fixture as the standalone SessionStart writer.
+        let receipt = json!({
+            "workspace": proj,
+            "conversation_sha256": "3bc81dfac0c82777b1380e8d89b19bf4ff08a65ff18bedfd6e5f06fa10cd6e47",
+            "at_ms": now_ms
+        });
+        write(json!({"version": 2, "injections": [receipt]}));
+        assert!(read(Some(&first)).is_some());
+        assert_eq!(read(None), None);
+        assert_eq!(
+            read(Some(&second)),
+            None,
+            "another window in the same folder"
+        );
+        assert_eq!(
+            recent_hook_injection(
+                Some(&trace_path),
+                &tmp.to_string_lossy(),
+                Some(&first),
+                &tmp
+            ),
+            None
+        );
+        let mut other = receipt.clone();
+        other["conversation_sha256"] = json!(second.0);
+        write(json!({"version": 2, "injections": [receipt, other]}));
+        assert!(read(Some(&first)).is_some());
+        assert!(read(Some(&second)).is_some());
+        write(json!({"version": 2, "injections": [receipt, receipt]}));
+        assert_eq!(read(Some(&first)), None, "ambiguous receipts");
+        write(json!({"version": 3, "injections": [receipt]}));
+        assert_eq!(read(Some(&first)), None);
+        for at in [now_ms - HOOK_INJECTION_MAX_AGE_MS, now_ms + 60_000] {
+            let mut invalid = receipt.clone();
+            invalid["at_ms"] = json!(at);
+            write(json!({"version": 2, "injections": [invalid]}));
+            assert_eq!(read(Some(&first)), None);
+        }
+        std::fs::write(&trace_path, "{").unwrap();
+        assert_eq!(read(Some(&first)), None);
         // Home root itself never covers child projects.
         assert!(!trace_covers(
             &sub.to_string_lossy(),

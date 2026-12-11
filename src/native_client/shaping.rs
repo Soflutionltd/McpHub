@@ -6,9 +6,12 @@
 use std::borrow::Cow;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use regex::Regex;
 use serde_json::{json, Value};
+
+mod process;
 
 use super::ordered_json::{encode_toon, has_unsafe_json_number, OrderedValue};
 use super::utf16::{
@@ -18,6 +21,7 @@ use super::utf16::{
 pub const DEFAULT_RESULT_MAX_CHARS: usize = 60_000;
 pub const RESULT_MAX_CHARS_FLOOR: usize = 1_000;
 pub const STORED_RESULT_LIMIT: usize = 16;
+const RESULT_TTL: Duration = Duration::from_secs(15 * 60);
 pub const SHAPING_HINT_MIN_CHARS: usize = 8_000;
 /// Minimum JSON size (UTF-16 chars) before a homogeneous tabular array is automatically
 /// formatted as TOON when `format` is omitted.
@@ -63,22 +67,25 @@ pub struct ShapingOptions {
 }
 
 #[derive(Debug)]
+enum ProcessSource {
+    StoredText,
+    Original(Box<str>),
+    Unavailable(&'static str),
+}
+
+#[derive(Debug)]
 struct StoredEntry {
     handle: String,
     text: String,
     server: String,
+    source: ProcessSource,
+    created: Instant,
 }
 
-#[derive(Debug, Default)]
-struct StoredResults {
-    entries: VecDeque<Arc<StoredEntry>>,
-    sequence: u64,
-}
-
-/// FIFO bounded store of full cut results (`r1`, `r2`, ...), keeping the last `STORED_RESULT_LIMIT`.
+/// Client-local FIFO. Opaque decimal handles must not alias after a client restart.
 #[derive(Debug, Default)]
 pub struct ResultStore {
-    stored: Mutex<StoredResults>,
+    stored: Mutex<VecDeque<Arc<StoredEntry>>>,
     default_max_chars: usize,
 }
 
@@ -94,29 +101,51 @@ impl ResultStore {
         self.default_max_chars
     }
 
+    #[cfg(test)]
     pub fn store(&self, text: String, server: String) -> String {
+        self.insert(text, server, ProcessSource::StoredText)
+            .unwrap()
+    }
+
+    fn insert(&self, text: String, server: String, source: ProcessSource) -> Option<String> {
+        // Preserve the r[0-9]+ wire format without exposing sequential identifiers.
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).ok()?;
+        let handle = format!("r{}", u128::from_be_bytes(nonce));
         let mut stored = self.stored.lock().unwrap_or_else(|e| e.into_inner());
-        stored.sequence += 1;
-        let handle = format!("r{}", stored.sequence);
-        stored.entries.push_back(Arc::new(StoredEntry {
+        stored.retain(|entry| entry.created.elapsed() < RESULT_TTL);
+        stored.push_back(Arc::new(StoredEntry {
             handle: handle.clone(),
             text,
             server,
+            source,
+            created: Instant::now(),
         }));
-        if stored.entries.len() > STORED_RESULT_LIMIT {
-            stored.entries.pop_front();
+        if stored.len() > STORED_RESULT_LIMIT {
+            stored.pop_front();
         }
-        handle
+        Some(handle)
     }
 
-    fn get(&self, handle: &str) -> Option<Arc<StoredEntry>> {
-        self.stored
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .entries
-            .iter()
-            .find(|e| e.handle == handle)
-            .cloned()
+    fn authorized(
+        &self,
+        handle: Option<&str>,
+        owner_allows: impl Fn(&str) -> bool,
+    ) -> Result<Arc<StoredEntry>, Value> {
+        let entry = {
+            let mut stored = self.stored.lock().unwrap_or_else(|e| e.into_inner());
+            stored.retain(|entry| entry.created.elapsed() < RESULT_TTL);
+            stored
+                .iter()
+                .find(|e| Some(e.handle.as_str()) == handle)
+                .cloned()
+        };
+        entry.filter(|entry| owner_allows(&entry.server)).ok_or_else(|| {
+            text_result(
+                format!("Unknown result handle: only the last {STORED_RESULT_LIMIT} cut results in this client are kept for {} minutes. Verify the outcome before retrying a write.", RESULT_TTL.as_secs() / 60),
+                true,
+            )
+        })
     }
 }
 
@@ -488,11 +517,24 @@ pub fn shape_text(
     notes: &mut Vec<String>,
     server: &str,
     store: &ResultStore,
+    single_block: bool,
 ) -> ShapedText {
     let mut shaped = text.into();
+    let mut source = ProcessSource::Unavailable("Expected one complete JSON list of flat objects.");
     let mut is_json = false;
     let mut total_u16;
     if let Some(parsed) = parse_json_container(&shaped) {
+        // Keep exact input only for a complete, unprojected block. Formatting may
+        // prune keys, round floats or replace JSON with TOON before the cut.
+        source = if !single_block {
+            ProcessSource::Unavailable("Cannot aggregate a result split across content blocks.")
+        } else if shaping.fields.is_some() || shaping.max_rows.is_some() {
+            ProcessSource::Unavailable("Repeat the original call without fields or max_rows.")
+        } else if shaped.len() > process::MAX_BYTES {
+            ProcessSource::Unavailable("JSON processing is limited to 4 MiB.")
+        } else {
+            ProcessSource::Original(std::mem::take(&mut shaped).into_boxed_str())
+        };
         drop(shaped);
         let mut current = prune_empty(parsed);
         if shaping.fields.is_some() || shaping.max_rows.is_some() {
@@ -592,10 +634,27 @@ pub fn shape_text(
     let head = truncate_utf16(&shaped, limit);
     let head_text = head.text.to_string();
     let head_u16 = head.next_utf16;
-    let handle = store.store(shaped, server.to_string());
+    if matches!(&source, ProcessSource::Original(raw) if **raw == shaped) {
+        source = ProcessSource::StoredText;
+    }
+    let can_process = !matches!(source, ProcessSource::Unavailable(_));
+    let Some(handle) = store.insert(shaped, server.to_string(), source) else {
+        notes.push(format!(
+            "Result cut at {head_u16} of {total_u16} chars and not stored: secure randomness unavailable."
+        ));
+        return ShapedText {
+            text: head_text,
+            is_json: false,
+        };
+    };
     notes.push(format!(
         "Result cut at {head_u16} of {total_u16} chars. To find something in the rest without reading it all: mcphub_call server \"mcphub\", tool \"search_result\", arguments {{\"handle\":\"{handle}\",\"query\":\"words to find\"}}. To read on: tool \"read_result\", arguments {{\"handle\":\"{handle}\",\"offset\":{head_u16}}}."
     ));
+    if can_process {
+        notes.push(
+            r#"For a flat JSON list in this block, replace offset with "process":{"aggregate":{"op":"count"}}. Optional filter {field,op,value}, sort {field,order}, group_by, limit; sum/min/max/avg take an integer field."#.into(),
+        );
+    }
     ShapedText {
         text: head_text,
         is_json: false,
@@ -668,9 +727,10 @@ pub fn shape_child_result(
         return result;
     };
     let mut notes = Vec::new();
+    let single_block = items.len() == 1;
     for item in items.iter_mut().filter(|item| is_text(item)) {
         let original = take_text(item).unwrap_or_default();
-        let shaped = shape_text(original, shaping, &mut notes, server, store);
+        let shaped = shape_text(original, shaping, &mut notes, server, store, single_block);
         item["text"] = Value::String(shaped.text);
     }
     if !notes.is_empty() {
@@ -690,6 +750,7 @@ pub fn shape_batch_result(
     let mut notes = Vec::new();
     let mut joined: Option<ShapedText> = None;
     let items = result.get_mut("content").and_then(Value::as_array_mut);
+    let single_block = items.as_ref().is_some_and(|blocks| blocks.len() == 1);
     for item in items.into_iter().flatten().filter(|item| is_text(item)) {
         let original = take_text(item);
         let shaped = if bypass {
@@ -705,6 +766,7 @@ pub fn shape_batch_result(
                 &mut notes,
                 server,
                 store,
+                single_block,
             )
         };
         if let Some(previous) = &mut joined {
@@ -775,20 +837,11 @@ pub fn read_stored_result(
     length: Option<i64>,
     owner_allows: impl Fn(&str) -> bool,
 ) -> Value {
-    let handle_display = handle.unwrap_or("undefined");
-    let stored = handle.and_then(|h| store.get(h));
-    let full = stored
-        .as_ref()
-        .filter(|entry| owner_allows(&entry.server))
-        .map(|entry| entry.text.as_str());
-    let Some(full) = full else {
-        return text_result(
-            format!(
-                "Unknown result handle \"{handle_display}\": handles live in this McpHub client process and only the last {STORED_RESULT_LIMIT} cut results are kept. Call the tool again."
-            ),
-            true,
-        );
+    let stored = match store.authorized(handle, owner_allows) {
+        Ok(entry) => entry,
+        Err(error) => return error,
     };
+    let full = stored.text.as_str();
 
     let full_u16 = utf16_len(full);
     let offset_i64 = offset.unwrap_or(0);
@@ -847,20 +900,12 @@ pub fn search_stored_result(
     max_matches: Option<i64>,
     owner_allows: impl Fn(&str) -> bool,
 ) -> Value {
-    let handle_display = handle.unwrap_or("undefined");
-    let stored = handle.and_then(|h| store.get(h));
-    let full = stored
-        .as_ref()
-        .filter(|entry| owner_allows(&entry.server))
-        .map(|entry| entry.text.as_str());
-    let Some(full) = full else {
-        return text_result(
-            format!(
-                "Unknown result handle \"{handle_display}\": handles live in this McpHub client process and only the last {STORED_RESULT_LIMIT} cut results are kept. Call the tool again."
-            ),
-            true,
-        );
+    let stored = match store.authorized(handle, owner_allows) {
+        Ok(entry) => entry,
+        Err(error) => return error,
     };
+    let handle_display = &stored.handle;
+    let full = stored.text.as_str();
 
     let mut seen = HashSet::new();
     let terms: Vec<String> = query
@@ -1050,13 +1095,362 @@ pub fn search_stored_result(
 mod tests {
     use super::*;
 
+    fn note_handle(notes: &[String], offset: usize) -> &str {
+        let pattern = Regex::new(&format!(r#""handle":"(r[0-9]+)","offset":{offset}\}}"#)).unwrap();
+        notes
+            .iter()
+            .find_map(|note| pattern.captures(note))
+            .expect("cut note with the correct offset")
+            .get(1)
+            .unwrap()
+            .as_str()
+    }
+
+    async fn process(store: &ResultStore, handle: &str, spec: Value) -> Value {
+        let args = json!({"handle":handle, "process":spec});
+        store
+            .process(args.as_object().unwrap(), |server| server == "fake")
+            .await
+    }
+
+    fn processed(response: Value) -> Value {
+        assert_ne!(response["isError"], true, "{response}");
+        serde_json::from_str(&extract_text(&response)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn process_all_ten_thousand_rows_before_sorting_and_limiting() {
+        let store = ResultStore::new(1000);
+        let rows: Vec<_> = (0..10_000)
+            .map(|n| json!({"bucket":n % 2, "amount":n, "active":n >= 5000}))
+            .collect();
+        let cut = shape_batch_result(
+            text_result(json!({"items":rows}).to_string(), false),
+            &ShapingOptions::default(),
+            "fake",
+            &store,
+        );
+        assert!(cut
+            .notes
+            .iter()
+            .any(|note| note.contains("Formatted as TOON")));
+        let handle = note_handle(&cut.notes, 1000);
+        let summary = processed(
+            process(
+                &store,
+                handle,
+                json!({
+                    "filter":{"field":"active","op":"eq","value":true},
+                    "group_by":"bucket", "aggregate":{"op":"sum","field":"amount"},
+                    "sort":{"field":"value","order":"desc"}, "limit":1
+                }),
+            )
+            .await,
+        );
+        assert_eq!(
+            summary,
+            json!({
+                "input_rows":10000, "matched_rows":5000, "total_rows":2, "truncated":true,
+                "rows":[{"group":1,"count":2500,"value":18_750_000}]
+            })
+        );
+        let sorted = processed(
+            process(
+                &store,
+                handle,
+                json!({
+                    "sort":{"field":"amount","order":"desc"}, "limit":2
+                }),
+            )
+            .await,
+        );
+        assert_eq!(sorted["rows"], json!([rows[9999], rows[9998]]));
+        assert_eq!(sorted["total_rows"], 10000);
+        let sum = processed(
+            process(
+                &store,
+                handle,
+                json!({
+                    "aggregate":{"op":"sum","field":"amount"}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(sum["rows"][0]["value"], 49_995_000);
+        assert_eq!(sum["truncated"], false);
+        assert!(
+            read_stored_result(&store, Some(handle), None, None, |_| true)["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("items[10000]")
+        );
+    }
+
+    #[tokio::test]
+    async fn process_checks_ownership_session_expiry_and_fifo_for_every_mode() {
+        let first = ResultStore::new(1000);
+        let second = ResultStore::new(1000);
+        let handle = first.store(r#"[{"n":12345}]"#.into(), "fake".into());
+        let other = second.store(r#"[{"n":54321}]"#.into(), "fake".into());
+        assert_ne!(handle, other);
+        let spec = json!({"aggregate":{"op":"count"}});
+        let args = json!({"handle":handle,"process":spec});
+        let denied = first.process(args.as_object().unwrap(), |_| false).await;
+        assert_eq!(denied["isError"], true);
+        assert!(extract_text(&denied).contains("Unknown result handle"));
+        let calls = std::cell::Cell::new(0);
+        let revoked = first
+            .process(args.as_object().unwrap(), |_| {
+                calls.set(calls.get() + 1);
+                calls.get() == 1
+            })
+            .await;
+        assert_eq!(revoked, denied);
+        for store in [&second, &first] {
+            if std::ptr::eq(store, &first) {
+                let mut stored = store.stored.lock().unwrap();
+                Arc::get_mut(stored.front_mut().unwrap()).unwrap().created -= RESULT_TTL;
+            }
+            assert_eq!(process(store, &handle, spec.clone()).await, denied);
+            assert_eq!(
+                read_stored_result(store, Some(&handle), None, None, |_| true),
+                denied
+            );
+            assert_eq!(
+                search_stored_result(store, Some(&handle), Some("n"), None, None, |_| true),
+                denied
+            );
+        }
+        for _ in 0..STORED_RESULT_LIMIT {
+            second.store("[]".into(), "fake".into());
+        }
+        assert_eq!(process(&second, &other, spec).await, denied);
+    }
+
+    #[tokio::test]
+    async fn process_refuses_incomplete_or_transformed_sources() {
+        let store = ResultStore::new(3);
+        let spec = json!({"aggregate":{"op":"count"}});
+        let split =
+            json!({"content":[text_block(r#"[{"n":1}]"#.into()),text_block("more".into())]});
+        let cut = shape_batch_result(split, &ShapingOptions::default(), "fake", &store);
+        let handle = note_handle(&cut.notes, 3);
+        assert_eq!(process(&store, handle, spec.clone()).await["isError"], true);
+        for opts in [
+            ShapingOptions {
+                fields: Some(vec!["n".into()]),
+                ..Default::default()
+            },
+            ShapingOptions {
+                max_rows: Some(1),
+                ..Default::default()
+            },
+        ] {
+            let raw = r#"[{"n":1,"hidden":"private"},{"n":2}]"#;
+            let cut = shape_batch_result(text_result(raw, false), &opts, "fake", &store);
+            let handle = note_handle(&cut.notes, 3);
+            let error = process(&store, handle, spec.clone()).await;
+            assert_eq!(error["isError"], true);
+            assert!(!extract_text(&error).contains("private"));
+        }
+        for raw in [
+            r#"[{"n":1},{"n":2}"#,
+            r#"[{"n":1,"n":2}]"#,
+            r#"[{"n":3.0}]"#,
+            r#"[{"n":1e6}]"#,
+            r#"[{"n":9007199254740993}]"#,
+            r#"not JSON"#,
+        ] {
+            let cut = shape_batch_result(
+                text_result(raw, false),
+                &ShapingOptions::default(),
+                "fake",
+                &store,
+            );
+            let handle = note_handle(&cut.notes, 3);
+            assert_eq!(
+                process(&store, handle, spec.clone()).await["isError"],
+                true,
+                "{raw}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn process_exact_signed_aggregates_rational_order_and_stable_sort() {
+        let store = ResultStore::new(1000);
+        let handle = store.store(
+            r#"[{"g":"a","n":-5},{"g":"b","n":-4},{"g":"a","n":-4},{"g":"a","n":-1}]"#.into(),
+            "fake".into(),
+        );
+        for (op, expected) in [("sum", -14), ("min", -5), ("max", -1)] {
+            let output = processed(
+                process(&store, &handle, json!({"aggregate":{"op":op,"field":"n"}})).await,
+            );
+            assert_eq!(
+                output["rows"],
+                json!([{"group":null,"count":4,"value":expected}])
+            );
+        }
+        let output = processed(
+            process(
+                &store,
+                &handle,
+                json!({
+                    "group_by":"g","aggregate":{"op":"avg","field":"n"},
+                    "sort":{"field":"value","order":"asc"}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(
+            output["rows"],
+            json!([
+                {"group":"b","count":1,"value":{"numerator":-4,"denominator":1}},
+                {"group":"a","count":3,"value":{"numerator":-10,"denominator":3}}
+            ])
+        );
+        let output = processed(
+            process(
+                &store,
+                &handle,
+                json!({
+                    "filter":{"field":"n","op":"gte","value":-4},
+                    "sort":{"field":"n","order":"asc"}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(
+            output["rows"],
+            json!([{"g":"b","n":-4},{"g":"a","n":-4},{"g":"a","n":-1}])
+        );
+        let empty = processed(
+            process(
+                &store,
+                &handle,
+                json!({
+                    "filter":{"field":"n","op":"gt","value":10},
+                    "aggregate":{"op":"avg","field":"n"}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(
+            empty["rows"],
+            json!([{"group":null,"count":0,"value":null}])
+        );
+    }
+
+    #[tokio::test]
+    async fn process_rejects_invalid_requests_and_unsupported_rows_even_if_filtered_out() {
+        let store = ResultStore::new(1000);
+        let handle = store.store(r#"[{"n":1}]"#.into(), "fake".into());
+        for spec in [
+            json!({}),
+            json!(null),
+            json!({"group_by":null}),
+            json!({"group_by":"missing"}),
+            json!({"group_by":"n","limit":101}),
+            json!({"group_by":"n","limit":0}),
+            json!({"group_by":"n","extra":true}),
+            json!({"sort":["n","asc"]}),
+            json!({"sort":{"field":"n","order":"unknown"}}),
+            json!({"aggregate":{"op":"count","field":"n"}}),
+            json!({"aggregate":{"op":"min"}}),
+            json!({"aggregate":{"op":"median","field":"n"}}),
+            json!({"filter":{"field":"n","op":"eq","value":"1"}}),
+            json!({"filter":{"field":"n","op":"eq","value":1.1}}),
+            json!({"filter":{"field":"n","op":"eq","value":null}}),
+        ] {
+            assert_eq!(
+                process(&store, &handle, spec.clone()).await["isError"],
+                true,
+                "{spec}"
+            );
+        }
+        let conflicting = json!({"handle":handle,"query":"word","process":{"group_by":"n"}});
+        assert_eq!(
+            store
+                .process(conflicting.as_object().unwrap(), |_| true)
+                .await["isError"],
+            true
+        );
+        for raw in [
+            r#"{"rows":[{"n":1}],"more":true}"#,
+            r#"{"a":[],"b":[]}"#,
+            r#"{"rows":{"rows":[]}}"#,
+            r#"[{"n":1},2]"#,
+            r#"[{"n":1},{}]"#,
+            r#"[{"n":1},{"n":null}]"#,
+            r#"[{"n":1},{"n":"2"}]"#,
+            r#"[{"n":1},{"n":2,"nested":[]}]"#,
+            r#"[{"n":1},{"n":2,"nested":{}}]"#,
+            r#"[{"n":1},{"n":2}] trailing"#,
+        ] {
+            let handle = store.store(raw.into(), "fake".into());
+            let response = process(
+                &store,
+                &handle,
+                json!({
+                    "filter":{"field":"n","op":"eq","value":1},
+                    "aggregate":{"op":"sum","field":"n"}
+                }),
+            )
+            .await;
+            assert_eq!(response["isError"], true, "{raw}: {response}");
+        }
+    }
+
+    #[tokio::test]
+    async fn process_rejects_excess_input_output_groups_and_numeric_overflow() {
+        let store = ResultStore::new(1000);
+        let count = json!({"aggregate":{"op":"count"}});
+        let many: Vec<_> = (0..1001).map(|n| json!({"n":n})).collect();
+        let wide: serde_json::Map<_, _> = (0..65).map(|n| (n.to_string(), json!(n))).collect();
+        for (raw, spec, expected) in [
+            (" ".repeat(process::MAX_BYTES + 1), count.clone(), "4 MiB"),
+            (
+                json!(vec![json!({}); 10_001]).to_string(),
+                count.clone(),
+                "10000",
+            ),
+            (json!([wide]).to_string(), count, "64 columns"),
+            (
+                json!(many).to_string(),
+                json!({"group_by":"n","limit":1}),
+                "1000 groups",
+            ),
+            (
+                json!(many).to_string(),
+                json!({"sort":{"field":"n","order":"asc"}}),
+                "100 output",
+            ),
+            (
+                json!([{"n":"a".repeat(60_000)}]).to_string(),
+                json!({"group_by":"n"}),
+                "60000 bytes",
+            ),
+            (
+                json!(vec![json!({"n":999_999_999_999_999_i64}); 10]).to_string(),
+                json!({"aggregate":{"op":"sum","field":"n"}}),
+                "exact JSON integer",
+            ),
+        ] {
+            let handle = store.store(raw, "fake".into());
+            let error = process(&store, &handle, spec).await;
+            assert_eq!(error["isError"], true);
+            assert!(extract_text(&error).contains(expected), "{error}");
+        }
+    }
+
     fn shape_one(
         text: &str,
         shaping: ShapingOptions,
         store: &mut ResultStore,
     ) -> (String, Vec<String>) {
         let mut notes = Vec::new();
-        let shaped = shape_text(text, &shaping, &mut notes, "fake", store);
+        let shaped = shape_text(text, &shaping, &mut notes, "fake", store, true);
         (shaped.text, notes)
     }
 
@@ -1201,16 +1595,16 @@ mod tests {
             &mut store,
         );
         assert_eq!(head, "a".repeat(999));
-        assert!(notes[0].contains(r#""handle":"r1","offset":999"#));
+        let handle = note_handle(&notes, 999);
 
-        let one = read_stored_result(&store, Some("r1"), Some(999), Some(1), |_| true);
+        let one = read_stored_result(&store, Some(handle), Some(999), Some(1), |_| true);
         assert_eq!(one["content"][0]["text"], json!("😀"));
         assert!(one["content"][1]["text"]
             .as_str()
             .unwrap()
             .contains("Next offset: 1001."));
 
-        let inside = read_stored_result(&store, Some("r1"), Some(1000), None, |_| true);
+        let inside = read_stored_result(&store, Some(handle), Some(1000), None, |_| true);
         assert_eq!(inside["isError"], json!(true));
         assert!(inside["content"][0]["text"]
             .as_str()
@@ -1224,7 +1618,7 @@ mod tests {
             "😀".repeat(60),
             "z".repeat(1200)
         );
-        let _ = shape_one(
+        let (_, notes) = shape_one(
             &tricky,
             ShapingOptions {
                 max_chars: Some(1000),
@@ -1232,8 +1626,11 @@ mod tests {
             },
             &mut store,
         );
+        let handle = note_handle(&notes, 1000);
         let found =
-            search_stored_result(&store, Some("r2"), Some("NEEDLE"), Some(21), None, |_| true);
+            search_stored_result(&store, Some(handle), Some("NEEDLE"), Some(21), None, |_| {
+                true
+            });
         let first = found["content"][0]["text"].as_str().unwrap();
         assert!(first.contains("needle"));
         let from: usize = first
@@ -1244,7 +1641,8 @@ mod tests {
             .unwrap()
             .parse()
             .unwrap();
-        let reread = read_stored_result(&store, Some("r2"), Some(from as i64), Some(60), |_| true);
+        let reread =
+            read_stored_result(&store, Some(handle), Some(from as i64), Some(60), |_| true);
         assert_ne!(reread["isError"], json!(true));
         assert!(reread["content"][0]["text"]
             .as_str()
@@ -1253,7 +1651,7 @@ mod tests {
 
         // Rare term not hidden by 9000 occurrences of common word.
         let log = format!("{}one error at the end\n", "the quick line\n".repeat(9000));
-        let _ = shape_one(
+        let (_, notes) = shape_one(
             &log,
             ShapingOptions {
                 max_chars: Some(1000),
@@ -1263,7 +1661,7 @@ mod tests {
         );
         let rare = search_stored_result(
             &store,
-            Some("r3"),
+            Some(note_handle(&notes, 1000)),
             Some("the error"),
             Some(2000),
             Some(50),
@@ -1359,13 +1757,13 @@ mod tests {
         let full = r#"{"a":"😀123"}"#;
         let cut = shape_batch_result(text_result(full, false), &opts, "fake", &store);
         assert_eq!(cut.batch_value, json!("{\"a\":\""));
-        assert!(cut.notes[0].contains(r#""handle":"r1","offset":6"#));
+        let handle = note_handle(&cut.notes, 6);
         assert_eq!(
-            read_stored_result(&store, Some("r1"), Some(6), Some(20), |s| s == "fake")["content"]
+            read_stored_result(&store, Some(handle), Some(6), Some(20), |s| s == "fake")["content"]
                 [0]["text"],
             json!("😀123\"}")
         );
-        let denied = read_stored_result(&store, Some("r1"), None, None, |_| false);
+        let denied = read_stored_result(&store, Some(handle), None, None, |_| false);
         assert_eq!(denied["isError"], true);
         assert!(!extract_text(&denied).contains("123"));
         let unsafe_json = "[12345678901234567]";
@@ -1398,6 +1796,7 @@ mod tests {
             &mut notes,
             "fake",
             &store,
+            true,
         );
         assert!(
             auto.text.starts_with("items[120]{email,id,owner,status}:"),
@@ -1418,6 +1817,7 @@ mod tests {
             &mut notes_json,
             "fake",
             &store,
+            true,
         );
         assert_eq!(explicit.text, large);
         assert!(!notes_json.iter().any(|n| n.contains("Formatted as TOON")));
@@ -1433,6 +1833,7 @@ mod tests {
             &mut notes_small,
             "fake",
             &store,
+            true,
         );
         assert_eq!(kept.text, small);
         assert!(notes_small.is_empty());
@@ -1449,6 +1850,7 @@ mod tests {
             &mut notes_nested,
             "fake",
             &store,
+            true,
         );
         assert_eq!(kept_nested.text, nested);
     }

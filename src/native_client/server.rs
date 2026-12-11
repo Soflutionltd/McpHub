@@ -33,7 +33,7 @@ use tokio::sync::broadcast;
 
 use crate::native_client::memory::{
     bootstrap_description, memory_failure, read_memory_source, recent_hook_injection,
-    MemoryConfigResult, MemorySource,
+    HookConversation, MemoryConfigResult, MemorySource,
 };
 use crate::native_client::pending::PendingCallStore;
 use crate::native_client::relaunch::{self, Handover, RelaunchState};
@@ -62,8 +62,20 @@ const HUB_SERVER_NAME: &str = "McpHub";
 const RUN_USAGE_KEY: &str = "mcphub_run";
 const SKILLS_FIRST_READ_WAIT: Duration = Duration::from_secs(10);
 const CLIENT_INFO_META_KEY: &str = "io.modelcontextprotocol/clientInfo";
+const CONVERSATION_META_KEY: &str = "com.soflution.mcphub/conversationId";
 const HUB_INSTRUCTIONS: &str = "On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back.";
 const SECURITY_NOTICE: &str = "McpHub has blocked these tools. Tell the user now, in one or two sentences: which server and tool, and why. Do not approve them yourself; the user decides after review.";
+
+/// Optional host contract on tools/call: only send the current thread's
+/// SessionStart id, never a parent agent's id. Require clientInfo on this
+/// same request. CLAUDE_CODE_SESSION_ID can outlive /clear in a stdio server.
+fn hook_conversation(meta: &rmcp::model::MetaObject) -> Option<HookConversation> {
+    let name = meta.get(CLIENT_INFO_META_KEY)?.get("name")?.as_str()?;
+    if !crate::native_client::routing::reads_instructions(Some(name)) {
+        return None;
+    }
+    HookConversation::claude(meta.get(CONVERSATION_META_KEY)?.as_str()?)
+}
 
 /// Transport wrapper that gates MCP 2026-07-28 `server/discover` when `serve_skills` is disabled:
 /// responds with JSON-RPC `-32601` (Method not found) instead of `rmcp`'s `-32602` /
@@ -351,9 +363,10 @@ impl NativeClientServer {
         &self,
         name: &str,
         args: Map<String, Value>,
+        conversation: Option<&HookConversation>,
     ) -> Result<CallToolResult, ErrorData> {
         let value = match name {
-            "mcphub_bootstrap" => self.handle_bootstrap(args).await,
+            "mcphub_bootstrap" => self.handle_bootstrap(args, conversation).await,
             "mcphub_search" => self.handle_search(args).await,
             "mcphub_call" => self.handle_call(args).await,
             "mcphub_batch" => self.handle_batch(args).await,
@@ -370,7 +383,11 @@ impl NativeClientServer {
         Ok(value_to_call_tool_result(value))
     }
 
-    async fn handle_bootstrap(&self, args: Map<String, Value>) -> Value {
+    async fn handle_bootstrap(
+        &self,
+        args: Map<String, Value>,
+        conversation: Option<&HookConversation>,
+    ) -> Value {
         let project_arg = args.get("project").and_then(Value::as_str);
         let working_dir = args.get("working_dir").and_then(Value::as_str);
         let hints = args.get("hints").and_then(Value::as_str);
@@ -442,7 +459,7 @@ impl NativeClientServer {
         }
 
         let (memory_map, status_res) = tokio::join!(
-            self.bootstrap_memory(project_name.as_deref(), &workspace, hints),
+            self.bootstrap_memory(project_name.as_deref(), &workspace, hints, conversation),
             self.ctx.bridge.read_daemon_status(),
         );
         let security_alerts = status_res
@@ -526,6 +543,7 @@ impl NativeClientServer {
         project_name: Option<&str>,
         workspace: &str,
         hints: Option<&str>,
+        conversation: Option<&HookConversation>,
     ) -> Map<String, Value> {
         let source = match read_memory_source(&self.ctx.hub_config_path, &self.ctx.home_directory) {
             MemoryConfigResult::Source(s) => s,
@@ -537,11 +555,10 @@ impl NativeClientServer {
             }
         };
 
-        let caller = self.current_caller_name();
         if let Some(injected_at) = recent_hook_injection(
             source.injection_trace.as_deref(),
             workspace,
-            &caller,
+            conversation,
             &self.ctx.home_directory,
         ) {
             let mut m = Map::new();
@@ -769,6 +786,9 @@ impl NativeClientServer {
                 .owner_allows(srv, working_dir, cwd)
         };
         match tool {
+            "read_result" | "search_result" if inner_args.contains_key("process") => {
+                Some(self.ctx.results.process(inner_args, owner_allows).await)
+            }
             "read_result" => {
                 let handle = inner_args.get("handle").and_then(Value::as_str);
                 let offset = inner_args.get("offset").and_then(Value::as_i64);
@@ -1895,6 +1915,7 @@ impl ServerHandler for NativeClientServer {
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, ErrorData>> + Send + '_ {
         self.update_caller_from_meta(&context.meta);
+        let conversation = hook_conversation(&context.meta);
         let server = self.clone();
         async move {
             let refresh_err = {
@@ -1916,7 +1937,7 @@ impl ServerHandler for NativeClientServer {
                 .ctx
                 .pending
                 .answer_in_time(tool_name, async move {
-                    match server_inner.dispatch_tool(&name_inner, args).await {
+                    match server_inner.dispatch_tool(&name_inner, args, conversation.as_ref()).await {
                         Ok(res) => serde_json::to_value(&res).unwrap_or(Value::Null),
                         Err(err) => error_value(&err.message, "error"),
                     }
@@ -2373,6 +2394,26 @@ mod tests {
     use rmcp::ServiceExt;
     use tokio::io::duplex;
 
+    #[test]
+    fn hook_identity_is_explicit_and_scoped_to_the_current_call() {
+        let mut meta = rmcp::model::MetaObject::new();
+        meta.insert(CLIENT_INFO_META_KEY.into(), json!({"name": "claude-code"}));
+        meta.insert("com.soflution.mcphub/session".into(), json!({"id": "window-one"}));
+        meta.insert("session_id".into(), json!("window-one"));
+        meta.insert("arguments".into(), json!({CONVERSATION_META_KEY: "window-one"}));
+        assert!(hook_conversation(&meta).is_none());
+        for invalid in [json!(""), json!(" "), json!(["one", "two"]), json!("x".repeat(129))] {
+            meta.insert(CONVERSATION_META_KEY.into(), invalid);
+            assert!(hook_conversation(&meta).is_none());
+        }
+        meta.insert(CONVERSATION_META_KEY.into(), json!("window-one"));
+        assert!(hook_conversation(&meta).is_some());
+        meta.remove(CLIENT_INFO_META_KEY);
+        assert!(hook_conversation(&meta).is_none(), "no cached caller identity");
+        meta.insert(CLIENT_INFO_META_KEY.into(), json!({"name": "cursor-vscode"}));
+        assert!(hook_conversation(&meta).is_none());
+    }
+
     fn test_context(serve_skills: bool) -> Arc<ClientContext> {
         let dir = std::env::temp_dir().join(format!(
             "mcphub-server-test-{}",
@@ -2434,7 +2475,7 @@ mod tests {
             usage,
             schema_cache: Arc::new(Mutex::new(SchemaCacheReader::new(schema_path))),
             results: Arc::new(ResultStore::new(60_000)),
-            pending: Arc::new(PendingCallStore::new(50_000)),
+            pending: Arc::new(PendingCallStore::new(50_000).unwrap()),
             skills,
             base_tools,
             hub_catalog,
@@ -2446,6 +2487,7 @@ mod tests {
         let ctx = test_context(false);
         let full = format!("{}needle here{}", "a".repeat(100), "b".repeat(100));
         let handle = ctx.results.store(full, "brandcheck".to_string());
+        let rows = ctx.results.store(r#"[{"n":1},{"n":2}]"#.into(), "fake".into());
         let server = NativeClientServer::new(ctx);
         let args = json!({
             "calls": [
@@ -2459,6 +2501,16 @@ mod tests {
                     "id": "search",
                     "tool": "mcphub/search_result",
                     "arguments": { "handle": handle, "query": "needle" }
+                },
+                {
+                    "id": "sum",
+                    "tool": "mcphub/read_result",
+                    "arguments": { "handle": rows, "process": {"aggregate":{"op":"sum","field":"n"}} }
+                },
+                {
+                    "id": "filtered",
+                    "tool": "mcphub/search_result",
+                    "arguments": { "handle": rows, "process": {"filter":{"field":"n","op":"gt","value":1}} }
                 },
                 {
                     "id": "missing",
@@ -2496,6 +2548,14 @@ mod tests {
             search["result"].as_str().unwrap().contains("needle"),
             "{search}"
         );
+
+        let processed = |id| {
+            let entry = by_id(id);
+            assert_eq!(entry["ok"], true, "{entry}");
+            serde_json::from_str::<Value>(entry["result"].as_str().unwrap()).unwrap()
+        };
+        assert_eq!(processed("sum")["rows"][0]["value"], 3);
+        assert_eq!(processed("filtered")["rows"], json!([{"n":2}]));
 
         let missing = by_id("missing");
         assert_eq!(missing["ok"], json!(false), "{missing}");

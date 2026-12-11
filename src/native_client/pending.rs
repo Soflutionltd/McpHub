@@ -1,4 +1,4 @@
-//! Pending-call handle tracker (`c1`, `c2`, ...) for calls that exceed `MCPHUB_ANSWER_BEFORE_MS`.
+//! Private pending-call handles for calls that exceed `MCPHUB_ANSWER_BEFORE_MS`.
 //!
 //! Direct port of `client/index.js` lines 2395-2472: prevents clients with a 60s hard timeout
 //! (such as Claude Desktop) from killing slow tool calls, letting the call continue in the
@@ -10,21 +10,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, MutexGuard, Notify};
 
 const PENDING_CALL_LIMIT: usize = 20;
+const KEEP_FINISHED: Duration = Duration::from_secs(30 * 60);
 
 struct PendingEntry {
-    handle: String,
     name: String,
     started_at: Instant,
+    finished_at: std::sync::OnceLock<Instant>,
     outcome: Mutex<Option<Value>>,
     done: Notify,
 }
 
 impl PendingEntry {
-    async fn is_finished(&self) -> bool {
-        self.outcome.lock().await.is_some()
+    fn expired(&self) -> bool {
+        self.finished_at
+            .get()
+            .is_some_and(|time| time.elapsed() >= KEEP_FINISHED)
     }
 
     async fn wait_for(&self, timeout: Duration) -> MutexGuard<'_, Option<Value>> {
@@ -42,24 +46,32 @@ impl PendingEntry {
 /// Manages background slow tool calls and their `cN` handles.
 pub struct PendingCallStore {
     answer_before: Duration,
-    entries: Mutex<VecDeque<Arc<PendingEntry>>>,
+    entries: Mutex<VecDeque<(String, Arc<PendingEntry>)>>,
+    seed: [u8; 32],
     counter: std::sync::atomic::AtomicU64,
 }
 
 impl PendingCallStore {
-    pub fn new(answer_before_ms: u64) -> Self {
-        Self {
+    pub fn new(answer_before_ms: u64) -> Result<Self, String> {
+        let mut seed = [0; 32];
+        getrandom::fill(&mut seed).map_err(|err| format!("Cannot protect pending calls: {err}"))?;
+        Ok(Self {
             answer_before: Duration::from_millis(answer_before_ms),
             entries: Mutex::new(VecDeque::new()),
+            seed,
             counter: std::sync::atomic::AtomicU64::new(0),
-        }
+        })
     }
 
     /// True while a slow call kept under a `cN` handle is still running (a
     /// relaunch onto a new binary waits for it).
     pub fn has_running(&self) -> bool {
-        let Ok(entries) = self.entries.try_lock() else { return true };
-        entries.iter().any(|entry| entry.outcome.try_lock().map_or(true, |outcome| outcome.is_none()))
+        let Ok(entries) = self.entries.try_lock() else {
+            return true;
+        };
+        entries
+            .iter()
+            .any(|(_, entry)| entry.finished_at.get().is_none())
     }
 
     pub fn batch_call_before(&self) -> Duration {
@@ -102,8 +114,12 @@ impl PendingCallStore {
     pub async fn read_pending(&self, handle: Option<&str>) -> Value {
         let handle_display = handle.unwrap_or("undefined");
         let entry = {
-            let guard = self.entries.lock().await;
-            handle.and_then(|h| guard.iter().find(|e| e.handle == h).cloned())
+            let mut guard = self.entries.lock().await;
+            guard.retain(|(_, entry)| !entry.expired());
+            guard
+                .iter()
+                .find(|(id, _)| Some(id.as_str()) == handle)
+                .map(|(_, entry)| entry.clone())
         };
         let Some(entry) = entry else {
             return super::shaping::text_result(
@@ -116,7 +132,10 @@ impl PendingCallStore {
         let finished = entry.wait_for(self.batch_call_before()).await.is_some();
         if finished {
             let mut guard = self.entries.lock().await;
-            if let Some(pos) = guard.iter().position(|e| e.handle == entry.handle) {
+            if let Some(pos) = guard
+                .iter()
+                .position(|(_, other)| Arc::ptr_eq(other, &entry))
+            {
                 guard.remove(pos);
             }
             drop(guard);
@@ -127,7 +146,7 @@ impl PendingCallStore {
             };
             return outcome.expect("finished pending call");
         }
-        pending_notice(&entry.handle, &entry.name, entry.started_at)
+        pending_notice(handle_display, &entry.name, entry.started_at)
     }
 
     fn spawn_tracked<F>(&self, name: String, work: F, started_at: Instant) -> Arc<PendingEntry>
@@ -135,7 +154,7 @@ impl PendingCallStore {
         F: Future<Output = Value> + Send + 'static,
     {
         let entry = Arc::new(PendingEntry {
-            handle: String::new(),
+            finished_at: std::sync::OnceLock::new(),
             name,
             started_at,
             outcome: Mutex::new(None),
@@ -145,6 +164,7 @@ impl PendingCallStore {
         tokio::spawn(async move {
             let value = work.await;
             *bg.outcome.lock().await = Some(value);
+            let _ = bg.finished_at.set(Instant::now());
             bg.done.notify_waiters();
         });
         entry
@@ -155,42 +175,24 @@ impl PendingCallStore {
             .counter
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1;
-        let handle = format!("c{n}");
-        let stored = Arc::new(PendingEntry {
-            handle: handle.clone(),
-            name: entry.name.clone(),
-            started_at: entry.started_at,
-            outcome: Mutex::new(entry.outcome.lock().await.take()),
-            done: Notify::new(),
-        });
-        // Forward completion from `entry` to `stored` if not already settled.
-        if stored.outcome.lock().await.is_none() {
-            let src = entry.clone();
-            let dst = stored.clone();
-            tokio::spawn(async move {
-                loop {
-                    let notified = src.done.notified();
-                    if let Some(val) = src.outcome.lock().await.take() {
-                        *dst.outcome.lock().await = Some(val);
-                        dst.done.notify_waiters();
-                        return;
-                    }
-                    notified.await;
-                }
-            });
-        }
-
+        let digest = Sha256::new()
+            .chain_update(self.seed)
+            .chain_update(n.to_le_bytes())
+            .finalize();
+        let nonce = u128::from_le_bytes(digest[..16].try_into().expect("SHA-256 prefix"));
+        let handle = format!("c{nonce:039}");
         let mut guard = self.entries.lock().await;
-        guard.push_back(stored);
+        guard.retain(|(_, stored)| !stored.expired());
         // Only evict finished unread calls when over limit; running calls keep their handles.
         let mut idx = 0usize;
-        while guard.len() > PENDING_CALL_LIMIT && idx < guard.len() {
-            if guard[idx].is_finished().await {
+        while guard.len() >= PENDING_CALL_LIMIT && idx < guard.len() {
+            if guard[idx].1.finished_at.get().is_some() {
                 guard.remove(idx);
             } else {
                 idx += 1;
             }
         }
+        guard.push_back((handle.clone(), entry));
         handle
     }
 }
@@ -215,7 +217,7 @@ mod tests {
 
     #[tokio::test]
     async fn fast_response_transfers_the_original_content() {
-        let store = PendingCallStore::new(5_000);
+        let store = PendingCallStore::new(5_000).unwrap();
         let response = super::super::shaping::text_result("large".repeat(20_000), false);
         let original = response["content"][0]["text"].as_str().unwrap().as_ptr();
         let delivered = store
@@ -228,7 +230,7 @@ mod tests {
 
     #[tokio::test]
     async fn slow_call_returns_pending_handle_then_delivers_once() {
-        let store = PendingCallStore::new(100);
+        let store = PendingCallStore::new(100).unwrap();
         let notice = store
             .answer_in_time("mcphub_call".to_string(), async {
                 tokio::time::sleep(Duration::from_millis(160)).await;
@@ -242,6 +244,10 @@ mod tests {
             .to_string();
 
         // Wait until settled, then read via call_result.
+        assert_eq!(handle.len(), 40);
+        assert_eq!(store.read_pending(Some("c1")).await["isError"], true);
+        let other = PendingCallStore::new(100).unwrap();
+        assert_eq!(other.read_pending(Some(&handle)).await["isError"], true);
         tokio::time::sleep(Duration::from_millis(120)).await;
         let result = store.read_pending(Some(&handle)).await;
         assert_eq!(result["content"][0]["text"], json!("finally done"));
