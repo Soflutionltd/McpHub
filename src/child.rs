@@ -19,6 +19,7 @@ pub use crate::config::ServerConfig;
 use crate::protocol::ToolDef;
 use crate::redaction::redact_text;
 
+mod admission;
 mod pressure;
 
 /// Préfixe d'une erreur où la requête n'a jamais atteint le serveur : la relancer est sans risque.
@@ -1154,6 +1155,7 @@ const START_FAILURE_MEMORY: Duration = Duration::from_secs(5);
 type StartLock = Arc<Mutex<Option<(Instant, String)>>>;
 
 pub struct ChildManager {
+    admission: Option<admission::Queues>,
     configs: Arc<Mutex<HashMap<String, ServerConfig>>>,
     pools: Arc<Mutex<HashMap<String, Arc<ServerPool>>>>,
     /// Un verrou de démarrage par serveur : vingt premières requêtes = un seul démarrage.
@@ -1212,6 +1214,7 @@ impl ChildManager {
         request_timeout_secs: u64,
     ) -> Self {
         Self {
+            admission: admission::Queues::configured(),
             configs: Arc::new(Mutex::new(configs)),
             pools: Arc::new(Mutex::new(HashMap::new())),
             starting: Mutex::new(HashMap::new()),
@@ -1804,6 +1807,20 @@ impl ChildManager {
         let resolved = self.tool_server(server_name).await?;
         let server_name = resolved.as_str();
 
+        let _permits = if let Some(queues) = &self.admission {
+            let caller = call_session();
+            let waiting = queues.acquire(
+                server_name,
+                caller.as_ref().map(|session| session.id.as_str()),
+            );
+            Some(
+                tokio::time::timeout(Duration::from_secs(self.request_timeout_secs), waiting)
+                    .await
+                    .map_err(|_| format!("Queue full for {server_name}: request was not sent"))?,
+            )
+        } else {
+            None
+        };
         let pool = self.ensure_pool(server_name).await?;
         // Le processus servi (instance de dossier ou de tenant) a pu démarrer à l'instant et
         // annoncer une autre définition que celle contrôlée par le proxy : re-contrôle avant
