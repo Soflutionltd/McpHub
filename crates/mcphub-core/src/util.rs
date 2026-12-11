@@ -1,5 +1,26 @@
 //! Petits utilitaires partagés.
 
+/// Count compact JSON without allocating a second encoded payload. Cache
+/// admission and client usage must agree on escaping and multibyte text.
+pub fn json_size(value: &impl serde::Serialize) -> serde_json::Result<usize> {
+    struct ByteCount(usize);
+
+    impl std::io::Write for ByteCount {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut count = ByteCount(0);
+    serde_json::to_writer(&mut count, value)?;
+    Ok(count.0)
+}
+
 /// Garde les `max` premiers caractères (pas octets : jamais de coupe au milieu d'un caractère
 /// multi-octet) et ajoute `suffix` seulement si le texte a été coupé.
 pub fn truncate_chars(text: &str, max: usize, suffix: &str) -> String {

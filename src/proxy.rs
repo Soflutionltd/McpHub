@@ -4516,7 +4516,7 @@ impl ProxyServer {
                         &process_key,
                         &tool,
                         &cache_args(&arguments),
-                        normalized.clone(),
+                        &normalized,
                         epoch,
                         crate::response_cache::Admission {
                             generation: cache_generation,

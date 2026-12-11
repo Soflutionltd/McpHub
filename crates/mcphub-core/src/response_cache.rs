@@ -456,7 +456,7 @@ impl ResponseCache {
         server: &str,
         tool: &str,
         args: &Value,
-        value: Value,
+        value: impl std::borrow::Borrow<Value>,
         epoch: u64,
         admission: Admission,
     ) {
@@ -464,15 +464,18 @@ impl ResponseCache {
         if ttl.is_zero() || self.ttl().is_zero() {
             return;
         }
+        let value = value.borrow();
         if value.get("isError").and_then(|v| v.as_bool()) == Some(true) {
             return;
         }
-        let bytes = serde_json::to_string(&value)
-            .map(|s| s.len())
-            .unwrap_or(usize::MAX);
-        if bytes > self.max_entry_bytes {
+        let Ok(bytes) = crate::util::json_size(value) else {
+            return;
+        };
+        if bytes > self.max_entry_bytes || bytes > self.max_total_bytes {
             return;
         }
+        // Do not copy rejected large results or hold the store lock while copying.
+        let value = value.clone();
         let args_canonical = canonical_args(args);
         let key = self.make_key(server, tool, &args_canonical);
         let now = Instant::now();
@@ -578,6 +581,20 @@ mod tests {
 
     fn small(max_entries: usize) -> ResponseCache {
         ResponseCache::with_limits(60, max_entries, 1024, 1024 * 1024)
+    }
+
+    #[test]
+    fn oversized_response_does_not_evict_a_valid_entry() {
+        let exact = json!({"text": "é\n\""});
+        let bytes = serde_json::to_vec(&exact).unwrap().len();
+        let args = json!({});
+        for (per_entry, total) in [(bytes, 1024), (1024, bytes)] {
+            let cache = ResponseCache::with_limits(60, 1, per_entry, total);
+            cache.put("s", "get_first", &args, exact.clone(), 0);
+            cache.put("s", "get_second", &args, json!({"text": "é\n\"!"}), 0);
+            assert!(cache.get("s", "get_second", &args, 0).is_none());
+            assert_eq!(cache.get("s", "get_first", &args, 0).unwrap().value, exact);
+        }
     }
 
     #[test]

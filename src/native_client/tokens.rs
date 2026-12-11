@@ -145,26 +145,9 @@ pub struct ResultMetrics {
     pub tokens: f64,
 }
 
-#[derive(Default)]
-struct ByteCount(u64);
-
-impl std::io::Write for ByteCount {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len() as u64;
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Count compact JSON bytes without allocating an encoded copy of the payload.
 pub fn json_bytes(value: &impl serde::Serialize) -> u64 {
-    let mut count = ByteCount::default();
-    serde_json::to_writer(&mut count, value)
-        .expect("JSON values serialize to an infallible writer");
-    count.0
+    crate::util::json_size(value).expect("JSON values serialize to an infallible writer") as u64
 }
 
 #[derive(Default)]
