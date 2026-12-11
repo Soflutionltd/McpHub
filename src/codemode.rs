@@ -864,7 +864,8 @@ fn normalize_arg_key(key: &str) -> String {
 fn pinned_value_respected(value: &Value, normalized_key: &str, expected: &Value) -> bool {
     match value {
         Value::Object(map) => map.iter().all(|(key, child)| {
-            (normalize_arg_key(key) != normalized_key || child == expected)
+            (normalize_arg_key(key) != normalized_key
+                || crate::native_client::projects::pin_accepts(expected, child))
                 && pinned_value_respected(child, normalized_key, expected)
         }),
         Value::Array(items) => items
@@ -985,6 +986,18 @@ mod tests {
         );
         assert!(p.check_server("stripe").is_err());
         assert!(p.check_server("supabase").is_ok());
+    }
+
+    #[test]
+    fn policy_pinned_args_accept_a_listed_value() {
+        let p =
+            policy(json!({"pinned_args": {"cf-orchestrator": {"cf_project_name": ["a", "b"]}}}));
+        assert!(p
+            .check_call("cf-orchestrator", &json!({"cf_project_name": "b"}))
+            .is_ok());
+        assert!(p
+            .check_call("cf-orchestrator", &json!({"cf_project_name": "c"}))
+            .is_err());
     }
 
     #[test]

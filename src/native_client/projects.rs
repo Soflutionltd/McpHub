@@ -609,7 +609,14 @@ impl ProjectsState {
                 }
             }
             if !present.contains(&pin.key) {
-                missing.push((pin.argument.clone(), val.clone()));
+                // Several allowed values: the caller has to name one, nothing is guessed.
+                match val {
+                    Value::Array(choices) if choices.len() == 1 => {
+                        missing.push((pin.argument.clone(), choices[0].clone()));
+                    }
+                    Value::Array(_) => {}
+                    _ => missing.push((pin.argument.clone(), val.clone())),
+                }
             }
         }
         missing
@@ -909,6 +916,8 @@ fn build_project_pins(
             Value::Bool(b) => *b,
             Value::String(s) => !s.is_empty(),
             Value::Number(n) => n.as_f64() != Some(0.0),
+            // A list means "one of these values"; an empty list declares nothing.
+            Value::Array(items) => !items.is_empty(),
             _ => true,
         });
         for &server in spec.servers {
@@ -952,6 +961,15 @@ fn build_project_pins(
     Ok(servers)
 }
 
+/// True when `found` is the pinned value, or one of them when an alias lists several
+/// (a client with two Cloudflare projects, for example).
+pub fn pin_accepts(pinned: &Value, found: &Value) -> bool {
+    match pinned {
+        Value::Array(choices) if !found.is_array() => choices.contains(found),
+        _ => pinned == found,
+    }
+}
+
 fn pinned_mismatch(value: &Value, pin: &ProjectPin) -> Option<(String, Value)> {
     match value {
         Value::Array(items) => {
@@ -965,7 +983,8 @@ fn pinned_mismatch(value: &Value, pin: &ProjectPin) -> Option<(String, Value)> {
         Value::Object(map) => {
             for (name, child) in map {
                 if argument_key(name) == pin.key && !child.is_null() {
-                    let matches_pin = pin.declared && pin.value.as_ref() == Some(child);
+                    let matches_pin =
+                        pin.declared && pin.value.as_ref().is_some_and(|v| pin_accepts(v, child));
                     if !matches_pin {
                         return Some((name.clone(), child.clone()));
                     }
@@ -1025,6 +1044,17 @@ fn pin_refusal(
     if let Some(label) = pin.label {
         let expected_plain = match expected_val {
             Value::String(s) => s.clone(),
+            Value::Array(choices) => format!(
+                "one of {}",
+                choices
+                    .iter()
+                    .map(|c| c
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| c.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             other => other.to_string(),
         };
         return format!("{label} mismatch for {project_name}: expected {expected_plain}. {fix}");
@@ -1245,5 +1275,74 @@ mod tests {
             "client"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn alias_list_accepts_each_listed_value() {
+        let tmp =
+            std::env::temp_dir().join(format!("mcphub-proj-alias-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let client = tmp.join("Client");
+        std::fs::create_dir_all(&client).unwrap();
+        let projects_path = tmp.join("projects.json");
+        std::fs::write(
+            &projects_path,
+            json!({
+                "projects": {
+                    "client": {
+                        "workspaces": [client.to_string_lossy()],
+                        "allowedServers": ["cf-orchestrator"],
+                        "aliases": { "cloudflareProject": ["client", "client-site"] }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let mut state =
+            ProjectsState::new(projects_path, tmp.join("config.json"), tmp.join("tenants"));
+        state.refresh().unwrap();
+        let cwd = tmp.to_string_lossy().to_string();
+        let wd = client.to_string_lossy().to_string();
+        let resolved = state.resolve_project(None, Some(&wd), &cwd).unwrap();
+
+        for name in ["client", "client-site"] {
+            assert!(state
+                .enforce_project_policy(
+                    resolved,
+                    "cf-orchestrator",
+                    "add_project",
+                    &json!({ "cf_project_name": name }),
+                    Some(&wd),
+                    &cwd,
+                )
+                .is_ok());
+        }
+        let err = state
+            .enforce_project_policy(
+                resolved,
+                "cf-orchestrator",
+                "add_project",
+                &json!({ "cf_project_name": "someone-else" }),
+                Some(&wd),
+                &cwd,
+            )
+            .unwrap_err();
+        assert!(err.contains("expected one of client, client-site"), "{err}");
+
+        // Nothing is guessed when several values are allowed.
+        let missing =
+            state.missing_pinned_args(resolved, "cf-orchestrator", "add_project", &Map::new());
+        assert!(missing.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pin_accepts_single_value_and_list() {
+        assert!(pin_accepts(&json!("a"), &json!("a")));
+        assert!(!pin_accepts(&json!("a"), &json!("b")));
+        assert!(pin_accepts(&json!(["a", "b"]), &json!("b")));
+        assert!(!pin_accepts(&json!(["a", "b"]), &json!("c")));
+        assert!(!pin_accepts(&json!(["a", "b"]), &json!(["a"])));
     }
 }
