@@ -56,6 +56,13 @@ impl PendingCallStore {
         }
     }
 
+    /// True while a slow call kept under a `cN` handle is still running (a
+    /// relaunch onto a new binary waits for it).
+    pub fn has_running(&self) -> bool {
+        let Ok(entries) = self.entries.try_lock() else { return true };
+        entries.iter().any(|entry| entry.outcome.try_lock().map_or(true, |outcome| outcome.is_none()))
+    }
+
     pub fn batch_call_before(&self) -> Duration {
         let ms = ((self.answer_before.as_millis() as f64) * 0.8).round() as u64;
         Duration::from_millis(ms.max(50))
