@@ -811,7 +811,9 @@ The **Statistics** tab shows what your agents used through McpHub over 7, 30 or 
 
 Two sub-tabs read the audit log on this Mac, for the same periods. **Measures**: how well agents' calls go (the share that worked the first time, the mistakes that cost a round trip, the ones McpHub fixed, call times, searches and their tokens). **Failures**: the well-formed calls that failed on the server's side (an error from the tool, a refused connection, no answer in time), per day, per server and grouped by cause, with the latest message of each cause, so you can see what to fix in McpHub or in a server. Both come from `GET /api/quality?since=YYYY-MM-DD`. **Savings** (`GET /api/savings`): what McpHub saved against the same servers connected directly, per day and added up, in euros (API) or tokens (subscription). The headline is realistic (each conversation would have loaded the servers it called), with a range from Claude Code's names-only loading to every server loaded in every conversation. The daemon keeps the catalog size of each day and the ECB euro rates for it.
 
-**Resources** (`GET /api/resources`): the memory and processor McpHub uses on this computer right now. It shows the daemon, then each local server it started, counting the server's whole process group (a hidden browser a crawler opens counts for that crawler). Last come the McpHub clients that agent conversations start, grouped by application (Claude Code, Claude, Cursor). The values are read from `ps` every 5 seconds while the tab is open; nothing is sampled in the background.
+**Resources** (`GET /api/resources`): the memory and processor McpHub uses on this computer right now. It shows the daemon, then each local server it started, counting the server's whole process group (a hidden browser a crawler opens counts for that crawler). Last come the McpHub clients that agent conversations start, grouped by application (Claude Code, Claude, Cursor). The dashboard reads `ps` every 5 seconds while the tab is open. Under macOS memory pressure, idle cleanup can also request a separate numeric snapshot of process groups and resident sizes.
+
+Live server and tool errors include MCP `isError: true` replies as well as transport errors. Failed tools do not get a search ranking boost. `McpHub benchmark` reports local process-group RSS after startup and ping, not the peak. For isolated timing, peak memory, concurrency and regression checks against the messages agents see, use the [offline engine benchmark](docs/engine-bench.md).
 
 Where the figures come from, and what they are worth:
 
@@ -946,7 +948,9 @@ A server that keeps state in memory (the tabs of a driven browser, a booted simu
 }
 ```
 
-A server can also say so itself, with no setting ([for server authors](#for-mcp-server-authors-which-project-which-conversation)). `mcphub_status` shows why a running server is spared (`keptAlive`: `idleTimeout: false`, `preloaded` or `holds state`). A number of seconds written on a server always wins: it stops that server even if it is preloaded or says it holds state.
+A server can also say so itself, with no setting ([for server authors](#for-mcp-server-authors-which-project-which-conversation)). `mcphub_status` shows why a running server is spared (`keptAlive`: `idleTimeout: false`, `preloaded`, `active session` or `holds state`). A number of seconds written on a server always wins: it stops that server even if it is preloaded or says it holds state.
+
+On macOS, a memory pressure warning allows one additional idle local server pool to stop per cleanup pass after 90 seconds of inactivity. Critical pressure allows up to two after 30 seconds. Larger resident groups go first. Frequent calls buy up to five minutes of protection from early cleanup. It skips busy, stateful, session-aware and kept-warm pools and servers with their own idle setting. Without a supported pressure signal, only ordinary idle cleanup runs.
 
 ### Response cache
 

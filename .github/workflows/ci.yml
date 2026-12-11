@@ -21,7 +21,7 @@ jobs:
       - name: Test
         env:
           RUSTFLAGS: -D warnings
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
   windows:
     runs-on: windows-latest
@@ -32,7 +32,7 @@ jobs:
         run: cargo build --locked
       # Les jonctions de dossiers (agents/link.rs) ne s'exécutent que sous Windows.
       - name: Test agents
-        run: cargo test --locked --lib -- agents::link agents::sync agents::coverage
+        run: cargo test --workspace --locked --lib -- agents::link agents::sync agents::coverage
       # Le coffre chiffré par DPAPI (vault.rs) ne s'exécute que sous Windows.
       - name: Test vault
         run: cargo test --locked --bin McpHub -- vault::sealed_file
@@ -66,3 +66,13 @@ jobs:
           npm run -s test:offline
           npm run -s test:skills
           npm run -s test:routing
+      - name: Benchmark engine and check model-visible content
+        timeout-minutes: 5
+        run: python3 -B scripts/engine-bench.py run target/debug/McpHub -o target/engine-bench.json --check-content
+      - name: Upload engine report
+        if: ${{ !cancelled() && hashFiles('target/engine-bench.json') != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-bench-${{ matrix.os }}
+          path: target/engine-bench.json
+          if-no-files-found: error
