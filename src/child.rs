@@ -1775,10 +1775,17 @@ impl ChildManager {
             .ok_or_else(|| format!("Unknown server: {}", server_name))?;
         let server_name = resolved.as_str();
 
-        let pool = self
-            .pool(server_name)
-            .await
-            .ok_or_else(|| format!("Server not running: {}", server_name))?;
+        // Authorized reads can be the first request after idle eviction.
+        // A diagnostic ping must not start a server just to measure it.
+        let pool = match method {
+            "prompts/get" | "resources/read" | "skills/list" => {
+                self.ensure_pool(server_name).await?
+            }
+            _ => self
+                .pool(server_name)
+                .await
+                .ok_or_else(|| format!("Server not running: {}", server_name))?,
+        };
 
         match self.exchange(&pool, method, arguments.clone()).await {
             Err(CallError::Dead(e)) | Err(CallError::Lost(e)) => {
