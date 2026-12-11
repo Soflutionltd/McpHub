@@ -788,29 +788,22 @@ impl ProxyServer {
         self.audit.record(&cfg, entry);
     }
 
-    /// Applique les permissions (allow / confirm / deny) avant tout appel d'outil,
-    /// y compris quand la réponse viendrait du cache.
-    async fn policy_gate(
+    async fn check_project_access(
         &self,
         id: &Option<serde_json::Value>,
         mode: &'static str,
-        route: &Route,
+        server: &str,
         tool: &str,
         arguments: &serde_json::Value,
-        confirmation_token: Option<&str>,
-    ) -> Result<AuthorizedTool, Box<JsonRpcResponse>> {
-        let permissions = self.config.lock().await.permissions.clone();
-        // Permissions et épinglage portent sur le serveur de base ; le processus démarré est
-        // l'instance du tenant le cas échéant.
-        let server = route.server();
+    ) -> Result<Option<[u8; 32]>, Box<JsonRpcResponse>> {
         let checked_project = self.projects.check(
             server,
             tool,
             arguments,
             crate::child::call_root().as_deref(),
         );
-        let project_digest = match checked_project {
-            Ok(digest) => digest,
+        match checked_project {
+            Ok(digest) => Ok(digest),
             Err(reason) => {
                 self.record_audit(AuditEntry {
                     server: server.to_owned(),
@@ -827,14 +820,34 @@ impl ProxyServer {
                 } else {
                     reason
                 };
-                return Err(Box::new(JsonRpcResponse::error_with_data(
+                Err(Box::new(JsonRpcResponse::error_with_data(
                     id.clone(),
                     -32001,
                     message,
                     serde_json::json!({"policy": "project"}),
-                )));
+                )))
             }
-        };
+        }
+    }
+
+    /// Applique les permissions (allow / confirm / deny) avant tout appel d'outil,
+    /// y compris quand la réponse viendrait du cache.
+    async fn policy_gate(
+        &self,
+        id: &Option<serde_json::Value>,
+        mode: &'static str,
+        route: &Route,
+        tool: &str,
+        arguments: &serde_json::Value,
+        confirmation_token: Option<&str>,
+    ) -> Result<AuthorizedTool, Box<JsonRpcResponse>> {
+        // Permissions et épinglage portent sur le serveur de base ; le processus démarré est
+        // l'instance du tenant le cas échéant.
+        let server = route.server();
+        let project_digest = self
+            .check_project_access(id, mode, server, tool, arguments)
+            .await?;
+        let permissions = self.config.lock().await.permissions.clone();
         // Toujours partir de la définition EN DIRECT : le serveur est démarré (ou réveillé)
         // avant le contrôle, donc épinglé et analysé avant que l'appel parte.
         let checked = match self.child_manager.live_tool(route.key(), tool).await {
@@ -4852,6 +4865,7 @@ impl ProxyServer {
         id: &Option<serde_json::Value>,
         raw: &str,
         method: &'static str,
+        arguments: &serde_json::Value,
     ) -> Result<String, Box<JsonRpcResponse>> {
         if let Err(reason) = crate::tenant::route(&Context::Hub, raw, &Default::default()) {
             return Err(Box::new(
@@ -4873,6 +4887,8 @@ impl ProxyServer {
                 format!("Serveur {} hors du profil McpHub", canonical),
             )));
         }
+        self.check_project_access(id, "passthrough", &canonical, method, arguments)
+            .await?;
         let permissions = self.config.lock().await.permissions.clone();
         let blocked = if permissions.denies_server(&canonical) {
             Some("serveur interdit par la politique McpHub".to_string())
@@ -4929,9 +4945,10 @@ impl ProxyServer {
         &self,
         server: &str,
         method: &'static str,
+        arguments: &serde_json::Value,
     ) -> Result<String, String> {
         let canonical = self
-            .read_method_gate(&None, server, method)
+            .read_method_gate(&None, server, method, arguments)
             .await
             .map_err(|response| {
                 response
@@ -4962,7 +4979,10 @@ impl ProxyServer {
         let mut servers = Vec::new();
         let mut errors = Vec::new();
         for server in self.child_manager.skill_servers().await {
-            let canonical = match self.skill_server_gate(&server, "skills/list").await {
+            let canonical = match self
+                .skill_server_gate(&server, "skills/list", &serde_json::Value::Null)
+                .await
+            {
                 Ok(canonical) => canonical,
                 Err(error) => {
                     errors.push(serde_json::json!({ "server": server, "error": error }));
@@ -5027,15 +5047,14 @@ impl ProxyServer {
         server: &str,
         uri: &str,
     ) -> Result<serde_json::Value, String> {
-        let canonical = self.skill_server_gate(server, "resources/read").await?;
+        let arguments = serde_json::json!({ "uri": uri });
+        let canonical = self
+            .skill_server_gate(server, "resources/read", &arguments)
+            .await?;
         let started = Instant::now();
         let outcome = self
             .child_manager
-            .call_method(
-                &canonical,
-                "resources/read",
-                serde_json::json!({ "uri": uri }),
-            )
+            .call_method(&canonical, "resources/read", arguments)
             .await;
         self.audit_read_method(&canonical, "resources/read", started, &outcome)
             .await;
@@ -5056,15 +5075,16 @@ impl ProxyServer {
         if parts.len() != 2 {
             return JsonRpcResponse::error(id, -32602, "Invalid prompt name format".into());
         }
-        let canonical = match self.read_method_gate(&id, parts[0], "prompts/get").await {
+        let mut new_args = args.clone();
+        new_args["name"] = serde_json::json!(parts[1]);
+        let canonical = match self
+            .read_method_gate(&id, parts[0], "prompts/get", &new_args)
+            .await
+        {
             Ok(canonical) => canonical,
             Err(response) => return *response,
         };
         let server = canonical.as_str();
-        let prompt_name = parts[1];
-
-        let mut new_args = args.clone();
-        new_args["name"] = serde_json::json!(prompt_name);
 
         let started = Instant::now();
         let outcome = self
@@ -5103,15 +5123,16 @@ impl ProxyServer {
         if parts.len() != 2 {
             return JsonRpcResponse::error(id, -32602, "Invalid resource uri format".into());
         }
-        let canonical = match self.read_method_gate(&id, parts[0], "resources/read").await {
+        let mut new_args = args.clone();
+        new_args["uri"] = serde_json::json!(parts[1]);
+        let canonical = match self
+            .read_method_gate(&id, parts[0], "resources/read", &new_args)
+            .await
+        {
             Ok(canonical) => canonical,
             Err(response) => return *response,
         };
         let server = canonical.as_str();
-        let actual_uri = parts[1];
-
-        let mut new_args = args.clone();
-        new_args["uri"] = serde_json::json!(actual_uri);
 
         let started = Instant::now();
         let outcome = self

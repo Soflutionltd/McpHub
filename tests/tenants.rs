@@ -20,6 +20,10 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}}\n' "$id" ;;
     *'"method":"tools/list"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"get_identity","description":"Identity","inputSchema":{"type":"object"}}]}}\n' "$id" ;;
+    *'"method":"prompts/get"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"messages":[]}}\n' "$id" ;;
+    *'"method":"resources/read"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"contents":[]}}\n' "$id" ;;
     *'"method":"tools/call"'*)
       if [ -n "$FAKE_SLOW" ]; then sleep "$FAKE_SLOW"; fi
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"token=%s home=%s p8=%s leak=%s ssh=%s"}]}}\n' "$id" "$TOKEN" "$HOME" "$P8" "$LEAK" "$SSH_AUTH_SOCK" ;;
@@ -246,6 +250,32 @@ impl Drop for Hub {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+#[test]
+fn direct_reads_require_a_workspace_for_project_owned_servers() {
+    let fx = Fixture::new("read-policy");
+    let path = fx.hub.join("projects.json");
+    let mut projects = read_json(&path);
+    projects["projects"]["sofapp"]["ownedServers"] = json!(["other"]);
+    std::fs::write(path, projects.to_string()).unwrap();
+    let mut hub = fx.start();
+    for (method, field, value, expected) in [
+        ("prompts/get", "name", "outline", "messages"),
+        ("resources/read", "uri", "demo://example", "contents"),
+    ] {
+        let denied = hub.request(
+            method,
+            json!({(field): format!("OTHER__{value}"),
+                "_mcphub_context": {"working_dir": fx.root.join("sofapp")}}),
+        );
+        assert_eq!(denied["error"]["code"], -32001, "{denied}");
+        assert_eq!(denied["error"]["data"]["policy"], "project");
+        assert!(denied.get("result").is_none());
+        let allowed = hub.request(method, json!({(field): format!("svc__{value}")}));
+        assert_eq!(allowed["result"][expected], json!([]), "{allowed}");
+    }
+    hub.finish();
 }
 
 #[test]
