@@ -153,7 +153,7 @@ pub fn format_entry(cfg: &AuditConfig, e: &AuditEntry) -> String {
     }
     if cfg.log_arguments {
         if let Some(args) = &e.arguments {
-            obj["args"] = safe_arguments(args);
+            obj["args"] = audit_arguments(&e.tool, args);
         }
     }
     if let Some(renamed) = &e.renamed_arguments {
@@ -169,6 +169,22 @@ pub fn format_entry(cfg: &AuditConfig, e: &AuditEntry) -> String {
         ));
     }
     obj.to_string()
+}
+
+// Private handles are capabilities. A draft can contain arbitrary prose
+// even when no individual word looks like a credential.
+fn audit_arguments(tool: &str, args: &Value) -> Value {
+    let action = if tool == "memory_admin" {
+        args["action"].as_str().unwrap_or(tool)
+    } else {
+        tool
+    };
+    match action {
+        "task_handoff" | "remember_working" | "recall_working" | "clear_working" => {
+            json!("[REDACTED]")
+        }
+        _ => safe_arguments(args),
+    }
 }
 
 /// Arguments sans secrets, et tronqués s'ils sont trop longs.
@@ -412,6 +428,12 @@ mod tests {
 
     #[test]
     fn secrets_are_redacted_and_long_args_truncated() {
+        let note = json!({"content":"private draft"});
+        let nested = json!({"action":"task_handoff", "args":{"note":note}});
+        assert_eq!(audit_arguments("memory_admin", &nested), "[REDACTED]");
+        assert_eq!(audit_arguments("remember_working", &note), "[REDACTED]");
+        let private = safe_arguments(&json!({"notebook":"demo-book","handle":"demo-result"}));
+        assert!(!private.to_string().contains("demo-"));
         let args = json!({ "api_key": "sk_live_abcdefghijklmnop", "query": "facture" });
         let safe = safe_arguments(&args);
         assert_eq!(safe["query"], "facture");

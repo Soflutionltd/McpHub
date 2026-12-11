@@ -20,7 +20,7 @@ const SENSITIVE_KEYWORDS: &[&str] = &[
 ];
 
 /// Mots entiers seulement (GITHUB_PAT, SENTRY_DSN), pour ne pas toucher PATH ou PATTERN.
-const SENSITIVE_WORDS: &[&str] = &["pat", "dsn"];
+const SENSITIVE_WORDS: &[&str] = &["pat", "dsn", "handle", "notebook"];
 
 const SENSITIVE_PREFIXES: &[&str] = &[
     "sk_",
