@@ -78,9 +78,15 @@ impl ProxyServer {
             final_entry.status = audit_status(&outcome);
             final_entry.duration_ms = Some(elapsed);
             final_entry.error = audit_error(&outcome);
-            if !waiting {
+            {
                 let mut metrics = metrics.lock().await;
-                if let Some(changed) = metrics.record_outcome(
+                if waiting {
+                    metrics
+                        .tools
+                        .entry(format!("{key}__{}", final_entry.tool))
+                        .or_default()
+                        .coalesced_reads += 1;
+                } else if let Some(changed) = metrics.record_outcome(
                     &key,
                     &final_entry.tool,
                     elapsed,

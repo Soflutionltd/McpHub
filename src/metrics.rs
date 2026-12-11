@@ -4,7 +4,8 @@
 //!   la mémoire ne grandit pas avec l'ancienneté du démon.
 //! - Une réponse servie par le cache est comptée à part (`cache_hits`) et n'entre pas dans les
 //!   durées : elle ne fausse ni le p50 ni le p95.
-//! - `cache_usage` regroupe ces deux compteurs par serveur puis par outil : de quoi choisir, sur
+//! - `coalesced_reads` counts followers of an in-flight request, not extra server calls or hits.
+//! - `cache_usage` regroupe ces compteurs par serveur puis par outil : de quoi choisir, sur
 //!   des chiffres, les outils à désigner dans `settings.responseCache.tools`.
 //! - `usage-stats.json` n'est plus réécrit à chaque appel : au plus une écriture par
 //!   intervalle, atomique, plus une à l'arrêt propre.
@@ -29,6 +30,7 @@ pub struct ToolMetrics {
     pub errors: u64,
     /// Réponses servies par le cache, hors `calls` et hors durées.
     pub cache_hits: u64,
+    pub coalesced_reads: u64,
     latencies_ms: VecDeque<u64>,
 }
 
@@ -62,10 +64,14 @@ impl ToolMetrics {
 
 impl serde::Serialize for ToolMetrics {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("ToolMetrics", 6)?;
+        let fields = 6 + usize::from(self.coalesced_reads != 0);
+        let mut state = serializer.serialize_struct("ToolMetrics", fields)?;
         state.serialize_field("calls", &self.calls)?;
         state.serialize_field("errors", &self.errors)?;
         state.serialize_field("cache_hits", &self.cache_hits)?;
+        if self.coalesced_reads != 0 {
+            state.serialize_field("coalesced_reads", &self.coalesced_reads)?;
+        }
         state.serialize_field("p50_ms", &self.percentile_ms(50))?;
         state.serialize_field("p95_ms", &self.percentile_ms(95))?;
         state.serialize_field("samples", &self.latencies_ms.len())?;
@@ -78,12 +84,19 @@ impl serde::Serialize for ToolMetrics {
 pub struct CacheCounts {
     pub served_from_cache: u64,
     pub sent_to_server: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub coalesced_reads: u64,
+}
+
+fn is_zero(count: &u64) -> bool {
+    *count == 0
 }
 
 impl CacheCounts {
     fn add(&mut self, tool: &ToolMetrics) {
         self.served_from_cache += tool.cache_hits;
         self.sent_to_server += tool.calls;
+        self.coalesced_reads += tool.coalesced_reads;
     }
 }
 

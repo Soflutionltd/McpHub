@@ -415,6 +415,19 @@ mod tests {
         assert_eq!(refreshed["_cache"]["hit"], true);
         assert_eq!(refreshed["content"][0]["text"], "4");
         assert_eq!(hub.metrics.lock().await.tools["fixture__get_page"].calls, 4);
+        {
+            let metrics = hub.metrics.lock().await;
+            let tool = serde_json::to_value(&metrics.tools["fixture__get_page"]).unwrap();
+            assert_eq!(tool["coalesced_reads"], 5);
+            assert_eq!(tool["samples"], 4);
+            assert_eq!(tool["cache_hits"], 2);
+            let usage = crate::metrics::cache_usage(&metrics.tools, metrics.servers.keys());
+            assert_eq!(usage.total.coalesced_reads, 5);
+            assert_eq!(
+                usage.servers["fixture"].tools["get_page"].coalesced_reads,
+                5
+            );
+        }
         assert!(hub.shared_reads.0.lock().unwrap().is_empty());
         timeout(Duration::from_secs(3), async {
             while !std::fs::read_to_string(&audit).is_ok_and(|lines| lines.lines().count() == 13) {
@@ -440,6 +453,13 @@ mod tests {
         assert_eq!(hit["_cache"]["hit"], true);
         assert_eq!(hit["content"][0]["text"], "5");
         assert_eq!(hub.metrics.lock().await.tools["fixture__get_page"].calls, 5);
+        timeout(Duration::from_secs(3), async {
+            while !std::fs::read_to_string(&audit).is_ok_and(|lines| lines.lines().count() == 15) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
         hub.child_manager.stop_all().await;
         std::fs::remove_dir_all(dir).unwrap();
     }

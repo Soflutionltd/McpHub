@@ -4553,12 +4553,9 @@ impl ProxyServer {
             && confirmation_token.is_none()
             && shared_reads::safe_read(&tool, &live)
             && self.stateless_instance(&server, &process_key).await;
-        let shared_read = scoped_args
-            .as_ref()
-            .filter(|_| shareable)
-            .map(|scoped| {
-                shared_reads::ReadKey::new(&process_key, &tool, scoped, epoch, cache_generation)
-            });
+        let shared_read = scoped_args.as_ref().filter(|_| shareable).map(|scoped| {
+            shared_reads::ReadKey::new(&process_key, &tool, scoped, epoch, cache_generation)
+        });
         let delivery = self
             .execute_authorized(
                 &process_key,
