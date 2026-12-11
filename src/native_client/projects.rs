@@ -395,11 +395,24 @@ impl ProjectsState {
             .to_string_lossy()
             .to_string();
 
-        if let Some((name, cfg)) = self.projects.iter().find(|(_, cfg)| {
-            cfg.workspaces
-                .iter()
-                .any(|ws| inside_workspace(&candidate, ws))
-        }) {
+        // Le dossier le plus précis l'emporte : un projet logé dans le dossier d'un autre garde ses
+        // propres réglages (comme pour les tenants).
+        if let Some((name, cfg)) = self
+            .projects
+            .iter()
+            // À égalité, le premier projet déclaré garde la main (`max_by_key` prend le dernier).
+            .rev()
+            .filter_map(|(name, cfg)| {
+                cfg.workspaces
+                    .iter()
+                    .filter(|ws| inside_workspace(&candidate, ws))
+                    .map(|ws| directory_key(ws).len())
+                    .max()
+                    .map(|depth| (depth, name, cfg))
+            })
+            .max_by_key(|(depth, _, _)| *depth)
+            .map(|(_, name, cfg)| (name, cfg))
+        {
             if let Some(asked) = project_name.filter(|s| !s.is_empty()) {
                 if asked != name {
                     return Err(format!(
@@ -1175,6 +1188,62 @@ mod tests {
             .missing_pinned_args(Some(resolved), "supabase", "list_tables", &present_args)
             .is_empty());
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn nested_project_takes_its_own_folder() {
+        let tmp = std::env::temp_dir().join(format!("mcphub-proj-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let client = tmp.join("Client");
+        let site = client.join("infra").join("site");
+        let other = client.join("apps");
+        std::fs::create_dir_all(&site).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let projects_path = tmp.join("projects.json");
+        std::fs::write(
+            &projects_path,
+            json!({
+                "projects": {
+                    "client": { "workspaces": [client.to_string_lossy()] },
+                    "client-site": { "workspaces": [site.to_string_lossy()] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut state =
+            ProjectsState::new(projects_path, tmp.join("config.json"), tmp.join("tenants"));
+        state.refresh().unwrap();
+        let cwd = tmp.to_string_lossy().to_string();
+
+        let inner = site.join("src").to_string_lossy().to_string();
+        assert_eq!(
+            state
+                .resolve_project(None, Some(&inner), &cwd)
+                .unwrap()
+                .unwrap()
+                .0,
+            "client-site"
+        );
+        assert_eq!(
+            state
+                .resolve_project(Some("client-site"), Some(&inner), &cwd)
+                .unwrap()
+                .unwrap()
+                .0,
+            "client-site"
+        );
+        assert_eq!(
+            state
+                .resolve_project(None, Some(&other.to_string_lossy()), &cwd)
+                .unwrap()
+                .unwrap()
+                .0,
+            "client"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

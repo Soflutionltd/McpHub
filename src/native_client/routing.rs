@@ -522,10 +522,22 @@ mod tests {
         assert_eq!(kept, expected, "{tight}");
 
         // Extended limit applies to Cursor clients while Claude Code / unknown clients stay at 2000.
-        assert_eq!(routing_text_limit_for(Some("cursor-vscode")), EXTENDED_ROUTING_TEXT_LIMIT);
-        assert_eq!(routing_text_limit_for(Some("Cursor")), EXTENDED_ROUTING_TEXT_LIMIT);
-        assert_eq!(routing_text_limit_for(Some("claude-code")), ROUTING_TEXT_LIMIT);
-        assert_eq!(routing_text_limit_for(Some("claude-ai")), ROUTING_TEXT_LIMIT);
+        assert_eq!(
+            routing_text_limit_for(Some("cursor-vscode")),
+            EXTENDED_ROUTING_TEXT_LIMIT
+        );
+        assert_eq!(
+            routing_text_limit_for(Some("Cursor")),
+            EXTENDED_ROUTING_TEXT_LIMIT
+        );
+        assert_eq!(
+            routing_text_limit_for(Some("claude-code")),
+            ROUTING_TEXT_LIMIT
+        );
+        assert_eq!(
+            routing_text_limit_for(Some("claude-ai")),
+            ROUTING_TEXT_LIMIT
+        );
         assert_eq!(routing_text_limit_for(None), ROUTING_TEXT_LIMIT);
 
         // Higher-call server receives tool names before a lower-call server that sorts earlier.
@@ -533,12 +545,7 @@ mod tests {
             srv("alpha", Some("Rare tool"), 0, &["alpha_run"]),
             srv("rocketwright", Some("Browser"), 500, &["fl_open"]),
         ];
-        let bare_prio = [
-            ROUTING_LEAD,
-            "alpha: Rare tool",
-            "rocketwright: Browser",
-        ]
-        .join("\n");
+        let bare_prio = [ROUTING_LEAD, "alpha: Rare tool", "rocketwright: Browser"].join("\n");
         let with_rw_tool = [
             ROUTING_LEAD,
             "alpha: Rare tool",

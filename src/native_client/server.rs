@@ -38,8 +38,7 @@ use crate::native_client::pending::PendingCallStore;
 use crate::native_client::projects::{inside_workspace, server_key, ProjectConfig, ProjectsState};
 use crate::native_client::routing::{
     append_routing_to_call_description, build_routing_table, routing_text_limit_for, RoutingServer,
-    ROUTING_TEXT_LIMIT,
-    ROUTING_TOOL_NAME,
+    ROUTING_TEXT_LIMIT, ROUTING_TOOL_NAME,
 };
 use crate::native_client::shaping::{
     extract_text, read_stored_result, search_stored_result, shape_child_result, text_result,
