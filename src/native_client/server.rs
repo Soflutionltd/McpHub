@@ -28,6 +28,7 @@ use rmcp::service::{
 use rmcp::transport::Transport;
 use rmcp::ServerHandler;
 use serde_json::{json, Map, Value};
+use futures_util::future::Either;
 use tokio::sync::broadcast;
 
 use crate::native_client::memory::{
@@ -35,6 +36,7 @@ use crate::native_client::memory::{
     MemoryConfigResult, MemorySource,
 };
 use crate::native_client::pending::PendingCallStore;
+use crate::native_client::relaunch::{self, Handover, RelaunchState};
 use crate::native_client::projects::{inside_workspace, server_key, ProjectConfig, ProjectsState};
 use crate::native_client::routing::{
     append_routing_to_call_description, build_routing_table, routing_text_limit_for, RoutingServer,
@@ -70,6 +72,12 @@ pub struct ProtocolGateTransport<T> {
     inner: T,
     allow_modern: bool,
     pending_errors: std::collections::VecDeque<TxJsonRpcMessage<RoleServer>>,
+    /// Calls in progress and the conversation's `initialize`, for a relaunch on a new binary.
+    relaunch: Option<Arc<RelaunchState>>,
+    /// Messages replayed to rmcp before stdin after a relaunch.
+    replay: std::collections::VecDeque<RxJsonRpcMessage<RoleServer>>,
+    /// Id of the replayed `initialize`: the agent already has its answer.
+    swallow_answer: Option<String>,
 }
 
 impl<T> ProtocolGateTransport<T> {
@@ -78,7 +86,18 @@ impl<T> ProtocolGateTransport<T> {
             inner,
             allow_modern,
             pending_errors: std::collections::VecDeque::new(),
+            relaunch: None,
+            replay: std::collections::VecDeque::new(),
+            swallow_answer: None,
         }
+    }
+
+    /// Tracks the conversation for [`crate::native_client::relaunch`] and replays a handover.
+    pub fn with_relaunch(mut self, state: Arc<RelaunchState>, handover: &Handover) -> Self {
+        self.replay = handover.replay();
+        self.swallow_answer = handover.initialize.as_ref().and(handover.initialize_id.clone());
+        self.relaunch = Some(state);
+        self
     }
 }
 
@@ -92,10 +111,22 @@ where
         &mut self,
         item: TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        self.inner.send(item)
+        let answered = relaunch::answered_id(&item);
+        if self.swallow_answer.is_some() && answered == self.swallow_answer {
+            self.swallow_answer = None;
+            return Either::Left(std::future::ready(Ok(())));
+        }
+        let send = self.inner.send(item);
+        Either::Right(match &self.relaunch {
+            Some(state) => Either::Left(state.track_send(answered, send)),
+            None => Either::Right(send),
+        })
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
+        if let Some(msg) = self.replay.pop_front() {
+            return Some(msg);
+        }
         loop {
             while let Some(err_msg) = self.pending_errors.pop_front() {
                 let _ = self.inner.send(err_msg).await;
@@ -116,6 +147,9 @@ where
                         continue;
                     }
                 }
+            }
+            if let Some(state) = &self.relaunch {
+                state.on_receive(&msg);
             }
             return Some(msg);
         }
