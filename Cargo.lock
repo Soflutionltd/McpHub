@@ -960,6 +960,7 @@ dependencies = [
  "futures-util",
  "junction",
  "libc",
+ "mcphub-core",
  "md-5",
  "minisign-verify",
  "notify",
@@ -978,6 +979,14 @@ dependencies = [
  "toml_edit",
  "windows-sys 0.101.0",
  "yaml_serde",
+]
+
+[[package]]
+name = "mcphub-core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

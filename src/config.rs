@@ -792,7 +792,7 @@ fn config_with(
             };
         }
         if let Some(media_profile) = settings.get("mediaProfile").and_then(|v| v.as_str()) {
-            config.media_profile = MediaProfile::from_str(media_profile);
+            config.media_profile = MediaProfile::parse(media_profile);
         }
         if let Some(preload) = settings.get("preload") {
             config.preload = match preload {
@@ -992,7 +992,7 @@ fn apply_env_overrides(mut config: ProxyConfig) -> ProxyConfig {
     if let Ok(media_profile) = std::env::var("MCPHUB_MEDIA_PROFILE")
         .or_else(|_| std::env::var("MCP_ON_DEMAND_MEDIA_PROFILE"))
     {
-        config.media_profile = MediaProfile::from_str(&media_profile);
+        config.media_profile = MediaProfile::parse(&media_profile);
     }
     config
 }

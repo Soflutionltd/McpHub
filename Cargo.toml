@@ -9,11 +9,17 @@ repository = "https://github.com/Soflutionltd/McpHub"
 keywords = ["mcp", "cursor", "proxy", "ai", "llm"]
 categories = ["command-line-utilities", "development-tools"]
 
+[workspace]
+members = ["crates/mcphub-core"]
+default-members = [".", "crates/mcphub-core"]
+resolver = "2"
+
 [[bin]]
 name = "McpHub"
 path = "src/main.rs"
 
 [dependencies]
+mcphub-core = { path = "crates/mcphub-core" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

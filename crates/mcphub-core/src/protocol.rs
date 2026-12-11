@@ -21,7 +21,7 @@ pub enum MediaProfile {
 }
 
 impl MediaProfile {
-    pub fn from_str(value: &str) -> Self {
+    pub fn parse(value: &str) -> Self {
         let normalized = value.trim().to_lowercase();
         match normalized.as_str() {
             "cursor-rich" | "cursor_rich" | "cursorrich" => Self::CursorRich,
@@ -43,7 +43,6 @@ impl MediaProfile {
 
 #[derive(Debug, Deserialize)]
 pub struct JsonRpcRequest {
-    #[allow(dead_code)]
     pub jsonrpc: String,
     pub id: Option<Value>,
     pub method: String,
@@ -111,7 +110,6 @@ impl JsonRpcResponse {
         }
     }
 
-    #[allow(dead_code)]
     pub fn notification(method: &str, params: Value) -> String {
         serde_json::to_string(&serde_json::json!({
             "jsonrpc": "2.0",
@@ -240,14 +238,12 @@ impl ToolDef {
 }
 
 #[derive(Debug, Serialize)]
-#[allow(dead_code)]
 pub struct ToolContent {
     #[serde(rename = "type")]
     pub content_type: String,
     pub text: String,
 }
 
-#[allow(dead_code)]
 impl ToolContent {
     pub fn text(s: impl Into<String>) -> Self {
         Self {
@@ -406,12 +402,9 @@ mod tests {
 
     #[test]
     fn test_media_profile_from_str() {
-        assert_eq!(MediaProfile::from_str("safe"), MediaProfile::Safe);
-        assert_eq!(
-            MediaProfile::from_str("cursor-rich"),
-            MediaProfile::CursorRich
-        );
-        assert_eq!(MediaProfile::from_str("raw"), MediaProfile::Raw);
-        assert_eq!(MediaProfile::from_str("unknown"), MediaProfile::Safe);
+        assert_eq!(MediaProfile::parse("safe"), MediaProfile::Safe);
+        assert_eq!(MediaProfile::parse("cursor-rich"), MediaProfile::CursorRich);
+        assert_eq!(MediaProfile::parse("raw"), MediaProfile::Raw);
+        assert_eq!(MediaProfile::parse("unknown"), MediaProfile::Safe);
     }
 }

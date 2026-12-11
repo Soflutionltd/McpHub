@@ -1,6 +1,4 @@
-/// Ultra-fast BM25 in-memory search engine for MCP tool discovery.
-/// Pure Rust, zero allocations during search (pre-computed at index time).
-/// Sub-microsecond search across hundreds of tools.
+//! In-memory BM25 discovery and direct lookups over the same catalog.
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
@@ -41,12 +39,25 @@ pub struct ServerHit {
 
 struct DocEntry {
     tool_idx: usize,
+    lower_name: String,
     tf: HashMap<String, f64>,
     length: f64,
 }
 
+#[derive(Default)]
+struct ServerIndex {
+    ordered: Vec<usize>,
+    exact: HashMap<String, usize>,
+    folded: HashMap<String, usize>,
+}
+
+#[derive(Default)]
 pub struct SearchEngine {
     tools: Vec<IndexedTool>,
+    servers: HashMap<String, ServerIndex>,
+    // None means the normalized name is ambiguous across servers.
+    owners: HashMap<String, Option<usize>>,
+    terms_changed: bool,
     docs: Vec<DocEntry>,
     idf: HashMap<String, f64>,
     avg_doc_length: f64,
@@ -61,24 +72,19 @@ pub struct SearchEngine {
 
 impl SearchEngine {
     pub fn new() -> Self {
-        Self {
-            tools: Vec::new(),
-            docs: Vec::new(),
-            idf: HashMap::new(),
-            avg_doc_length: 0.0,
-            aliases: HashMap::new(),
-            intents: HashMap::new(),
-        }
+        Self::default()
     }
 
     /// Remplace les mots de recherche de la config (serveur, puis outil). Ils comptent à la
     /// construction suivante de l'index.
     pub fn set_aliases(&mut self, aliases: HashMap<String, HashMap<String, String>>) {
+        self.terms_changed |= self.aliases != aliases;
         self.aliases = aliases;
     }
 
     /// Replaces the servers' intents. They count from the next index build.
     pub fn set_intents(&mut self, intents: HashMap<String, String>) {
+        self.terms_changed |= self.intents != intents;
         self.intents = intents;
     }
 
@@ -109,8 +115,32 @@ impl SearchEngine {
             t.untrusted_output = untrusted::is_untrusted(&t.original_name, &t.description);
         }
 
-        self.tools = tools;
-        self.docs.clear();
+        // New schemas and annotations always replace the old ones, including
+        // when nothing searchable changed. Never derive permissions from BM25.
+        let previous = std::mem::replace(&mut self.tools, tools);
+        let terms_changed = std::mem::take(&mut self.terms_changed);
+        let same_text = |old: &IndexedTool, new: &IndexedTool| {
+            old.name == new.name
+                && old.original_name == new.original_name
+                && old.server_name == new.server_name
+                && old.description == new.description
+        };
+        if !terms_changed
+            && previous.len() == self.tools.len()
+            && previous
+                .iter()
+                .zip(&self.tools)
+                .all(|(old, new)| same_text(old, new))
+        {
+            return;
+        }
+        let old_servers = std::mem::take(&mut self.servers);
+        let mut old_docs: Vec<_> = std::mem::take(&mut self.docs)
+            .into_iter()
+            .map(Some)
+            .collect();
+        self.docs.reserve(self.tools.len());
+        self.owners.clear();
         self.idf.clear();
 
         let mut df: HashMap<String, usize> = HashMap::new();
@@ -118,6 +148,47 @@ impl SearchEngine {
 
         // Phase 1: tokenize and compute term frequencies
         for (idx, tool) in self.tools.iter().enumerate() {
+            let server = self.servers.entry(tool.server_name.clone()).or_default();
+            server.ordered.push(idx);
+            server
+                .exact
+                .entry(tool.original_name.clone())
+                .or_insert(idx);
+            server
+                .folded
+                .entry(tool.original_name.to_ascii_lowercase())
+                .or_insert(idx);
+            let normalized = normalize_identifier(&tool.original_name);
+            if normalized.len() >= 3 {
+                self.owners
+                    .entry(normalized)
+                    .and_modify(|owner| {
+                        if owner
+                            .is_some_and(|other| self.tools[other].server_name != tool.server_name)
+                        {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert(Some(idx));
+            }
+            // A list_changed notification usually affects just one server.
+            // Reuse unchanged token maps, but recompute global IDF and lengths.
+            if !terms_changed {
+                if let Some(mut doc) = old_servers
+                    .get(&tool.server_name)
+                    .and_then(|s| s.exact.get(&tool.original_name))
+                    .filter(|&&old| same_text(&previous[old], tool))
+                    .and_then(|&old| old_docs[old].take())
+                {
+                    doc.tool_idx = idx;
+                    for term in doc.tf.keys() {
+                        *df.entry(term.clone()).or_default() += 1;
+                    }
+                    total_length += doc.length;
+                    self.docs.push(doc);
+                    continue;
+                }
+            }
             // Pas de minuscules ici : tokenize découpe le camelCase avant de les appliquer.
             let aliases = self
                 .aliases
@@ -150,6 +221,7 @@ impl SearchEngine {
 
             self.docs.push(DocEntry {
                 tool_idx: idx,
+                lower_name: tool.original_name.to_lowercase(),
                 tf,
                 length,
             });
@@ -274,10 +346,9 @@ impl SearchEngine {
                 score += idf * (numerator / denominator);
             }
 
-            let lower_name = self.tools[doc.tool_idx].original_name.to_lowercase();
-            if lower_name == query_lower {
+            if doc.lower_name == query_lower {
                 score += 10.0;
-            } else if lower_name.contains(&query_lower) {
+            } else if doc.lower_name.contains(&query_lower) {
                 score += 5.0;
             }
 
@@ -398,9 +469,11 @@ impl SearchEngine {
     /// Return all indexed tools belonging to a specific server.
     /// Used by mcphub_call to suggest available tools on argument errors.
     pub fn tools_on_server(&self, server: &str) -> Vec<&IndexedTool> {
-        self.tools
-            .iter()
-            .filter(|tool| tool.server_name == server)
+        self.servers
+            .get(server)
+            .into_iter()
+            .flat_map(|s| &s.ordered)
+            .map(|&idx| &self.tools[idx])
             .collect()
     }
 
@@ -417,27 +490,27 @@ impl SearchEngine {
     }
 
     /// Find a tool by prefixed name (exact match).
-    #[allow(dead_code)]
     pub fn find_by_name(&self, prefixed_name: &str) -> Option<&IndexedTool> {
         self.tools.iter().find(|t| t.name == prefixed_name)
     }
 
     /// Find a tool by original name on a specific server.
     pub fn find_tool(&self, server: &str, tool: &str) -> Option<&IndexedTool> {
-        self.tools
-            .iter()
-            .find(|t| t.server_name == server && t.original_name == tool)
+        let idx = self.servers.get(server)?.exact.get(tool)?;
+        self.tools.get(*idx)
     }
 
     pub fn find_tool_case_insensitive(&self, server: &str, tool: &str) -> Option<&IndexedTool> {
-        self.tools.iter().find(|indexed_tool| {
-            indexed_tool.server_name == server
-                && indexed_tool.original_name.eq_ignore_ascii_case(tool)
-        })
+        let idx = self
+            .servers
+            .get(server)?
+            .folded
+            .get(&tool.to_ascii_lowercase())?;
+        self.tools.get(*idx)
     }
 
     pub fn has_server(&self, server: &str) -> bool {
-        self.tools.iter().any(|tool| tool.server_name == server)
+        self.servers.contains_key(server)
     }
 
     /// The server of the tool whose name the whole query is (`execute_sql`, `search cloudflare
@@ -450,15 +523,8 @@ impl SearchEngine {
         if normalized_query.len() < 3 {
             return None;
         }
-        let mut servers = self
-            .tools
-            .iter()
-            .filter(|tool| normalize_identifier(&tool.original_name) == normalized_query)
-            .map(|tool| tool.server_name.as_str());
-        let first = servers.next()?;
-        servers
-            .all(|server| server == first)
-            .then(|| first.to_string())
+        let idx = self.owners.get(&normalized_query).copied().flatten()?;
+        Some(self.tools[idx].server_name.clone())
     }
 }
 
@@ -587,6 +653,55 @@ mod tests {
             .1
             .server_name
             .clone()
+    }
+
+    #[test]
+    fn direct_index_tracks_replacement_order_collisions_and_schema_only_changes() {
+        let mut engine = SearchEngine::new();
+        let mut tool = tool_on("a__b", "Read_File", "catalog");
+        let second = tool_on("a__b", "read_file", "other");
+        engine.build_index(vec![
+            tool.clone(),
+            second.clone(),
+            tool_on("a", "read-file", "extra"),
+        ]);
+        assert_eq!(
+            engine.find_tool("a__b", "read_file").unwrap().description,
+            "other"
+        );
+        assert_eq!(
+            engine
+                .find_tool_case_insensitive("a__b", "READ_FILE")
+                .unwrap()
+                .description,
+            "catalog"
+        );
+        assert_eq!(engine.tools_on_server("a__b").len(), 2);
+        assert_eq!(engine.server_of_tool_named("read-file"), None);
+
+        engine.build_index(vec![second.clone(), tool.clone()]);
+        assert!(!engine.has_server("a"));
+        assert_eq!(
+            engine.server_of_tool_named("readFile").as_deref(),
+            Some("a__b")
+        );
+        assert_eq!(
+            engine
+                .find_tool_case_insensitive("a__b", "READ_FILE")
+                .unwrap()
+                .description,
+            "other"
+        );
+        tool.tool_def.annotations = Some(json!({"readOnlyHint": false}));
+        tool.tool_def.input_schema = json!({"required": ["path"]});
+        engine.build_index(vec![second, tool]);
+        let updated = &engine.find_tool("a__b", "Read_File").unwrap().tool_def;
+        assert_eq!(updated.read_only_hint(), Some(false));
+        assert_eq!(updated.input_schema["required"][0], "path");
+        assert_eq!(engine.search("catalog", 1)[0].original_name, "Read_File");
+        engine.build_index(vec![]);
+        assert!(engine.find_tool("a__b", "Read_File").is_none());
+        assert!(engine.server_of_tool_named("read_file").is_none());
     }
 
     #[test]
