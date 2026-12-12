@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import platform
+import re
 import select
 import socket
 import subprocess
@@ -25,6 +26,9 @@ SERVER = "fixture"
 ECHO = "echo_message"
 LARGE = "large_report"
 PAYLOAD = "0123456789abcdef" * 16384
+CLIP = 60000
+HANDLE = re.compile(r'"handle":"(r(?:0|[1-9][0-9]{0,38}))"')
+LEGACY_LARGE_BYTES = 60360
 TOOLS = [ECHO, LARGE] + [f"record_{index:03}" for index in range(126)]
 ROUTES = ("direct", "stdio", "client")
 INIT = {"protocolVersion": "2025-06-18", "capabilities": {},
@@ -169,6 +173,9 @@ class Agent:
         self.process.stdin.flush()
         response = self.receive()
         if response["id"] != self.sequence or "error" in response or response["result"].get("isError"):
+            tool = params.get("arguments", {}).get("tool")
+            if self.route == "client" and tool in (LARGE, "read_result"):
+                raise RuntimeError(f"client: {tool} failed")
             raise RuntimeError(f"{self.route} {method} failed: {str(response)[:500]}")
         return response["result"]
 
@@ -185,6 +192,21 @@ class Agent:
                 arguments["raw"] = True
             params = {"name": "mcphub_call", "arguments": arguments}
         return self.rpc("tools/call", params)
+
+    def check_continuation(self, handle):
+        for offset in range(CLIP, len(PAYLOAD), CLIP):
+            response = self.rpc("tools/call", {"name": "mcphub_call", "arguments": {
+                "server": "mcphub", "tool": "read_result",
+                "arguments": {"handle": handle, "offset": offset},
+            }})
+            end = min(offset + CLIP, len(PAYLOAD))
+            suffix = f"Next offset: {end}." if end < len(PAYLOAD) else "End of result."
+            expected = {"content": [
+                {"type": "text", "text": PAYLOAD[offset:end]},
+                {"type": "text", "text": f"[McpHub] chars {offset} to {end} of {len(PAYLOAD)}. {suffix}"},
+            ]}
+            if encode(response) != encode(expected):
+                raise ValueError(f"client: incorrect read_result at offset {offset}")
 
     def ready(self):
         init = self.rpc("initialize", INIT)
@@ -212,6 +234,8 @@ class Agent:
         visible["echo"] = self.call(ECHO, "Bonjour, café ☕")
         visible["large"] = self.call(LARGE)
         if self.route == "client":
+            handle, self.large_size = normalize_clipped(visible["large"])
+            self.check_continuation(handle)
             visible["raw"] = self.call(LARGE, raw=True)
         return {key: fingerprint(value) for key, value in visible.items()}
 
@@ -231,6 +255,40 @@ class Agent:
 def fingerprint(value):
     content = b"" if value is None else encode(value)
     return {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()}
+
+
+def normalize_clipped(response):
+    """Measure first, then restore only the two handle fields to the pinned counter format."""
+    blocks = response.get("content")
+    if not isinstance(blocks, list) or len(blocks) != 2 or not isinstance(blocks[1], dict):
+        raise ValueError("client: expected a clipped result and continuation note")
+    note = blocks[1].get("text")
+    handles = HANDLE.findall(note) if isinstance(note, str) else []
+    if (len(handles) != 2 or handles[0] != handles[1] or int(handles[0][1:]) >= 2**128
+            or note.count('"handle"') != 2):
+        raise ValueError("client: invalid or inconsistent continuation handles")
+    handle = handles[0]
+    size = {"bytes": len(encode(response)), "digits": len(handle) - 1}
+    blocks[1]["text"] = HANDLE.sub('"handle":"r1"', note)
+    return handle, size
+
+
+def comparable_content(report, route):
+    content = report["content"][route]
+    if route != "client" or "agent_sizes" not in content.get("large", {}):
+        return content
+    large = content["large"].copy()
+    sizes = large.pop("agent_sizes")
+    if (not sizes or len(sizes) != report["workload"]["agents"]
+            or large["bytes"] != sizes[0]["bytes"]):
+        raise ValueError("client: inconsistent clipped response measurements")
+    for size in sizes:
+        digits = size["digits"]
+        if (size.keys() != {"bytes", "digits"} or type(digits) is not int or not 1 <= digits <= 39
+                or type(size["bytes"]) is not int
+                or size["bytes"] != LEGACY_LARGE_BYTES + 2 * (digits - 1)):
+            raise ValueError("client: unexpected clipped response byte count")
+    return {**content, "large": {**large, "bytes": LEGACY_LARGE_BYTES}}
 
 
 def percentiles(metrics, name, durations):
@@ -277,6 +335,9 @@ def measure(route, root, port, binary, workload):
         metrics["parallel_calls_per_second"] = throughput
     metrics["cpu_ms"] = sum(agent.cpu_ms for agent in agents)
     metrics["peak_rss_kib"] = max(agent.rss_kib for agent in agents)
+    if route == "client":
+        content["large"]["bytes"] = first.large_size["bytes"]
+        content["large"]["agent_sizes"] = [agent.large_size for agent in agents]
     return metrics, content
 
 
@@ -309,7 +370,7 @@ def benchmark(args):
             actual = {key: entry["sha256"] for key, entry in content[route].items()}
             if expected != actual:
                 raise ValueError(f"{route}: visible content changed: {changed(expected, actual)}")
-        print("Visible content matches the pre-refactor reference.")
+        print("Visible content matches the pre-refactor reference after checking continuation handles.")
 
 
 def changed(before, after):
@@ -331,11 +392,11 @@ def compare(args):
             raise ValueError(f"{route}: different metric sets")
         for key, value in before.items():
             print(f"{route}.{key:30} {value:12.4f} -> {after[key]:12.4f}  delta {after[key] - value:+.4f}")
-        for key in changed(baseline["content"][route], candidate["content"][route]):
+        for key in changed(comparable_content(baseline, route), comparable_content(candidate, route)):
             failures.append(f"{route}.{key}")
     if failures:
         raise ValueError(f"Visible content changed: {', '.join(failures)}")
-    print("Identical deterministic content on every route.")
+    print("Identical deterministic content on every route (continuation handles normalized).")
 
 
 def main():
@@ -347,7 +408,7 @@ def main():
     run.add_argument("--samples", type=int, default=100)
     run.add_argument("--agents", type=int, default=4)
     run.add_argument("--check-content", action="store_true", help="enforce the pinned content hashes")
-    diff = commands.add_parser("compare", help="compare two reports and enforce exact visible content")
+    diff = commands.add_parser("compare", help="enforce exact content except verified continuation handles")
     diff.add_argument("baseline", type=Path)
     diff.add_argument("candidate", type=Path)
     args = parser.parse_args()
