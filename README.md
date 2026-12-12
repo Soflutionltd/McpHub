@@ -1,42 +1,50 @@
 <p align="center">
-  <img src="docs/assets/hero.svg" alt="McpHub, one secure hub for all your MCP servers" width="100%"/>
+  <a href="#downloads"><img src="docs/assets/mcphub-banner.png" alt="McpHub. More tools. Fewer tokens. One local MCP gateway for all your AI apps." width="100%"/></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb"><img src="https://img.shields.io/badge/Claude%20desktop%20app-extension-D97757?style=for-the-badge&logoColor=white" alt="Extension for the Claude desktop app"/></a>
-  &nbsp;
-  <a href="#-install"><img src="https://img.shields.io/badge/Install-two%20commands-F5B301?style=for-the-badge&logo=gnubash&logoColor=0F172A" alt="Install"/></a>
-  &nbsp;
-  <a href="https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-macos-universal.tar.gz"><img src="https://img.shields.io/badge/macOS%20binary-Apple%20Silicon%20%2B%20Intel-0F172A?style=for-the-badge&logo=apple&logoColor=white" alt="macOS binary for the command line"/></a>
+  <strong>Connect your MCP servers once. Use them across Claude Code, Cursor, Claude Desktop, VS Code and Windsurf.</strong><br/>
+  The native Rust client gives your agent seven tools to search the catalog, run calls and bring back just the results it needs.
 </p>
 
-<p align="center">
-  <a href="https://github.com/Soflutionltd/McpHub/releases/latest"><img src="https://img.shields.io/github/v/release/Soflutionltd/McpHub?color=F5B301&label=release" alt="Latest release"/></a>
-  <img src="https://img.shields.io/badge/MCP-2025--11--25-2563EB" alt="MCP 2025-11-25"/>
-  <img src="https://img.shields.io/badge/written%20in-Rust-B7410E?logo=rust&logoColor=white" alt="Rust"/>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Linux-0F172A?logo=apple" alt="macOS and Linux"/>
-  <img src="https://img.shields.io/badge/license-MIT-16A34A" alt="MIT"/>
-  <a href="https://glama.ai/mcp/servers/Soflutionltd/McpHub"><img src="https://glama.ai/mcp/servers/Soflutionltd/McpHub/badges/score.svg" alt="Soflutionltd/McpHub MCP server on Glama"/></a>
-</p>
+<div align="center">
 
-<p align="center">
-  <b>McpHub</b> sits between your AI editors and all your MCP servers.<br/>
-  Your agents see <b>3 tools instead of hundreds</b>, every call goes through <b>the same security guards</b>,<br/>
-  and your servers run <b>once, sandboxed</b>, shared by Cursor, Claude, Windsurf and VS Code.
-</p>
+### Downloads
 
-<p align="center">
-  <img src="docs/assets/demo.gif" alt="McpHub demo: 7 MCP servers and 127 tools behind 3 tools; the agent searches, finds github/list_issues and calls it; the dashboard shows 97% of the context saved" width="100%"/>
-</p>
+[**Claude Desktop**](https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb) &nbsp; · &nbsp; [**macOS**](https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-macos-universal.tar.gz) &nbsp; · &nbsp; [**Windows x64**](https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-windows-amd64.zip) &nbsp; · &nbsp; [**Linux x64**](https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-linux-amd64.tar.gz) &nbsp; · &nbsp; [**Linux ARM64**](https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-linux-arm64.tar.gz)
 
-**Quick start** (macOS and Linux): install the binary, then connect Claude Code, Cursor and the Claude desktop app in one step.
+[Setup guide](#-install) &nbsp; · &nbsp; [Dashboard](#-dashboard) &nbsp; · &nbsp; [Benchmarks](#token-savings) &nbsp; · &nbsp; [Release notes](https://github.com/Soflutionltd/McpHub/releases/latest) &nbsp; · &nbsp; [MIT license](LICENSE)
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/Soflutionltd/McpHub/main/get.sh | bash
-~/.local/bin/McpHub setup
-```
+</div>
 
-In the Claude desktop app, without a terminal: install [`mcphub.mcpb`](https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb). Details and other paths in [Install](#-install).
+## What changes for your agent
+
+Ask for the five most recent open issues. McpHub finds the right tool, calls it and can return just five titles and links. Your agent doesn't need the full GitHub catalog or every field of every issue in its context.
+
+<table>
+  <tr>
+    <td align="center" width="33%"><h2>90.5%</h2><strong>less MCP overhead</strong><br/><sub>10,013 to 953 extra input tokens on the first message</sub></td>
+    <td align="center" width="34%"><h2>12.5%</h2><strong>fewer input tokens</strong><br/><sub>219,547 to 192,181 across a complete folder listing task</sub></td>
+    <td align="center" width="33%"><h2>60/60</h2><strong>right server first</strong><br/><sub>46/60 with direct connections in a separate routing test</sub></td>
+  </tr>
+</table>
+
+Measured in Claude Code with tool search enabled. The [token benchmark](#token-savings) compares medians across five sessions per setup. The [routing benchmark](#does-the-agent-reach-the-right-server) checks the first server chosen, not task completion.
+
+### Inside the next release
+
+These changes are on the development branch, **not in the [v5.23.0 downloads](https://github.com/Soflutionltd/McpHub/releases/tag/v5.23.0)**.
+
+- **Ask a follow-up without repeating the call.** Filter, sort or group up to [10,000 rows](#private-results-and-bounded-local-processing) from a complete stored JSON result. For example, count failed jobs by region without downloading the log again.
+- **Keep projects separate.** The shared service rechecks workspace rules, including access to saved jobs, prompts and resources. Private result references expire.
+- **Share work across sessions.** Opt in to combining identical, simultaneous reads of stateless tools. Each request still gets its own permission check and audit entry.
+- **Pick up updates between calls.** On macOS and Linux, an idle native client can restart on the new binary without closing the conversation. Local in-memory results do not survive the restart.
+
+**Measured on Apple Silicon with 128 test tools:** the native client sent **7,668 bytes** of instructions and tool definitions at startup, compared with **17,939 bytes** directly (57.3% less). This [offline benchmark](docs/engine-bench.md) measures bytes, not tokens or end-to-end speed.
+
+---
+
+### Documentation
 
 <p align="center">
   <a href="#-install">Install</a> ·
@@ -54,26 +62,16 @@ In the Claude desktop app, without a terminal: install [`mcphub.mcpb`](https://g
 
 ---
 
-## 🤔 Is it for you?
+<details>
+<summary><strong>Is McpHub right for my setup?</strong></summary>
 
 - **Yes, if you use several MCP servers**, or the same ones in more than one app (Claude Code and Cursor, say): McpHub starts each server once for all of them, lets you move their secrets out of your settings files into the system keychain, runs them in a sandbox and records every call.
 - **Probably not, if you only use the connectors built into Claude** (Gmail, Google Drive, Canva…). Those keep working exactly as before, with or without McpHub: it neither replaces nor improves them. On its own, McpHub adds no capability.
-- **It runs on your computer.** It works with the Claude desktop app, Claude Code, Cursor, VS Code and Windsurf, not with claude.ai in a web browser or on a phone.
-
-## ✨ At a glance
-
-<table>
-  <tr>
-    <td align="center" width="25%"><h3>-99.9%</h3>tokens of tool definitions<br/><sub>1,054,593 → 918 on a 928-tool setup, against a client that loads them all</sub></td>
-    <td align="center" width="25%"><h3>1 process</h3>for every editor<br/><sub>servers start once, survive editor restarts</sub></td>
-    <td align="center" width="25%"><h3>8 layers</h3>of security<br/><sub>Keychain, pinning, sandbox, audit...</sub></td>
-    <td align="center" width="25%"><h3>0 runtime</h3>dependencies<br/><sub>a single signed Rust binary</sub></td>
-  </tr>
-</table>
+- **Local by default.** Hosted assistants cannot connect to localhost. For supported web connectors, see [remote access](#-remote-access-gemini-claudeai-chatgpt).
 
 | | Each server wired into each editor | **Through McpHub** |
 |---|---|---|
-| Tool definitions in every prompt | all of them, in a client that loads every definition (Claude Code and Cursor now load them on demand) | **3 tools**, schemas loaded on demand, in every client |
+| Tool discovery | depends on the editor and its search settings | [Seven native client tools](#the-client-of-each-conversation), individual server schemas on demand |
 | Server processes | one copy per editor | **one shared copy** |
 | Secrets | plain text in every editor config | **macOS Keychain**, `${NAME}` references |
 | A server silently changes a tool | nobody notices | **quarantined** until you approve |
@@ -84,11 +82,13 @@ In the Claude desktop app, without a terminal: install [`mcphub.mcpb`](https://g
 | Your agent needs a tool you lack | you install it by hand | the agent **installs it itself** from the registry, sandboxed, if it is trusted enough |
 | A second machine, a Linux server | redo everything, copy tokens around | **same binary**, bubblewrap sandbox, **encrypted sync** of servers and secrets |
 
+</details>
+
 ---
 
 ## 🚀 Install
 
-McpHub is a program that runs on your computer. It works with apps that can start a local program: **the Claude desktop app, Claude Code, Cursor, VS Code, Windsurf**. It cannot be added to claude.ai in a web browser or to the mobile apps: those only reach connectors hosted on the internet.
+Install McpHub on the computer running your MCP servers. For a hosted assistant such as claude.ai, set up [remote access](#-remote-access-gemini-claudeai-chatgpt) separately.
 
 ### The Claude desktop app, without a terminal
 
@@ -126,7 +126,7 @@ An agent with a terminal (Claude Code, Cursor) can do all of the above. Tell it:
 |---|---|---|
 | Claude Code, Cursor or another agent with a terminal on your computer | Yes | The agent, with the two commands above, or you |
 | The Claude desktop app | Yes | You, with the extension: an assistant without a terminal cannot install software |
-| claude.ai in a web browser, the mobile apps | No | Nobody: McpHub listens on `127.0.0.1` of your computer, which a hosted assistant cannot reach |
+| Hosted assistants with custom connector support | Not via localhost | You enable [remote access](#-remote-access-gemini-claudeai-chatgpt) on the host and authorize the connector |
 
 Once connected, an agent adds servers through McpHub itself (`mcphub_call` with `server: "mcphub"`, tools `registry_search`, `registry_info`, `registry_install`). By default an install is refused when the server's trust score is below 60, and an agent can never supply a secret: you add such a server in the dashboard. The score rule is yours to change, and agent installs can be turned off entirely, in [`settings.registry`](#-library).
 
@@ -436,21 +436,15 @@ A named instance never imports the servers declared in your editors, refuses the
 
 ## 🧭 How it works
 
-<p align="center"><img src="docs/assets/architecture.svg" alt="Architecture: AI clients, the McpHub pipeline, local and remote servers" width="100%"/></p>
-
-1. Your editor connects once to the McpHub daemon (Streamable HTTP, SSE or stdio).
-2. The agent sees three tools: `mcphub_search` (BM25 search over every tool), `mcphub_call` (run one tool) and `mcphub_run` (code mode).
+1. Your editor starts a small [native client](#the-client-of-each-conversation) over stdio or connects directly to the shared service over HTTP.
+2. The native client exposes seven tools. The core workflow is `mcphub_search` to find a tool, `mcphub_call` to use it, or `mcphub_run` to chain calls when code mode is available.
 3. Each call is authenticated, filtered by the client profile, checked against the tool pins and permissions, then routed to the right server, which is started on demand and stopped when idle.
 4. Local servers run under the macOS sandbox with a minimal environment; remote servers are reached directly over HTTP with OAuth tokens kept in the Keychain.
 5. Every call lands in the audit log.
 
 ### Token savings
 
-<p align="center"><img src="docs/assets/tokens.svg" alt="Tool definitions: 1,054,593 tokens when a client loads them all, 918 tokens through McpHub" width="100%"/></p>
-
-In a client that loads every tool schema into every conversation, dozens of MCP servers cost a lot: on the setup above (35 servers, 928 tools) the definitions alone are over a million tokens, more than any context window. McpHub replaces them with three small tools and loads a schema only when the agent actually needs it.
-
-**What that figure is, and is not.** It is the size of the tool definitions, measured on the author's own setup, compared with loading all of them. It is not what you save in every client: [Claude Code](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search) and [Cursor](https://cursor.com/blog/dynamic-context-discovery) now defer MCP tool definitions themselves, so there the saving is smaller (measured below). The `mcphub_savings` tool reports the comparison for your own servers.
+[Claude Code](https://code.claude.com/docs/en/mcp#scale-with-mcp-tool-search) and [Cursor](https://cursor.com/blog/dynamic-context-discovery) can already defer tool definitions. The most useful comparison is with that feature **on**. `mcphub_savings` compares the size of tool definitions on your setup, not the cost of a conversation.
 
 **Measured in Claude Code, which defers tool definitions.** Claude Code 2.1.334 (Opus 5.5), 14 local MCP servers (254 tools) plugged in directly, against the same machine with McpHub (45 servers behind it). Token counts are the ones Claude Code reports itself (`claude -p --output-format json`), 5 fresh sessions per case, median; every run of a case gave the same count within 0.02 %.
 
@@ -460,7 +454,7 @@ In a client that loads every tool schema into every conversation, dozens of MCP 
 | Cost of the servers in that message | | +10,013 | +130,290 | **+953** |
 | A task through an MCP tool (list a folder, 2 to 3 turns, input summed over the turns) | fails: no tool | 219,547 | 385,770 | **192,181** |
 
-Even with Claude Code's own deferral, the servers cost 10× fewer tokens per message through McpHub, and the task 12 % fewer; against a client that loads every definition, 137× and 50 %. The answer was right in 5 of 5 runs of every case with an MCP server. The baseline (62,439) is the author's own Claude Code setup (rules, skills, plugins): yours differs, the differences do not. Reproduce it with `bench/claude_code.py`.
+Subtracting the no-server baseline gives **90.5% less MCP overhead** on the first message. Across the folder listing task, total input fell by **12.5%** with tool search enabled. All five runs with each MCP setup returned the correct answer. Your rules, skills, plugins and workload will affect the numbers. See the [benchmark script](bench/claude_code.py).
 
 ### Does the agent reach the right server?
 
@@ -1368,7 +1362,14 @@ Installed as an extension of the Claude desktop app: remove it in **Settings > E
 
 ---
 
-<p align="center">
-  <img src="docs/assets/logo.svg" alt="McpHub logo" width="72"/><br/>
-  <sub>MIT License · Made by <a href="https://soflution.com">Soflution</a></sub>
-</p>
+<div align="center">
+
+<a href="https://soflution.com/"><img src="docs/assets/soflution-logo.png" width="54" alt="Soflution"/></a>
+
+### Made with ❤️ by [Soflution](https://soflution.com/)
+
+Which MCP server should work better with McpHub? [Tell us about your setup](https://github.com/Soflutionltd/McpHub/issues/new).
+
+[Soflution on GitHub](https://github.com/Soflutionltd) &nbsp; · &nbsp; [@Soflutionltd on X](https://x.com/Soflutionltd) &nbsp; · &nbsp; [Website](https://soflution.com/) &nbsp; · &nbsp; [Back to downloads](#downloads)
+
+</div>
