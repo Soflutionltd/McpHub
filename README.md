@@ -33,11 +33,13 @@ Measured in Claude Code with tool search enabled. The [token benchmark](#token-s
 
 ### Inside the next release
 
-These changes are on the development branch, **not in the [v5.23.0 downloads](https://github.com/Soflutionltd/McpHub/releases/tag/v5.23.0)**.
+The shared Rust engine now reuses live tool catalogs and can free memory by stopping idle servers under pressure. Your editor setup stays the same.
+
+These changes are in development, **not in the [v5.23.0 downloads](https://github.com/Soflutionltd/McpHub/releases/tag/v5.23.0)**. [Read all upcoming changes](CHANGELOG.md#unreleased).
 
 - **Ask a follow-up without repeating the call.** Filter, sort or group up to [10,000 rows](#private-results-and-bounded-local-processing) from a complete stored JSON result. For example, count failed jobs by region without downloading the log again.
 - **Keep projects separate.** The shared service rechecks workspace rules, including access to saved jobs, prompts and resources. Private result references expire.
-- **Share work across sessions.** Opt in to combining identical, simultaneous reads of stateless tools. Each request still gets its own permission check and audit entry.
+- **Avoid duplicate reads.** Opt in to combining identical, simultaneous reads of stateless tools when the project, session and permissions match. Each request still gets its own permission check and audit entry.
 - **Pick up updates between calls.** On macOS and Linux, an idle native client can restart on the new binary without closing the conversation. Local in-memory results do not survive the restart.
 
 **Measured on Apple Silicon with 128 test tools:** the native client sent **7,668 bytes** of instructions and tool definitions at startup, compared with **17,939 bytes** directly (57.3% less). This [offline benchmark](docs/engine-bench.md) measures bytes, not tokens or end-to-end speed.

@@ -4,10 +4,33 @@ What changed for users, newest first. Earlier releases are listed on the [releas
 
 ## Unreleased
 
-- **An open conversation moves onto a new McpHub by itself.** Each conversation's `McpHub client` watches its own binary: once an update has replaced it, and while no call is in progress (nor a slow call running under a `cN` handle), it restarts in place on the new binary, same process and same pipes, replaying the conversation's `initialize` to itself. Conversations no longer keep the checks of an old release until they are closed. Unread input is handed over, so a request arriving during the switch is not lost; result handles (`rN`, `cN`) of the old process are. `MCPHUB_CLIENT_RELAUNCH=0` keeps a client on the binary it started with. Only when stdin is a pipe or a socket, as when an agent starts the client.
+### Follow up without repeating the call
+
+- **Work with large results locally.** Ask how many jobs failed in each region, then sort the regions by count. The native client can filter, group, sort and aggregate a [complete stored JSON result](README.md#private-results-and-bounded-local-processing) without calling the server again. It accepts up to 10,000 flat rows and 4 MiB of input. Partial results are rejected rather than silently counted.
+- **Retrieve results in a batch.** `mcphub_batch` now handles `read_result`, `search_result` and `call_result` locally, just like `mcphub_call`.
+- **Use the exact reference returned by McpHub.** Result handles are no longer predictable counters. Cut results expire after 15 minutes; completed background calls and jobs expire after 30 minutes. If a reference is unavailable, check whether a write took effect before retrying it.
+
+### One shared Rust engine
+
+- **Keep your existing editor setup.** The local service shares live tool catalogs and uses a common execution path to track calls. The native client still speaks stdio and exposes seven tools. No HTTP migration is required.
+- **Release memory when the system is under pressure.** McpHub can stop eligible idle local servers early, starting with the heaviest. It leaves active and pinned servers alone. Authorized reads wake sleeping servers when needed. The client also avoids copying large result blocks, and the cache checks both size limits before copying a response.
+- **Share identical reads only when you choose.** Set `shareStatelessReads: true` on a specific cached tool to combine simultaneous reads with matching arguments, session and project scope. Each request is still checked and logged separately. A forced refresh never joins a pending read.
+- **Give concurrent sessions a fair turn.** `MCPHUB_FAIR_CALLS=1` limits active calls per session, account and server. Waiting calls get a turn in arrival order within each queue. Both scheduling limits and shared reads are off by default.
+
+### Projects, conversations and updates
+
+- **Apply current project rules to saved work.** The service rechecks workspace restrictions for calls, cached results, background jobs, prompts, resources and relayed skills. Retrieving a job also requires the original session, account, app, profile and workspace. The audit log masks private notebook, draft and result references.
+- **Keep memory context specific to the conversation.** When using MemoryPilot, McpHub only skips a duplicate recall if a recent, unambiguous Claude Code receipt matches the conversation and workspace. MemoryPilot remains an optional, independent MCP server.
+- **Pick up updates without closing a conversation on macOS and Linux.** The native client waits for active and background calls to finish, then restarts in place on the new binary. It keeps the service session, pipes and unread input, but not local in-memory results. This requires a pipe or socket on stdin. Set `MCPHUB_CLIENT_RELAUNCH=0` to opt out. Windows keeps the standard stdio client without the Unix restart mechanism.
 - **A project can declare several Cloudflare projects, Supabase projects or App Store apps.** `aliases.cloudflareProject`, `aliases.supabaseProjectId` and `aliases.appStoreAppId` now also take a list: any listed value passes, any other is refused ("expected one of …"), and a missing argument is no longer filled in when there is more than one choice. Applies to `mcphub_call`, `mcphub_batch` and `mcphub_run`.
 - **A project nested inside another project's folder now gets its own settings.** A folder is given to the project whose workspace is the most specific, as tenants already were, instead of the first project declared.
 - **A server that lacks a macOS permission gets the real prompt shown, instead of only an error.** Screen Recording and Accessibility are granted by a person, in a prompt that macOS shows only when the program that needs it asks. When a tool's error starts with `macos_permission_missing:` (followed by a JSON object naming the `permissions` and the `program`), McpHub runs the command written in that server's new `permissionRequest` entry (`{"command": ["phonesimulator", "helper", "request"]}`, the default for a server whose command is `phonesimulator`, `false` to turn it off), and returns the original error with a note telling the agent that the person must click Allow, then retry. Only the configured command ever runs, never anything from the error text; macOS only, no shell, at most once every 10 minutes per server, waited 15 s and stopped after 3 minutes. A missing or failing command, or unreadable JSON, is said in the note. Applies to `mcphub_call`, `mcphub_batch` and `mcphub_run`.
+
+### Routing and measurements
+
+- **Keep frequently used servers visible.** When the routing table fills up, the least-used entries now lose space first. Cursor gets a 4,000-byte routing budget; other clients keep 2,000 bytes. McpHub also recognizes `type`, `category` and `memory_type` as alternatives when a writing tool expects `kind`.
+- **Distinguish errors, cache hits and shared reads.** Tool errors no longer boost a tool's ranking. A request that joins a read already in progress counts separately, not as a cache hit or an extra server call.
+- **Reproduce the startup measurement.** On Apple Silicon, the [offline benchmark](docs/engine-bench.md) measured 7,668 bytes of instructions and tool definitions through the native client versus 17,939 bytes directly for 128 test tools (57.3% less). This compares connection methods, not releases or total conversation tokens. CI compares each candidate with its parent, normalizes random references for comparison and checks that the original references retrieve every remaining slice of a clipped response.
 
 ## 5.23.0 (2026-12-05)
 
