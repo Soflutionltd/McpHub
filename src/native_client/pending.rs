@@ -65,6 +65,7 @@ impl PendingCallStore {
 
     /// True while a slow call kept under a `cN` handle is still running (a
     /// relaunch onto a new binary waits for it).
+    #[cfg(unix)]
     pub fn has_running(&self) -> bool {
         let Ok(entries) = self.entries.try_lock() else {
             return true;

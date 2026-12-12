@@ -73,6 +73,7 @@ pub fn run() -> i32 {
 
 async fn run_async() -> Result<(), String> {
     // First, before anything starts a child process that would inherit it.
+    #[cfg(unix)]
     let handover = relaunch::take_handover();
     let instance_name = std::env::var("MCPHUB_INSTANCE")
         .ok()
@@ -156,10 +157,13 @@ async fn run_async() -> Result<(), String> {
     })
     .collect();
 
+    #[cfg(unix)]
     let session_id = match &handover.session_id {
         Some(id) => id.clone(),
         None => generate_session_id()?,
     };
+    #[cfg(not(unix))]
+    let session_id = generate_session_id()?;
 
     let mut projects_state =
         ProjectsState::new(projects_path, hub_config_path.clone(), tenants_dir);
@@ -246,13 +250,20 @@ async fn run_async() -> Result<(), String> {
         }
     });
 
+    #[cfg(unix)]
     let pending_calls = Arc::clone(&ctx.pending);
     let server = NativeClientServer::new(ctx);
     let (stdin, stdout) = stdio();
-    let relaunch_state = relaunch::RelaunchState::new(handover.pending_input.clone());
-    relaunch_state.seed(&handover);
-    let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
-        match relaunch::StdinLines::open(Arc::clone(&relaunch_state)) {
+    #[cfg(not(unix))]
+    let transport =
+        ProtocolGateTransport::new(AsyncRwTransport::new_server(stdin, stdout), allow_modern);
+    #[cfg(unix)]
+    let transport = {
+        let relaunch_state = relaunch::RelaunchState::new(handover.pending_input.clone());
+        relaunch_state.seed(&handover);
+        let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> = match relaunch::StdinLines::open(
+            Arc::clone(&relaunch_state),
+        ) {
             Some(lines) => {
                 let usage_on_exec = Arc::clone(&usage);
                 relaunch::spawn_watcher(
@@ -271,8 +282,9 @@ async fn run_async() -> Result<(), String> {
             }
             None => Box::new(stdin),
         };
-    let transport = ProtocolGateTransport::new(AsyncRwTransport::new_server(reader, stdout), allow_modern)
-        .with_relaunch(relaunch_state, &handover);
+        ProtocolGateTransport::new(AsyncRwTransport::new_server(reader, stdout), allow_modern)
+            .with_relaunch(relaunch_state, &handover)
+    };
     let running = server
         .serve(transport)
         .await

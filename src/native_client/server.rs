@@ -36,7 +36,7 @@ use crate::native_client::memory::{
     HookConversation, MemoryConfigResult, MemorySource,
 };
 use crate::native_client::pending::PendingCallStore;
-use crate::native_client::relaunch::{self, Handover, RelaunchState};
+use crate::native_client::relaunch::{self, RelaunchState};
 use crate::native_client::projects::{inside_workspace, server_key, ProjectConfig, ProjectsState};
 use crate::native_client::routing::{
     append_routing_to_call_description, build_routing_table, routing_text_limit_for, RoutingServer,
@@ -105,7 +105,8 @@ impl<T> ProtocolGateTransport<T> {
     }
 
     /// Tracks the conversation for [`crate::native_client::relaunch`] and replays a handover.
-    pub fn with_relaunch(mut self, state: Arc<RelaunchState>, handover: &Handover) -> Self {
+    #[cfg(unix)]
+    pub fn with_relaunch(mut self, state: Arc<RelaunchState>, handover: &relaunch::Handover) -> Self {
         self.replay = handover.replay();
         self.swallow_answer = handover.initialize.as_ref().and(handover.initialize_id.clone());
         self.relaunch = Some(state);

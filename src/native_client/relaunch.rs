@@ -1,4 +1,4 @@
-//! Moves a running conversation onto a new McpHub binary.
+//! Moves a running conversation onto a new McpHub binary on Unix.
 //!
 //! Each conversation keeps its own `McpHub client` process for as long as it
 //! is open. Without this module an update left those processes on the old
@@ -16,41 +16,56 @@
 //! still in [`InputBuffer`], which goes to the new process in the handover
 //! file.
 
-use std::collections::{HashSet, VecDeque};
-use std::io;
-use std::os::fd::{AsRawFd, RawFd};
-use std::path::{Path, PathBuf};
-use std::pin::Pin;
+use std::collections::HashSet;
+#[cfg(any(unix, test))]
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime};
+#[cfg(unix)]
+use std::{
+    io,
+    os::fd::{AsRawFd, RawFd},
+    path::{Path, PathBuf},
+    pin::Pin,
+    task::{Context, Poll},
+    time::{Duration, SystemTime},
+};
 
 use rmcp::model::{JsonRpcMessage, RequestId};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::RoleServer;
-use serde_json::{json, Value};
-use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncRead, ReadBuf};
+#[cfg(any(unix, test))]
+use serde_json::json;
+use serde_json::Value;
+#[cfg(unix)]
+use tokio::io::{unix::AsyncFd, AsyncRead, ReadBuf};
 
 /// Environment variable naming the handover file of a relaunched client.
+#[cfg(unix)]
 pub const RESUME_FILE_ENV: &str = "MCPHUB_RESUME_FILE";
 /// Set to `0` to keep a client on the binary it started with.
+#[cfg(unix)]
 pub const RELAUNCH_ENV: &str = "MCPHUB_CLIENT_RELAUNCH";
 
+#[cfg(unix)]
 const CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// A binary younger than this may still be being written.
+#[cfg(unix)]
 const SETTLE_TIME: Duration = Duration::from_secs(2);
+#[cfg(unix)]
 const VERSION_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(unix)]
 const READ_CHUNK: usize = 64 * 1024;
 
 const SUBSCRIPTIONS_LISTEN: &str = "subscriptions/listen";
 
+#[cfg(unix)]
 fn log_line(message: &str) {
     eprintln!("[McpHub client] {message}");
 }
 
 /// Bytes read from stdin and not yet handed to rmcp.
+#[cfg(any(unix, test))]
 #[derive(Default)]
 pub struct InputBuffer {
     bytes: Vec<u8>,
@@ -63,6 +78,7 @@ pub struct InputBuffer {
 /// What one client knows about its conversation, shared by the stdin reader,
 /// the transport and the relaunch watcher.
 pub struct RelaunchState {
+    #[cfg(any(unix, test))]
     input: Mutex<InputBuffer>,
     in_flight: Mutex<HashSet<String>>,
     sends: AtomicUsize,
@@ -71,6 +87,7 @@ pub struct RelaunchState {
 }
 
 impl RelaunchState {
+    #[cfg(any(unix, test))]
     pub fn new(pending_input: Vec<u8>) -> Arc<Self> {
         Arc::new(Self {
             input: Mutex::new(InputBuffer {
@@ -134,6 +151,7 @@ impl RelaunchState {
     }
 
     /// Starts from a handover: the next relaunch replays the same `initialize`.
+    #[cfg(unix)]
     pub fn seed(&self, handover: &Handover) {
         if let Some(init) = &handover.initialize {
             *lock(&self.initialize) = serde_json::to_value(init).ok();
@@ -142,6 +160,7 @@ impl RelaunchState {
     }
 
     /// No call in progress, nothing being written and no line half handed to rmcp.
+    #[cfg(any(unix, test))]
     fn idle(&self) -> bool {
         self.sends.load(Ordering::SeqCst) == 0
             && lock(&self.in_flight).is_empty()
@@ -167,6 +186,7 @@ pub fn answered_id(item: &TxJsonRpcMessage<RoleServer>) -> Option<String> {
 }
 
 /// What a relaunched client starts from.
+#[cfg(any(unix, test))]
 pub struct Handover {
     pub session_id: Option<String>,
     /// The `initialize` request of the conversation, replayed to the new code.
@@ -177,7 +197,9 @@ pub struct Handover {
     pub pending_input: Vec<u8>,
 }
 
+#[cfg(any(unix, test))]
 impl Handover {
+    #[cfg(unix)]
     pub fn empty() -> Self {
         Self { session_id: None, initialize: None, initialize_id: None, initialized: false, pending_input: Vec::new() }
     }
@@ -200,6 +222,7 @@ impl Handover {
 }
 
 /// Reads the handover file named by [`RESUME_FILE_ENV`], if any, and deletes it.
+#[cfg(unix)]
 pub fn take_handover() -> Handover {
     let Some(path) = std::env::var_os(RESUME_FILE_ENV) else {
         return Handover::empty();
@@ -218,6 +241,7 @@ pub fn take_handover() -> Handover {
     decode_handover(value)
 }
 
+#[cfg(any(unix, test))]
 fn decode_handover(value: Value) -> Handover {
     let initialize: Option<RxJsonRpcMessage<RoleServer>> =
         value.get("initialize").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value(v.clone()).ok());
@@ -237,14 +261,17 @@ fn decode_handover(value: Value) -> Handover {
     }
 }
 
+#[cfg(unix)]
 struct StdinFd;
 
+#[cfg(unix)]
 impl AsRawFd for StdinFd {
     fn as_raw_fd(&self) -> RawFd {
         0
     }
 }
 
+#[cfg(unix)]
 fn set_nonblocking(fd: RawFd, on: bool) -> io::Result<()> {
     // SAFETY: fcntl on an fd this process owns, with valid commands and flags.
     unsafe {
@@ -261,6 +288,7 @@ fn set_nonblocking(fd: RawFd, on: bool) -> io::Result<()> {
 }
 
 /// True when stdin is a pipe or a socket, as when an agent starts the client.
+#[cfg(unix)]
 fn stdin_is_stream() -> bool {
     // SAFETY: fstat fills a zeroed stat struct for fd 0.
     unsafe {
@@ -274,11 +302,13 @@ fn stdin_is_stream() -> bool {
 }
 
 /// Stdin read without blocking and handed out one whole line at a time.
+#[cfg(unix)]
 pub struct StdinLines {
     fd: AsyncFd<StdinFd>,
     state: Arc<RelaunchState>,
 }
 
+#[cfg(unix)]
 impl StdinLines {
     /// `None` when stdin cannot be read this way (a terminal, a file): the client then
     /// reads it as before and stays on its binary.
@@ -300,6 +330,7 @@ impl StdinLines {
     }
 }
 
+#[cfg(unix)]
 impl AsyncRead for StdinLines {
     fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
@@ -353,6 +384,7 @@ impl AsyncRead for StdinLines {
     }
 }
 
+#[cfg(unix)]
 #[derive(PartialEq, Eq, Clone, Copy)]
 struct BinaryIdentity {
     dev: u64,
@@ -361,6 +393,7 @@ struct BinaryIdentity {
     modified: Option<SystemTime>,
 }
 
+#[cfg(unix)]
 fn identity(path: &Path) -> Option<(BinaryIdentity, SystemTime)> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::metadata(path).ok()?;
@@ -372,6 +405,7 @@ fn identity(path: &Path) -> Option<(BinaryIdentity, SystemTime)> {
 }
 
 /// Hooks the watcher needs from the client.
+#[cfg(unix)]
 pub struct RelaunchHooks {
     pub session_id: String,
     /// True while a slow call keeps running in the background.
@@ -381,6 +415,7 @@ pub struct RelaunchHooks {
 }
 
 /// Starts the watcher. It never returns when it relaunches: the process becomes the new binary.
+#[cfg(unix)]
 pub fn spawn_watcher(state: Arc<RelaunchState>, hub_dir: PathBuf, hooks: RelaunchHooks) {
     if std::env::var(RELAUNCH_ENV).is_ok_and(|v| v == "0") {
         return;
@@ -422,6 +457,7 @@ pub fn spawn_watcher(state: Arc<RelaunchState>, hub_dir: PathBuf, hooks: Relaunc
     });
 }
 
+#[cfg(unix)]
 async fn new_binary_starts(exe: &Path) -> bool {
     let mut command = tokio::process::Command::new(exe);
     command
@@ -438,6 +474,7 @@ async fn new_binary_starts(exe: &Path) -> bool {
 
 /// Writes the handover file and becomes the new binary. Returns only on failure,
 /// with the client left as it was.
+#[cfg(unix)]
 fn relaunch(
     state: &RelaunchState,
     exe: &Path,
@@ -495,6 +532,21 @@ mod tests {
     }
 
     #[test]
+    fn handover_keeps_the_answer_id_and_partial_input_bytes() {
+        let handover = decode_handover(json!({
+            "initialize": {"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {
+                "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "client", "version": "1"}
+            }},
+            "pendingInput": [123, 34, 195]
+        }));
+        assert_eq!(handover.initialize_id.as_deref(), Some("7"));
+        let state = RelaunchState::new(handover.pending_input);
+        let input = lock(&state.input);
+        assert_eq!(input.bytes, b"{\"\xc3");
+        assert!(!input.eof);
+    }
+
+    #[test]
     fn handover_replays_initialize_then_initialized() {
         let init = json!({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}
@@ -527,7 +579,7 @@ mod tests {
             serde_json::from_value(json!({"jsonrpc": "2.0", "id": "a1", "result": {"tools": []}})).unwrap();
         let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
         runtime
-            .block_on(state.track_send(answered_id(&answer), async { Ok::<(), io::Error>(()) }))
+            .block_on(state.track_send(answered_id(&answer), async { Ok::<(), std::io::Error>(()) }))
             .unwrap();
         assert!(state.idle());
     }
