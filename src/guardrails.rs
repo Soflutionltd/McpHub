@@ -308,6 +308,7 @@ pub fn view(config: &Value) -> Result<Value, String> {
         "routesWeakened": weaker.len(),
         "routesOff": weaker.iter().filter(|r| r.effective == GuardMode::Off).count(),
         "routes": routes.len(),
+        "serverNames": server_names(config),
         "servers": servers
             .into_iter()
             .map(|(server, routes)| json!({ "server": server, "routes": routes }))
@@ -562,6 +563,210 @@ pub fn audit_action(change: &Change) -> String {
     )
 }
 
+// ─── Creating, editing and removing rules ────────────────────────────────
+
+/// A rule written, changed or removed from the dashboard.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RuleEdit {
+    /// A new rule on `server`.
+    Create {
+        server: String,
+        rule: Map<String, Value>,
+    },
+    /// The rule `id` gets new `tool`, `match`, `use` and `why` (its mode is kept).
+    Update {
+        id: String,
+        rule: Map<String, Value>,
+    },
+    /// The rule `id` is removed.
+    Delete { id: String },
+}
+
+/// The fields of a rule from a request: `tool` required, `match`, `use`, `why` and (on
+/// creation) `mode` optional; an empty text means "none".
+fn rule_fields(body: &Value, with_mode: bool) -> Result<Map<String, Value>, String> {
+    let mut rule = Map::new();
+    let keys: &[&str] = if with_mode {
+        &["tool", "match", "use", "why", "mode"]
+    } else {
+        &["tool", "match", "use", "why"]
+    };
+    for key in keys {
+        match body.get(*key) {
+            None | Some(Value::Null) => {}
+            Some(Value::String(text)) if text.trim().is_empty() => {}
+            Some(Value::String(text)) => {
+                rule.insert(key.to_string(), json!(text.trim()));
+            }
+            Some(_) => return Err(format!("{} must be text", key)),
+        }
+    }
+    if !rule.contains_key("tool") {
+        return Err(
+            "tool is required: the agent tool this guardrail watches (Bash, WebFetch…)".into(),
+        );
+    }
+    Ok(rule)
+}
+
+fn id_arg(body: &Value) -> Result<String, String> {
+    body.get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit()))
+        .map(str::to_ascii_lowercase)
+        .ok_or_else(|| "id must be the id of a guardrail".to_string())
+}
+
+/// `POST` creates (`{server, tool, match?, use?, why?, mode?}`), `PUT` edits
+/// (`{id, tool, match?, use?, why?}`), `DELETE` removes (`{id}`).
+pub fn parse_rule_edit(method: &str, body: &Value) -> Result<RuleEdit, String> {
+    match method {
+        "POST" => Ok(RuleEdit::Create {
+            server: body
+                .get("server")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or("server is required")?
+                .to_string(),
+            rule: rule_fields(body, true)?,
+        }),
+        "PUT" => Ok(RuleEdit::Update {
+            id: id_arg(body)?,
+            rule: rule_fields(body, false)?,
+        }),
+        "DELETE" => Ok(RuleEdit::Delete { id: id_arg(body)? }),
+        other => Err(format!("{} is not supported here", other)),
+    }
+}
+
+/// One rule checked on its own, as the hook will read it: the error names the field.
+fn check_rule(server: &str, rule: &Map<String, Value>) -> Result<(), String> {
+    let probe = json!({ "mcpServers": { server: { "command": "x", "routes": [rule] } } });
+    crate::routing::parse(&probe).map(|_| ())
+}
+
+/// Places of every rule with this id: (server, index in its `routes`).
+fn places(config: &mut Value, id: &str) -> Vec<(String, usize)> {
+    let mut found = Vec::new();
+    for (server, entry) in servers_mut(config).into_iter().flatten() {
+        let Some(rules) = entry.get("routes").and_then(Value::as_array) else {
+            continue;
+        };
+        for (index, rule) in rules.iter().enumerate() {
+            let tool = rule.get("tool").and_then(Value::as_str).map(str::trim);
+            let pattern = rule.get("match").and_then(Value::as_str).map(str::trim);
+            if tool.is_some_and(|tool| route_id(server, tool, pattern) == id) {
+                found.push((server.clone(), index));
+            }
+        }
+    }
+    found
+}
+
+/// What the edit is, for the audit log.
+pub fn rule_audit_action(edit: &RuleEdit) -> String {
+    match edit {
+        RuleEdit::Create { server, .. } => format!("guardrails:create:{}", server),
+        RuleEdit::Update { id, .. } => format!("guardrails:edit:{}", id),
+        RuleEdit::Delete { id } => format!("guardrails:delete:{}", id),
+    }
+}
+
+/// Applies `edit` to `config`. `weakened` lists what stops being checked: a removed rule, or
+/// an edited one that no longer watches what it did (an edit that keeps the tool and the
+/// expression only changes where the agent is sent and why).
+pub fn apply_rule(config: &mut Value, edit: &RuleEdit) -> Result<Applied, String> {
+    let before = snapshot(config, true)?;
+    match edit {
+        RuleEdit::Create { server, rule } => {
+            check_rule(server, rule)?;
+            let entry = servers_mut(config)
+                .and_then(|servers| servers.get_mut(server))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("no server named {} in config.json", server))?;
+            let tool = rule.get("tool").and_then(Value::as_str).unwrap_or_default();
+            let pattern = rule.get("match").and_then(Value::as_str);
+            let id = route_id(server, tool, pattern);
+            if before.0.contains_key(&id) {
+                return Err(format!(
+                    "{} already has a guardrail on this tool and expression ({})",
+                    server, id
+                ));
+            }
+            let routes = entry.entry("routes").or_insert_with(|| json!([]));
+            let Some(routes) = routes.as_array_mut() else {
+                return Err(format!("{}: routes must be a list", server));
+            };
+            routes.push(Value::Object(rule.clone()));
+        }
+        RuleEdit::Update { id, rule } => {
+            let found = places(config, id);
+            if found.is_empty() {
+                return Err(format!("no guardrail with the id {}", id));
+            }
+            for (server, index) in found {
+                check_rule(&server, rule)?;
+                let slot = &mut servers_mut(config).expect("found above")[&server]["routes"][index];
+                let mut updated = rule.clone();
+                if let Some(mode) = slot.get("mode") {
+                    updated.insert("mode".into(), mode.clone());
+                }
+                *slot = Value::Object(updated);
+            }
+        }
+        RuleEdit::Delete { id } => {
+            let mut found = places(config, id);
+            if found.is_empty() {
+                return Err(format!("no guardrail with the id {}", id));
+            }
+            // From the last index, so the others keep their place.
+            found.sort_by_key(|place| std::cmp::Reverse(place.1));
+            for (server, index) in found {
+                let entry = &mut servers_mut(config).expect("found above")[&server];
+                if let Some(routes) = entry.get_mut("routes").and_then(Value::as_array_mut) {
+                    routes.remove(index);
+                    if routes.is_empty() {
+                        if let Some(entry) = entry.as_object_mut() {
+                            entry.remove("routes");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let after = snapshot(config, true)?;
+    Ok(Applied {
+        changed: true,
+        weakened: weakened_from(&before, &after),
+    })
+}
+
+/// Names of the servers a guardrail can be added to (every entry of config.json except
+/// notes and McpHub itself), with whether each is disabled.
+pub fn server_names(config: &Value) -> Vec<Value> {
+    let servers = config
+        .get("mcpServers")
+        .or_else(|| config.get("servers"))
+        .and_then(Value::as_object);
+    let mut names: Vec<Value> = servers
+        .into_iter()
+        .flatten()
+        .filter(|(name, entry)| {
+            !name.starts_with('_') && entry.is_object() && !crate::config::is_self(name, entry)
+        })
+        .map(|(name, entry)| {
+            json!({
+                "name": name,
+                "disabled": entry.get("disabled").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect();
+    names.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +924,75 @@ mod tests {
             .unwrap()
             .remove("phonesimulator");
         assert!(weakened_between(&off, &gone).unwrap().is_empty());
+    }
+
+    #[test]
+    fn creer_modifier_supprimer_une_regle() {
+        let mut config = config();
+        // Création : contrôlée comme le hook la lira, jamais en double.
+        let create = parse_rule_edit(
+            "POST",
+            &json!({ "server": "phonesimulator", "tool": "Bash", "match": "^idb\\b", "use": "", "why": " Use PhoneSimulator. " }),
+        )
+        .unwrap();
+        let applied = apply_rule(&mut config, &create).unwrap();
+        assert!(applied.weakened.is_empty());
+        let rules = config["mcpServers"]["phonesimulator"]["routes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(
+            rules[1],
+            json!({ "tool": "Bash", "match": "^idb\\b", "why": "Use PhoneSimulator." })
+        );
+        assert!(apply_rule(&mut config, &create).is_err());
+        let bad = parse_rule_edit(
+            "POST",
+            &json!({ "server": "phonesimulator", "tool": "Bash", "match": "(" }),
+        )
+        .unwrap();
+        assert!(apply_rule(&mut config, &bad).unwrap_err().contains("match"));
+        let nowhere =
+            parse_rule_edit("POST", &json!({ "server": "nope", "tool": "Bash" })).unwrap();
+        assert!(apply_rule(&mut config, &nowhere).is_err());
+        assert!(parse_rule_edit("POST", &json!({ "server": "x" })).is_err());
+
+        // Modifier la raison ou la destination : rien n'est affaibli, le mode est gardé.
+        let simctl = id(&config, "phonesimulator", 0);
+        config["mcpServers"]["phonesimulator"]["routes"][0]["mode"] = json!("ask");
+        let reword = parse_rule_edit(
+            "PUT",
+            &json!({ "id": simctl, "tool": "Bash", "match": "^xcrun\\s+simctl\\b", "use": "sim_device", "why": "New reason." }),
+        )
+        .unwrap();
+        assert!(apply_rule(&mut config, &reword)
+            .unwrap()
+            .weakened
+            .is_empty());
+        let rule = &config["mcpServers"]["phonesimulator"]["routes"][0];
+        assert_eq!(
+            (rule["use"].as_str(), rule["mode"].as_str()),
+            (Some("sim_device"), Some("ask"))
+        );
+        // Changer l'expression : l'ancienne n'est plus surveillée, c'est un affaiblissement.
+        let narrow = parse_rule_edit(
+            "PUT",
+            &json!({ "id": simctl, "tool": "Bash", "match": "^xcrun\\s+simctl\\s+io\\b" }),
+        )
+        .unwrap();
+        assert_eq!(apply_rule(&mut config, &narrow).unwrap().weakened.len(), 1);
+
+        // Supprimer : affaiblissement, et une liste vide disparaît de la fiche du serveur.
+        let narrowed = id(&config, "phonesimulator", 0);
+        let idb = id(&config, "phonesimulator", 1);
+        for target in [narrowed, idb] {
+            let delete = parse_rule_edit("DELETE", &json!({ "id": target })).unwrap();
+            assert_eq!(apply_rule(&mut config, &delete).unwrap().weakened.len(), 1);
+        }
+        assert!(config["mcpServers"]["phonesimulator"]
+            .get("routes")
+            .is_none());
+        let gone = parse_rule_edit("DELETE", &json!({ "id": "abcdef0123" })).unwrap();
+        assert!(apply_rule(&mut config, &gone).is_err());
     }
 
     #[test]

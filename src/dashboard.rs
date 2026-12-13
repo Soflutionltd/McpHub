@@ -1119,6 +1119,61 @@ async fn handle_set_guardrail(
     }
 }
 
+/// `/api/guardrails/rule`: create (`POST`), edit (`PUT`) or remove (`DELETE`) a guardrail.
+/// From the page only. An edit or a removal that stops a running guardrail waits for the
+/// same confirmation as weakening one.
+async fn handle_guardrail_rule(
+    proxy: Option<Arc<ProxyServer>>,
+    method: &str,
+    body: &str,
+    from_page: bool,
+) -> Vec<u8> {
+    if !from_page {
+        return json_err(
+            403,
+            "Guardrails can only be created, edited or removed from the dashboard page, opened with `McpHub dashboard`.",
+        );
+    }
+    let data: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return json_err(400, "Invalid JSON"),
+    };
+    let edit = match crate::guardrails::parse_rule_edit(method, &data) {
+        Ok(edit) => edit,
+        Err(e) => return json_err(400, &e),
+    };
+    let action = crate::guardrails::rule_audit_action(&edit);
+    let path = config_path();
+    let (config, revision) = match crate::config::read_raw_with_revision(&path) {
+        Ok(read) => read,
+        Err(e) => return json_err(409, &e),
+    };
+    let mut preview = config.unwrap_or_else(|| json!({}));
+    let applied = match crate::guardrails::apply_rule(&mut preview, &edit) {
+        Ok(applied) => applied,
+        Err(e) => return json_err(400, &e),
+    };
+    if !applied.weakened.is_empty() {
+        if let Err((resp, reason)) = confirm_weaker_guardrail(&applied.weakened, true).await {
+            audit_dashboard_action(&proxy, None, action, &Err(reason)).await;
+            return resp;
+        }
+    }
+    let written = tokio::task::spawn_blocking(move || {
+        crate::config::update_raw_guarded(&path, Some(&revision), |config| {
+            Ok((crate::guardrails::apply_rule(config, &edit)?, true))
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("internal error: {}", e)));
+    let audited = written.as_ref().map(|_| ()).map_err(Clone::clone);
+    audit_dashboard_action(&proxy, None, action, &audited).await;
+    match written {
+        Ok(_) => json_ok(json!({"ok": true})),
+        Err(e) => json_err(409, &e),
+    }
+}
+
 /// A change to one server's entry that can stop its guardrails.
 enum ServerWrite<'a> {
     Disable,
@@ -3075,6 +3130,9 @@ async fn route(
         }
         ("PUT", "/api/guardrails") => {
             handle_set_guardrail(proxy, &req.body, from_dashboard_page(req)).await
+        }
+        ("POST" | "PUT" | "DELETE", "/api/guardrails/rule") => {
+            handle_guardrail_rule(proxy, &req.method, &req.body, from_dashboard_page(req)).await
         }
         ("POST", "/api/generate") => handle_generate().await,
         _ => {

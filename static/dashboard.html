@@ -263,6 +263,9 @@
   .setting details summary { cursor: pointer; width: fit-content; }
   .setting details dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 6px 0 0; }
   .setting details dd { margin: 0; overflow-wrap: anywhere; }
+  .guard-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .guard-actions .btn { min-height: 30px; padding: 4px 12px; font-size: 0.8125rem; }
+  .guard-add { margin-top: 16px; }
   .panel pre { margin: 8px 0 0; padding: 8px 10px; max-height: 140px; overflow: auto; border-radius: 8px; background: var(--ground); border: 1px solid var(--hairline); font: 0.75rem/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
   .panel .btn { margin-top: 10px; }
   .alert-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
@@ -947,6 +950,23 @@
     <p class="note" id="telemetry-status" role="status"></p>
     <pre class="telemetry-json scroll" id="telemetry-json" tabindex="0" aria-label="Next report, JSON"></pre>
     <div class="modal-actions"><button type="button" class="btn" onclick="telemetryClose()">Close</button></div>
+  </div>
+</div>
+
+<!-- Guardrail: add or edit -->
+<div class="overlay hidden" id="guard-modal" onclick="guardClose()">
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="guard-title" onclick="event.stopPropagation()">
+    <div class="modal-head"><h2 id="guard-title">Add a guardrail</h2><button type="button" class="x" aria-label="Close" onclick="guardClose()"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="m2.5 2.5 7 7M9.5 2.5l-7 7"/></svg></button></div>
+    <p class="note">When the agent uses this tool on what the expression matches, the guardrail sends it to the server instead.</p>
+    <div class="field"><label for="guard-server">Server it sends the agent to</label><select class="inp" id="guard-server"></select></div>
+    <div class="field"><label for="guard-tool">Agent tool it watches</label><div class="hint">A Claude Code tool name, * for any characters. The guard runs for Bash, Monitor, PowerShell, WebFetch, WebSearch, Agent, McpHub's own calls and the browser and computer-use tools.</div><input class="inp" id="guard-tool" list="guard-tools" autocomplete="off" spellcheck="false" placeholder="Bash"></div>
+    <datalist id="guard-tools"><option value="Bash"><option value="PowerShell"><option value="Monitor"><option value="WebFetch"><option value="WebSearch"><option value="Agent"><option value="mcp__McpHub__mcphub_call"><option value="mcp__McpHub__mcphub_batch"><option value="mcp__McpHub__mcphub_run"><option value="mcp__claude-in-chrome__*"><option value="mcp__Claude_Browser__*"><option value="mcp__computer-use__*"></datalist>
+    <div class="field"><label for="guard-match">What it matches (optional)</label><div class="hint">A regular expression. For Bash, it is read from the start of each command: ^wrangler\s+deploy. Empty: every call of the tool.</div><input class="inp mono" id="guard-match" autocomplete="off" spellcheck="false" placeholder="^wrangler\s+deploy"></div>
+    <div class="field"><label for="guard-use">Tool of the server to call instead (optional)</label><div class="hint">Empty: the agent is told to search the server for the right tool.</div><input class="inp" id="guard-use" autocomplete="off" spellcheck="false" placeholder="deploy"></div>
+    <div class="field"><label for="guard-why">Why, for the agent (optional)</label><input class="inp" id="guard-why" maxlength="200" autocomplete="off" placeholder="Deploys are isolated per project."></div>
+    <div class="field" id="guard-mode-field"><label for="guard-mode">Mode</label><select class="inp" id="guard-mode"><option value="default">Default</option><option value="auto">Auto</option><option value="ask">Ask</option><option value="off">Allow all</option></select></div>
+    <div class="error hidden" id="guard-error" role="alert"></div>
+    <div class="modal-actions"><button type="button" class="btn" onclick="guardClose()">Cancel</button><button type="button" class="btn btn-primary" id="guard-save" onclick="guardSubmit()">Save</button></div>
   </div>
 </div>
 
@@ -4035,7 +4055,7 @@ function guardRow(server,r){
         <dt>Agent tool</dt><dd class="mono">${esc(r.tool)}</dd>
         <dt>Matches</dt><dd class="mono">${r.match?esc(r.match):'every call'}</dd>
         <dt>Id</dt><dd class="mono">${esc(r.id)}</dd>
-      </dl></details>
+      </dl><div class="guard-actions"><button type="button" class="btn" onclick="guardOpen('${esc(r.id)}')">Edit</button><button type="button" class="btn btn-danger" onclick="guardDelete('${esc(r.id)}')">Delete</button></div></details>
     </div>${guardChoice(r.id,`Mode of this guardrail: ${r.blocks}`,options,r.mode||'default')}</div>`;
 }
 function renderGuardrails(){
@@ -4051,7 +4071,9 @@ function renderGuardrails(){
     ${settingRow('Default mode','The mode of every guardrail that has no mode of its own.',guardChoice('all','Default mode',GUARD_MODES,g.mode))}
     ${settingRow('Automatic second pass','For a call no guardrail names, McpHub looks up which connected server does that job, refuses the call once per conversation when it is sure and adds a note when it is likely. Off: only the guardrails below act.',guardChoice('engine','Automatic second pass',[['auto','On'],['off','Off']],g.engine?'auto':'off'))}
   </div>`;
-  if(!g.servers.length)html+='<ul class="rows">'+emptyState('No guardrails','McpHub ships none. A server gets guardrails from the routes you give it in config.json.')+'</ul>';
+  const add=(g.serverNames||[]).length?'<button type="button" class="btn btn-primary" onclick="guardOpen()">Add a guardrail</button>':'';
+  if(!g.servers.length)html+='<ul class="rows">'+emptyState('No guardrails','McpHub ships none. Add one to send the agent to one of your servers instead of a command, a web page or another tool.',add)+'</ul>';
+  else html+=`<div class="guard-add">${add}</div>`;
   for(const s of g.servers)html+=`<h3 class="guard-server">${esc(s.server)}</h3><div class="group">${s.routes.map(r=>guardRow(s.server,r)).join('')}</div>`;
   box.innerHTML=html;
   if(settingsFocus==='settings-guardrails'){const at=document.getElementById(settingsFocus);settingsFocus=null;at.scrollIntoView();at.focus()}
@@ -4075,6 +4097,51 @@ async function guardrailSave(target,mode){
   await fetchGuardrails();
   const el=[...document.querySelectorAll('#guardrails-body [data-guard]')].find(b=>b.dataset.guard===target&&b.dataset.value===mode);
   if(el)el.focus({preventScroll:true});
+}
+// Créer, modifier, supprimer un garde-fou. Modifier ce qu'une règle active surveille, ou la supprimer, demande Touch ID.
+let guardEditing=null;
+function guardFind(id){for(const s of guardrails.servers)for(const r of s.routes)if(r.id===id)return Object.assign({server:s.server},r);return null}
+function guardOpen(id){
+  const r=id?guardFind(id):null;guardEditing=r?id:null;
+  document.getElementById('guard-title').textContent=r?'Edit guardrail':'Add a guardrail';
+  const sel=document.getElementById('guard-server');
+  sel.innerHTML=(guardrails.serverNames||[]).map(n=>`<option value="${esc(n.name)}">${esc(n.name)}${n.disabled?' (asleep)':''}</option>`).join('');
+  if(r)sel.value=r.server;
+  sel.disabled=!!r;
+  const set=(field,value)=>{document.getElementById(field).value=value||''};
+  set('guard-tool',r?r.tool:'Bash');set('guard-match',r&&r.match);set('guard-use',r&&r.use);set('guard-why',r&&r.why);
+  document.getElementById('guard-mode').value='default';
+  document.getElementById('guard-mode-field').classList.toggle('hidden',!!r);
+  document.getElementById('guard-error').classList.add('hidden');
+  clientShow('guard-modal');document.getElementById(r?'guard-tool':'guard-server').focus();
+}
+function guardClose(){clientHide('guard-modal');guardEditing=null}
+function guardOwnerNote(){notify(guardrails.ownerCheck?'Confirm with Touch ID or your password':'Confirm in the McpHub window')}
+async function guardSubmit(){
+  const v=field=>document.getElementById(field).value.trim();
+  const body={tool:v('guard-tool'),match:v('guard-match'),use:v('guard-use'),why:v('guard-why')};
+  if(!body.tool){showError('guard-error','Choose the agent tool this guardrail watches.');return}
+  let method='POST';
+  if(guardEditing){
+    method='PUT';body.id=guardEditing;
+    const r=guardFind(guardEditing);
+    if(r&&r.effective!=='off'&&(r.tool!==body.tool||(r.match||'')!==body.match))guardOwnerNote();
+  }else{
+    body.server=v('guard-server');
+    if(!body.server){showError('guard-error','Choose the server.');return}
+    if(v('guard-mode')!=='default')body.mode=v('guard-mode');
+  }
+  const btn=document.getElementById('guard-save');busy(btn,'Saving…');
+  try{await api(method,'/api/guardrails/rule',body);guardClose();notify('Saved');await fetchGuardrails()}
+  catch(e){showError('guard-error',e.message)}
+  finally{idle(btn,'Save')}
+}
+async function guardDelete(id){
+  const r=guardFind(id);if(!r)return;
+  if(!confirm(`Delete this guardrail of ${r.server}?\n\n${r.blocks}`))return;
+  if(r.effective!=='off')guardOwnerNote();
+  try{await api('DELETE','/api/guardrails/rule',{id});notify('Deleted')}catch(e){notify(e.message,'danger')}
+  await fetchGuardrails();
 }
 fetchGuardrails();
 setInterval(fetchGuardrails,60*1000);
