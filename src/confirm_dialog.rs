@@ -103,6 +103,7 @@ pub fn build_message(
 pub struct DialogLabels {
     pub title: &'static str,
     /// Titre affiché dans la fenêtre McpHub quand le message n'en apporte pas.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub heading: &'static str,
     pub deny: &'static str,
     pub allow: &'static str,
@@ -110,6 +111,7 @@ pub struct DialogLabels {
 
 pub const CONFIRM_LABELS: DialogLabels = DialogLabels {
     title: "McpHub : confirmation",
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     heading: "Autoriser cette action ?",
     deny: "Refuser",
     allow: "Autoriser",
@@ -178,6 +180,7 @@ pub fn ask_blocking(message: &str, timeout_secs: u64, labels: DialogLabels) -> D
 }
 
 /// Fenêtre de connexion distante : un titre à elle, et le code à recopier.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 const CODE_LABELS: DialogLabels = DialogLabels {
     title: "McpHub : connexion depuis Internet",
     heading: "Connexion depuis Internet",
@@ -465,7 +468,7 @@ mod tests {
             &id,
             "Claude",
         );
-        let (heading, summary, details) = split_message(&m, CONFIRM_LABELS.heading);
+        let (heading, summary, details) = split_message(&m, "Autoriser cette action ?");
         assert_eq!(heading, "Autoriser cette action ?");
         assert!(
             summary.contains("« get_item » de localvault"),
