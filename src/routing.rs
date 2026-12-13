@@ -143,15 +143,25 @@ fn server_routes(
         let Some(rule) = item.as_object() else {
             return Err(format!("{} doit etre un objet", at));
         };
-        if let Some(key) = rule
-            .keys()
-            .find(|key| !["tool", "match", "use", "why", "mode"].contains(&key.as_str()))
-        {
+        if let Some(key) = rule.keys().find(|key| {
+            !["tool", "match", "use", "why", "mode", "from", "offered"].contains(&key.as_str())
+        }) {
             return Err(format!(
-                "{} : cle inconnue \"{}\" (tool, match, use, why, mode)",
+                "{} : cle inconnue \"{}\" (tool, match, use, why, mode, from, offered)",
                 at, key
             ));
         }
+        match rule.get("from") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(from)) if from == "server" => {}
+            Some(_) => return Err(format!("{}.from doit etre \"server\"", at)),
+        }
+        // A rule its server offered that the user has not turned on yet: checked, never run.
+        let offered = match rule.get("offered") {
+            None | Some(Value::Null) => false,
+            Some(Value::Bool(offered)) => *offered,
+            Some(_) => return Err(format!("{}.offered doit etre true ou false", at)),
+        };
         let tool = rule
             .get("tool")
             .and_then(|v| one_line(v, ROUTE_TOOL_MAX_CHARS))
@@ -198,6 +208,9 @@ fn server_routes(
                     .ok_or_else(|| format!("{}.mode doit etre \"auto\", \"ask\" ou \"off\"", at))?,
             ),
         };
+        if offered {
+            continue;
+        }
         routes.push(Route {
             tool,
             pattern,

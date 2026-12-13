@@ -279,6 +279,7 @@ pub fn weakened(settings: &GuardSettings, routes: &[RouteView]) -> bool {
 pub fn view(config: &Value) -> Result<Value, String> {
     let settings = settings(config)?;
     let routes = active(config, &settings)?;
+    let from_server = server_rules(config);
     let mut servers: Vec<(String, Vec<Value>)> = Vec::new();
     for r in &routes {
         let row = json!({
@@ -291,12 +292,42 @@ pub fn view(config: &Value) -> Result<Value, String> {
             "effective": r.effective.as_str(),
             "blocks": blocks(&r.route),
             "sendsTo": sends_to(&r.server, &r.route),
+            "fromServer": from_server.contains_key(&r.id),
         });
         match servers.last_mut() {
             Some((server, rows)) if *server == r.server => rows.push(row),
             _ => servers.push((r.server.clone(), vec![row])),
         }
     }
+    // Rules offered by their server and not turned on yet, by server.
+    let mut offered: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut offered_count = 0;
+    let mut proposals: Vec<_> = from_server.into_iter().filter(|(_, r)| r.2).collect();
+    proposals.sort_by(|a, b| a.1 .0.cmp(&b.1 .0).then(a.0.cmp(&b.0)));
+    for (id, (server, rule, _)) in proposals {
+        let mut probe = rule.clone();
+        probe.remove("offered");
+        let parsed = crate::routing::parse(
+            &json!({ "mcpServers": { &server: { "command": "x", "routes": [probe] } } }),
+        )?;
+        let Some(route) = parsed.get(&server).and_then(|r| r.routes.first()) else {
+            continue;
+        };
+        offered_count += 1;
+        offered.entry(server.clone()).or_default().push(json!({
+            "id": id,
+            "tool": route.tool,
+            "match": route.pattern.as_ref().map(regex::Regex::as_str),
+            "use": route.use_tool,
+            "why": route.why,
+            "blocks": blocks(route),
+            "sendsTo": sends_to(&server, route),
+        }));
+        if !servers.iter().any(|(name, _)| *name == server) {
+            servers.push((server.clone(), Vec::new()));
+        }
+    }
+    servers.sort_by(|a, b| a.0.cmp(&b.0));
     let weaker: Vec<&RouteView> = routes
         .iter()
         .filter(|r| r.effective != GuardMode::Auto)
@@ -309,9 +340,13 @@ pub fn view(config: &Value) -> Result<Value, String> {
         "routesOff": weaker.iter().filter(|r| r.effective == GuardMode::Off).count(),
         "routes": routes.len(),
         "serverNames": server_names(config),
+        "offered": offered_count,
         "servers": servers
             .into_iter()
-            .map(|(server, routes)| json!({ "server": server, "routes": routes }))
+            .map(|(server, routes)| {
+                let offered = offered.remove(&server).unwrap_or_default();
+                json!({ "server": server, "routes": routes, "offered": offered })
+            })
             .collect::<Vec<_>>(),
     }))
 }
@@ -327,6 +362,8 @@ pub enum Target {
     Engine,
     /// One rule, by id.
     Route(String),
+    /// Every rule of one server, the ones it offered included.
+    Server(String),
 }
 
 /// A change asked from the dashboard or by an agent. `mode` `None`: the rule follows the
@@ -342,21 +379,24 @@ pub fn parse_change(args: &Value) -> Result<Change, String> {
     let target = match args.get("target").and_then(Value::as_str).map(str::trim) {
         Some("all") => Target::All,
         Some("engine") => Target::Engine,
+        Some(server) if server.starts_with("server:") && server.len() > 7 => {
+            Target::Server(server[7..].trim().to_string())
+        }
         Some(id) if !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_hexdigit()) => {
             Target::Route(id.to_ascii_lowercase())
         }
         _ => {
             return Err(
-                "target must be \"all\" (the global mode), \"engine\" (the automatic second pass) or the id of a rule from guardrails_list".into(),
+                "target must be \"all\" (the global mode), \"engine\" (the automatic second pass), \"server:<name>\" (every guardrail of a server) or the id of a rule from guardrails_list".into(),
             )
         }
     };
     let mode = match args.get("mode").and_then(Value::as_str).map(str::trim) {
-        Some("default") if matches!(target, Target::Route(_)) => None,
+        Some("default") if matches!(target, Target::Route(_) | Target::Server(_)) => None,
         Some(text) => Some(GuardMode::parse(text).ok_or_else(|| {
             format!(
                 "mode must be \"auto\", \"ask\" or \"off\"{}",
-                if matches!(target, Target::Route(_)) {
+                if matches!(target, Target::Route(_) | Target::Server(_)) {
                     ", or \"default\" to follow the global mode"
                 } else {
                     ""
@@ -458,6 +498,29 @@ pub fn weakened_between(before: &Value, after: &Value) -> Result<Vec<String>, St
     ))
 }
 
+/// Gives one rule of config.json its mode; `None`: it follows the global mode. A rule its
+/// server offered is turned on by any mode but "off", which leaves it offered. True when the
+/// rule was written.
+fn set_rule_mode(rule: &mut Map<String, Value>, mode: Option<GuardMode>) -> bool {
+    if rule.get("offered").and_then(Value::as_bool) == Some(true) {
+        if mode == Some(GuardMode::Off) {
+            return false;
+        }
+        rule.remove("offered");
+    } else if rule.get("mode").and_then(Value::as_str) == mode.map(GuardMode::as_str) {
+        return false;
+    }
+    match mode {
+        Some(mode) => {
+            rule.insert("mode".into(), json!(mode.as_str()));
+        }
+        None => {
+            rule.remove("mode");
+        }
+    }
+    true
+}
+
 /// Applies `change` to `config`. Every rule with the id is changed (the same rule written
 /// twice). Errors: an unknown id, or invalid routes or settings in the config.
 pub fn apply(config: &mut Value, change: &Change) -> Result<Applied, String> {
@@ -481,9 +544,8 @@ pub fn apply(config: &mut Value, change: &Change) -> Result<Applied, String> {
                 section["engine"] = json!(mode != GuardMode::Off);
             }
         }
-        Target::Route(id) => {
+        Target::Route(_) | Target::Server(_) => {
             let mut found = false;
-            let wanted = change.mode.map(|m| json!(m.as_str()));
             for (server, entry) in servers_mut(config).into_iter().flatten() {
                 let Some(rules) = entry.get_mut("routes").and_then(Value::as_array_mut) else {
                     continue;
@@ -491,28 +553,28 @@ pub fn apply(config: &mut Value, change: &Change) -> Result<Applied, String> {
                 for rule in rules.iter_mut().filter_map(Value::as_object_mut) {
                     let tool = rule.get("tool").and_then(Value::as_str).map(str::trim);
                     let pattern = rule.get("match").and_then(Value::as_str).map(str::trim);
-                    if tool.is_none_or(|tool| route_id(server, tool, pattern) != *id) {
+                    let Some(tool) = tool else { continue };
+                    let aimed = match &change.target {
+                        Target::Route(id) => route_id(server, tool, pattern) == *id,
+                        Target::Server(name) => server == name,
+                        _ => false,
+                    };
+                    if !aimed {
                         continue;
                     }
                     found = true;
-                    if rule.get("mode") != wanted.as_ref() {
-                        rule_written = true;
-                    }
-                    match &wanted {
-                        Some(mode) => {
-                            rule.insert("mode".into(), mode.clone());
-                        }
-                        None => {
-                            rule.remove("mode");
-                        }
-                    }
+                    rule_written |= set_rule_mode(rule, change.mode);
                 }
             }
             if !found {
-                return Err(format!(
-                    "no rule with the id {}: guardrails_list gives the ids of the active rules",
-                    id
-                ));
+                return Err(match &change.target {
+                    Target::Server(name) => format!("{} has no guardrails", name),
+                    Target::Route(id) => format!(
+                        "no rule with the id {}: guardrails_list gives the ids of the active rules",
+                        id
+                    ),
+                    _ => unreachable!("only rules and servers are searched"),
+                });
             }
         }
     }
@@ -555,12 +617,220 @@ pub fn audit_action(change: &Change) -> String {
         Target::All => "all".to_string(),
         Target::Engine => "engine".to_string(),
         Target::Route(id) => id.clone(),
+        Target::Server(name) => format!("server:{}", name),
     };
     format!(
         "guardrails:{}={}",
         target,
         change.mode.map(GuardMode::as_str).unwrap_or("default")
     )
+}
+
+// ─── Guardrails a server offers ──────────────────────────────────────────
+
+/// Where a server lists the guardrails it offers, in its `initialize` answer:
+/// `capabilities.experimental["com.soflution.mcphub/guardrails"] = { "routes": [ { tool,
+/// match?, use?, why? } ] }`.
+pub const OFFER_KEY: &str = "com.soflution.mcphub/guardrails";
+/// The most guardrails one server can offer.
+const OFFER_MAX: usize = 50;
+
+/// The guardrails a server's `initialize` answer offers: `None` when it offers none,
+/// an error when the list is not valid (the list already in config.json is then kept).
+pub fn offer_in(init_result: &Value) -> Result<Option<Vec<Map<String, Value>>>, String> {
+    let Some(offer) = init_result
+        .pointer("/capabilities/experimental")
+        .and_then(|experimental| experimental.get(OFFER_KEY))
+        .filter(|offer| !offer.is_null())
+    else {
+        return Ok(None);
+    };
+    let items = offer
+        .get("routes")
+        .and_then(Value::as_array)
+        .ok_or("routes must be a list of { tool, match, use, why }")?;
+    if items.len() > OFFER_MAX {
+        return Err(format!("at most {} guardrails", OFFER_MAX));
+    }
+    let mut rules: Vec<Map<String, Value>> = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    for (index, item) in items.iter().enumerate() {
+        let Some(item) = item.as_object() else {
+            return Err(format!("routes[{}] must be an object", index));
+        };
+        if let Some(key) = item
+            .keys()
+            .find(|key| !["tool", "match", "use", "why"].contains(&key.as_str()))
+        {
+            return Err(format!(
+                "routes[{}]: unknown key \"{}\" (a server offers tool, match, use and why; the mode is the user's)",
+                index, key
+            ));
+        }
+        let rule = rule_fields(&Value::Object(item.clone()), false)
+            .map_err(|e| format!("routes[{}]: {}", index, e))?;
+        check_rule("server", &rule).map_err(|e| format!("routes[{}]: {}", index, e))?;
+        let tool = rule.get("tool").and_then(Value::as_str).unwrap_or_default();
+        if !rule.contains_key("match") && tool.chars().all(|c| c == '*') {
+            return Err(format!(
+                "routes[{}]: a guardrail on every call of every tool is refused",
+                index
+            ));
+        }
+        if ids.insert(route_id(
+            "",
+            tool,
+            rule.get("match").and_then(Value::as_str),
+        )) {
+            rules.push(rule);
+        }
+    }
+    Ok(Some(rules))
+}
+
+/// Writes into `server`'s entry what it offers now. A new rule arrives offered (turned off,
+/// marked `"from": "server"`); a rule the user already wrote by hand is left as it is; a
+/// server rule gets the server's new `use` and `why`; an offered rule the server no longer
+/// lists goes, while one the user turned on stays until the user removes it. True when the
+/// entry changed. A server missing from config.json is left alone.
+pub fn sync_offer(
+    config: &mut Value,
+    server: &str,
+    offer: &[Map<String, Value>],
+) -> Result<bool, String> {
+    let Some(entry) = servers_mut(config)
+        .and_then(|servers| servers.get_mut(server))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(false);
+    };
+    let id_of_rule = |rule: &Map<String, Value>| {
+        rule.get("tool").and_then(Value::as_str).map(|tool| {
+            route_id(
+                server,
+                tool.trim(),
+                rule.get("match").and_then(Value::as_str).map(str::trim),
+            )
+        })
+    };
+    let had_routes = entry.contains_key("routes");
+    let routes = entry.entry("routes").or_insert_with(|| json!([]));
+    let Some(routes) = routes.as_array_mut() else {
+        return Err(format!("{}: routes must be a list", server));
+    };
+    let mut changed = false;
+    let offered_ids: Vec<Option<String>> = offer.iter().map(id_of_rule).collect();
+    // Offered rules the server dropped and the user never turned on.
+    let before = routes.len();
+    routes.retain(|rule| {
+        let Some(rule) = rule.as_object() else {
+            return true;
+        };
+        let from_server = rule.get("from").and_then(Value::as_str) == Some("server");
+        let offered = rule.get("offered").and_then(Value::as_bool) == Some(true);
+        !(from_server && offered && !offered_ids.contains(&id_of_rule(rule)))
+    });
+    changed |= routes.len() != before;
+    for (rule, id) in offer.iter().zip(&offered_ids) {
+        let existing = routes
+            .iter_mut()
+            .filter_map(Value::as_object_mut)
+            .find(|written| id_of_rule(written) == *id);
+        match existing {
+            Some(written) if written.get("from").and_then(Value::as_str) == Some("server") => {
+                for key in ["use", "why"] {
+                    if written.get(key) != rule.get(key) {
+                        match rule.get(key) {
+                            Some(value) => written.insert(key.into(), value.clone()),
+                            None => written.remove(key),
+                        };
+                        changed = true;
+                    }
+                }
+            }
+            Some(_) => {}
+            None => {
+                let mut added = rule.clone();
+                added.insert("from".into(), json!("server"));
+                added.insert("offered".into(), json!(true));
+                routes.push(Value::Object(added));
+                changed = true;
+            }
+        }
+    }
+    if routes.is_empty() {
+        entry.remove("routes");
+        changed |= had_routes;
+    }
+    Ok(changed)
+}
+
+/// After `server` started: brings config.json in line with the guardrails it offers. Errors
+/// are only logged: a server always starts, whatever it offers.
+pub fn sync_from_init(server: &str, init_result: &Value) {
+    let offer = match offer_in(init_result) {
+        Ok(offer) => offer.unwrap_or_default(),
+        Err(e) => {
+            eprintln!(
+                "[McpHub][WARN] Server '{}' offers guardrails McpHub cannot read ({}): the ones already listed are kept",
+                server, e
+            );
+            return;
+        }
+    };
+    let path = crate::instance::hub_dir().join("config.json");
+    let written = crate::config::update_raw_guarded(&path, None, |config| {
+        let changed = sync_offer(config, server, &offer)?;
+        Ok((changed, changed))
+    });
+    match written {
+        Ok(w) if w.value => eprintln!(
+            "[McpHub][INFO] Server '{}' offers {} guardrail(s): updated in config.json, off until you turn them on",
+            server,
+            offer.len()
+        ),
+        Ok(_) => {}
+        Err(e) => eprintln!(
+            "[McpHub][WARN] Guardrails offered by '{}' not saved: {}",
+            server, e
+        ),
+    }
+}
+
+/// The rules of config.json that came from their server, by id: `true` while only offered.
+fn server_rules(config: &Value) -> HashMap<String, (String, Map<String, Value>, bool)> {
+    let mut found = HashMap::new();
+    let servers = config
+        .get("mcpServers")
+        .or_else(|| config.get("servers"))
+        .and_then(Value::as_object);
+    for (server, entry) in servers.into_iter().flatten() {
+        if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
+            continue;
+        }
+        for rule in entry
+            .get("routes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_object)
+        {
+            if rule.get("from").and_then(Value::as_str) != Some("server") {
+                continue;
+            }
+            let Some(tool) = rule.get("tool").and_then(Value::as_str) else {
+                continue;
+            };
+            let id = route_id(
+                server,
+                tool.trim(),
+                rule.get("match").and_then(Value::as_str).map(str::trim),
+            );
+            let offered = rule.get("offered").and_then(Value::as_bool) == Some(true);
+            found.insert(id, (server.clone(), rule.clone(), offered));
+        }
+    }
+    found
 }
 
 // ─── Creating, editing and removing rules ────────────────────────────────
@@ -682,24 +952,32 @@ pub fn apply_rule(config: &mut Value, edit: &RuleEdit) -> Result<Applied, String
     match edit {
         RuleEdit::Create { server, rule } => {
             check_rule(server, rule)?;
-            let entry = servers_mut(config)
-                .and_then(|servers| servers.get_mut(server))
-                .and_then(Value::as_object_mut)
-                .ok_or_else(|| format!("no server named {} in config.json", server))?;
             let tool = rule.get("tool").and_then(Value::as_str).unwrap_or_default();
             let pattern = rule.get("match").and_then(Value::as_str);
             let id = route_id(server, tool, pattern);
-            if before.0.contains_key(&id) {
+            if !places(config, &id).is_empty() {
                 return Err(format!(
                     "{} already has a guardrail on this tool and expression ({})",
                     server, id
                 ));
             }
+            let entry = servers_mut(config)
+                .and_then(|servers| servers.get_mut(server))
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| format!("no server named {} in config.json", server))?;
             let routes = entry.entry("routes").or_insert_with(|| json!([]));
             let Some(routes) = routes.as_array_mut() else {
                 return Err(format!("{}: routes must be a list", server));
             };
             routes.push(Value::Object(rule.clone()));
+        }
+        RuleEdit::Update { id, .. } | RuleEdit::Delete { id }
+            if server_rules(config).contains_key(id) =>
+        {
+            return Err(format!(
+                "this guardrail comes from {}, which updates it each time it starts: change its mode instead",
+                server_rules(config)[id].0
+            ));
         }
         RuleEdit::Update { id, rule } => {
             let found = places(config, id);
@@ -993,6 +1271,164 @@ mod tests {
             .is_none());
         let gone = parse_rule_edit("DELETE", &json!({ "id": "abcdef0123" })).unwrap();
         assert!(apply_rule(&mut config, &gone).is_err());
+    }
+
+    fn init_offering(routes: Value) -> Value {
+        json!({ "capabilities": { "experimental": { OFFER_KEY: { "routes": routes } } } })
+    }
+
+    #[test]
+    fn annonce_d_un_serveur_lue_et_controlee() {
+        assert_eq!(offer_in(&json!({ "capabilities": {} })).unwrap(), None);
+        let offer = offer_in(&init_offering(json!([
+            { "tool": "Bash", "match": "^idb\\b", "use": "sim_device", "why": "Use PhoneSimulator." },
+            { "tool": "Bash", "match": "^idb\\b" }
+        ])))
+        .unwrap()
+        .unwrap();
+        assert_eq!(offer.len(), 1, "the same rule twice counts once");
+        // Le serveur ne choisit jamais le mode, ni une expression invalide, ni « tout bloquer ».
+        for bad in [
+            json!([{ "tool": "Bash", "mode": "auto" }]),
+            json!([{ "tool": "Bash", "match": "(" }]),
+            json!([{ "tool": "*" }]),
+            json!([{ "match": "x" }]),
+            json!("Bash"),
+        ] {
+            assert!(offer_in(&init_offering(bad.clone())).is_err(), "{}", bad);
+        }
+        let many: Vec<Value> = (0..=OFFER_MAX)
+            .map(|i| json!({ "tool": "Bash", "match": format!("^tool{}\\b", i) }))
+            .collect();
+        assert!(offer_in(&init_offering(json!(many))).is_err());
+    }
+
+    #[test]
+    fn garde_fous_proposes_par_un_serveur_arrivent_eteints() {
+        let mut config = config();
+        let offer = offer_in(&init_offering(json!([
+            { "tool": "Bash", "match": "^idb\\b", "why": "Use PhoneSimulator." },
+            { "tool": "Bash", "match": "^xcrun\\s+simctl\\b", "why": "Ignored: written by hand." }
+        ])))
+        .unwrap()
+        .unwrap();
+        assert!(sync_offer(&mut config, "phonesimulator", &offer).unwrap());
+        assert!(
+            !sync_offer(&mut config, "phonesimulator", &offer).unwrap(),
+            "nothing new"
+        );
+        assert!(!sync_offer(&mut config, "absent", &offer).unwrap());
+        let rules = config["mcpServers"]["phonesimulator"]["routes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rules.len(), 2, "the hand-written rule is not doubled");
+        assert!(rules[0].get("from").is_none());
+        assert_eq!(rules[1]["offered"], json!(true));
+        assert_eq!(rules[1]["from"], json!("server"));
+
+        // Proposé : visible, jamais appliqué par le hook, sans bandeau d'affaiblissement.
+        let routing = crate::routing::parse(&config).unwrap();
+        assert_eq!(routing["phonesimulator"].routes.len(), 1);
+        let shown = view(&config).unwrap();
+        assert_eq!(shown["offered"], json!(1));
+        assert_eq!(shown["weakened"], json!(false));
+        let phone = shown["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["server"] == "phonesimulator")
+            .unwrap();
+        assert_eq!(phone["offered"][0]["why"], json!("Use PhoneSimulator."));
+        let offered_id = phone["offered"][0]["id"].as_str().unwrap().to_string();
+
+        // L'allumer renforce : rien d'affaibli. « off » le laisse proposé.
+        let off = parse_change(&json!({ "target": offered_id, "mode": "off" })).unwrap();
+        assert!(!apply(&mut config, &off).unwrap().changed);
+        let on = parse_change(&json!({ "target": offered_id, "mode": "default" })).unwrap();
+        let applied = apply(&mut config, &on).unwrap();
+        assert!(applied.changed && applied.weakened.is_empty());
+        assert_eq!(
+            crate::routing::parse(&config).unwrap()["phonesimulator"]
+                .routes
+                .len(),
+            2
+        );
+        assert_eq!(view(&config).unwrap()["offered"], json!(0));
+
+        // Le serveur change sa raison : suivie. Il retire la règle : allumée, elle reste.
+        let reworded = offer_in(&init_offering(json!([
+            { "tool": "Bash", "match": "^idb\\b", "why": "New reason." }
+        ])))
+        .unwrap()
+        .unwrap();
+        assert!(sync_offer(&mut config, "phonesimulator", &reworded).unwrap());
+        assert_eq!(
+            config["mcpServers"]["phonesimulator"]["routes"][1]["why"],
+            json!("New reason.")
+        );
+        assert!(!sync_offer(&mut config, "phonesimulator", &[]).unwrap());
+        assert_eq!(
+            config["mcpServers"]["phonesimulator"]["routes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Une règle du serveur ne se modifie ni ne se supprime à la main : son mode, oui.
+        let edit = parse_rule_edit("DELETE", &json!({ "id": offered_id })).unwrap();
+        assert!(apply_rule(&mut config, &edit)
+            .unwrap_err()
+            .contains("phonesimulator"));
+        let dup = parse_rule_edit(
+            "POST",
+            &json!({ "server": "phonesimulator", "tool": "Bash", "match": "^idb\\b" }),
+        )
+        .unwrap();
+        assert!(apply_rule(&mut config, &dup).is_err());
+    }
+
+    #[test]
+    fn proposition_retiree_par_le_serveur_disparait() {
+        let mut config = json!({ "mcpServers": { "rocketwright": { "command": "x" } } });
+        let offer = offer_in(&init_offering(
+            json!([{ "tool": "WebFetch", "match": "^https://" }]),
+        ))
+        .unwrap()
+        .unwrap();
+        assert!(sync_offer(&mut config, "rocketwright", &offer).unwrap());
+        assert!(sync_offer(&mut config, "rocketwright", &[]).unwrap());
+        assert!(config["mcpServers"]["rocketwright"].get("routes").is_none());
+    }
+
+    #[test]
+    fn interrupteur_d_un_serveur() {
+        let mut config = config();
+        let offer = offer_in(&init_offering(
+            json!([{ "tool": "Bash", "match": "^idb\\b" }]),
+        ))
+        .unwrap()
+        .unwrap();
+        sync_offer(&mut config, "phonesimulator", &offer).unwrap();
+        // Tout allumer : la règle à la main reste, la proposée s'allume, rien d'affaibli.
+        let on =
+            parse_change(&json!({ "target": "server:phonesimulator", "mode": "auto" })).unwrap();
+        let applied = apply(&mut config, &on).unwrap();
+        assert!(applied.changed && applied.weakened.is_empty());
+        assert_eq!(
+            crate::routing::parse(&config).unwrap()["phonesimulator"]
+                .routes
+                .len(),
+            2
+        );
+        // Tout couper : chaque garde-fou du serveur est affaibli, et le dit.
+        let off =
+            parse_change(&json!({ "target": "server:phonesimulator", "mode": "off" })).unwrap();
+        assert_eq!(apply(&mut config, &off).unwrap().weakened.len(), 2);
+        assert_eq!(audit_action(&off), "guardrails:server:phonesimulator=off");
+        let none = parse_change(&json!({ "target": "server:absent", "mode": "auto" })).unwrap();
+        assert!(apply(&mut config, &none).is_err());
+        assert!(parse_change(&json!({ "target": "server:", "mode": "auto" })).is_err());
     }
 
     #[test]

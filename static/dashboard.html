@@ -4046,7 +4046,7 @@ function guardChoice(target,label,options,current){
   return `<div class="segmented" role="radiogroup" aria-label="${esc(label)}">${options.map(([v,text])=>`<button type="button" role="radio" data-guard="${esc(target)}" data-value="${v}" aria-checked="${v===current}" onclick="guardrailSave('${esc(target)}','${v}')">${esc(text)}</button>`).join('')}</div>`;
 }
 function guardRow(server,r){
-  const g=guardrails,tag=r.effective==='auto'?'':`<span class="tag ${r.effective==='off'?'bad':'fair'}">${esc(guardWord(r.effective))}</span>`;
+  const g=guardrails,tag=(r.effective==='auto'?'':`<span class="tag ${r.effective==='off'?'bad':'fair'}">${esc(guardWord(r.effective))}</span>`)+(r.fromServer?'<span class="tag">From the server</span>':'');
   const options=[['default',`Default (${guardWord(g.mode)})`]].concat(GUARD_MODES);
   return `<div class="setting"><div>
       <div class="title">${esc(r.blocks)}${tag}</div>
@@ -4055,8 +4055,26 @@ function guardRow(server,r){
         <dt>Agent tool</dt><dd class="mono">${esc(r.tool)}</dd>
         <dt>Matches</dt><dd class="mono">${r.match?esc(r.match):'every call'}</dd>
         <dt>Id</dt><dd class="mono">${esc(r.id)}</dd>
-      </dl><div class="guard-actions"><button type="button" class="btn" onclick="guardOpen('${esc(r.id)}')">Edit</button><button type="button" class="btn btn-danger" onclick="guardDelete('${esc(r.id)}')">Delete</button></div></details>
+      </dl>${r.fromServer?`<p class="note">Comes from ${esc(server)}, which updates it each time it starts.</p>`:`<div class="guard-actions"><button type="button" class="btn" onclick="guardOpen('${esc(r.id)}')">Edit</button><button type="button" class="btn btn-danger" onclick="guardDelete('${esc(r.id)}')">Delete</button></div>`}</details>
     </div>${guardChoice(r.id,`Mode of this guardrail: ${r.blocks}`,options,r.mode||'default')}</div>`;
+}
+// Garde-fous proposés par un serveur : éteints tant qu'Antoine ne les allume pas.
+function guardOffered(server,r){
+  return `<div class="setting"><div>
+      <div class="title">${esc(r.blocks)}<span class="tag">Offered, off</span></div>
+      <p>Would send the agent to ${esc(r.sendsTo)}.${r.why?' '+esc(r.why):''}</p>
+      <details><summary>Details</summary><dl>
+        <dt>Agent tool</dt><dd class="mono">${esc(r.tool)}</dd>
+        <dt>Matches</dt><dd class="mono">${r.match?esc(r.match):'every call'}</dd>
+        <dt>Id</dt><dd class="mono">${esc(r.id)}</dd>
+      </dl></details>
+    </div><button type="button" class="btn" data-guard="${esc(r.id)}" data-value="default" onclick="guardrailSave('${esc(r.id)}','default')" aria-label="Turn on: ${esc(r.blocks)}">Turn on</button></div>`;
+}
+function guardServer(s){
+  const offered=s.offered||[],total=s.routes.length+offered.length;
+  const modes=s.routes.map(r=>r.effective),same=!offered.length&&modes.length&&modes.every(m=>m===modes[0])?modes[0]:'';
+  const all=total>1||offered.length?settingRow(esc(`All guardrails of ${s.server}`),esc(offered.length?`${plural(offered.length,'guardrail')} offered by ${s.server}, off until you turn them on. A mode here turns them all on.`:'One mode for every guardrail of this server.'),guardChoice('server:'+s.server,`Mode of every guardrail of ${s.server}`,GUARD_MODES,same)):'';
+  return `<h3 class="guard-server">${esc(s.server)}</h3><div class="group">${all}${s.routes.map(r=>guardRow(s.server,r)).join('')}${offered.map(r=>guardOffered(s.server,r)).join('')}</div>`;
 }
 function renderGuardrails(){
   const box=document.getElementById('guardrails-body');
@@ -4074,7 +4092,7 @@ function renderGuardrails(){
   const add=(g.serverNames||[]).length?'<button type="button" class="btn btn-primary" onclick="guardOpen()">Add a guardrail</button>':'';
   if(!g.servers.length)html+='<ul class="rows">'+emptyState('No guardrails','McpHub ships none. Add one to send the agent to one of your servers instead of a command, a web page or another tool.',add)+'</ul>';
   else html+=`<div class="guard-add">${add}</div>`;
-  for(const s of g.servers)html+=`<h3 class="guard-server">${esc(s.server)}</h3><div class="group">${s.routes.map(r=>guardRow(s.server,r)).join('')}</div>`;
+  for(const s of g.servers)html+=guardServer(s);
   box.innerHTML=html;
   if(settingsFocus==='settings-guardrails'){const at=document.getElementById(settingsFocus);settingsFocus=null;at.scrollIntoView();at.focus()}
 }
@@ -4082,6 +4100,10 @@ function guardCurrent(target){
   const g=guardrails;if(!g)return null;
   if(target==='all')return g.mode;
   if(target==='engine')return g.engine?'auto':'off';
+  if(target.startsWith('server:')){
+    const s=g.servers.find(x=>'server:'+x.server===target);if(!s||!s.routes.length)return null;
+    return s.routes.map(r=>r.effective).sort((a,b)=>GUARD_RANK[b]-GUARD_RANK[a])[0];
+  }
   for(const s of g.servers)for(const r of s.routes)if(r.id===target)return r.effective;
   return null;
 }

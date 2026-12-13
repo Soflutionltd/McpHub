@@ -2328,6 +2328,13 @@ async fn initialize(
         config.serve_skills && declares_skills(&init_result),
         Ordering::SeqCst,
     );
+    // The guardrails the server offers go into config.json (turned off until the user turns
+    // them on); once per start, from the first instance.
+    if index == 0 {
+        let server = name.to_string();
+        let init = init_result.clone();
+        tokio::task::spawn_blocking(move || crate::guardrails::sync_from_init(&server, &init));
+    }
 
     proc.notify("notifications/initialized", serde_json::json!({}))
         .await?;
