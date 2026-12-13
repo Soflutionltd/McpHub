@@ -52,6 +52,12 @@ rquickjs = { version = "0.15.0", default-features = false, features = ["futures"
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 notify-rust = "4"
 
+# McpHub's own confirmation window (confirm_window.rs), drawn in the system web view: WebKit
+# on macOS, WebView2 on Windows. Linux keeps the fallback (no window, confirmation token).
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tao = "0.38.0"
+wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
+
 [target.'cfg(unix)'.dependencies]
 # killpg : arrêter un serveur et tous ses descendants (déjà présent via tokio).
 libc = "0.2"
