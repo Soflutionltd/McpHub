@@ -3695,6 +3695,47 @@ impl ProxyServer {
         )
     }
 
+    /// `server_disable` / `server_remove` of a server whose guardrails run: the owner confirms,
+    /// or the call is refused. `Ok` when nothing would be weakened.
+    async fn owner_check_for_server(
+        &self,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<(), String> {
+        let Some(name) = arguments.get("name").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let before = crate::config::read_raw(&crate::config::dedicated_config_path())?
+            .unwrap_or_else(|| serde_json::json!({}));
+        let mut after = before.clone();
+        let key = if after.get("servers").is_some() { "servers" } else { "mcpServers" };
+        if let Some(servers) = after.get_mut(key).and_then(|v| v.as_object_mut()) {
+            if tool == "server_remove" {
+                servers.remove(name);
+            } else if let Some(entry) = servers.get_mut(name) {
+                entry["disabled"] = serde_json::json!(true);
+            }
+        }
+        let weakened = crate::guardrails::weakened_between(&before, &after)?;
+        if weakened.is_empty() {
+            return Ok(());
+        }
+        if let Err(why) = crate::owner_check::available() {
+            return Err(format!(
+                "Refused: {} {} would stop McpHub guardrails, which needs the owner of this machine to confirm (Touch ID or the session password), and no owner check is available here ({}). Ask the user to do it in the McpHub dashboard.",
+                tool, name, why
+            ));
+        }
+        match verify_owner(crate::guardrails::owner_reason(&weakened, true), 120).await {
+            crate::owner_check::OwnerAnswer::Verified => Ok(()),
+            crate::owner_check::OwnerAnswer::Refused(why)
+            | crate::owner_check::OwnerAnswer::Unavailable(why) => Err(format!(
+                "Refused: the owner did not confirm ({}). Nothing changed. Do not ask again unless the user tells you to.",
+                why
+            )),
+        }
+    }
+
     /// `guardrail_set`: (result, whether the owner check ran).
     async fn guardrail_set(
         &self,
@@ -3716,7 +3757,7 @@ impl ProxyServer {
                     why
                 ));
             }
-            let reason = crate::guardrails::owner_reason(&applied, true);
+            let reason = crate::guardrails::owner_reason(&applied.weakened, true);
             match verify_owner(reason, 120).await {
                 crate::owner_check::OwnerAnswer::Verified => {}
                 crate::owner_check::OwnerAnswer::Refused(why)
@@ -3896,6 +3937,25 @@ impl ProxyServer {
         arguments: serde_json::Value,
         confirmation_token: Option<&str>,
     ) -> JsonRpcResponse {
+        // Disabling or removing a server stops its guardrails: the owner check, as for
+        // weakening them with guardrail_set.
+        if matches!(tool, "server_disable" | "server_remove") {
+            if let Err(reason) = self.owner_check_for_server(tool, &arguments).await {
+                self.record_audit(AuditEntry {
+                    server: "mcphub".into(),
+                    tool: format!("admin/{}", tool),
+                    mode: "admin",
+                    decision: "deny",
+                    status: "blocked",
+                    policy: "mcphub:guardrails".into(),
+                    arguments: Some(crate::audit::safe_arguments(&arguments)),
+                    error: Some(reason.clone()),
+                    ..Default::default()
+                })
+                .await;
+                return JsonRpcResponse::error(id, -32001, reason);
+            }
+        }
         let default = match crate::server_admin::default_confirmation(tool) {
             Some(reason) => crate::permissions::Decision {
                 action: Action::Confirm,

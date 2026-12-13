@@ -1099,7 +1099,7 @@ async fn handle_set_guardrail(
         return json_ok(json!({"ok": true, "unchanged": true}));
     }
     if !applied.weakened.is_empty() {
-        if let Err((resp, reason)) = confirm_weaker_guardrail(&applied).await {
+        if let Err((resp, reason)) = confirm_weaker_guardrail(&applied.weakened, true).await {
             audit_dashboard_action(&proxy, None, action, &Err(reason)).await;
             return resp;
         }
@@ -1119,14 +1119,70 @@ async fn handle_set_guardrail(
     }
 }
 
-/// The owner check for a weaker guardrail, else McpHub's confirmation window.
+/// A change to one server's entry that can stop its guardrails.
+enum ServerWrite<'a> {
+    Disable,
+    Rename(&'a str),
+    Remove,
+}
+
+/// Before a server is disabled, removed or renamed: when that stops guardrails that run, the
+/// same confirmation as weakening them (`confirm_weaker_guardrail`), noted in the audit log.
+async fn guard_server_write(
+    proxy: &Option<Arc<ProxyServer>>,
+    name: &str,
+    write: ServerWrite<'_>,
+    from_page: bool,
+) -> Result<(), Vec<u8>> {
+    let before = read_config()?;
+    let mut after = before.clone();
+    let key = if after.get("servers").is_some() { "servers" } else { "mcpServers" };
+    let Some(servers) = after.get_mut(key).and_then(Value::as_object_mut) else {
+        return Ok(());
+    };
+    match write {
+        ServerWrite::Disable => {
+            if let Some(entry) = servers.get_mut(name) {
+                entry["disabled"] = json!(true);
+            }
+        }
+        ServerWrite::Rename(new_name) => {
+            if let Some(entry) = servers.remove(name) {
+                servers.insert(new_name.to_string(), entry);
+            }
+        }
+        ServerWrite::Remove => {
+            servers.remove(name);
+        }
+    }
+    let weakened = crate::guardrails::weakened_between(&before, &after)
+        .map_err(|e| json_err(400, &format!("routes in config.json are invalid: {}", e)))?;
+    if weakened.is_empty() {
+        return Ok(());
+    }
+    let action = format!("guardrails:server:{}", name);
+    match confirm_weaker_guardrail(&weakened, from_page).await {
+        Ok(()) => {
+            audit_dashboard_action(proxy, None, action, &Ok(())).await;
+            Ok(())
+        }
+        Err((resp, reason)) => {
+            audit_dashboard_action(proxy, None, action, &Err(reason)).await;
+            Err(resp)
+        }
+    }
+}
+
+/// The owner check for a weaker guardrail. Without one on this machine: McpHub's confirmation
+/// window for the page, a refusal for a caller holding only the MCP client token (an agent).
 async fn confirm_weaker_guardrail(
-    applied: &crate::guardrails::Applied,
+    weakened: &[String],
+    from_page: bool,
 ) -> Result<(), (Vec<u8>, String)> {
     use crate::owner_check::OwnerAnswer;
     let refused = |reason: String| Err((json_err(403, &reason), reason));
     if crate::owner_check::available().is_ok() {
-        let reason = crate::guardrails::owner_reason(applied, false);
+        let reason = crate::guardrails::owner_reason(weakened, !from_page);
         return match crate::proxy::verify_owner(reason, 120).await {
             OwnerAnswer::Verified => Ok(()),
             OwnerAnswer::Refused(why) | OwnerAnswer::Unavailable(why) => {
@@ -1134,9 +1190,14 @@ async fn confirm_weaker_guardrail(
             }
         };
     }
+    if !from_page {
+        return refused(
+            "This change weakens McpHub guardrails and no owner check is available on this machine: make it from the dashboard page".into(),
+        );
+    }
     let message = format!(
         "The dashboard asks to weaken the McpHub guardrails:\n\n{}\n\nAn agent will be able to run these calls without being sent to the right server.\n\nAllow this change?",
-        applied.weakened.join("\n")
+        weakened.join("\n")
     );
     use crate::confirm_dialog::DialogAnswer;
     match crate::proxy::ask_human(message, 120).await {
@@ -3049,12 +3110,45 @@ async fn route(
                     json_err(405, "Method not allowed")
                 } else if let Some(name) = rest.strip_suffix("/toggle") {
                     let decoded = urldecode(name);
+                    let disable = serde_json::from_str::<Value>(&req.body)
+                        .ok()
+                        .and_then(|d| d.get("disabled").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    if disable {
+                        if let Err(resp) = guard_server_write(
+                            &proxy,
+                            &decoded,
+                            ServerWrite::Disable,
+                            from_dashboard_page(req),
+                        )
+                        .await
+                        {
+                            return resp;
+                        }
+                    }
                     handle_toggle_server(&decoded, &req.body)
                 } else if let Some(name) = rest.strip_suffix("/repair") {
                     let decoded = urldecode(name);
                     handle_repair_server(&decoded).await
                 } else {
                     let decoded = urldecode(rest);
+                    let renamed = serde_json::from_str::<Value>(&req.body)
+                        .ok()
+                        .and_then(|d| d.get("newName").and_then(Value::as_str).map(String::from));
+                    let write = match (&req.method[..], &renamed) {
+                        ("DELETE", _) => Some(ServerWrite::Remove),
+                        ("PUT", Some(new_name)) if *new_name != decoded => {
+                            Some(ServerWrite::Rename(new_name.as_str()))
+                        }
+                        _ => None,
+                    };
+                    if let Some(write) = write {
+                        if let Err(resp) =
+                            guard_server_write(&proxy, &decoded, write, from_dashboard_page(req)).await
+                        {
+                            return resp;
+                        }
+                    }
                     match &req.method[..] {
                         "PUT" => handle_update_server(&decoded, &req.body),
                         "DELETE" => handle_delete_server(&decoded),

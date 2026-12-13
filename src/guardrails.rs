@@ -395,12 +395,26 @@ fn servers_mut(config: &mut Value) -> Option<&mut Map<String, Value>> {
     config.get_mut(key)?.as_object_mut()
 }
 
-/// Applies `change` to `config`. Every rule with the id is changed (the same rule written
-/// twice). Errors: an unknown id, or invalid routes or settings in the config.
-pub fn apply(config: &mut Value, change: &Change) -> Result<Applied, String> {
-    let mut rule_written = false;
-    let before_settings = settings(config)?;
-    let before: HashMap<String, (String, GuardMode)> = active(config, &before_settings)?
+/// Each rule's label and mode, by id, and whether the second pass is on.
+type Snapshot = (HashMap<String, (String, GuardMode)>, bool);
+
+/// Each rule's label and mode, by id, with the switch of the second pass. `every_rule`: the
+/// rules of disabled servers too, as they will run once the server is enabled again.
+fn snapshot(config: &Value, every_rule: bool) -> Result<Snapshot, String> {
+    let settings = settings(config)?;
+    let mut all;
+    let config = if every_rule {
+        all = config.clone();
+        for (_, entry) in servers_mut(&mut all).into_iter().flatten() {
+            if let Some(entry) = entry.as_object_mut() {
+                entry.remove("disabled");
+            }
+        }
+        &all
+    } else {
+        config
+    };
+    let rules = active(config, &settings)?
         .into_iter()
         .map(|r| {
             (
@@ -409,6 +423,46 @@ pub fn apply(config: &mut Value, change: &Change) -> Result<Applied, String> {
             )
         })
         .collect();
+    Ok((rules, settings.engine))
+}
+
+/// What going from `before` to `after` makes weaker, in words: a rule whose mode drops, a
+/// rule that stops running (its server disabled, removed or renamed), the second pass off.
+fn weakened_from(before: &Snapshot, after: &Snapshot) -> Vec<String> {
+    let mut weakened = Vec::new();
+    if before.1 && !after.1 {
+        weakened.push("the automatic second pass: off".to_string());
+    }
+    let mut rules: Vec<(&String, &(String, GuardMode))> = before.0.iter().collect();
+    rules.sort();
+    for (id, (label, was)) in rules {
+        let now = after.0.get(id).map(|(_, mode)| *mode);
+        match now {
+            Some(now) if now < *was => weakened.push(format!("{} → {}", label, mode_words(now))),
+            None if *was != GuardMode::Off => {
+                weakened.push(format!("{} → no longer checked", label))
+            }
+            _ => {}
+        }
+    }
+    weakened
+}
+
+/// What a change to config.json other than a guardrail's mode (a server disabled, removed,
+/// renamed or edited) makes weaker among the guardrails that run.
+pub fn weakened_between(before: &Value, after: &Value) -> Result<Vec<String>, String> {
+    Ok(weakened_from(
+        &snapshot(before, false)?,
+        &snapshot(after, false)?,
+    ))
+}
+
+/// Applies `change` to `config`. Every rule with the id is changed (the same rule written
+/// twice). Errors: an unknown id, or invalid routes or settings in the config.
+pub fn apply(config: &mut Value, change: &Change) -> Result<Applied, String> {
+    let mut rule_written = false;
+    let before_settings = settings(config)?;
+    let before = snapshot(config, true)?;
     match &change.target {
         Target::All | Target::Engine => {
             if !config.get("settings").is_some_and(Value::is_object) {
@@ -462,31 +516,22 @@ pub fn apply(config: &mut Value, change: &Change) -> Result<Applied, String> {
         }
     }
     let after_settings = settings(config)?;
-    let after = active(config, &after_settings)?;
-    let mut weakened = Vec::new();
-    let mut changed = rule_written || before_settings != after_settings;
-    if before_settings.engine && !after_settings.engine {
-        weakened.push("the automatic second pass: off".to_string());
-    }
-    for r in &after {
-        let Some((label, was)) = before.get(&r.id) else {
-            continue;
-        };
-        if r.effective != *was {
-            changed = true;
-        }
-        if r.effective < *was {
-            weakened.push(format!("{} → {}", label, mode_words(r.effective)));
-        }
-    }
+    let after = snapshot(config, true)?;
+    let changed = rule_written
+        || before_settings != after_settings
+        || before
+            .0
+            .iter()
+            .any(|(id, (_, mode))| after.0.get(id).map(|a| a.1) != Some(*mode));
+    let weakened = weakened_from(&before, &after);
     Ok(Applied { changed, weakened })
 }
 
 /// The reason shown by the owner check ("McpHub is trying to …"): built from the change
 /// itself, never from text an agent wrote.
-pub fn owner_reason(applied: &Applied, by_agent: bool) -> String {
-    let first = applied.weakened.first().cloned().unwrap_or_default();
-    let more = applied.weakened.len().saturating_sub(1);
+pub fn owner_reason(weakened: &[String], by_agent: bool) -> String {
+    let first = weakened.first().cloned().unwrap_or_default();
+    let more = weakened.len().saturating_sub(1);
     format!(
         "weaken a guardrail{}: {}{}",
         if by_agent {
@@ -639,6 +684,41 @@ mod tests {
         )
         .unwrap();
         assert!(applied.weakened.is_empty() && applied.changed);
+    }
+
+    #[test]
+    fn regle_d_un_serveur_desactive_et_serveur_coupe_comptent_comme_affaiblis() {
+        let mut config = config();
+        config["mcpServers"]["phonesimulator"]["disabled"] = json!(true);
+        let simctl = id(&config, "phonesimulator", 0);
+        // La règle ne tourne pas aujourd'hui, mais tournera à Off une fois le serveur réactivé.
+        let applied = apply(
+            &mut config,
+            &parse_change(&json!({ "target": simctl, "mode": "off" })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(applied.weakened.len(), 1, "{:?}", applied);
+        // Désactiver ou retirer un serveur qui porte des règles : affaiblissement.
+        let before = super::tests::config();
+        let mut after = before.clone();
+        after["mcpServers"]["cf-orchestrator"]["disabled"] = json!(true);
+        let weakened = weakened_between(&before, &after).unwrap();
+        assert_eq!(weakened.len(), 2, "{:?}", weakened);
+        assert!(weakened[0].ends_with("no longer checked"), "{:?}", weakened);
+        after["mcpServers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("cf-orchestrator");
+        assert_eq!(weakened_between(&before, &after).unwrap().len(), 2);
+        // Une règle déjà à Off qui disparaît n'affaiblit rien ; un serveur sans règle non plus.
+        let mut off = before.clone();
+        off["mcpServers"]["phonesimulator"]["routes"][0]["mode"] = json!("off");
+        let mut gone = off.clone();
+        gone["mcpServers"]
+            .as_object_mut()
+            .unwrap()
+            .remove("phonesimulator");
+        assert!(weakened_between(&off, &gone).unwrap().is_empty());
     }
 
     #[test]
