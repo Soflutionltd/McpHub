@@ -1034,6 +1034,123 @@ async fn handle_set_confirmation(
     finish_settings_change(&proxy, &config, action, outcome).await
 }
 
+/// `GET /api/guardrails`: every active rule of the route guard, its mode, and what the page
+/// needs around it (hook installed, owner check available).
+async fn handle_guardrails_view() -> Vec<u8> {
+    let config = match read_config() {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    let extra = tokio::task::spawn_blocking(|| {
+        (
+            crate::route_guard::installed_globally(),
+            crate::owner_check::available(),
+        )
+    })
+    .await;
+    let mut view = match crate::guardrails::view(&config) {
+        Ok(view) => view,
+        Err(e) => return json_err(500, &format!("routes in config.json are invalid: {}", e)),
+    };
+    if let Ok((installed, owner)) = extra {
+        view["hookInstalled"] = match installed {
+            Ok(installed) => json!(installed),
+            Err(_) => Value::Null,
+        };
+        view["ownerCheck"] = json!(owner.is_ok());
+    }
+    json_ok(view)
+}
+
+/// `PUT /api/guardrails` : {target, mode}. From the page only. A change that makes a guardrail
+/// weaker waits for the owner check (Touch ID, else the session password); without one on this
+/// machine, for McpHub's own confirmation window, which only a person can click.
+async fn handle_set_guardrail(
+    proxy: Option<Arc<ProxyServer>>,
+    body: &str,
+    from_page: bool,
+) -> Vec<u8> {
+    if !from_page {
+        return json_err(
+            403,
+            "Guardrails can only be changed from the dashboard page, opened with `McpHub dashboard`. An agent asks with the mcphub tool guardrail_set.",
+        );
+    }
+    let data: Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(_) => return json_err(400, "Invalid JSON"),
+    };
+    let change = match crate::guardrails::parse_change(&data) {
+        Ok(change) => change,
+        Err(e) => return json_err(400, &e),
+    };
+    let action = crate::guardrails::audit_action(&change);
+    let path = config_path();
+    let (config, revision) = match crate::config::read_raw_with_revision(&path) {
+        Ok(read) => read,
+        Err(e) => return json_err(409, &e),
+    };
+    let mut preview = config.unwrap_or_else(|| json!({}));
+    let applied = match crate::guardrails::apply(&mut preview, &change) {
+        Ok(applied) => applied,
+        Err(e) => return json_err(400, &e),
+    };
+    if !applied.changed {
+        return json_ok(json!({"ok": true, "unchanged": true}));
+    }
+    if !applied.weakened.is_empty() {
+        if let Err((resp, reason)) = confirm_weaker_guardrail(&applied).await {
+            audit_dashboard_action(&proxy, None, action, &Err(reason)).await;
+            return resp;
+        }
+    }
+    let written = tokio::task::spawn_blocking(move || {
+        crate::config::update_raw_guarded(&path, Some(&revision), |config| {
+            Ok((crate::guardrails::apply(config, &change)?, true))
+        })
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("internal error: {}", e)));
+    let audited = written.as_ref().map(|_| ()).map_err(Clone::clone);
+    audit_dashboard_action(&proxy, None, action, &audited).await;
+    match written {
+        Ok(written) => json_ok(json!({"ok": true, "weakened": written.value.weakened})),
+        Err(e) => json_err(409, &e),
+    }
+}
+
+/// The owner check for a weaker guardrail, else McpHub's confirmation window.
+async fn confirm_weaker_guardrail(
+    applied: &crate::guardrails::Applied,
+) -> Result<(), (Vec<u8>, String)> {
+    use crate::owner_check::OwnerAnswer;
+    let refused = |reason: String| Err((json_err(403, &reason), reason));
+    if crate::owner_check::available().is_ok() {
+        let reason = crate::guardrails::owner_reason(applied, false);
+        return match crate::proxy::verify_owner(reason, 120).await {
+            OwnerAnswer::Verified => Ok(()),
+            OwnerAnswer::Refused(why) | OwnerAnswer::Unavailable(why) => {
+                refused(format!("Not confirmed ({}): nothing changed", why))
+            }
+        };
+    }
+    let message = format!(
+        "The dashboard asks to weaken the McpHub guardrails:\n\n{}\n\nAn agent will be able to run these calls without being sent to the right server.\n\nAllow this change?",
+        applied.weakened.join("\n")
+    );
+    use crate::confirm_dialog::DialogAnswer;
+    match crate::proxy::ask_human(message, 120).await {
+        DialogAnswer::Allow => Ok(()),
+        DialogAnswer::Deny => refused("Change refused in the confirmation window".into()),
+        DialogAnswer::Timeout => {
+            refused("No answer in the confirmation window: nothing changed".into())
+        }
+        DialogAnswer::Unavailable => refused(
+            "No owner check and no confirmation window on this machine: edit the mode in config.json".into(),
+        ),
+    }
+}
+
 async fn handle_generate() -> Vec<u8> {
     let bin = binary_path();
     if !bin.exists() {
@@ -2850,6 +2967,7 @@ async fn route(
         ("GET", "/api/savings") => handle_get_savings(query_param(&req.path, "since")).await,
         ("GET", "/api/quality") => handle_get_quality(query_param(&req.path, "since")).await,
         ("GET", "/api/settings/view") => handle_settings_view(),
+        ("GET", "/api/guardrails") => handle_guardrails_view().await,
         ("GET", "/api/telemetry/preview") => handle_telemetry_preview().await,
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
         ("GET", "/api/agents/profiles") => agents_reply(crate::agents_api::profiles()),
@@ -2893,6 +3011,9 @@ async fn route(
         }
         ("PUT", "/api/settings/confirmation") => {
             handle_set_confirmation(proxy, &req.body, from_dashboard_page(req)).await
+        }
+        ("PUT", "/api/guardrails") => {
+            handle_set_guardrail(proxy, &req.body, from_dashboard_page(req)).await
         }
         ("POST", "/api/generate") => handle_generate().await,
         _ => {

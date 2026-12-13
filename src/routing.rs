@@ -42,6 +42,39 @@ pub struct Route {
     pub pattern: Option<regex::Regex>,
     pub use_tool: Option<String>,
     pub why: Option<String>,
+    /// This rule's own mode; `None` follows the global mode (`settings.routeGuard.mode`).
+    pub mode: Option<GuardMode>,
+}
+
+/// What the route guard does with a call a rule names. Ordered from the weakest to the
+/// strongest: `Off < Ask < Auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum GuardMode {
+    /// The call goes through.
+    Off,
+    /// The call waits for the user's OK (Claude Code's permission prompt).
+    Ask,
+    /// The call is refused and the agent is sent to the rule's server.
+    Auto,
+}
+
+impl GuardMode {
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "auto" => Some(Self::Auto),
+            "ask" => Some(Self::Ask),
+            "off" => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ask => "ask",
+            Self::Off => "off",
+        }
+    }
 }
 
 impl PartialEq for Route {
@@ -51,6 +84,7 @@ impl PartialEq for Route {
                 == other.pattern.as_ref().map(regex::Regex::as_str)
             && self.use_tool == other.use_tool
             && self.why == other.why
+            && self.mode == other.mode
     }
 }
 
@@ -111,10 +145,10 @@ fn server_routes(
         };
         if let Some(key) = rule
             .keys()
-            .find(|key| !["tool", "match", "use", "why"].contains(&key.as_str()))
+            .find(|key| !["tool", "match", "use", "why", "mode"].contains(&key.as_str()))
         {
             return Err(format!(
-                "{} : cle inconnue \"{}\" (tool, match, use, why)",
+                "{} : cle inconnue \"{}\" (tool, match, use, why, mode)",
                 at, key
             ));
         }
@@ -155,11 +189,21 @@ fn server_routes(
                 )
             })?),
         };
+        let mode = match rule.get("mode") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_str()
+                    .and_then(GuardMode::parse)
+                    .ok_or_else(|| format!("{}.mode doit etre \"auto\", \"ask\" ou \"off\"", at))?,
+            ),
+        };
         routes.push(Route {
             tool,
             pattern,
             use_tool: optional("use", ROUTE_TOOL_MAX_CHARS)?,
             why: optional("why", ROUTE_WHY_MAX_CHARS)?,
+            mode,
         });
     }
     Ok(routes)
@@ -482,6 +526,7 @@ mod tests {
             pattern: None,
             use_tool: None,
             why: None,
+            mode: None,
         };
         assert!(route("*").applies_to("Bash"));
         assert!(route("mcp__*__navigate").applies_to("mcp__claude-in-chrome__navigate"));

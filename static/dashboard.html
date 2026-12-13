@@ -255,6 +255,14 @@
   .panel.good { border-color: rgba(26, 127, 55, 0.24); background: var(--good-wash); }
   .panel.good .panel-title { color: var(--good); }
   .panel.quiet { border-color: transparent; background: var(--panel); }
+  .panel.fair { border-color: rgba(138, 90, 0, 0.32); background: rgba(138, 90, 0, 0.06); }
+  .panel.fair .panel-title { color: var(--fair); }
+  #guardrail-banner .panel { margin: 0 0 20px; }
+  .guard-server { margin-top: 20px; font-size: 0.9375rem; }
+  .setting details { margin-top: 6px; font-size: 0.8125rem; color: var(--ink-muted); }
+  .setting details summary { cursor: pointer; width: fit-content; }
+  .setting details dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 6px 0 0; }
+  .setting details dd { margin: 0; overflow-wrap: anywhere; }
   .panel pre { margin: 8px 0 0; padding: 8px 10px; max-height: 140px; overflow: auto; border-radius: 8px; background: var(--ground); border: 1px solid var(--hairline); font: 0.75rem/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
   .panel .btn { margin-top: 10px; }
   .alert-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
@@ -585,6 +593,7 @@
 
 <main id="main-content">
   <div id="token-alerts"></div>
+  <div id="guardrail-banner"></div>
 
   <!-- Servers -->
   <section id="view-servers">
@@ -872,6 +881,7 @@
     <h1>Settings</h1>
     <p class="lede">Every setting McpHub reads from config.json. A change is saved as soon as you make it.</p>
     <div id="settings-body"></div>
+    <div id="guardrails-body"></div>
     <h2>Cache</h2>
     <div class="group">
       <div class="setting">
@@ -2589,7 +2599,7 @@ async function fetchSettings(){
   try{
     const r=await fetch('/api/settings/view');const d=await r.json();
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
-    settingsView=d;renderSettings();fetchCacheUsage();
+    settingsView=d;renderSettings();fetchCacheUsage();fetchGuardrails();
   }catch(e){settingsView=null;box.innerHTML=problemPanel('Settings unavailable',e.message)}
 }
 // Usage du cache de réponses (/api/metrics, champ cache) : par outil, les appels envoyés au serveur et ceux
@@ -2710,7 +2720,7 @@ function renderSettings(){
       ${sSwitch('audit.enabled','Audit log','Every call and every decision is written to the audit log. Off: no trace of what agents did.')}
       ${v.audit.enabled?sSwitch('audit.logArguments','Log call arguments','Off: the log keeps which tool was called, not with what.','sub')+sNumber('audit.maxSizeMb','Size of one log file','A new file starts when this size is reached.',1,1024,'MB','sub')+sNumber('audit.keepFiles','Files kept','Older log files are deleted.',1,50,'files','sub'):''}
     </div>`;
-  if(settingsFocus){const at=document.getElementById(settingsFocus);settingsFocus=null;if(at){at.scrollIntoView();at.focus()}}
+  if(settingsFocus){const at=document.getElementById(settingsFocus);if(at){settingsFocus=null;at.scrollIntoView();at.focus()}}
 }
 // Le prochain rapport d'usage, exactement tel qu'il partirait.
 async function telemetryPreview(){
@@ -3988,6 +3998,87 @@ function tokenAlertRenew(i){
 }
 fetchTokenAlerts();
 setInterval(fetchTokenAlerts,5*60*1000);
+
+// ─── Guardrails ───
+// Règles de la garde d'aiguillage (routes de config.json) et leur mode. Affaiblir demande Touch ID ou le mot de passe.
+let guardrails=null,guardrailsError='';
+const GUARD_MODES=[['auto','Auto'],['ask','Ask'],['off','Allow all']];
+const GUARD_RANK={off:0,ask:1,auto:2};
+function guardWord(mode){return (GUARD_MODES.find(m=>m[0]===mode)||[mode,mode])[1]}
+async function fetchGuardrails(){
+  try{
+    const r=await fetch('/api/guardrails');const d=await r.json();
+    if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    guardrails=d;guardrailsError='';
+  }catch(e){guardrails=null;guardrailsError=e.message}
+  renderGuardrailBanner();renderGuardrails();
+}
+function renderGuardrailBanner(){
+  const box=document.getElementById('guardrail-banner'),g=guardrails;
+  if(!g||!g.weakened){box.innerHTML='';return}
+  const parts=[];
+  if(g.routesWeakened)parts.push(`${plural(g.routesWeakened,'guardrail')} below Auto${g.routesOff?` (${count(g.routesOff)} on Allow all)`:''}`);
+  if(!g.engine)parts.push('the automatic second pass is off');
+  if(!parts.length)parts.push(`the default mode is ${guardWord(g.mode)}`);
+  box.innerHTML=`<div class="panel fair" role="status"><div class="panel-title">${IC.alert}Guardrails weakened</div><div class="panel-text">${esc(parts.join(', and '))}. Agents can run calls these guardrails would otherwise send to the right server.</div><button type="button" class="btn" onclick="settingsOpenAt('settings-guardrails')">Review guardrails</button></div>`;
+}
+function guardChoice(target,label,options,current){
+  return `<div class="segmented" role="radiogroup" aria-label="${esc(label)}">${options.map(([v,text])=>`<button type="button" role="radio" data-guard="${esc(target)}" data-value="${v}" aria-checked="${v===current}" onclick="guardrailSave('${esc(target)}','${v}')">${esc(text)}</button>`).join('')}</div>`;
+}
+function guardRow(server,r){
+  const g=guardrails,tag=r.effective==='auto'?'':`<span class="tag ${r.effective==='off'?'bad':'fair'}">${esc(guardWord(r.effective))}</span>`;
+  const options=[['default',`Default (${guardWord(g.mode)})`]].concat(GUARD_MODES);
+  return `<div class="setting"><div>
+      <div class="title">${esc(r.blocks)}${tag}</div>
+      <p>Sends the agent to ${esc(r.sendsTo)}.${r.why?' '+esc(r.why):''}</p>
+      <details><summary>Details</summary><dl>
+        <dt>Agent tool</dt><dd class="mono">${esc(r.tool)}</dd>
+        <dt>Matches</dt><dd class="mono">${r.match?esc(r.match):'every call'}</dd>
+        <dt>Id</dt><dd class="mono">${esc(r.id)}</dd>
+      </dl></details>
+    </div>${guardChoice(r.id,`Mode of this guardrail: ${r.blocks}`,options,r.mode||'default')}</div>`;
+}
+function renderGuardrails(){
+  const box=document.getElementById('guardrails-body');
+  if(!box||currentView!=='settings')return;
+  const head='<h2 id="settings-guardrails" tabindex="-1">Guardrails</h2>';
+  if(guardrailsError){box.innerHTML=head+problemPanel('Guardrails unavailable',guardrailsError);return}
+  const g=guardrails;if(!g)return;
+  const confirm=g.ownerCheck?'Making a guardrail weaker asks for Touch ID or your Mac password; an agent can only request it.':'Making a guardrail weaker asks for your confirmation in a McpHub window. This machine has no owner check (Touch ID or a session password), so a request from an agent is refused.';
+  let html=head+`<p class="group-note">${IC.lock}Rules that send an agent to the right McpHub server instead of a shell command, a web page or another tool. Auto refuses the call and names the server. Ask puts it to you in Claude Code's permission prompt. Allow all lets it through. ${esc(confirm)}</p>`;
+  if(g.hookInstalled===false)html+=agentsPanel('quiet','The guard is not installed in Claude Code','These guardrails act only once it is: run McpHub hook install in a terminal.');
+  html+=`<div class="group">
+    ${settingRow('Default mode','The mode of every guardrail that has no mode of its own.',guardChoice('all','Default mode',GUARD_MODES,g.mode))}
+    ${settingRow('Automatic second pass','For a call no guardrail names, McpHub looks up which connected server does that job, refuses the call once per conversation when it is sure and adds a note when it is likely. Off: only the guardrails below act.',guardChoice('engine','Automatic second pass',[['auto','On'],['off','Off']],g.engine?'auto':'off'))}
+  </div>`;
+  if(!g.servers.length)html+='<ul class="rows">'+emptyState('No guardrails','McpHub ships none. A server gets guardrails from the routes you give it in config.json.')+'</ul>';
+  for(const s of g.servers)html+=`<h3 class="guard-server">${esc(s.server)}</h3><div class="group">${s.routes.map(r=>guardRow(s.server,r)).join('')}</div>`;
+  box.innerHTML=html;
+  if(settingsFocus==='settings-guardrails'){const at=document.getElementById(settingsFocus);settingsFocus=null;at.scrollIntoView();at.focus()}
+}
+function guardCurrent(target){
+  const g=guardrails;if(!g)return null;
+  if(target==='all')return g.mode;
+  if(target==='engine')return g.engine?'auto':'off';
+  for(const s of g.servers)for(const r of s.routes)if(r.id===target)return r.effective;
+  return null;
+}
+async function guardrailSave(target,mode){
+  const now=guardCurrent(target),next=mode==='default'?guardrails.mode:mode;
+  const weaker=now!==null&&GUARD_RANK[next]<GUARD_RANK[now];
+  document.querySelectorAll('#guardrails-body [data-guard]').forEach(b=>b.disabled=true);
+  if(weaker)notify(guardrails.ownerCheck?'Confirm with Touch ID or your password':'Confirm in the McpHub window');
+  try{
+    const d=await api('PUT','/api/guardrails',{target,mode});
+    notify(d.unchanged?'Already set':'Saved');
+  }catch(e){notify(e.message,'danger')}
+  await fetchGuardrails();
+  const el=[...document.querySelectorAll('#guardrails-body [data-guard]')].find(b=>b.dataset.guard===target&&b.dataset.value===mode);
+  if(el)el.focus({preventScroll:true});
+}
+fetchGuardrails();
+setInterval(fetchGuardrails,60*1000);
+
 
 // ─── Bibliothèque de services (en sommeil tant qu'ils ne sont pas connectés) ───
 let catalogServices=[], catalogPoll=null;

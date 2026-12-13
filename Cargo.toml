@@ -58,6 +58,14 @@ notify-rust = "4"
 tao = "0.38.0"
 wry = { version = "0.58.2", default-features = false, features = ["os-webview"] }
 
+# Owner check before a guardrail is weakened (owner_check.rs): LocalAuthentication's
+# deviceOwnerAuthentication, Touch ID or else the session password.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.5"
+block2 = "0.6.2"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-local-authentication = { version = "0.3.2", default-features = false, features = ["std", "block2", "LAContext", "LAPublicDefines"] }
+
 [target.'cfg(unix)'.dependencies]
 # killpg : arrêter un serveur et tous ses descendants (déjà présent via tokio).
 libc = "0.2"
