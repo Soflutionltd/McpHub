@@ -1394,9 +1394,12 @@ function renderGrid(){
   if(list.length){grid.innerHTML=groupRows('server',list,isAsleep?asleepRow:activeRow);return}
   if(q||filters.server!=='*'){
     const elsewhere=other.filter(match).length;
-    grid.innerHTML=emptyState(!q?labelForLocale("Aucun serveur dans cette catégorie","No servers in this category"):`No ${isAsleep?'asleep':'active'} server matches “${esc(raw)}”`,
-      elsewhere?`${plural(elsewhere,'server')} under ${isAsleep?'Active':'Asleep'} ${elsewhere===1?'does':'do'}.`:'Search looks at the name and the category of your servers. The Library has thousands more.',
-      elsewhere?`<button type="button" class="btn" onclick="setServerTab('${isAsleep?'active':'asleep'}')">Show ${isAsleep?'active':'asleep'}</button>`:`<button type="button" class="btn" onclick="switchView('library')">Open the Library</button>`);
+    const state=isAsleep?labelForLocale('désactivé','asleep'):labelForLocale('actif','active');
+    const target=isAsleep?labelForLocale('les serveurs actifs','active servers'):labelForLocale('les serveurs désactivés','asleep servers');
+    const title=q?labelForLocale(`Aucun serveur ${state} ne correspond à « ${esc(raw)} »`,`No ${state} server matches “${esc(raw)}”`):labelForLocale(`Aucun serveur ${state} dans cette catégorie`,`No ${state} servers in this category`);
+    grid.innerHTML=emptyState(title,
+      elsewhere?labelForLocale(`Résultats dans l’autre onglet (${count(elsewhere)})`,`Matches in the other tab (${count(elsewhere)})`):labelForLocale('Essayez un autre filtre.','Try another filter.'),
+      elsewhere?`<button type="button" class="btn" onclick="setServerTab('${isAsleep?'active':'asleep'}')">${labelForLocale('Voir ','Show ')}${target}</button>`:`<button type="button" class="btn" onclick="switchView('library')">${labelForLocale('Ouvrir la bibliothèque','Open the Library')}</button>`);
   }else if(!servers.length){
     grid.innerHTML=emptyState('No server yet','Paste the JSON of a server from its README, or pick one from the Library, where each server is scored before you add it.',
       '<button type="button" class="btn btn-primary" onclick="showAddModal()">Add server</button><button type="button" class="btn" onclick="switchView(\'library\')">Open the Library</button>');
