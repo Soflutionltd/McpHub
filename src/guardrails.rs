@@ -770,6 +770,8 @@ pub fn sync_offer(
     server: &str,
     offer: &[Map<String, Value>],
 ) -> Result<bool, String> {
+    // A server started for one folder runs as `name#fingerprint`: its rules belong to `name`.
+    let server = crate::child::base_server(server);
     let Some(entry) = servers_mut(config)
         .and_then(|servers| servers.get_mut(server))
         .and_then(Value::as_object_mut)
@@ -1425,6 +1427,16 @@ mod tests {
             "nothing new"
         );
         assert!(!sync_offer(&mut config, "absent", &offer).unwrap());
+        // A server started for one folder brings its rules under its own name.
+        let mut per_folder = self::config();
+        assert!(sync_offer(&mut per_folder, "phonesimulator#58c79e45", &offer).unwrap());
+        assert_eq!(
+            per_folder["mcpServers"]["phonesimulator"],
+            config["mcpServers"]["phonesimulator"]
+        );
+        assert!(per_folder["mcpServers"]
+            .get("phonesimulator#58c79e45")
+            .is_none());
         // La règle écrite à la main sur la même commande reste celle de l'utilisateur, telle
         // quelle (un serveur ne la change jamais) ; l'autre arrive avec le mode du serveur.
         let rules = config["mcpServers"]["phonesimulator"]["routes"]
