@@ -34,7 +34,7 @@ use crate::routing::{GuardMode, Route, ServerRouting};
 /// Outils de Claude Code pour lesquels le hook est lancé (les règles décident ensuite).
 use crate::route_engine::Advice;
 
-pub const HOOK_MATCHER: &str = "^(Bash|Monitor|PowerShell|WebFetch|WebSearch|Agent|mcp__McpHub__mcphub_call|mcp__McpHub__mcphub_batch|mcp__McpHub__mcphub_run|mcp__claude-in-chrome__.*|mcp__Claude_Browser__.*|mcp__computer-use__.*)$";
+pub const HOOK_MATCHER: &str = "^(Bash|Monitor|PowerShell|WebFetch|WebSearch|Agent|mcp__McpHub__mcphub_call|mcp__McpHub__mcphub_batch|mcp__McpHub__mcphub_run|mcp__claude-in-chrome__.*|mcp__Claude_Browser__.*|mcp__computer-use__.*|mcp__Claude_Code_iOS_Simulator__.*|mcp__ios-simulator__.*|mcp__mobile-mcp__.*)$";
 /// Délai donné au hook par Claude Code, en secondes.
 const HOOK_TIMEOUT_SECS: u64 = 5;
 /// Sous-commande lancée par Claude Code.
@@ -1641,6 +1641,7 @@ mod tests {
         );
         assert!(routed("Monitor", json!({ "ws": { "url": "wss://x" } })).is_empty());
         assert!(HOOK_MATCHER.contains("Monitor|PowerShell"));
+        assert!(HOOK_MATCHER.contains("mcp__Claude_Code_iOS_Simulator__.*"));
     }
 
     #[test]
