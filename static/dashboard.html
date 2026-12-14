@@ -1210,7 +1210,7 @@ function groupControls(kind){
   <details><summary>${labelForLocale("Gérer les catégories","Manage categories")}</summary>
   ${groups.map((g,i)=>`<div class="group-edit" data-index="${i}"><input aria-label="${labelForLocale("Nom de ","Name of ")}${esc(displayGroup(g))}" maxlength="64" value="${esc(displayGroup(g))}"><button class="btn" onclick="changeGroup(this,'rename')">${labelForLocale("Renommer","Rename")}</button><button class="btn" ${i?'':'disabled'} onclick="changeGroup(this,'up')">${labelForLocale("Monter","Move up")}</button><button class="btn" ${i+1===groups.length?'disabled':''} onclick="changeGroup(this,'down')">${labelForLocale("Descendre","Move down")}</button><select aria-label="${labelForLocale("Remplacer ","Replace ")}${esc(displayGroup(g))}${labelForLocale(" par"," with")}" onchange="this.nextElementSibling.disabled=!this.value"><option value="">${labelForLocale("Transférer vers…","Transfer to\u2026")}</option>${groupOptions(null,g.id)}</select><button class="btn" disabled onclick="changeGroup(this,'delete')">${labelForLocale("Transférer et supprimer","Transfer and delete")}</button></div>`).join('')}
   <div class="group-edit"><input maxlength="64" aria-label="${labelForLocale("Nouvelle catégorie","New category")}" placeholder="${labelForLocale("Nouvelle catégorie","New category")}"><button class="btn" onclick="changeGroup(this,'add')">${labelForLocale("Ajouter","Add")}</button></div></details>`;
-  if(box.template!==markup){box.innerHTML=markup;box.template=markup}
+  if(box.template!==markup||box.revision!==serverRevision){box.innerHTML=markup;box.template=markup;box.revision=serverRevision}
 }
 async function groupSave(url,body,method='PUT'){
   try{
@@ -1292,7 +1292,7 @@ function switchView(view){
 let serverRevision,editRevision,priceRevision,removeRevision;
 async function configWrite(url,opts,rev){
   const res=await fetch(url,{...opts,headers:{...opts.headers,'X-Config-Revision':rev??'unloaded'}});
-  if(res.status===409)document.getElementById('config-conflict').hidden=false;
+  if(res.status===409&&(await res.clone().json().catch(()=>({}))).error==='Configuration changed. Reload before saving.')conflictBox.hidden=false;
   return res;
 }
 async function fetchServers(){
@@ -3013,7 +3013,7 @@ async function statsSavePrice(model,price,write=price*1.25,read=price*0.1){
   const round=n=>Math.round(n*1e6)/1e6;
   try{
     await api('PUT','/api/settings',{stats:{model,inputPricePerMTok:price,cacheWritePricePerMTok:round(write),cacheReadPricePerMTok:round(read)}});
-    statsModel=model;statsPrice=price;savingsSettings.write=round(write);savingsSettings.read=round(read);notify('Saved');
+    await Promise.all([fetchStats(),fetchServers()]);notify('Saved');
   }catch(e){notify(e.message,'danger')}
   renderStats();renderGrid();if(statsTab==='savings')renderSavings();
 }
@@ -3280,7 +3280,7 @@ async function savingsSave(patch){
     if('billing' in patch)body.billing=patch.billing;
     if('turns' in patch)body.turnsPerConversation=patch.turns;
     await api('PUT','/api/settings',{stats:body});
-    Object.assign(savingsSettings,patch);notify('Saved');
+    await Promise.all([fetchStats(),fetchServers()]);notify('Saved');
   }catch(e){notify(e.message,'danger')}
   renderSavings();
 }
@@ -3298,7 +3298,9 @@ async function fetchSavings(){
   let data=null,error=null;
   try{
     const [r,v]=await Promise.all([fetch('/api/savings'+(since?'?since='+since:'')),fetch('/api/settings/view')]);
-    const d=await r.json(),view=await v.json();priceRevision=view.revision;
+    const d=await r.json(),view=await v.json();
+    if(request!==savingsRequest)return;
+    priceRevision=view.revision;
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
     if(!v.ok)throw new Error(view.error||('HTTP '+v.status));
     const price=view.stats?view.stats.inputPricePerMTok:null;

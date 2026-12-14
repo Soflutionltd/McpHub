@@ -69,9 +69,8 @@ fn family(name: &str) -> Option<&'static str> {
         "uiarc" | "mobbin" | "hyperframes" | "glintmotion" | "appllama" | "sitelens" | "video" => {
             Some("design")
         }
-        "rocketwright" | "deepcrawl" | "firecrawl" | "exa" | "chrome-research" | "brandcheck" => {
-            Some("web")
-        }
+        "navigateur-agent" | "rocketwright" | "deepcrawl" | "firecrawl" | "exa"
+        | "chrome-research" | "brandcheck" => Some("web"),
         "docix" | "stripe" | "revenuecat" | "lavillart" | "sociomator" | "tiktok-ads" | "x"
         | "courly" | "resend" | "ms365" | "producthunt" | "lightframe-recette" => Some("business"),
         "kilnshell" | "alto-pdf" | "aqara" | "localvault" => Some("system"),
@@ -114,7 +113,34 @@ fn guess(text: &str) -> Option<&'static str> {
     best
 }
 pub fn suggestion(name: &str, info: &str) -> Option<&'static str> {
-    family(name).or_else(|| guess(name)).or_else(|| guess(info))
+    if let Some(id) = family(name) {
+        return Some(id);
+    }
+    // The dashboard refreshes frequently. Keep only a bounded set of fingerprints,
+    // never a second copy of descriptions, tool lists or configuration.
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{LazyLock, Mutex};
+    type Cache = Mutex<HashMap<u64, Option<&'static str>>>;
+    static CACHE: LazyLock<Cache> = LazyLock::new(Default::default);
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (name, info).hash(&mut hash);
+    let key = hash.finish();
+    if let Some(id) = CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .copied()
+    {
+        return id;
+    }
+    let id = guess(name).or_else(|| guess(info));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.len() >= 1024 {
+        cache.clear()
+    }
+    cache.insert(key, id);
+    id
 }
 pub fn transfer(config: &mut Value, old: &str, new: &str) -> Result<(), String> {
     if config.get("settings").is_some_and(|s| !s.is_object()) {
@@ -155,6 +181,7 @@ mod tests {
     use super::*;
     #[test]
     fn stable_groups() {
+        assert_eq!(suggestion("navigateur-agent", ""), Some("web"));
         assert_eq!(suggestion("MemoryPilot", "deploy"), Some("agents"));
         assert_eq!(suggestion("opaque", ""), None);
         assert_eq!(suggestion("opaque", "read_pdf"), Some("system"));
