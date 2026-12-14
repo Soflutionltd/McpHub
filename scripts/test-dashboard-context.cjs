@@ -18,6 +18,10 @@ if(out)fs.mkdirSync(out,{recursive:true});
   const u=new URL(r.request().url()).pathname;
   if(u==='/')return r.fulfill({path:'static/dashboard.html',contentType:'text/html'});
   if(u==='/brands.js')return r.fulfill({path:'static/brands.js',contentType:'text/javascript'});
+  if(u==='/api/guardrails'||u==='/api/guardrails/rule'){
+   if(r.request().method()!=='GET')data.revision+='-guard';
+   return r.fulfill({json:{ok:true,servers:[],engine:true,mode:'auto'}});
+  }
   if(r.request().method()==='PUT'){
    assert.equal(r.request().headers()['x-config-revision'],data.revision);
    if(stale)return r.fulfill({status:409,json:{error:'Configuration changed. Reload before saving.'}});
@@ -53,6 +57,12 @@ if(out)fs.mkdirSync(out,{recursive:true});
  await page.evaluate(async()=>{await statsSavePrice('Test',12);await savingsSave({turns:5})});
  assert.equal(data.settings.stats.turnsPerConversation,5);
  assert.equal(data.settings.stats.inputPricePerMTok,12);
+ await page.evaluate(async()=>{
+   await guardrailSave('all','auto');
+   await api('POST','/api/guardrails/rule',{});
+   await api('DELETE','/api/guardrails/rule',{id:'demo'});
+ });
+ assert.equal(await page.evaluate(()=>serverRevision),data.revision);
  console.log('consecutive writes OK');
  await page.click('#stats-tab-measures');
  await page.locator('#context-measures').waitFor();

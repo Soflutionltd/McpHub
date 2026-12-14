@@ -3750,6 +3750,10 @@ async function api(method,url,body,revision=priceRevision){
   const r=await (url.startsWith('/api/settings')?configWrite(url,opts,revision):fetch(url,opts));
   let d={};try{d=await r.json()}catch(e){d={}}
   if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+  // Guardrail writes also change the config revision. Open drafts keep their original revision.
+  if(method!=='GET'&&(url==='/api/guardrails'||url==='/api/guardrails/rule')){
+    await Promise.all([fetchServers(),currentView==='settings'?fetchSettings():Promise.resolve()]);
+  }
   return d;
 }
 function clientShow(id){document.getElementById(id).classList.remove('hidden')}
