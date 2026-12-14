@@ -1133,7 +1133,7 @@ Each rule takes `tool`, `match`, `use` and `why`, as above; never a mode, which 
 - a new rule arrives **off** (`"offered": true`): listed in the server's settings, never applied, until the user turns it on (one rule, or all of the server's at once with its own mode switch);
 - a rule the user already wrote by hand on the same tool and expression becomes the server's: its mode stays the user's, its `use` and `why` follow the server;
 - a server rule follows the server's new `use` and `why`;
-- a rule the server stops offering goes if it was never turned on; one the user turned on stays.
+- a rule the server stops offering goes if it was never turned on; one the user turned on stays, and becomes the user's again (editable and removable by hand).
 
 A server rule cannot be edited or removed by hand (the server would write it back); its mode can. Other MCP clients ignore the capability.
 

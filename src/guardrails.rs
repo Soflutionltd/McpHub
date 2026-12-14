@@ -691,8 +691,8 @@ pub fn offer_in(init_result: &Value) -> Result<Option<Vec<Map<String, Value>>>, 
 /// Writes into `server`'s entry what it offers now. A new rule arrives offered (turned off,
 /// marked `"from": "server"`); a rule the user already wrote by hand on the same tool and
 /// expression becomes the server's, keeping the user's mode; a server rule gets the
-/// server's new `use` and `why`; an offered rule the server no longer
-/// lists goes, while one the user turned on stays until the user removes it. True when the
+/// server's new `use` and `why`; an offered rule the server no longer lists goes, while one
+/// the user turned on stays and becomes the user's again (editable, removable). True when the
 /// entry changed. A server missing from config.json is left alone.
 pub fn sync_offer(
     config: &mut Value,
@@ -732,6 +732,15 @@ pub fn sync_offer(
         !(from_server && offered && !offered_ids.contains(&id_of_rule(rule)))
     });
     changed |= routes.len() != before;
+    // A rule the user turned on that the server no longer offers goes back to the user: it
+    // keeps running, and can be edited or removed by hand again.
+    for rule in routes.iter_mut().filter_map(Value::as_object_mut) {
+        let from_server = rule.get("from").and_then(Value::as_str) == Some("server");
+        if from_server && !offered_ids.contains(&id_of_rule(rule)) {
+            rule.remove("from");
+            changed = true;
+        }
+    }
     for (rule, id) in offer.iter().zip(&offered_ids) {
         let existing = routes
             .iter_mut()
@@ -1337,6 +1346,17 @@ mod tests {
         assert_eq!(rules[1]["offered"], json!(true));
         assert_eq!(rules[1]["from"], json!("server"));
 
+        // Le serveur ne propose plus la règle reprise : elle reste allumée et redevient
+        // celle de l'utilisateur, qui peut de nouveau la modifier ou la supprimer.
+        let mut dropped = config.clone();
+        assert!(sync_offer(&mut dropped, "phonesimulator", &offer[..1]).unwrap());
+        let kept = dropped["mcpServers"]["phonesimulator"]["routes"]
+            .as_array()
+            .unwrap();
+        assert_eq!(kept.len(), 2);
+        assert!(kept[0].get("from").is_none());
+        assert_eq!(kept[1]["from"], json!("server"));
+
         // Proposé : visible, jamais appliqué par le hook, sans bandeau d'affaiblissement.
         let routing = crate::routing::parse(&config).unwrap();
         assert_eq!(routing["phonesimulator"].routes.len(), 1);
@@ -1366,7 +1386,8 @@ mod tests {
         );
         assert_eq!(view(&config).unwrap()["offered"], json!(0));
 
-        // Le serveur change sa raison : suivie. Il retire la règle : allumée, elle reste.
+        // Le serveur change sa raison : suivie. Il retire la règle : allumée, elle reste et
+        // redevient celle de l'utilisateur.
         let reworded = offer_in(&init_offering(json!([
             { "tool": "Bash", "match": "^idb\\b", "why": "New reason." }
         ])))
@@ -1377,7 +1398,19 @@ mod tests {
             config["mcpServers"]["phonesimulator"]["routes"][1]["why"],
             json!("New reason.")
         );
-        assert!(!sync_offer(&mut config, "phonesimulator", &[]).unwrap());
+        let mut dropped = config.clone();
+        assert!(sync_offer(&mut dropped, "phonesimulator", &[]).unwrap());
+        assert!(dropped["mcpServers"]["phonesimulator"]["routes"][1]
+            .get("from")
+            .is_none());
+        assert!(!sync_offer(&mut dropped, "phonesimulator", &[]).unwrap());
+        assert_eq!(
+            dropped["mcpServers"]["phonesimulator"]["routes"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(
             config["mcpServers"]["phonesimulator"]["routes"]
                 .as_array()
