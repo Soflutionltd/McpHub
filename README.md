@@ -1105,9 +1105,9 @@ Set one on a route (`"mode": "ask"`), or for every route without one in `setting
 
 Nothing written means `auto` everywhere and the second pass on. When several routes name the same call, the strictest mode wins. A new install has no routes and no hook: guardrails are added case by case.
 
-The dashboard lists every guardrail under **Settings > Guardrails**, grouped by server: what it stops in plain words (the expression under Details), where it sends the agent, and a mode for each one and for all. A banner stays at the top of every page while any guardrail is below `auto` or the second pass is off.
+McpHub knows no guardrail of its own: each one belongs to a server. **Settings > Guardrails** holds only what applies to all of them (the default mode and the automatic second pass) and lists the servers that have guardrails. A server's guardrails are in its own settings (click the server): what each one stops in plain words (the expression under Details), where it sends the agent, a mode for each one and one for all of the server's. A banner stays at the top of every page while any guardrail is below `auto` or the second pass is off.
 
-The same screen adds, edits and removes guardrails: **Add a guardrail** asks for the server the agent is sent to, the agent tool watched (`Bash`, `WebFetch`, a `*` pattern…), the expression, the server's tool to call instead and the reason shown to the agent; each guardrail has **Edit** and **Delete** under Details. Each one is checked as the hook will read it before it is saved, and a guardrail that already exists on the same tool and expression is refused. Changing only where a guardrail sends the agent, or why, is applied at once; changing what an active guardrail watches, or removing it, counts as weakening it (below). Only the dashboard page can do this: the MCP tools can change a mode, never a rule.
+A server's settings also add, edit and remove its guardrails: **Add a guardrail** asks for the server the agent is sent to, the agent tool watched (`Bash`, `WebFetch`, a `*` pattern…), the expression, the server's tool to call instead and the reason shown to the agent; each guardrail has **Edit** and **Delete** under Details. Each one is checked as the hook will read it before it is saved, and a guardrail that already exists on the same tool and expression is refused. Changing only where a guardrail sends the agent, or why, is applied at once; changing what an active guardrail watches, or removing it, counts as weakening it (below). Only the dashboard page can do this: the MCP tools can change a mode, never a rule.
 
 #### Guardrails a server offers
 
@@ -1130,8 +1130,8 @@ A server can ship its own guardrails, the way a plugin ships its settings. It li
 
 Each rule takes `tool`, `match`, `use` and `why`, as above; never a mode, which is the user's. At most 50 rules; a rule on every call of every tool is refused. Each time the server starts, McpHub writes what it offers into its entry of `config.json`, marked `"from": "server"`:
 
-- a new rule arrives **off** (`"offered": true`): listed under the server in **Settings > Guardrails**, never applied, until the user turns it on (one rule, or all of the server's at once with its own mode switch);
-- a rule the user already wrote by hand is left as it is;
+- a new rule arrives **off** (`"offered": true`): listed in the server's settings, never applied, until the user turns it on (one rule, or all of the server's at once with its own mode switch);
+- a rule the user already wrote by hand on the same tool and expression becomes the server's: its mode stays the user's, its `use` and `why` follow the server;
 - a server rule follows the server's new `use` and `why`;
 - a rule the server stops offering goes if it was never turned on; one the user turned on stays.
 

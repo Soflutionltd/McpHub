@@ -4,6 +4,11 @@ What changed for users, newest first. Earlier releases are listed on the [releas
 
 ## Unreleased
 
+### Each server owns its guardrails
+
+- **A server's guardrails are set in its own settings.** Click a server to see the rules it brings or you wrote, turn them on, change their mode, add or remove one. **Settings > Guardrails** keeps only what applies to every server (the default mode and the automatic second pass) and lists the servers that have guardrails.
+- **A server can offer its guardrails.** It lists them in its `initialize` answer; they arrive off until you turn them on, and a rule you had already written on the same tool and expression becomes the server's while keeping your mode.
+
 ### Follow up without repeating the call
 
 - **Work with large results locally.** Ask how many jobs failed in each region, then sort the regions by count. The native client can filter, group, sort and aggregate a [complete stored JSON result](README.md#private-results-and-bounded-local-processing) without calling the server again. It accepts up to 10,000 flat rows and 4 MiB of input. Partial results are rejected rather than silently counted.

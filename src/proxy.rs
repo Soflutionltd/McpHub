@@ -3753,7 +3753,7 @@ impl ProxyServer {
         if owner_checked {
             if let Err(why) = crate::owner_check::available() {
                 return Err(format!(
-                    "Refused: weakening a guardrail needs the owner of this machine to confirm (Touch ID or the session password), and no owner check is available here ({}). Ask the user to change it in the McpHub dashboard, Settings > Guardrails.",
+                    "Refused: weakening a guardrail needs the owner of this machine to confirm (Touch ID or the session password), and no owner check is available here ({}). Ask the user to change it in the McpHub dashboard, in the settings of the server the guardrail belongs to.",
                     why
                 ));
             }

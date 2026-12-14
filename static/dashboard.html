@@ -258,7 +258,6 @@
   .panel.fair { border-color: rgba(138, 90, 0, 0.32); background: rgba(138, 90, 0, 0.06); }
   .panel.fair .panel-title { color: var(--fair); }
   #guardrail-banner .panel { margin: 0 0 20px; }
-  .guard-server { margin-top: 20px; font-size: 0.9375rem; }
   .setting details { margin-top: 6px; font-size: 0.8125rem; color: var(--ink-muted); }
   .setting details summary { cursor: pointer; width: fit-content; }
   .setting details dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 6px 0 0; }
@@ -933,6 +932,7 @@
     <div class="error hidden" id="edit-json-error" role="alert"></div>
     <div id="edit-info-box"></div>
     <div id="perm-section"></div>
+    <div id="guard-section"></div>
     <div id="repair-section"></div>
     <div class="modal-actions">
       <button type="button" class="btn btn-danger left" onclick="deleteCurrentServer()">Delete</button>
@@ -1415,6 +1415,7 @@ function openEdit(name){
     if(!s.disabled)setTimeout(()=>repairServer(),200);
   }
   loadPermissions(name);
+  renderServerGuardrails();
   document.getElementById('edit-modal').classList.remove('hidden');
 }
 // Permissions of an isolated server: files it may read, apps McpHub opens for it. An agent asks
@@ -4031,7 +4032,7 @@ async function fetchGuardrails(){
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
     guardrails=d;guardrailsError='';
   }catch(e){guardrails=null;guardrailsError=e.message}
-  renderGuardrailBanner();renderGuardrails();
+  renderGuardrailBanner();renderGuardrails();renderServerGuardrails();
 }
 function renderGuardrailBanner(){
   const box=document.getElementById('guardrail-banner'),g=guardrails;
@@ -4074,7 +4075,21 @@ function guardServer(s){
   const offered=s.offered||[],total=s.routes.length+offered.length;
   const modes=s.routes.map(r=>r.effective),same=!offered.length&&modes.length&&modes.every(m=>m===modes[0])?modes[0]:'';
   const all=total>1||offered.length?settingRow(esc(`All guardrails of ${s.server}`),esc(offered.length?`${plural(offered.length,'guardrail')} offered by ${s.server}, off until you turn them on. A mode here turns them all on.`:'One mode for every guardrail of this server.'),guardChoice('server:'+s.server,`Mode of every guardrail of ${s.server}`,GUARD_MODES,same)):'';
-  return `<h3 class="guard-server">${esc(s.server)}</h3><div class="group">${all}${s.routes.map(r=>guardRow(s.server,r)).join('')}${offered.map(r=>guardOffered(s.server,r)).join('')}</div>`;
+  return `<div class="group">${all}${s.routes.map(r=>guardRow(s.server,r)).join('')}${offered.map(r=>guardOffered(s.server,r)).join('')}</div>`;
+}
+// Les garde-fous d'un serveur se règlent dans sa propre fenêtre : McpHub n'en connaît aucun d'avance.
+function renderServerGuardrails(){
+  const box=document.getElementById('guard-section');
+  if(!box)return;
+  const name=editingServerName;
+  if(!name){box.innerHTML='';return}
+  if(guardrailsError){box.innerHTML=problemPanel('Guardrails unavailable',guardrailsError);return}
+  const g=guardrails;if(!g){box.innerHTML='';return}
+  const s=g.servers.find(x=>x.server===name);
+  const add=`<button type="button" class="btn" data-name="${esc(name)}" onclick="guardOpen(null,this.dataset.name)">Add a guardrail</button>`;
+  const intro=`<div class="panel-text">Rules that send an agent to ${esc(name)} instead of a shell command, a web page or another tool. Auto refuses the call and names the server, Ask puts it to you, Allow all lets it through.</div>`;
+  if(!s){box.innerHTML=`<div class="panel quiet"><div class="panel-title">Guardrails</div>${intro}<div class="panel-text">${esc(name)} has none.</div><div class="guard-add">${add}</div></div>`;return}
+  box.innerHTML=`<div class="panel quiet"><div class="panel-title">Guardrails</div>${intro}</div>${guardServer(s)}<div class="guard-add">${add}</div>`;
 }
 function renderGuardrails(){
   const box=document.getElementById('guardrails-body');
@@ -4089,10 +4104,9 @@ function renderGuardrails(){
     ${settingRow('Default mode','The mode of every guardrail that has no mode of its own.',guardChoice('all','Default mode',GUARD_MODES,g.mode))}
     ${settingRow('Automatic second pass','For a call no guardrail names, McpHub looks up which connected server does that job, refuses the call once per conversation when it is sure and adds a note when it is likely. Off: only the guardrails below act.',guardChoice('engine','Automatic second pass',[['auto','On'],['off','Off']],g.engine?'auto':'off'))}
   </div>`;
-  const add=(g.serverNames||[]).length?'<button type="button" class="btn btn-primary" onclick="guardOpen()">Add a guardrail</button>':'';
-  if(!g.servers.length)html+='<ul class="rows">'+emptyState('No guardrails','McpHub ships none. Add one to send the agent to one of your servers instead of a command, a web page or another tool.',add)+'</ul>';
-  else html+=`<div class="guard-add">${add}</div>`;
-  for(const s of g.servers)html+=guardServer(s);
+  // Chaque serveur règle ses propres garde-fous dans sa fenêtre ; ici, seulement où ils sont.
+  if(!g.servers.length)html+=`<p class="group-note">No server has guardrails. A server can offer its own, and you can add one in a server's settings.</p>`;
+  else html+=`<p class="group-note">Each server's guardrails are set in that server's settings.</p><div class="group">${g.servers.map(s=>{const n=s.routes.length+(s.offered||[]).length;return settingRow(esc(s.server),esc(plural(n,'guardrail')+((s.offered||[]).length?`, ${(s.offered||[]).length} offered and off`:'')),`<button type="button" class="btn" data-name="${esc(s.server)}" onclick="openEdit(this.dataset.name)">Open</button>`)}).join('')}</div>`;
   box.innerHTML=html;
   if(settingsFocus==='settings-guardrails'){const at=document.getElementById(settingsFocus);settingsFocus=null;at.scrollIntoView();at.focus()}
 }
@@ -4110,26 +4124,26 @@ function guardCurrent(target){
 async function guardrailSave(target,mode){
   const now=guardCurrent(target),next=mode==='default'?guardrails.mode:mode;
   const weaker=now!==null&&GUARD_RANK[next]<GUARD_RANK[now];
-  document.querySelectorAll('#guardrails-body [data-guard]').forEach(b=>b.disabled=true);
+  document.querySelectorAll('[data-guard]').forEach(b=>b.disabled=true);
   if(weaker)notify(guardrails.ownerCheck?'Confirm with Touch ID or your password':'Confirm in the McpHub window');
   try{
     const d=await api('PUT','/api/guardrails',{target,mode});
     notify(d.unchanged?'Already set':'Saved');
   }catch(e){notify(e.message,'danger')}
   await fetchGuardrails();
-  const el=[...document.querySelectorAll('#guardrails-body [data-guard]')].find(b=>b.dataset.guard===target&&b.dataset.value===mode);
+  const el=[...document.querySelectorAll('[data-guard]')].find(b=>b.dataset.guard===target&&b.dataset.value===mode);
   if(el)el.focus({preventScroll:true});
 }
 // Créer, modifier, supprimer un garde-fou. Modifier ce qu'une règle active surveille, ou la supprimer, demande Touch ID.
 let guardEditing=null;
 function guardFind(id){for(const s of guardrails.servers)for(const r of s.routes)if(r.id===id)return Object.assign({server:s.server},r);return null}
-function guardOpen(id){
+function guardOpen(id,server){
   const r=id?guardFind(id):null;guardEditing=r?id:null;
   document.getElementById('guard-title').textContent=r?'Edit guardrail':'Add a guardrail';
   const sel=document.getElementById('guard-server');
   sel.innerHTML=(guardrails.serverNames||[]).map(n=>`<option value="${esc(n.name)}">${esc(n.name)}${n.disabled?' (asleep)':''}</option>`).join('');
-  if(r)sel.value=r.server;
-  sel.disabled=!!r;
+  if(r)sel.value=r.server;else if(server)sel.value=server;
+  sel.disabled=!!r||!!server;
   const set=(field,value)=>{document.getElementById(field).value=value||''};
   set('guard-tool',r?r.tool:'Bash');set('guard-match',r&&r.match);set('guard-use',r&&r.use);set('guard-why',r&&r.why);
   document.getElementById('guard-mode').value='default';

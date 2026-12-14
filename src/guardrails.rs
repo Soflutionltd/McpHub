@@ -689,8 +689,9 @@ pub fn offer_in(init_result: &Value) -> Result<Option<Vec<Map<String, Value>>>, 
 }
 
 /// Writes into `server`'s entry what it offers now. A new rule arrives offered (turned off,
-/// marked `"from": "server"`); a rule the user already wrote by hand is left as it is; a
-/// server rule gets the server's new `use` and `why`; an offered rule the server no longer
+/// marked `"from": "server"`); a rule the user already wrote by hand on the same tool and
+/// expression becomes the server's, keeping the user's mode; a server rule gets the
+/// server's new `use` and `why`; an offered rule the server no longer
 /// lists goes, while one the user turned on stays until the user removes it. True when the
 /// entry changed. A server missing from config.json is left alone.
 pub fn sync_offer(
@@ -737,7 +738,13 @@ pub fn sync_offer(
             .filter_map(Value::as_object_mut)
             .find(|written| id_of_rule(written) == *id);
         match existing {
-            Some(written) if written.get("from").and_then(Value::as_str) == Some("server") => {
+            Some(written) => {
+                // A rule the user wrote by hand that the server now offers too becomes the
+                // server's: its mode stays the user's, its use and why follow the server.
+                if written.get("from").and_then(Value::as_str) != Some("server") {
+                    written.insert("from".into(), json!("server"));
+                    changed = true;
+                }
                 for key in ["use", "why"] {
                     if written.get(key) != rule.get(key) {
                         match rule.get(key) {
@@ -748,7 +755,6 @@ pub fn sync_offer(
                     }
                 }
             }
-            Some(_) => {}
             None => {
                 let mut added = rule.clone();
                 added.insert("from".into(), json!("server"));
@@ -1308,7 +1314,7 @@ mod tests {
         let mut config = config();
         let offer = offer_in(&init_offering(json!([
             { "tool": "Bash", "match": "^idb\\b", "why": "Use PhoneSimulator." },
-            { "tool": "Bash", "match": "^xcrun\\s+simctl\\b", "why": "Ignored: written by hand." }
+            { "tool": "Bash", "match": "^xcrun\\s+simctl\\b", "why": "Also written by hand." }
         ])))
         .unwrap()
         .unwrap();
@@ -1322,7 +1328,12 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(rules.len(), 2, "the hand-written rule is not doubled");
-        assert!(rules[0].get("from").is_none());
+        // La règle écrite à la main devient celle du serveur : elle reste allumée, son « use »
+        // et son « why » suivent le serveur.
+        assert_eq!(rules[0]["from"], json!("server"));
+        assert!(rules[0].get("offered").is_none());
+        assert!(rules[0].get("use").is_none());
+        assert_eq!(rules[0]["why"], json!("Also written by hand."));
         assert_eq!(rules[1]["offered"], json!(true));
         assert_eq!(rules[1]["from"], json!("server"));
 
