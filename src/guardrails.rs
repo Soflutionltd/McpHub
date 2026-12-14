@@ -760,9 +760,9 @@ pub fn offer_in(init_result: &Value) -> Result<Option<Vec<Map<String, Value>>>, 
 
 /// Writes into `server`'s entry the guardrails it brings now. The server owns them: each one
 /// is written as the server gives it (its mode included, set in the server's own settings),
-/// marked `"from": "server"`; a rule the user wrote by hand on the same tool and expression is
-/// taken over; a server rule it no longer brings goes. The user's own rules are left as they
-/// are. Whether the server's rules run is the user's one switch for the server
+/// marked `"from": "server"`; a server rule it no longer brings goes. The user's own rules are
+/// left as they are, and a rule the server brings on the same tool and expression as one of
+/// them is left out: a server never changes a rule the user wrote. Whether the server's rules run is the user's one switch for the server
 /// (`"serverGuardrails": false` turns them all off). True when the entry changed. A server
 /// missing from config.json is left alone.
 pub fn sync_offer(
@@ -803,20 +803,27 @@ pub fn sync_offer(
         }
         return Ok(false);
     };
-    let offered_ids: Vec<Option<String>> = offer.iter().map(id_of_rule).collect();
-    // The user's own rules, minus those the server now brings itself.
+    // The user's own rules stay as they are; a server never takes one over (it could weaken it
+    // without the owner's check), so a rule it brings on the same tool and expression is left out.
     let mut routes: Vec<Value> = written
         .iter()
         .filter(|rule| {
-            let Some(rule) = rule.as_object() else {
-                return true;
-            };
-            rule.get("from").and_then(Value::as_str) != Some("server")
-                && !offered_ids.contains(&id_of_rule(rule))
+            rule.as_object()
+                .is_none_or(|rule| rule.get("from").and_then(Value::as_str) != Some("server"))
         })
         .cloned()
         .collect();
-    routes.extend(server_written(offer));
+    let own_ids: Vec<Option<String>> = routes
+        .iter()
+        .filter_map(Value::as_object)
+        .map(id_of_rule)
+        .collect();
+    let brought: Vec<Map<String, Value>> = offer
+        .iter()
+        .filter(|rule| !own_ids.contains(&id_of_rule(rule)))
+        .cloned()
+        .collect();
+    routes.extend(server_written(&brought));
     if routes.is_empty() {
         entry.remove("routes");
     } else {
@@ -847,6 +854,14 @@ pub fn sync_from_init(server: &str, init_result: &Value) {
 /// server's own settings (`notifications/com.soflution.mcphub/guardrails`, the same
 /// `{ "routes": [...] }` as in its `initialize` answer).
 pub fn sync_from_notification(server: &str, params: &Value) {
+    // Only a full list replaces the previous one: a notification without one changes nothing.
+    if !params.get("routes").is_some_and(Value::is_array) {
+        eprintln!(
+            "[McpHub][WARN] Server '{}' sent guardrails without a routes list: ignored",
+            server
+        );
+        return;
+    }
     let init = json!({ "capabilities": { "experimental": { OFFER_KEY: params } } });
     sync_from(server, offer_in(&init))
 }
@@ -1410,16 +1425,16 @@ mod tests {
             "nothing new"
         );
         assert!(!sync_offer(&mut config, "absent", &offer).unwrap());
-        // Le serveur en est seul maître : la règle écrite à la main sur la même commande est
-        // reprise (pas de doublon), chaque règle a le mode que le serveur donne.
+        // La règle écrite à la main sur la même commande reste celle de l'utilisateur, telle
+        // quelle (un serveur ne la change jamais) ; l'autre arrive avec le mode du serveur.
         let rules = config["mcpServers"]["phonesimulator"]["routes"]
             .as_array()
             .unwrap();
         assert_eq!(rules.len(), 2, "the hand-written rule is not doubled");
-        assert!(rules.iter().all(|r| r["from"] == json!("server")));
-        assert_eq!(rules[0]["mode"], json!("ask"));
-        assert!(rules[1].get("use").is_none());
-        assert_eq!(rules[1]["why"], json!("Also written by hand."));
+        assert!(rules[0].get("from").is_none());
+        assert_ne!(rules[0]["why"], json!("Also written by hand."));
+        assert_eq!(rules[1]["from"], json!("server"));
+        assert_eq!(rules[1]["mode"], json!("ask"));
 
         // Appliquées tout de suite, montrées sous l'interrupteur du serveur.
         let routing = crate::routing::parse(&config).unwrap();
@@ -1432,7 +1447,7 @@ mod tests {
             .find(|s| s["server"] == "phonesimulator")
             .unwrap()
             .clone();
-        assert_eq!(phone["brought"].as_array().unwrap().len(), 2);
+        assert_eq!(phone["brought"].as_array().unwrap().len(), 1);
         let idb_row = phone["brought"]
             .as_array()
             .unwrap()
@@ -1441,7 +1456,11 @@ mod tests {
             .unwrap();
         assert_eq!(idb_row["mode"], json!("ask"));
         assert_eq!(phone["applies"], json!(true));
-        assert!(phone["routes"].as_array().unwrap().is_empty());
+        assert_eq!(
+            phone["routes"].as_array().unwrap().len(),
+            1,
+            "the user's own rule"
+        );
 
         // Leur mode se règle chez le serveur : McpHub refuse de le changer règle par règle,
         // et « server:<nom> » ne vise que les règles de l'utilisateur.
@@ -1451,8 +1470,12 @@ mod tests {
             .unwrap_err()
             .contains("phonesimulator's own settings"));
         let mine =
-            parse_change(&json!({ "target": "server:phonesimulator", "mode": "off" })).unwrap();
-        assert!(apply(&mut config, &mine).is_err());
+            parse_change(&json!({ "target": "server:phonesimulator", "mode": "ask" })).unwrap();
+        assert_eq!(apply(&mut config, &mine).unwrap().weakened.len(), 1);
+        assert_eq!(
+            config["mcpServers"]["phonesimulator"]["routes"][0]["mode"],
+            json!("ask")
+        );
 
         // Le serveur change un mode, puis retire une règle : suivi tel quel.
         let changed = offer_in(&init_offering(json!([
@@ -1464,8 +1487,9 @@ mod tests {
         let rules = config["mcpServers"]["phonesimulator"]["routes"]
             .as_array()
             .unwrap();
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0]["mode"], json!("off"));
+        assert_eq!(rules.len(), 2);
+        assert!(rules[0].get("from").is_none(), "the user's rule stays");
+        assert_eq!(rules[1]["mode"], json!("off"));
 
         // Une règle du serveur ne se modifie ni ne se supprime à la main.
         let edit = parse_rule_edit("DELETE", &json!({ "id": idb })).unwrap();
