@@ -93,6 +93,7 @@ fn object(
 /// Valeur complète d'un réglage (après fusion avec l'existant) : valide ou refusée avec la raison.
 fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
     match key {
+        k if crate::categories::KEYS.contains(&k) => Ok(()),
         "mode" => one_of(key, value, &["discover", "passthrough"]),
         "mediaProfile" => one_of(key, value, &["safe", "cursor-rich", "raw"]),
         "preload" => match value {
@@ -254,6 +255,28 @@ pub fn apply(config: &mut Value, patch: &Value, from_page: bool) -> Result<Vec<S
         next.insert(key.clone(), merged_value);
         changed.push(key.clone());
     }
+    if changed
+        .iter()
+        .any(|key| crate::categories::KEYS.contains(&key.as_str()))
+    {
+        let next_value = Value::Object(next.clone());
+        crate::categories::validate(&next_value).map_err(invalid)?;
+        let groups = crate::categories::groups(&next_value);
+        for previous in crate::categories::groups(&config["settings"])
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if !groups
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|g| g["id"] == previous["id"])
+            {
+                return Err(invalid("Use category transfer to remove a category"));
+            }
+        }
+    }
     changed.sort();
     *settings_mut(config)? = next;
     Ok(changed)
@@ -398,6 +421,10 @@ pub fn view(config: &Value) -> Result<Value, String> {
         .collect();
     let cache_tools = parsed.response_cache.tools_json();
     Ok(json!({
+        "categories":crate::categories::groups(&settings),
+        "skillCategories":settings.get("skillCategories").cloned().unwrap_or_else(||json!({})),
+        "ruleCategories":settings.get("ruleCategories").cloned().unwrap_or_else(||json!({})),
+        "categoryTransfers":settings.get("categoryTransfers").cloned().unwrap_or_else(||json!({})),
         "mode": match parsed.mode {
             crate::config::Mode::Passthrough => "passthrough",
             crate::config::Mode::Discover => "discover",
@@ -486,6 +513,23 @@ mod tests {
 
     fn config(settings: Value) -> Value {
         json!({"mcpServers": {"kept": {"command": "x"}}, "settings": settings})
+    }
+
+    #[test]
+    fn legacy_category_edits_preserve_settings() {
+        let mut c = config(json!({"future":{"option":4}}));
+        let original = c.clone();
+        let mut groups = crate::categories::defaults();
+        assert_eq!(view(&c).unwrap()["categories"], groups);
+        assert_eq!(original, c);
+        groups[0]["name"] = json!("Development");
+        groups.as_array_mut().unwrap().reverse();
+        apply(&mut c,&json!({"categories":groups,"skillCategories":{"one:a":"design","two:a":"code"},"ruleCategories":{"AGENTS.md":"agents"}}),true).unwrap();
+        assert_eq!(view(&c).unwrap()["categories"], groups);
+        assert_eq!(c["settings"]["future"]["option"], 4);
+        assert!(apply(&mut c, &json!({"categories":[]}), true).is_err());
+        assert!(apply(&mut c, &json!({"skillCategories":{"a":"none"}}), true).is_err());
+        assert_eq!(c["settings"]["skillCategories"]["two:a"], "code");
     }
 
     #[test]

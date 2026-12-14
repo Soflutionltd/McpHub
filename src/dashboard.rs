@@ -535,6 +535,12 @@ fn handle_get_servers() -> Vec<u8> {
         let cached = cache.as_ref().and_then(|c| c.servers.get(name));
         let tools: Vec<String> = cached.map(|c| c.tool_names.clone()).unwrap_or_default();
         let tool_count = tools.len();
+        let info = format!(
+            "{} {}",
+            srv["intent"].as_str().unwrap_or_default(),
+            tools.join(" ")
+        );
+        let suggestion = crate::categories::suggestion(name, &info);
 
         let error_msg = cache
             .as_ref()
@@ -544,6 +550,7 @@ fn handle_get_servers() -> Vec<u8> {
 
         result.push(json!({
             "name": name,
+            "category":srv["category"],"suggestion":suggestion,
             "command": srv.get("command").and_then(|v| v.as_str()).unwrap_or(""),
             "args": srv.get("args").unwrap_or(&json!([])),
             "env": srv.get("env").unwrap_or(&json!({})),
@@ -577,7 +584,7 @@ fn handle_get_servers() -> Vec<u8> {
         .sum();
 
     json_ok(json!({
-        "revision":revision,"servers": result,
+        "revision":revision,"servers": result,"categories":crate::categories::groups(&config["settings"]),
         "settings": config.get("settings").unwrap_or(&json!({})),
         "totalTools": total_tools,
         "cacheExists": cache.is_some(),
@@ -639,6 +646,27 @@ fn handle_add_server(req: &HttpRequest) -> Vec<u8> {
     }
 }
 
+fn handle_transfer(req: &HttpRequest) -> Vec<u8> {
+    let (mut config, revision) = match edit_snapshot(req) {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let Ok(data) = serde_json::from_str::<Value>(&req.body) else {
+        return json_err(400, "Invalid JSON");
+    };
+    if let Err(e) = crate::categories::transfer(
+        &mut config,
+        data["old"].as_str().unwrap_or_default(),
+        data["new"].as_str().unwrap_or_default(),
+    ) {
+        return json_err(400, &e);
+    }
+    match save_config(&config, &revision) {
+        Ok(()) => json_ok(json!({"ok":true})),
+        Err(e) => e,
+    }
+}
+
 fn handle_update_server(name: &str, req: &HttpRequest) -> Vec<u8> {
     let data: Value = match serde_json::from_str(&req.body) {
         Ok(v) => v,
@@ -654,6 +682,7 @@ fn handle_update_server(name: &str, req: &HttpRequest) -> Vec<u8> {
     } else {
         "mcpServers"
     };
+    let groups = crate::categories::groups(&config["settings"]);
     let servers = match config.get_mut(key).and_then(|v| v.as_object_mut()) {
         Some(s) => s,
         None => return json_err(404, "No servers configured"),
@@ -674,6 +703,22 @@ fn handle_update_server(name: &str, req: &HttpRequest) -> Vec<u8> {
     }
 
     let srv = servers.get_mut(new_name).unwrap();
+    if let Some(value) = data.get("category") {
+        if value.is_null() {
+            if let Some(map) = srv.as_object_mut() {
+                map.remove("category");
+            }
+        } else if value.is_string()
+            && groups
+                .as_array()
+                .is_some_and(|gs| gs.iter().any(|g| &g["id"] == value))
+            && srv.is_object()
+        {
+            srv["category"] = value.clone();
+        } else {
+            return json_err(400, "Unknown category");
+        }
+    }
     if let Some(cmd) = data.get("command").and_then(|v| v.as_str()) {
         srv["command"] = json!(cmd);
     }
@@ -2922,6 +2967,7 @@ async fn route(
                 _ => json_err(400, "server and uri are required"),
             }
         }
+        ("POST","/api/categories/transfer") if from_dashboard_page(req)=>handle_transfer(req),
         ("PUT", "/api/settings") => {
             handle_update_settings(proxy, req, from_dashboard_page(req)).await
         }

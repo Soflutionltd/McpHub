@@ -557,6 +557,12 @@
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
   @media (prefers-reduced-transparency: reduce) { .bar { background: #fff; -webkit-backdrop-filter: none; backdrop-filter: none; } }
   @media (prefers-contrast: more) { :root { --hairline: rgba(0, 0, 0, 0.3); --hairline-strong: rgba(0, 0, 0, 0.5); --ink-muted: #424245; } }
+.group-bar,.group-edit{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:10px 0}
+.group-bar details[open]{width:100%}
+.group-bar summary,.group-block summary{cursor:pointer;font-weight:600;padding:10px 0}
+.group-block{list-style:none;padding-inline:12px}
+.group-block select,.group-bar select,.group-edit input{max-width:100%;font:inherit;background:transparent;color:inherit;border:1px solid currentColor;border-radius:7px;padding:4px 7px}
+.group-block select{font-size:12px;margin:4px 0}
 </style>
 </head>
 <body>
@@ -613,6 +619,7 @@
         <button type="button" role="tab" id="tab-asleep" aria-selected="false" aria-controls="server-grid" onclick="setServerTab('asleep')">Asleep<span class="n num" id="count-asleep">0</span></button>
       </div>
     </div>
+    <div class="group-bar" id="server-groups"></div>
     <ul class="rows servers" id="server-grid" role="tabpanel" aria-live="polite"></ul>
     <div class="log short scroll hidden" id="gen-log" role="status"></div>
   </section>
@@ -719,6 +726,7 @@
       <div class="controls" id="skill-filters">
         <div class="facets" role="group" aria-label="Origin" id="skill-origins">
           <button type="button" class="facet" data-origin="perso" aria-pressed="false" title="Written by you" onclick="skillToggleOrigin('perso')">Yours</button>
+          <button type="button" class="facet" data-origin="plugin" aria-pressed="false" onclick="skillToggleOrigin('plugin')">Plugins</button>
           <button type="button" class="facet" data-origin="vendor" aria-pressed="false" title="Written by someone else, adopted and kept up to date" onclick="skillToggleOrigin('vendor')">Adopted</button>
           <button type="button" class="facet" data-origin="external" aria-pressed="false" title="Installed by another tool" onclick="skillToggleOrigin('external')">Other tools</button>
         </div>
@@ -729,6 +737,7 @@
         <div class="count num" id="skill-count" role="status"></div>
       </div>
     </div>
+    <div class="group-bar" id="agent-groups"></div>
     <ul class="rows skills" id="skill-list"></ul>
     <div class="cost" id="agents-cost"></div>
     <div class="cost profiles" id="agents-profiles"></div>
@@ -1142,8 +1151,77 @@ function mark(label,cls,image){
   return `${open}>${letters}</span>`;
 }
 
-const CATS={'github':'DevOps','filesystem':'System','supabase':'Database','stripe':'Payments','playwright':'Testing','firecrawl':'Web Scraping','deepcrawl':'Web Scraping','MemoryPilot':'AI','memory':'AI','openmemory':'AI','chrome-devtools':'DevTools','desktop-commander':'System','resend':'Email','lighthouse':'Performance','magic':'AI','sequential-thinking':'AI','context7':'Docs','svelte':'Frontend','browserbase':'Testing','browser-mcp':'Browser','cloudflare':'Infra','cloudflare-docs':'Infra','cloudflare-agents-docs':'Infra','app-store-connect':'Mobile','xcodemcp':'Mobile','task-master':'Project','brandcheck':'Tools','depsonar':'Tools','stitch':'Design','recraft':'Design'};
-function cat(n){return CATS[n]||'Custom'}
+let groups=[],filters={server:'*',skill:'*',rule:'*'},closedGroups=new Set();
+const ungrouped={id:'',name:'À classer'};
+function manual(kind,x){
+  return kind==='server'?x.category:settings[kind+'Categories']?.[x.name];
+}
+function groupId(kind,x){
+  const valid=id=>groups.some(g=>g.id===id);
+  const choice=manual(kind,x);
+  if(valid(choice))return choice;
+  for(const key of [x.frontCategory,kind==='rule'?'agents':x.suggestion]){
+    if(!key)continue;
+    const id=groups.find(g=>g.id===key||g.name===key)?.id||settings.categoryTransfers?.[key];
+    if(valid(id))return id;
+  }
+  return '';
+}
+function cat(n){
+  const id=groupId('server',servers.find(s=>s.name===n)||{});
+  return groups.find(g=>g.id===id)?.name||ungrouped.name;
+}
+function groupOptions(selected,skip){
+  return groups.filter(g=>g.id!==skip).map(g=>`<option value="${esc(g.id)}" ${selected===g.id?'selected':''}>${esc(g.name)}</option>`).join('');
+}
+function groupMenu(kind,x){
+  if(!['server','skill','rule'].includes(kind))return '';
+  return `<select aria-label="Catégorie de ${esc(x.name)}" data-kind="${kind}" data-name="${esc(x.name)}" onchange="assignGroup(this)"><option value="">Automatique</option>${groupOptions(manual(kind,x))}</select>`;
+}
+function groupMatch(kind,x){return filters[kind]==='*'||filters[kind]===groupId(kind,x)}
+function groupRows(kind,items,row){
+  if(!['server','skill','rule'].includes(kind))return items.map(row).join('');
+  const rows=new Map();
+  for(const item of items){const id=groupId(kind,item);if(!rows.has(id))rows.set(id,[]);rows.get(id).push(item)}
+  return groups.concat(ungrouped).map(g=>{
+    const visible=rows.get(g.id)||[];
+    const key=kind+'-'+g.id;
+    return visible.length?`<li class="group-block"><details data-group="${esc(key)}" ${closedGroups.has(key)?'':'open'} ontoggle="closedGroups[this.open?'delete':'add'](this.dataset.group)"><summary>${esc(g.name)} <span class="by">${count(visible.length)}</span></summary><ul class="rows">${visible.map(row).join('')}</ul></details></li>`:'';
+  }).join('');
+}
+function groupControls(kind){
+  const box=document.getElementById(kind==='server'?'server-groups':'agent-groups');
+  if(!Object.hasOwn(filters,kind)||(kind!=='server'&&!skillCatalog)||!groups.length){box.innerHTML='';box.template=null;return}
+  if(filters[kind]&&filters[kind]!=='*'&&!groups.some(g=>g.id===filters[kind]))filters[kind]='*';
+  const markup=`<label>Catégorie <select onchange="filters['${kind}']=this.value;${kind==='server'?'renderGrid':'renderSkills'}()"><option value="*">Toutes</option>${groupOptions(filters[kind])}<option value="" ${filters[kind]===''?'selected':''}>À classer</option></select></label>
+  <details><summary>Gérer les catégories</summary>
+  ${groups.map((g,i)=>`<div class="group-edit" data-index="${i}"><input aria-label="Nom de ${esc(g.name)}" maxlength="64" value="${esc(g.name)}"><button class="btn" onclick="changeGroup(this,'rename')">Renommer</button><button class="btn" ${i?'':'disabled'} onclick="changeGroup(this,'up')">Monter</button><button class="btn" ${i+1===groups.length?'disabled':''} onclick="changeGroup(this,'down')">Descendre</button><select aria-label="Remplacer ${esc(g.name)} par" onchange="this.nextElementSibling.disabled=!this.value"><option value="">Transférer vers…</option>${groupOptions(null,g.id)}</select><button class="btn" disabled onclick="changeGroup(this,'delete')">Transférer et supprimer</button></div>`).join('')}
+  <div class="group-edit"><input maxlength="64" aria-label="Nouvelle catégorie" placeholder="Nouvelle catégorie"><button class="btn" onclick="changeGroup(this,'add')">Ajouter</button></div></details>`;
+  if(box.template!==markup){box.innerHTML=markup;box.template=markup}
+}
+async function groupSave(url,body,method='PUT'){
+  try{
+    const r=await configWrite(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},serverRevision);
+    if(!r.ok)throw Error((await r.json()).error||'Échec de la sauvegarde');
+    await fetchServers();
+    if(skillCatalog)renderSkills();
+    return true;
+  }catch(e){notify(e.message,'danger');return false}
+}
+async function assignGroup(el){
+  const {kind,name}=el.dataset,id=el.value||null;
+  const ok=kind==='server'?await groupSave('/api/servers/'+encodeURIComponent(name),{category:id}):await groupSave('/api/settings',{[kind+'Categories']:{[name]:id}});
+  if(!ok){renderGrid();if(skillCatalog)renderSkills()}
+}
+async function changeGroup(button,action){
+  const row=button.parentElement,i=Number(row.dataset.index),next=groups.slice(),name=row.querySelector('input').value.trim();
+  if(action==='delete')return groupSave('/api/categories/transfer',{old:groups[i].id,new:row.querySelector('select').value},'POST');
+  if(action==='add')next.push({id:crypto.randomUUID(),name});
+  else if(action==='rename')next[i]={...next[i],name};
+  else {const j=i+(action==='up'?-1:1);[next[i],next[j]]=[next[j],next[i]]}
+  await groupSave('/api/settings',{categories:next});
+}
+
 
 function highlightJson(text){
   if(!text)return '';
@@ -1204,7 +1282,7 @@ async function fetchServers(){
   try{
     const res=await fetch('/api/servers');const data=await res.json();
     if(!res.ok)throw new Error(data.error||('HTTP '+res.status));
-    serverRevision=data.revision;servers=data.servers||[];settings=data.settings||settings;totalTools=data.totalTools||0;cacheExists=data.cacheExists||false;
+    groups=data.categories||[];serverRevision=data.revision;servers=data.servers||[];settings=data.settings||settings;totalTools=data.totalTools||0;cacheExists=data.cacheExists||false;
     serversError=null;
   }catch(e){serversError=e.message}
   serversLoaded=true;
@@ -1257,7 +1335,7 @@ function activeRow(s){
   return `<li class="row" data-name="${n}">
     ${mark(s.name)}
     <div class="what">
-      <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button><span class="by">${esc(cat(s.name))}</span></div>
+      <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button>${groupMenu('server',s)}</div>
       ${ok?`<div class="meta"><span class="num">${plural(s.tools,'tool')}</span>${statsServerLine(s.name)}</div>`
         :`<div class="problem" title="${esc(s.error||'')}">${IC.alert}<span>${esc(err.length>180?err.slice(0,177)+'...':err)}</span></div>`}
       ${connLine(s,ok?'':'<button type="button" class="link" onclick="openEdit(serverName(this))">Diagnose</button>')}
@@ -1272,7 +1350,7 @@ function asleepRow(s){
   return `<li class="row asleep" data-name="${n}">
     ${mark(s.name)}
     <div class="what">
-      <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button><span class="by">${esc(cat(s.name))}</span></div>
+      <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button>${groupMenu('server',s)}</div>
       <div class="meta"><span>Stopped and hidden from agents. Configuration and connections kept.</span></div>
     </div>
     <span class="state"><i class="dot off" aria-hidden="true"></i>Asleep</span>
@@ -1283,11 +1361,12 @@ function asleepRow(s){
 function removeAsk(name){removeRevision=serverRevision;pendingRemove=name;renderGrid();const b=document.querySelector('#server-grid .confirm .btn');if(b)b.focus()}
 function removeCancel(){pendingRemove=null;renderGrid()}
 function renderGrid(){
+  groupControls('server');
   const raw=document.getElementById('search-input').value.trim(),q=raw.toLowerCase();
-  const match=s=>!q||s.name.toLowerCase().includes(q)||cat(s.name).toLowerCase().includes(q);
+  const match=s=>groupMatch('server',s)&&(!q||s.name.toLowerCase().includes(q)||cat(s.name).toLowerCase().includes(q));
   const active=servers.filter(s=>!s.disabled),asleep=servers.filter(s=>s.disabled);
-  document.getElementById('count-active').textContent=count(active.length);
-  document.getElementById('count-asleep').textContent=count(asleep.length);
+  document.getElementById('count-active').textContent=count(active.filter(match).length);
+  document.getElementById('count-asleep').textContent=count(asleep.filter(match).length);
   document.getElementById('tab-active').setAttribute('aria-selected',serverTab==='active');
   document.getElementById('tab-asleep').setAttribute('aria-selected',serverTab==='asleep');
   const grid=document.getElementById('server-grid');
@@ -1295,8 +1374,8 @@ function renderGrid(){
   if(serversError&&!servers.length){grid.innerHTML=`<li>${problemPanel('Servers unavailable',serversError+'. Check that McpHub is running, then reload this page.')}</li>`;return}
   const isAsleep=serverTab==='asleep',pool=isAsleep?asleep:active,other=isAsleep?active:asleep,list=pool.filter(match);
   if(pendingRemove&&!asleep.some(s=>s.name===pendingRemove))pendingRemove=null;
-  if(list.length){grid.innerHTML=list.map(isAsleep?asleepRow:activeRow).join('');return}
-  if(q){
+  if(list.length){grid.innerHTML=groupRows('server',list,isAsleep?asleepRow:activeRow);return}
+  if(q||filters.server!=='*'){
     const elsewhere=other.filter(match).length;
     grid.innerHTML=emptyState(`No ${isAsleep?'asleep':'active'} server matches “${esc(raw)}”`,
       elsewhere?`${plural(elsewhere,'server')} under ${isAsleep?'Active':'Asleep'} ${elsewhere===1?'does':'do'}.`:'Search looks at the name and the category of your servers. The Library has thousands more.',
@@ -1529,7 +1608,7 @@ const AGENT_TEXT={
   plugin:{title:'Plugins',one:'plugin',many:'plugins',lede:'A plugin bundles skills, agents, hooks and commands that are installed and updated together.'},
   enforced:{title:'Enforced settings',one:'rule',many:'rules',lede:'Settings McpHub writes into your tools and keeps there. They live in your agents folder, so a new machine gets them with your skills and rules: the tools Claude Code is denied, and the MCP servers, tools and plugins Codex has switched off.'},
 };
-const SKILL_ORIGIN={perso:'Yours',vendor:'Adopted',external:'Other tools'};
+const SKILL_ORIGIN={plugin:'Plugin',perso:'Yours',vendor:'Adopted',external:'Other tools'};
 const SKILL_TARGETS=[['claude_code','Claude Code'],['cursor','Cursor'],['claude_app','Claude app']];
 const SKILL_STATE={disabled:'Off',partial:'Partly connected'};
 
@@ -1550,12 +1629,13 @@ async function fetchSkills(){
   if(!skillCatalog)document.getElementById('skill-list').innerHTML=skeleton(5);
   try{
     const [catalog,status]=await Promise.all([agentsCall('/api/skills'),agentsCall('/api/agents/status'),fetchProfiles()]);
+    if(!groups.length)await fetchServers();
     skillCatalog=catalog;agentStatus=status;agentsError=null;
   }catch(e){agentsError=e.message}
   renderSkills();
 }
 function skillToggleOrigin(origin){if(skillOrigins.has(origin))skillOrigins.delete(origin);else skillOrigins.add(origin);renderSkills()}
-function skillClear(){skillOrigins.clear();document.getElementById('skill-search').value='';renderSkills()}
+function skillClear(){if(Object.hasOwn(filters,skillKind))filters[skillKind]="*";skillOrigins.clear();document.getElementById('skill-search').value='';renderSkills()}
 function agentDay(seconds){const d=new Date(Number(seconds)*1000);return isNaN(d)?'':d.toLocaleDateString('en-US',{year:'numeric',month:'short',day:'numeric'})}
 function agentSize(bytes){const n=Number(bytes)||0;return n<1024?count(n)+' B':count(Math.round(n/1024))+' KB'}
 function agentShort(commit){return String(commit||'').slice(0,7)}
@@ -1670,6 +1750,7 @@ function skillRow(x){
     ${mark(x.name)}
     <div class="what">
       <div class="name"><button type="button" aria-haspopup="dialog" onclick="agentOpen(this)">${esc(x.name)}</button>${x.version?`<span class="by">${esc(x.version)}</span>`:''}${third&&third.update_ready?'<span class="tag">Update available</span>':''}</div>
+      ${groupMenu(x.type,x)}
       ${x.description?`<p class="desc" title="${esc(x.description)}">${esc(x.description)}</p>`:''}
       <div class="meta">${meta.map(m=>`<span>${m}</span>`).join('')}</div>
       ${auto.held?`<p class="problem">${IC.alert}<span>A new version is held back by the safety check: ${esc(auto.held.reason)}. Check for updates, then review it.</span></p>`:''}
@@ -1787,6 +1868,7 @@ function agentsAutoHtml(status){
     ${a.last_run||said.length?agentsPanel('quiet',last,said.join(' ')):''}`;
 }
 function renderSkills(){
+  groupControls(skillKind);
   const text=AGENT_TEXT[skillKind];
   document.getElementById('agents-title').textContent=text.title;
   document.getElementById('agents-lede').textContent=text.lede;
@@ -1839,12 +1921,12 @@ function renderSkills(){
   }
   const raw=document.getElementById('skill-search').value.trim(),q=raw.toLowerCase();
   const filtered=skillKind==='skill'&&skillOrigins.size>0;
-  const shown=pool.filter(x=>(!filtered||skillOrigins.has(x.origin))&&(!q||x.name.toLowerCase().includes(q)||String(x.description||'').toLowerCase().includes(q)))
+  const shown=pool.filter(x=>(!Object.hasOwn(filters,skillKind)||groupMatch(skillKind,x))&&(!filtered||skillOrigins.has(x.origin))&&(!q||x.name.toLowerCase().includes(q)||String(x.description||'').toLowerCase().includes(q)))
     .sort((a,b)=>(sortable&&skillSort==='cost'?(agentStartupTokens(b)??-1)-(agentStartupTokens(a)??-1):0)||a.name.localeCompare(b.name));
   if(pendingUndo&&!shown.some(x=>x.type+':'+agentName(x)===pendingUndo))pendingUndo=null;
   const startupAll=sortable?`, about ${count(pool.reduce((sum,x)=>sum+(agentStartupTokens(x)||0),0))} estimated tokens at the start of every conversation`:'';
   document.getElementById('skill-count').textContent=!pool.length||skillKind==='rule'?'':shown.length===pool.length?plural(pool.length,text.one)+startupAll:`${count(shown.length)} of ${count(pool.length)} ${text.many}`;
-  if(shown.length)list.innerHTML=shown.map(skillRow).join('');
+  if(shown.length)list.innerHTML=groupRows(skillKind,shown,skillRow);
   else if(pool.length)list.innerHTML=emptyState(raw?`No ${text.one} matches “${esc(raw)}”${filtered?' with this origin':''}`:`No ${text.one} with this origin`,'Search looks at names and descriptions.','<button type="button" class="btn" onclick="skillClear()">Clear search and filters</button>');
   else if(skillKind==='skill')list.innerHTML=emptyState('No skill yet',`Write one in <code>${dir}/skills/&lt;name&gt;/SKILL.md</code>, or add one that someone else wrote from its Git repository. Sync now then connects it to your tools.`,'<button type="button" class="btn btn-primary" aria-haspopup="dialog" onclick="skillAddOpen()">Add a skill</button>');
   else if(skillKind==='rule')list.innerHTML=emptyState('No rules file yet',`Write what every agent should always follow in <code>${dir}/rules/AGENTS.md</code>. Sync now then connects it to your tools.`);

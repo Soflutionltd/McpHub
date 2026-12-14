@@ -7,6 +7,7 @@
 //! le front matter de son `SKILL.md`. C'est le démon qui lit, jamais un serveur enfant. Les
 //! actions (synchroniser, mettre à jour, ajouter) sont dans `agents_api.rs`.
 
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -75,17 +76,6 @@ fn front_matter_description(text: &str) -> Option<String> {
     (!value.is_empty()).then(|| crate::util::truncate_chars(&value, DESCRIPTION_MAX, "..."))
 }
 
-fn skill_description(dir: &Path) -> Option<String> {
-    use std::io::Read;
-    let mut head = Vec::new();
-    std::fs::File::open(dir.join("SKILL.md"))
-        .ok()?
-        .take(FRONT_MATTER_MAX)
-        .read_to_end(&mut head)
-        .ok()?;
-    front_matter_description(&String::from_utf8_lossy(&head))
-}
-
 /// Dossier d'un skill que le catalogue dit `external` (installé par un autre outil, hors du
 /// dossier `agents`), s'il est permis de le lire : sous le dossier personnel, liens résolus.
 pub fn external_skill_dir(agents: &Path, home: Option<&Path>, name: &str) -> Option<PathBuf> {
@@ -116,11 +106,44 @@ pub fn catalog(agents: &Path, home: Option<&Path>) -> Result<Value, String> {
         .as_object_mut()
         .ok_or_else(|| format!("{} is not a JSON object", file.display()))?;
     if let Some(items) = root.get_mut("items").and_then(Value::as_array_mut) {
+        // Plugin skills have distinct names even when two plugins use the same slug.
+        for (name, _, dir) in mcp_hub::agents::skills::plugin_dirs(agents) {
+            if let Ok(path) = dir.strip_prefix(agents) {
+                if !items
+                    .iter()
+                    .any(|i| i["type"] == "skill" && i["name"] == name)
+                {
+                    items.push(json!({"type":"skill","origin":"plugin","path":path,"name":name}));
+                }
+            }
+        }
         for item in items.iter_mut() {
             if item.get("type").and_then(Value::as_str) != Some("skill") {
                 continue;
             }
-            let description = item_dir(item, agents, home).and_then(|dir| skill_description(&dir));
+            let Some(dir) = item_dir(item, agents, home) else {
+                continue;
+            };
+            let mut description = None;
+            if let Ok(file) = std::fs::File::open(dir.join("SKILL.md")) {
+                let mut bytes = Vec::new();
+                if file.take(FRONT_MATTER_MAX).read_to_end(&mut bytes).is_err() {
+                    continue;
+                }
+                let head = String::from_utf8_lossy(&bytes);
+                description = front_matter_description(&head);
+                let field = mcp_hub::agents::skills::frontmatter_field;
+                let info = format!(
+                    "{} {}",
+                    item["origin"].as_str().unwrap_or_default(),
+                    field(&head, "description").unwrap_or_default()
+                );
+                item["suggestion"] = json!(crate::categories::suggestion(
+                    item["name"].as_str().unwrap_or_default(),
+                    &info
+                ));
+                item["frontCategory"] = json!(field(&head, "category"));
+            }
             if let (Some(text), Some(fields)) = (description, item.as_object_mut()) {
                 fields.insert("description".into(), json!(text));
             }

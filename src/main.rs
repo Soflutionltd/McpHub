@@ -11,6 +11,7 @@ mod config;
 mod confirm_dialog;
 mod connectors;
 mod crawl;
+mod categories;
 mod dashboard;
 mod doctor;
 mod export;

@@ -145,6 +145,16 @@ pub fn list(root: &Path) -> Vec<AgentSkill> {
             }
         }
     }
+    for (name, origin, dir) in plugin_dirs(root) {
+        if let Some(skill) = read_skill(&dir, name, origin) {
+            skills.push(skill);
+        }
+    }
+    skills
+}
+
+pub fn plugin_dirs(root: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut dirs = Vec::new();
     for plugin in sorted_dirs(&root.join("plugins")) {
         let plugin_name = plugin
             .file_name()
@@ -157,12 +167,12 @@ pub fn list(root: &Path) -> Vec<AgentSkill> {
                 plugin_name,
                 dir.file_name().unwrap_or_default().to_string_lossy()
             );
-            if let Some(skill) = read_skill(&dir, name, format!("plugin:{}", plugin_name)) {
-                skills.push(skill);
+            if dir.join("SKILL.md").is_file() {
+                dirs.push((name, format!("plugin:{}", plugin_name), dir));
             }
         }
     }
-    skills
+    dirs
 }
 
 /// Trouve un skill par son nom exact, ou par le nom nu d'un skill de plugin quand un seul
