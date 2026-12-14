@@ -318,12 +318,18 @@ fn request(
     auth: Option<&str>,
     body: Option<&Value>,
 ) -> (u16, Value) {
+    let revision = if method == "PUT" && path == "/api/settings" {
+        let (_, v) = request(port, "GET", "/api/settings/view", auth, None);
+        format!("X-Config-Revision: {}\r\n", v["revision"].as_str().unwrap())
+    } else {
+        String::new()
+    };
     let body = body.map(Value::to_string).unwrap_or_default();
     let auth = auth
         .map(|token| format!("Authorization: Bearer {}\r\n", token))
         .unwrap_or_default();
     let request = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n{}{revision}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         method,
         path,
         port,

@@ -560,6 +560,7 @@
 </style>
 </head>
 <body>
+<div id="config-conflict" role="alert" hidden style="position:fixed;top:1rem;left:25%;z-index:99999;background:Canvas;color:CanvasText;padding:1rem">Configuration changed. <button class="btn" onclick="location.reload()">Reload data</button></div>
 <header class="bar">
   <div class="brand">
     <svg viewBox="0 0 64 64" aria-hidden="true"><rect x="11" y="10" width="11" height="44" rx="5.5" fill="#1d1d1f"/><rect x="42" y="10" width="11" height="44" rx="5.5" fill="#1d1d1f"/><rect x="22" y="28.5" width="20" height="7" fill="#a9c4e6"/><circle cx="32" cy="32" r="8.5" fill="#0066cc"/></svg>
@@ -1193,11 +1194,17 @@ function switchView(view){
   if(view==='settings')fetchSettings();
   if(AGENT_VIEWS[view])agentsEnter(AGENT_VIEWS[view]);
 }
+let serverRevision,editRevision,priceRevision,removeRevision;
+async function configWrite(url,opts,rev){
+  const res=await fetch(url,{...opts,headers:{...opts.headers,'X-Config-Revision':rev??'unloaded'}});
+  if(res.status===409)document.getElementById('config-conflict').hidden=false;
+  return res;
+}
 async function fetchServers(){
   try{
     const res=await fetch('/api/servers');const data=await res.json();
     if(!res.ok)throw new Error(data.error||('HTTP '+res.status));
-    servers=data.servers||[];settings=data.settings||settings;totalTools=data.totalTools||0;cacheExists=data.cacheExists||false;
+    serverRevision=data.revision;servers=data.servers||[];settings=data.settings||settings;totalTools=data.totalTools||0;cacheExists=data.cacheExists||false;
     serversError=null;
   }catch(e){serversError=e.message}
   serversLoaded=true;
@@ -1273,7 +1280,7 @@ function asleepRow(s){
     ${ask}
   </li>`;
 }
-function removeAsk(name){pendingRemove=name;renderGrid();const b=document.querySelector('#server-grid .confirm .btn');if(b)b.focus()}
+function removeAsk(name){removeRevision=serverRevision;pendingRemove=name;renderGrid();const b=document.querySelector('#server-grid .confirm .btn');if(b)b.focus()}
 function removeCancel(){pendingRemove=null;renderGrid()}
 function renderGrid(){
   const raw=document.getElementById('search-input').value.trim(),q=raw.toLowerCase();
@@ -1339,7 +1346,7 @@ function parseJsonInput(raw){
 }
 function showError(id,msg){const el=document.getElementById(id);el.textContent=msg;el.classList.remove('hidden')}
 
-function showAddModal(){
+function showAddModal(){editRevision=serverRevision;
   document.getElementById('add-json').value='';
   document.getElementById('add-highlight').innerHTML='';
   document.getElementById('add-json-error').classList.add('hidden');
@@ -1354,7 +1361,7 @@ async function addServer(){
   try{parsed=parseJsonInput(raw)}catch(e){showError('add-json-error',e.message);return}
   let ok=0;
   for(const[name,cfg] of Object.entries(parsed)){
-    const res=await fetch('/api/servers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,command:cfg.command,args:cfg.args,env:cfg.env})});
+    const res=await configWrite('/api/servers',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,command:cfg.command,args:cfg.args,env:cfg.env})},editRevision);
     if(res.ok)ok++;
   }
   const names=Object.keys(parsed);
@@ -1362,7 +1369,7 @@ async function addServer(){
   hideAddModal();await fetchServers();
 }
 
-function openEdit(name){
+function openEdit(name){editRevision=serverRevision;
   const s=servers.find(x=>x.name===name);if(!s)return;
   editingServerName=name;
   document.getElementById('edit-title').innerHTML=mark(s.name,'sm')+esc(s.name);
@@ -1453,7 +1460,7 @@ async function repairServer(){
 
 async function autoFixCommand(name,newCommand){
   const s=servers.find(x=>x.name===name);if(!s)return;
-  const res=await fetch('/api/servers/'+encodeURIComponent(name),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({command:newCommand})});
+  const res=await configWrite('/api/servers/'+encodeURIComponent(name),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({command:newCommand})},editRevision);
   if(res.ok){
     notify('Command updated, rebuilding cache...');
     await regenerateCache();
@@ -1469,19 +1476,19 @@ async function updateServer(){
   const names=Object.keys(parsed);
   if(names.length!==1){showError('edit-json-error','Edit one server at a time');return}
   const newName=names[0];const cfg=parsed[newName];
-  const res=await fetch('/api/servers/'+encodeURIComponent(editingServerName),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({newName,command:cfg.command,args:cfg.args,env:cfg.env})});
+  const res=await configWrite('/api/servers/'+encodeURIComponent(editingServerName),{method:'PUT',headers:{'Content-Type':'application/json'},body:JSON.stringify({newName,command:cfg.command,args:cfg.args,env:cfg.env})},editRevision);
   if(res.ok){notify(newName+' updated');hideEditModal();await fetchServers()}
 }
 
 async function deleteServer(name){
-  const res=await fetch('/api/servers/'+encodeURIComponent(name),{method:'DELETE'});
+  const res=await configWrite('/api/servers/'+encodeURIComponent(name),{method:'DELETE'},pendingRemove===name?removeRevision:editRevision);
   if(res.ok){pendingRemove=null;notify(name+' removed','danger');hideEditModal();await fetchServers()}
   else notify('Could not remove '+name,'danger');
 }
 function deleteCurrentServer(){if(editingServerName&&confirm('Delete '+editingServerName+'?'))deleteServer(editingServerName)}
 
 async function toggleServer(name,enabled){
-  const res=await fetch('/api/servers/'+encodeURIComponent(name)+'/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({disabled:!enabled})});
+  const res=await configWrite('/api/servers/'+encodeURIComponent(name)+'/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({disabled:!enabled})},serverRevision);
   if(res.ok)notify(name+(enabled?' is awake':' is asleep'));
   else notify('Could not '+(enabled?'wake up ':'put to sleep ')+name,'danger');
   await fetchServers();
@@ -2735,7 +2742,7 @@ function settingFocus(path,value){
 }
 async function settingSend(url,body,path,value){
   try{
-    await api('PUT',url,body);
+    await api('PUT',url,body,settingsView.revision);
     notify('Saved');
   }catch(e){notify(e.message,'danger')}
   // Relue dans tous les cas : après un refus, le contrôle revient à la valeur enregistrée.
@@ -2912,7 +2919,7 @@ function statsSetSort(k){statsSort=k;renderStats()}
 async function fetchStats(){
   try{
     const [r,v]=await Promise.all([fetch('/api/stats'),fetch('/api/settings/view')]);
-    const d=await r.json(),view=await v.json();
+    const d=await r.json(),view=await v.json();priceRevision=view.revision;
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
     statsData=d;statsError=null;
     statsPriceError=v.ok?null:(view.error||('HTTP '+v.status));
@@ -3176,7 +3183,7 @@ async function fetchSavings(){
   let data=null,error=null;
   try{
     const [r,v]=await Promise.all([fetch('/api/savings'+(since?'?since='+since:'')),fetch('/api/settings/view')]);
-    const d=await r.json(),view=await v.json();
+    const d=await r.json(),view=await v.json();priceRevision=view.revision;
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
     if(!v.ok)throw new Error(view.error||('HTTP '+v.status));
     const price=view.stats?view.stats.inputPricePerMTok:null;
@@ -3568,10 +3575,10 @@ libControls();
 // ─── Client accounts (tenants) ───────────────────────────────
 // Écran en écriture seule pour les secrets : aucune valeur n'est jamais lue ici.
 let clients=null, clientChecks={}, srvEdit=null, srvTenant=null, oauthPoll=null, oauthTarget=null, browsers=[];
-async function api(method,url,body){
+async function api(method,url,body,revision=priceRevision){
   const opts={method,headers:{'Content-Type':'application/json'}};
   if(body!==undefined)opts.body=JSON.stringify(body);
-  const r=await fetch(url,opts);
+  const r=await (url.startsWith('/api/settings')?configWrite(url,opts,revision):fetch(url,opts));
   let d={};try{d=await r.json()}catch(e){d={}}
   if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
   return d;

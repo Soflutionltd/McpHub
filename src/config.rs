@@ -526,12 +526,14 @@ pub enum Dedicated {
 /// `config.json` brut, pour le modifier. `None` si absent. Illisible ou invalide = erreur :
 /// repartir d'une config vide puis l'enregistrer effacerait tous les serveurs.
 pub fn read_raw(path: &Path) -> Result<Option<Value>, String> {
-    let content = match fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(format!("{} illisible : {}", path.display(), e)),
+    parse_snapshot(path, read_bytes(path)?.as_deref())
+}
+
+fn parse_snapshot(path: &Path, bytes: Option<&[u8]>) -> Result<Option<Value>, String> {
+    let Some(content) = bytes else {
+        return Ok(None);
     };
-    let json: Value = serde_json::from_str(&content).map_err(|e| {
+    let json: Value = serde_json::from_slice(content).map_err(|e| {
         format!(
             "{} : JSON invalide ({}), corrige-le avant toute modification",
             path.display(),
@@ -607,7 +609,7 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
 pub fn read_raw_with_revision(path: &Path) -> Result<(Option<Value>, String), String> {
     let bytes = read_bytes(path)?;
     let revision = revision_of(bytes.as_deref());
-    Ok((read_raw(path)?, revision))
+    Ok((parse_snapshot(path, bytes.as_deref())?, revision))
 }
 
 /// Copie du fichier actuel dans `backups/config-<horodatage>.json` (600), puis seules les
@@ -676,7 +678,8 @@ pub fn update_raw_guarded<T>(
     }
     let mut config = match &before {
         None => serde_json::json!({ "mcpServers": {} }),
-        Some(_) => read_raw(path)?.unwrap_or_else(|| serde_json::json!({ "mcpServers": {} })),
+        Some(bytes) => parse_snapshot(path, Some(bytes))?
+            .unwrap_or_else(|| serde_json::json!({ "mcpServers": {} })),
     };
     let (value, write) = mutate(&mut config)?;
     if !write {
@@ -1347,6 +1350,22 @@ mod tests {
         .expect("parse config");
 
         assert_eq!(parsed.request_timeout_secs, 180);
+    }
+
+    #[test]
+    fn backup_failure_preserves_original() {
+        let dir = std::env::temp_dir().join(format!("mcphub-write-error-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        fs::write(&path, "{}").unwrap();
+        fs::write(dir.join("backups"), "occupied").unwrap();
+        assert!(update_raw_guarded(&path, None, |c| {
+            c["unknown"] = json!(true);
+            Ok(((), true))
+        })
+        .is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "{}");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

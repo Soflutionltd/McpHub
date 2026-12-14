@@ -95,9 +95,38 @@ fn read_config() -> Result<Value, Vec<u8>> {
     }
 }
 
-fn save_config(config: &Value) -> Result<(), Vec<u8>> {
-    crate::config::write_raw_atomic(&config_path(), config)
-        .map_err(|e| json_err(500, &format!("Failed to save config: {}", e)))
+fn snapshot() -> Result<(Value, String), Vec<u8>> {
+    crate::config::read_raw_with_revision(&config_path())
+        .map(|(value, revision)| (value.unwrap_or_else(|| json!({"mcpServers":{}})), revision))
+        .map_err(|e| json_err(409, &e))
+}
+
+fn conflict() -> Vec<u8> {
+    json_err(409, "Configuration changed. Reload before saving.")
+}
+
+fn edit_snapshot(req: &HttpRequest) -> Result<(Value, String), Vec<u8>> {
+    let (value, revision) = snapshot()?;
+    match req.headers.get("x-config-revision") {
+        Some(expected) if expected != &revision => Err(conflict()),
+        None if from_dashboard_page(req) => Err(conflict()),
+        _ => Ok((value, revision)),
+    }
+}
+
+fn save_config(config: &Value, revision: &str) -> Result<(), Vec<u8>> {
+    crate::config::update_raw_guarded(&config_path(), Some(revision), |current| {
+        let changed = current != config;
+        if changed {
+            current.clone_from(config);
+        }
+        Ok(((), changed))
+    })
+    .map(|_| ())
+    .map_err(|_| match snapshot() {
+        Ok((_, now)) if now != revision => conflict(),
+        _ => json_err(500, "Could not save configuration"),
+    })
 }
 
 /// What the dashboard needs from schema-cache.json, per server: tool names and
@@ -482,7 +511,7 @@ fn requested_profile(full_path: &str) -> Result<Option<String>, Vec<u8>> {
 // ─── API Handlers ────────────────────────────────────────────
 
 fn handle_get_servers() -> Vec<u8> {
-    let config = match read_config() {
+    let (config, revision) = match snapshot() {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -548,7 +577,7 @@ fn handle_get_servers() -> Vec<u8> {
         .sum();
 
     json_ok(json!({
-        "servers": result,
+        "revision":revision,"servers": result,
         "settings": config.get("settings").unwrap_or(&json!({})),
         "totalTools": total_tools,
         "cacheExists": cache.is_some(),
@@ -557,8 +586,8 @@ fn handle_get_servers() -> Vec<u8> {
     }))
 }
 
-fn handle_add_server(body: &str) -> Vec<u8> {
-    let data: Value = match serde_json::from_str(body) {
+fn handle_add_server(req: &HttpRequest) -> Vec<u8> {
+    let data: Value = match serde_json::from_str(&req.body) {
         Ok(v) => v,
         Err(_) => return json_err(400, "Invalid JSON"),
     };
@@ -583,7 +612,7 @@ fn handle_add_server(body: &str) -> Vec<u8> {
 
     let env = data.get("env").cloned().unwrap_or(json!({}));
 
-    let mut config = match read_config() {
+    let (mut config, revision) = match edit_snapshot(req) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -595,25 +624,28 @@ fn handle_add_server(body: &str) -> Vec<u8> {
     if config.get(key).is_none() {
         config[key] = json!({});
     }
+    if config[key].get(&name).is_some() {
+        return json_err(409, "Server already exists");
+    }
     config[key][&name] = json!({
         "command": command,
         "args": args,
         "env": env
     });
 
-    match save_config(&config) {
+    match save_config(&config, &revision) {
         Ok(()) => json_ok(json!({"ok": true, "message": "Server added"})),
         Err(resp) => resp,
     }
 }
 
-fn handle_update_server(name: &str, body: &str) -> Vec<u8> {
-    let data: Value = match serde_json::from_str(body) {
+fn handle_update_server(name: &str, req: &HttpRequest) -> Vec<u8> {
+    let data: Value = match serde_json::from_str(&req.body) {
         Ok(v) => v,
         Err(_) => return json_err(400, "Invalid JSON"),
     };
 
-    let mut config = match read_config() {
+    let (mut config, revision) = match edit_snapshot(req) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -660,14 +692,14 @@ fn handle_update_server(name: &str, body: &str) -> Vec<u8> {
         srv["env"] = env.clone();
     }
 
-    match save_config(&config) {
+    match save_config(&config, &revision) {
         Ok(()) => json_ok(json!({"ok": true})),
         Err(resp) => resp,
     }
 }
 
-fn handle_delete_server(name: &str) -> Vec<u8> {
-    let mut config = match read_config() {
+fn handle_delete_server(name: &str, req: &HttpRequest) -> Vec<u8> {
+    let (mut config, revision) = match edit_snapshot(req) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -683,14 +715,14 @@ fn handle_delete_server(name: &str) -> Vec<u8> {
     if servers.remove(name).is_none() {
         return json_err(404, "Server not found");
     }
-    match save_config(&config) {
+    match save_config(&config, &revision) {
         Ok(()) => json_ok(json!({"ok": true})),
         Err(resp) => resp,
     }
 }
 
-fn handle_toggle_server(name: &str, body: &str) -> Vec<u8> {
-    let data: Value = match serde_json::from_str(body) {
+fn handle_toggle_server(name: &str, req: &HttpRequest) -> Vec<u8> {
+    let data: Value = match serde_json::from_str(&req.body) {
         Ok(v) => v,
         Err(_) => return json_err(400, "Invalid JSON"),
     };
@@ -699,7 +731,7 @@ fn handle_toggle_server(name: &str, body: &str) -> Vec<u8> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
-    let mut config = match read_config() {
+    let (mut config, revision) = match edit_snapshot(req) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -723,7 +755,7 @@ fn handle_toggle_server(name: &str, body: &str) -> Vec<u8> {
             obj.remove("disabled");
         }
     }
-    match save_config(&config) {
+    match save_config(&config, &revision) {
         Ok(()) => json_ok(json!({"ok": true, "disabled": disabled})),
         Err(resp) => resp,
     }
@@ -876,18 +908,22 @@ async fn handle_telemetry_preview() -> Vec<u8> {
 
 /// Valeurs effectives des réglages et état des confirmations, pour la vue Settings.
 fn handle_settings_view() -> Vec<u8> {
-    let config = match read_config() {
+    let (config, revision) = match snapshot() {
         Ok(c) => c,
         Err(resp) => return resp,
     };
     match crate::settings::view(&config) {
-        Ok(view) => json_ok(view),
+        Ok(mut view) => {
+            view["revision"] = json!(revision);
+            json_ok(view)
+        }
         Err(e) => json_err(500, &format!("settings in config.json are invalid: {}", e)),
     }
 }
 
 /// Écrit la config après un changement de réglages, et le note au journal d'audit.
 async fn finish_settings_change(
+    revision: &str,
     proxy: &Option<Arc<ProxyServer>>,
     config: &Value,
     action: String,
@@ -895,7 +931,8 @@ async fn finish_settings_change(
 ) -> Vec<u8> {
     let result = match outcome {
         Ok(false) => return json_ok(json!({"ok": true, "settings": config["settings"]})),
-        Ok(true) => save_config(config).map_err(|resp| (resp, "config.json not saved".to_string())),
+        Ok(true) => save_config(config, revision)
+            .map_err(|resp| (resp, "config.json not saved".to_string())),
         Err(refusal) => Err((json_err(refusal.status, &refusal.message), refusal.message)),
     };
     let audited = result
@@ -960,16 +997,16 @@ async fn confirm_loosened_new_tools(config: &Value, wanted: &Value) -> Result<()
 /// ne s'écrivent que depuis la page (`crate::settings::SECURITY_KEYS`).
 async fn handle_update_settings(
     proxy: Option<Arc<ProxyServer>>,
-    body: &str,
+    req: &HttpRequest,
     from_page: bool,
 ) -> Vec<u8> {
-    let data: Value = match serde_json::from_str(body) {
+    let data: Value = match serde_json::from_str(&req.body) {
         Ok(v) => v,
         Err(_) => return json_err(400, "Invalid JSON"),
     };
     // Le changement est validé avant d'ouvrir la fenêtre : rien n'est demandé pour un réglage
     // refusé de toute façon.
-    let current = match read_config() {
+    let (current, revision) = match edit_snapshot(req) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -981,11 +1018,7 @@ async fn handle_update_settings(
             return resp;
         }
     }
-    // Relue après la fenêtre : un serveur ajouté pendant l'attente ne doit pas être écrasé.
-    let mut config = match read_config() {
-        Ok(c) => c,
-        Err(resp) => return resp,
-    };
+    let mut config = current;
     let outcome = crate::settings::apply(&mut config, &data, from_page);
     let keys = match &outcome {
         Ok(changed) => changed.join(","),
@@ -996,6 +1029,7 @@ async fn handle_update_settings(
     };
     let outcome = outcome.map(|changed| !changed.is_empty());
     finish_settings_change(
+        &revision,
         &proxy,
         &config,
         format!("settings.update:{}", keys),
@@ -1008,10 +1042,10 @@ async fn handle_update_settings(
 /// d'administration de confirmation.
 async fn handle_set_confirmation(
     proxy: Option<Arc<ProxyServer>>,
-    body: &str,
+    req: &HttpRequest,
     from_page: bool,
 ) -> Vec<u8> {
-    let data: Value = match serde_json::from_str(body) {
+    let data: Value = match serde_json::from_str(&req.body) {
         Ok(v) => v,
         Err(_) => return json_err(400, "Invalid JSON"),
     };
@@ -1021,7 +1055,7 @@ async fn handle_set_confirmation(
     ) else {
         return json_err(400, "tool and ask are required");
     };
-    let mut config = match read_config() {
+    let (mut config, revision) = match edit_snapshot(req) {
         Ok(c) => c,
         Err(resp) => return resp,
     };
@@ -1031,7 +1065,7 @@ async fn handle_set_confirmation(
         tool,
         if ask { "ask" } else { "allow" }
     );
-    finish_settings_change(&proxy, &config, action, outcome).await
+    finish_settings_change(&revision, &proxy, &config, action, outcome).await
 }
 
 async fn handle_generate() -> Vec<u8> {
@@ -2832,7 +2866,7 @@ async fn route(
             Err(e) => json_err(400, &e),
         },
         ("GET", "/api/servers") => handle_get_servers(),
-        ("POST", "/api/servers") => handle_add_server(&req.body),
+        ("POST", "/api/servers") => handle_add_server(req),
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
         ("GET", "/api/stats") => handle_get_stats().await,
@@ -2889,10 +2923,10 @@ async fn route(
             }
         }
         ("PUT", "/api/settings") => {
-            handle_update_settings(proxy, &req.body, from_dashboard_page(req)).await
+            handle_update_settings(proxy, req, from_dashboard_page(req)).await
         }
         ("PUT", "/api/settings/confirmation") => {
-            handle_set_confirmation(proxy, &req.body, from_dashboard_page(req)).await
+            handle_set_confirmation(proxy, req, from_dashboard_page(req)).await
         }
         ("POST", "/api/generate") => handle_generate().await,
         _ => {
@@ -2928,15 +2962,15 @@ async fn route(
                     json_err(405, "Method not allowed")
                 } else if let Some(name) = rest.strip_suffix("/toggle") {
                     let decoded = urldecode(name);
-                    handle_toggle_server(&decoded, &req.body)
+                    handle_toggle_server(&decoded, req)
                 } else if let Some(name) = rest.strip_suffix("/repair") {
                     let decoded = urldecode(name);
                     handle_repair_server(&decoded).await
                 } else {
                     let decoded = urldecode(rest);
                     match &req.method[..] {
-                        "PUT" => handle_update_server(&decoded, &req.body),
-                        "DELETE" => handle_delete_server(&decoded),
+                        "PUT" => handle_update_server(&decoded, req),
+                        "DELETE" => handle_delete_server(&decoded,req),
                         _ => json_err(405, "Method not allowed"),
                     }
                 }
