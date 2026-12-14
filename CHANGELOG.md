@@ -6,8 +6,8 @@ What changed for users, newest first. Earlier releases are listed on the [releas
 
 ### Each server owns its guardrails
 
-- **A server's guardrails are set in its own settings.** Click a server to see the rules it brings or you wrote, turn them on, change their mode, add or remove one. **Settings > Guardrails** keeps only what applies to every server (the default mode and the automatic second pass) and lists the servers that have guardrails.
-- **A server can offer its guardrails.** It lists them in its `initialize` answer; they arrive off until you turn them on, and a rule you had already written on the same tool and expression becomes the server's while keeping your mode.
+- **A server's guardrails are set in the server itself.** A server lists its rules and their modes in its `initialize` answer, and sends them again when you change them in its own settings. McpHub applies them as given and shows them read-only, under one generic switch per server: **Apply** or **Don't apply**. No button in McpHub is tied to a particular server.
+- **Your own guardrails stay in McpHub.** Click a server to add, edit or remove the rules you wrote for it, each with its mode. **Settings > Guardrails** keeps only what applies to every server (the default mode and the automatic second pass) and lists the servers that have guardrails.
 
 ### Follow up without repeating the call
 

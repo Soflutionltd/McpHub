@@ -1105,13 +1105,13 @@ Set one on a route (`"mode": "ask"`), or for every route without one in `setting
 
 Nothing written means `auto` everywhere and the second pass on. When several routes name the same call, the strictest mode wins. A new install has no routes and no hook: guardrails are added case by case.
 
-McpHub knows no guardrail of its own: each one belongs to a server. **Settings > Guardrails** holds only what applies to all of them (the default mode and the automatic second pass) and lists the servers that have guardrails. A server's guardrails are in its own settings (click the server): what each one stops in plain words (the expression under Details), where it sends the agent, a mode for each one and one for all of the server's. A banner stays at the top of every page while any guardrail is below `auto` or the second pass is off.
+McpHub knows no guardrail of its own: each one belongs to a server. **Settings > Guardrails** holds only what applies to all of them (the default mode and the automatic second pass) and lists the servers that have guardrails. A server's guardrails are in its own settings (click the server): the ones it brings under one Apply switch (their modes are set in the server itself), and the ones you added, each with its mode and one for all of them: what each one stops in plain words (the expression under Details) and where it sends the agent. A banner stays at the top of every page while any guardrail is below `auto` or the second pass is off.
 
 A server's settings also add, edit and remove its guardrails: **Add a guardrail** asks for the server the agent is sent to, the agent tool watched (`Bash`, `WebFetch`, a `*` pattern…), the expression, the server's tool to call instead and the reason shown to the agent; each guardrail has **Edit** and **Delete** under Details. Each one is checked as the hook will read it before it is saved, and a guardrail that already exists on the same tool and expression is refused. Changing only where a guardrail sends the agent, or why, is applied at once; changing what an active guardrail watches, or removing it, counts as weakening it (below). Only the dashboard page can do this: the MCP tools can change a mode, never a rule.
 
-#### Guardrails a server offers
+#### Guardrails a server brings
 
-A server can ship its own guardrails, the way a plugin ships its settings. It lists them in its `initialize` answer, under an experimental capability:
+A server can ship its own guardrails and let its users set them in its own settings, the way a browser extension has its own options page. McpHub stays generic: it knows nothing of any server's rules in advance and shows no button tied to one of them. The server lists them in its `initialize` answer, under an experimental capability:
 
 ```json
 {
@@ -1120,7 +1120,7 @@ A server can ship its own guardrails, the way a plugin ships its settings. It li
     "experimental": {
       "com.soflution.mcphub/guardrails": {
         "routes": [
-          { "tool": "Bash", "match": "^xcrun\\s+simctl\\b", "use": "sim_device", "why": "The simulator is driven through this server." }
+          { "tool": "Bash", "match": "^xcrun\\s+simctl\\b", "use": "sim_device", "why": "The simulator is driven through this server.", "mode": "auto" }
         ]
       }
     }
@@ -1128,16 +1128,11 @@ A server can ship its own guardrails, the way a plugin ships its settings. It li
 }
 ```
 
-Each rule takes `tool`, `match`, `use` and `why`, as above; never a mode, which is the user's. At most 50 rules; a rule on every call of every tool is refused. Each time the server starts, McpHub writes what it offers into its entry of `config.json`, marked `"from": "server"`:
+Each rule takes `tool`, `match`, `use`, `why` and an optional `mode` (`auto`, `ask` or `off`; absent: the default mode), the one its user chose in the server's own settings. At most 50 rules; a rule on every call of every tool is refused. When its user changes them while it runs, the server sends the whole list again in a `notifications/com.soflution.mcphub/guardrails` notification with the same `{ "routes": [...] }`.
 
-- a new rule arrives **off** (`"offered": true`): listed in the server's settings, never applied, until the user turns it on (one rule, or all of the server's at once with its own mode switch);
-- a rule the user already wrote by hand on the same tool and expression becomes the server's: its mode stays the user's, its `use` and `why` follow the server;
-- a server rule follows the server's new `use` and `why`;
-- a rule the server stops offering goes if it was never turned on; one the user turned on stays, and becomes the user's again (editable and removable by hand).
+McpHub writes the list into the server's entry of `config.json`, each rule marked `"from": "server"`, exactly as the server gives it: a rule it no longer lists goes, and a rule the user had written by hand on the same tool and expression is taken over. The server's settings in McpHub show these rules read-only, under one generic switch, **Apply** or **Don't apply** (`"serverGuardrails": false`), so a server you do not trust cannot steer your agent. Turning a server's guardrails off counts as weakening them (below). The rules you add yourself to a server keep their own mode and buttons. Other MCP clients ignore the capability.
 
-A server rule cannot be edited or removed by hand (the server would write it back); its mode can. Other MCP clients ignore the capability.
-
-Making a guardrail stronger is applied at once. Making one weaker (`auto` → `ask` → `off`, the second pass off), or disabling, removing or renaming a server whose guardrails run, needs the owner of the machine: on macOS, Touch ID or else the session password (LocalAuthentication, `deviceOwnerAuthentication`). An agent can only ask, with `mcphub_call` on server `mcphub`: `guardrails_list` gives each guardrail's id, `guardrail_set {target: <id> | "all" | "engine", mode: "auto" | "ask" | "off" | "default"}` asks for the change, which is written only once the owner confirms. Where the system offers no owner check (Windows and Linux for now, or a Mac without a session password), an agent's request is refused, and only the dashboard page can weaken a guardrail, through McpHub's confirmation window. Every change, granted or refused, is written to the audit log. A refusal names the guardrail's id, so an agent stuck without an allowed path can tell you which one to look at.
+Making a guardrail stronger is applied at once. Making one weaker (`auto` → `ask` → `off`, the second pass off), or disabling, removing or renaming a server whose guardrails run, needs the owner of the machine: on macOS, Touch ID or else the session password (LocalAuthentication, `deviceOwnerAuthentication`). An agent can only ask, with `mcphub_call` on server `mcphub`: `guardrails_list` gives each guardrail's id, `guardrail_set {target: <id> | "server:<name>" | "trust:<name>" | "all" | "engine", mode: "auto" | "ask" | "off" | "default"}` asks for the change (`trust:<name>`: whether the guardrails a server brings are applied), which is written only once the owner confirms. Where the system offers no owner check (Windows and Linux for now, or a Mac without a session password), an agent's request is refused, and only the dashboard page can weaken a guardrail, through McpHub's confirmation window. Every change, granted or refused, is written to the audit log. A refusal names the guardrail's id, so an agent stuck without an allowed path can tell you which one to look at.
 
 This holds for every change made through McpHub (its tools, its dashboard and API). It does not stop an agent that can run shell commands or edit files from rewriting `config.json` itself, from setting `MCPHUB_ROUTE_GUARD=0`, or from writing an invalid `settings.routeGuard`, which the hook treats like any unreadable config: every call goes through. Keep Claude Code's own permissions on writes to `~/.McpHub` for that.
 

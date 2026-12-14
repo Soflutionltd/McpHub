@@ -137,6 +137,17 @@ fn server_routes(
         ))
         }
     };
+    // The user's one switch for the guardrails the server brings: false, they are checked, never run.
+    let server_rules_on = match config.get("serverGuardrails") {
+        None | Some(Value::Null) => true,
+        Some(Value::Bool(on)) => *on,
+        Some(_) => {
+            return Err(format!(
+                "{} : serverGuardrails doit etre true ou false",
+                name
+            ))
+        }
+    };
     let mut routes = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
         let at = format!("{} : routes[{}]", name, index);
@@ -151,11 +162,11 @@ fn server_routes(
                 at, key
             ));
         }
-        match rule.get("from") {
-            None | Some(Value::Null) => {}
-            Some(Value::String(from)) if from == "server" => {}
+        let from_server = match rule.get("from") {
+            None | Some(Value::Null) => false,
+            Some(Value::String(from)) if from == "server" => true,
             Some(_) => return Err(format!("{}.from doit etre \"server\"", at)),
-        }
+        };
         // A rule its server offered that the user has not turned on yet: checked, never run.
         let offered = match rule.get("offered") {
             None | Some(Value::Null) => false,
@@ -208,7 +219,7 @@ fn server_routes(
                     .ok_or_else(|| format!("{}.mode doit etre \"auto\", \"ask\" ou \"off\"", at))?,
             ),
         };
-        if offered {
+        if offered || (from_server && !server_rules_on) {
             continue;
         }
         routes.push(Route {

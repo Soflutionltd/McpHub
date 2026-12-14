@@ -4040,6 +4040,7 @@ function renderGuardrailBanner(){
   const parts=[];
   if(g.routesWeakened)parts.push(`${plural(g.routesWeakened,'guardrail')} below Auto${g.routesOff?` (${count(g.routesOff)} on Allow all)`:''}`);
   if(!g.engine)parts.push('the automatic second pass is off');
+  if(g.serversOff)parts.push(`${plural(g.serversOff,'server')} with its guardrails not applied`);
   if(!parts.length)parts.push(`the default mode is ${guardWord(g.mode)}`);
   box.innerHTML=`<div class="panel fair" role="status"><div class="panel-title">${IC.alert}Guardrails weakened</div><div class="panel-text">${esc(parts.join(', and '))}. Agents can run calls these guardrails would otherwise send to the right server.</div><button type="button" class="btn" onclick="settingsOpenAt('settings-guardrails')">Review guardrails</button></div>`;
 }
@@ -4047,7 +4048,7 @@ function guardChoice(target,label,options,current){
   return `<div class="segmented" role="radiogroup" aria-label="${esc(label)}">${options.map(([v,text])=>`<button type="button" role="radio" data-guard="${esc(target)}" data-value="${v}" aria-checked="${v===current}" onclick="guardrailSave('${esc(target)}','${v}')">${esc(text)}</button>`).join('')}</div>`;
 }
 function guardRow(server,r){
-  const g=guardrails,tag=(r.effective==='auto'?'':`<span class="tag ${r.effective==='off'?'bad':'fair'}">${esc(guardWord(r.effective))}</span>`)+(r.fromServer?'<span class="tag">From the server</span>':'');
+  const g=guardrails,tag=r.effective==='auto'?'':`<span class="tag ${r.effective==='off'?'bad':'fair'}">${esc(guardWord(r.effective))}</span>`;
   const options=[['default',`Default (${guardWord(g.mode)})`]].concat(GUARD_MODES);
   return `<div class="setting"><div>
       <div class="title">${esc(r.blocks)}${tag}</div>
@@ -4056,26 +4057,34 @@ function guardRow(server,r){
         <dt>Agent tool</dt><dd class="mono">${esc(r.tool)}</dd>
         <dt>Matches</dt><dd class="mono">${r.match?esc(r.match):'every call'}</dd>
         <dt>Id</dt><dd class="mono">${esc(r.id)}</dd>
-      </dl>${r.fromServer?`<p class="note">Comes from ${esc(server)}, which updates it each time it starts.</p>`:`<div class="guard-actions"><button type="button" class="btn" onclick="guardOpen('${esc(r.id)}')">Edit</button><button type="button" class="btn btn-danger" onclick="guardDelete('${esc(r.id)}')">Delete</button></div>`}</details>
+      </dl><div class="guard-actions"><button type="button" class="btn" onclick="guardOpen('${esc(r.id)}')">Edit</button><button type="button" class="btn btn-danger" onclick="guardDelete('${esc(r.id)}')">Delete</button></div></details>
     </div>${guardChoice(r.id,`Mode of this guardrail: ${r.blocks}`,options,r.mode||'default')}</div>`;
 }
-// Garde-fous proposés par un serveur : éteints tant qu'Antoine ne les allume pas.
-function guardOffered(server,r){
+// Règle qu'un serveur apporte : lecture seule, son mode se règle chez le serveur lui-même.
+function guardBrought(server,r,applies){
+  const mode=applies?r.mode:'off',tag=mode==='auto'?'':`<span class="tag ${mode==='off'?'bad':'fair'}">${esc(applies?guardWord(mode):'Not applied')}</span>`;
   return `<div class="setting"><div>
-      <div class="title">${esc(r.blocks)}<span class="tag">Offered, off</span></div>
-      <p>Would send the agent to ${esc(r.sendsTo)}.${r.why?' '+esc(r.why):''}</p>
+      <div class="title">${esc(r.blocks)}${tag}</div>
+      <p>Sends the agent to ${esc(r.sendsTo)}.${r.why?' '+esc(r.why):''}</p>
       <details><summary>Details</summary><dl>
         <dt>Agent tool</dt><dd class="mono">${esc(r.tool)}</dd>
         <dt>Matches</dt><dd class="mono">${r.match?esc(r.match):'every call'}</dd>
         <dt>Id</dt><dd class="mono">${esc(r.id)}</dd>
       </dl></details>
-    </div><button type="button" class="btn" data-guard="${esc(r.id)}" data-value="default" onclick="guardrailSave('${esc(r.id)}','default')" aria-label="Turn on: ${esc(r.blocks)}">Turn on</button></div>`;
+    </div></div>`;
 }
+// Ce qu'un serveur apporte : un seul interrupteur générique, ses règles en lecture seule.
+function guardBroughtGroup(s){
+  const brought=s.brought||[];if(!brought.length)return '';
+  const sw=settingRow(esc(`Guardrails ${s.server} brings`),esc(`${plural(brought.length,'guardrail')}. ${s.server} sets each one's mode in its own settings. Don't apply: McpHub ignores them all.`),guardChoice('trust:'+s.server,`Apply the guardrails ${s.server} brings`,[['auto','Apply'],['off',"Don't apply"]],s.applies?'auto':'off'));
+  return `<div class="group">${sw}${brought.map(r=>guardBrought(s.server,r,s.applies)).join('')}</div>`;
+}
+// Les garde-fous écrits par l'utilisateur pour ce serveur, chacun avec son mode.
 function guardServer(s){
-  const offered=s.offered||[],total=s.routes.length+offered.length;
-  const modes=s.routes.map(r=>r.effective),same=!offered.length&&modes.length&&modes.every(m=>m===modes[0])?modes[0]:'';
-  const all=total>1||offered.length?settingRow(esc(`All guardrails of ${s.server}`),esc(offered.length?`${plural(offered.length,'guardrail')} offered by ${s.server}, off until you turn them on. A mode here turns them all on.`:'One mode for every guardrail of this server.'),guardChoice('server:'+s.server,`Mode of every guardrail of ${s.server}`,GUARD_MODES,same)):'';
-  return `<div class="group">${all}${s.routes.map(r=>guardRow(s.server,r)).join('')}${offered.map(r=>guardOffered(s.server,r)).join('')}</div>`;
+  if(!s.routes.length)return '';
+  const modes=s.routes.map(r=>r.effective),same=modes.every(m=>m===modes[0])?modes[0]:'';
+  const all=s.routes.length>1?settingRow(esc(`All your guardrails for ${s.server}`),'One mode for every guardrail you added to this server.',guardChoice('server:'+s.server,`Mode of every guardrail you added to ${s.server}`,GUARD_MODES,same)):'';
+  return `<div class="group">${all}${s.routes.map(r=>guardRow(s.server,r)).join('')}</div>`;
 }
 // Les garde-fous d'un serveur se règlent dans sa propre fenêtre : McpHub n'en connaît aucun d'avance.
 function renderServerGuardrails(){
@@ -4089,7 +4098,7 @@ function renderServerGuardrails(){
   const add=`<button type="button" class="btn" data-name="${esc(name)}" onclick="guardOpen(null,this.dataset.name)">Add a guardrail</button>`;
   const intro=`<div class="panel-text">Rules that send an agent to ${esc(name)} instead of a shell command, a web page or another tool. Auto refuses the call and names the server, Ask puts it to you, Allow all lets it through.</div>`;
   if(!s){box.innerHTML=`<div class="panel quiet"><div class="panel-title">Guardrails</div>${intro}<div class="panel-text">${esc(name)} has none.</div><div class="guard-add">${add}</div></div>`;return}
-  box.innerHTML=`<div class="panel quiet"><div class="panel-title">Guardrails</div>${intro}</div>${guardServer(s)}<div class="guard-add">${add}</div>`;
+  box.innerHTML=`<div class="panel quiet"><div class="panel-title">Guardrails</div>${intro}</div>${guardBroughtGroup(s)}${guardServer(s)}<div class="guard-add">${add}</div>`;
 }
 function renderGuardrails(){
   const box=document.getElementById('guardrails-body');
@@ -4105,8 +4114,8 @@ function renderGuardrails(){
     ${settingRow('Automatic second pass','For a call no guardrail names, McpHub looks up which connected server does that job, refuses the call once per conversation when it is sure and adds a note when it is likely. Off: only the guardrails below act.',guardChoice('engine','Automatic second pass',[['auto','On'],['off','Off']],g.engine?'auto':'off'))}
   </div>`;
   // Chaque serveur règle ses propres garde-fous dans sa fenêtre ; ici, seulement où ils sont.
-  if(!g.servers.length)html+=`<p class="group-note">No server has guardrails. A server can offer its own, and you can add one in a server's settings.</p>`;
-  else html+=`<p class="group-note">Each server's guardrails are set in that server's settings.</p><div class="group">${g.servers.map(s=>{const n=s.routes.length+(s.offered||[]).length;return settingRow(esc(s.server),esc(plural(n,'guardrail')+((s.offered||[]).length?`, ${(s.offered||[]).length} offered and off`:'')),`<button type="button" class="btn" data-name="${esc(s.server)}" onclick="openEdit(this.dataset.name)">Open</button>`)}).join('')}</div>`;
+  if(!g.servers.length)html+=`<p class="group-note">No server has guardrails. A server can bring its own, and you can add one in a server's settings.</p>`;
+  else html+=`<p class="group-note">Each server's guardrails are set in that server's settings.</p><div class="group">${g.servers.map(s=>{const b=(s.brought||[]).length,parts=[];if(b)parts.push(plural(b,'guardrail')+' it brings'+(s.applies?'':', not applied'));if(s.routes.length)parts.push(plural(s.routes.length,'guardrail')+' you added');return settingRow(esc(s.server),esc(parts.join(', ')),`<button type="button" class="btn" data-name="${esc(s.server)}" onclick="openEdit(this.dataset.name)">Open</button>`)}).join('')}</div>`;
   box.innerHTML=html;
   if(settingsFocus==='settings-guardrails'){const at=document.getElementById(settingsFocus);settingsFocus=null;at.scrollIntoView();at.focus()}
 }
@@ -4114,6 +4123,9 @@ function guardCurrent(target){
   const g=guardrails;if(!g)return null;
   if(target==='all')return g.mode;
   if(target==='engine')return g.engine?'auto':'off';
+  if(target.startsWith('trust:')){
+    const s=g.servers.find(x=>'trust:'+x.server===target);return s?(s.applies?'auto':'off'):null;
+  }
   if(target.startsWith('server:')){
     const s=g.servers.find(x=>'server:'+x.server===target);if(!s||!s.routes.length)return null;
     return s.routes.map(r=>r.effective).sort((a,b)=>GUARD_RANK[b]-GUARD_RANK[a])[0];

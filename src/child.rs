@@ -50,6 +50,9 @@ pub const SESSION_CLOSED_NOTIFICATION: &str = "notifications/com.soflution.mcphu
 /// (premier onglet ouvert, simulateur démarré) et quand il n'en garde plus : `{"holdsState": bool}`.
 /// Tant qu'il en garde un, il n'est pas arrêté pour inactivité.
 pub const STATE_NOTIFICATION: &str = "notifications/com.soflution.mcphub/state";
+/// Un serveur renvoie les garde-fous qu'il apporte, quand son utilisateur les a changés dans ses
+/// propres réglages : `{"routes": [...]}`, comme dans sa réponse à `initialize`.
+pub const GUARDRAILS_NOTIFICATION: &str = "notifications/com.soflution.mcphub/guardrails";
 
 /// La conversation dont vient un appel, telle que son client McpHub la déclare.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -424,6 +427,14 @@ impl StdioShared {
                             );
                         }
                     }
+                }
+                None if server_method == GUARDRAILS_NOTIFICATION => {
+                    // The server's user changed its guardrails in the server's own settings.
+                    let server = self.server_name.clone();
+                    let params = parsed.get("params").cloned().unwrap_or_default();
+                    tokio::task::spawn_blocking(move || {
+                        crate::guardrails::sync_from_notification(&server, &params)
+                    });
                 }
                 None if server_method == "notifications/message" => {
                     if let Some(params) = parsed.get("params") {
@@ -2328,8 +2339,8 @@ async fn initialize(
         config.serve_skills && declares_skills(&init_result),
         Ordering::SeqCst,
     );
-    // The guardrails the server offers go into config.json (turned off until the user turns
-    // them on); once per start, from the first instance.
+    // The guardrails the server brings go into config.json, as the server sets them; once per
+    // start, from the first instance.
     if index == 0 {
         let server = name.to_string();
         let init = init_result.clone();
