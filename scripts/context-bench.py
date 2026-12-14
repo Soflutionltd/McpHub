@@ -1,5 +1,6 @@
 """Offline context comparison. Pass a sanitized fixture and one or more binaries."""
 import argparse
+from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 from pathlib import Path
@@ -17,7 +18,9 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("fixture", type=Path)
 parser.add_argument("binaries", type=Path, nargs="+")
 parser.add_argument("--wired", action="store_true")
-parser.add_argument("--startup-only", action="store_true")
+modes = parser.add_mutually_exclusive_group()
+modes.add_argument("--startup-only", action="store_true")
+modes.add_argument("--paired", action="store_true")
 args = parser.parse_args()
 fixture = args.fixture.resolve()
 binaries = [p.resolve() for p in args.binaries]
@@ -53,7 +56,8 @@ samples = {b: {} for b in binaries}
 answers = {}
 
 
-def run(binary, root):
+@contextmanager
+def process(binary, root):
     def record(key, value):
         samples[binary].setdefault(key, []).append(value)
     with socket.socket() as reserved:
@@ -74,41 +78,65 @@ def run(binary, root):
                 line = a.rpc("initialize", init_args).get("instructions") or ""
                 record(name + "_hint_bytes", len(line.encode()))
                 assert "item-" not in line
-        for i in range(0 if args.startup_only else 11):
-            for j, q in enumerate(queries + ["list"]):
-                request = ({"name": "mcphub_call", "arguments": {
-                    "server": "mcphub", "tool": "skills_list", "arguments": {}, "raw": True}}
-                    if q == "list" else {"name": "mcphub_search", "arguments": {
-                        "query": q, **({"_mcphub_context": {"client": "codex", "session": "context-bench"}} if args.wired else {}), **({"expand": True} if j == 3 else {})}})
-                t = time.perf_counter_ns()
-                response = a.rpc("tools/call", request)
-                ms = engine["milliseconds"](t)
-                raw = response["content"][0]["text"].encode()
-                data = json.loads(raw)
-                if i:
-                    record("list" if q == "list" else "search", ms)
-                if q == "list":
-                    ids = [(s["name"], s["origin"]) for s in data["skills"]]
-                    assert len(ids) == data["count"] > 0
-                    identity = encode(ids)
-                else:
-                    ids = data["results"]
-                    assert data.get("total_indexed", 1) and (ids or args.wired)
-                    identity = raw
-                digest = hashlib.sha256(identity).hexdigest()
-                if answers.setdefault(j, digest) != digest:
-                    raise ValueError(f"{binary} response drift for {q}")
-                if not i and len(samples[binary]["startup"]) == 1:
-                    print(binary.name, j, len(raw), len(ids), digest[:12], flush=True)
+        yield a, record
     finally:
         a.close()
     record("peak_KiB", a.rss_kib)
+    record("cpu_ms", a.cpu_ms)
 
 
-for n in range(40 if args.startup_only else 7):
-    for b in binaries[::(-1 if n % 2 else 1)]:
-        with tempfile.TemporaryDirectory() as tmp:
-            run(b, Path(tmp))
+def measure(binary, agent, i, j, q):
+    a, record = agent
+    if q == "list":
+        request = {"name": "mcphub_call", "arguments": {
+            "server": "mcphub", "tool": "skills_list", "arguments": {}, "raw": True}}
+    else:
+        params = {"query": q}
+        if j == 3:
+            params["expand"] = True
+        if args.wired:
+            params["_mcphub_context"] = {"client": "codex", "session": "context-bench"}
+        request = {"name": "mcphub_search", "arguments": params}
+    t = time.perf_counter_ns()
+    response = a.rpc("tools/call", request)
+    ms = engine["milliseconds"](t)
+    raw = response["content"][0]["text"].encode()
+    data = json.loads(raw)
+    if i >= (2 if args.paired else 1):
+        record("list" if q == "list" else "search", ms)
+    if q == "list":
+        ids = [(s["name"], s["origin"]) for s in data["skills"]]
+        assert len(ids) == data["count"] > 0
+        identity = encode(ids)
+    else:
+        ids = data["results"]
+        assert data.get("total_indexed", 1) and (ids or args.wired)
+        identity = raw
+    digest = hashlib.sha256(identity).hexdigest()
+    if answers.setdefault(q if q == "list" else j, digest) != digest:
+        raise ValueError(f"{binary} response drift for {q}")
+    if not i and len(samples[binary]["startup"]) == 1:
+        print(binary.name, j, len(raw), len(ids), digest[:12], flush=True)
+
+
+for n in range(40 if args.startup_only else (1 if args.paired else 7)):
+    if args.paired:
+        with ExitStack() as stack:
+            agents = {}
+            for b in binaries:
+                home = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                agents[b] = stack.enter_context(process(b, home))
+            for i in range(42):
+                for j, q in enumerate(queries + ["list", "list"]):
+                    for b in binaries[::(-1 if (i+j) % 2 else 1)]:
+                        measure(b, agents[b], i, j, q)
+    else:
+        for b in binaries[::(-1 if n % 2 else 1)]:
+            with tempfile.TemporaryDirectory() as tmp, process(b, Path(tmp)) as agent:
+                if not args.startup_only:
+                    for i in range(11):
+                        for j, q in enumerate(queries + ["list"]):
+                            measure(b, agent, i, j, q)
 for b, result in samples.items():
     for key, values in result.items():
         print(b.name, key, len(values), round(statistics.median(values), 4),

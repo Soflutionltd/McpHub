@@ -11,6 +11,8 @@ Use a private fixture outside the checkout. Supply a sanitized `schema-cache.jso
 
 Add `--startup-only` for 40 pairs with no searches or listings.
 
+For a noisy host, use `--paired`. Keep both binaries open and alternate which binary handles each query first. Two warm-up rounds precede 40 measured rounds (320 searches and 80 listings per version). CPU milliseconds cover the whole process including initialization, warm-up and shutdown. Memory and CPU in this mode are single observations.
+
 Seven alternating pairs of fresh processes run in separate temporary homes. Each process warms up once before ten iterations. Timings are end-to-end stdio RPC milliseconds, including transport and client response decoding. Startup starts immediately before process creation. Memory is the process peak in KiB from wait4. Timing rows report sample count, median and nearest-rank p95. Startup and peak have only seven samples per binary. Treat their p95 as a maximum.
 
 Rows 0–7 follow the query order in the script. Row 3 expands the first search. Row 8 is the complete list. Each row prints UTF-8 bytes of the inner MCP text, result count and a digest prefix. The comparison uses full SHA-256, including order and all fields for searches, and ordered name/origin pairs for the listing. A changed response fails the run. Equal responses establish equivalence for this sample, not the correctness of every possible recommendation.
