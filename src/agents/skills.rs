@@ -41,8 +41,12 @@ fn sorted_dirs(dir: &Path) -> Vec<PathBuf> {
             entries
                 .flatten()
                 .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                // Reuse directory entry metadata. Follow linked folders as before.
+                .filter(|e| match e.file_type() {
+                    Ok(t) if !t.is_symlink() => t.is_dir(),
+                    _ => e.path().is_dir(),
+                })
                 .map(|e| e.path())
-                .filter(|p| p.is_dir())
                 .collect()
         })
         .unwrap_or_default();
@@ -71,14 +75,13 @@ pub fn frontmatter_field(text: &str, key: &str) -> Option<String> {
     if lines.next().map(str::trim) != Some("---") {
         return None;
     }
-    let body: Vec<&str> = lines.take_while(|l| l.trim() != "---").collect();
-    let prefix = format!("{}:", key);
-    let start = body.iter().position(|l| l.starts_with(&prefix))?;
-    let rest = body[start][prefix.len()..].trim();
+    let mut body = lines.take_while(|l| l.trim() != "---");
+    let rest = body
+        .find_map(|line| line.strip_prefix(key)?.strip_prefix(':'))?
+        .trim();
     // Une valeur vide suivie de lignes indentées est un scalaire replié, comme `>`.
     if rest.is_empty() || rest.starts_with('>') || rest.starts_with('|') {
-        let block: Vec<&str> = body[start + 1..]
-            .iter()
+        let block: Vec<&str> = body
             .take_while(|l| l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t'))
             .map(|l| l.trim())
             .collect();
@@ -117,7 +120,7 @@ pub fn body(text: &str) -> &str {
 
 fn read_skill(dir: &Path, name: String, origin: String) -> Option<AgentSkill> {
     let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
-    let (_, description) = parse_frontmatter(&text);
+    let description = frontmatter_field(&text, "description");
     Some(AgentSkill {
         name,
         description: description.unwrap_or_default(),
@@ -153,6 +156,7 @@ pub fn list(root: &Path) -> Vec<AgentSkill> {
     skills
 }
 
+/// Candidate directories. The caller checks SKILL.md when reading it.
 pub fn plugin_dirs(root: &Path) -> Vec<(String, String, PathBuf)> {
     let mut dirs = Vec::new();
     for plugin in sorted_dirs(&root.join("plugins")) {
@@ -167,9 +171,7 @@ pub fn plugin_dirs(root: &Path) -> Vec<(String, String, PathBuf)> {
                 plugin_name,
                 dir.file_name().unwrap_or_default().to_string_lossy()
             );
-            if dir.join("SKILL.md").is_file() {
-                dirs.push((name, format!("plugin:{}", plugin_name), dir));
-            }
+            dirs.push((name, format!("plugin:{}", plugin_name), dir));
         }
     }
     dirs

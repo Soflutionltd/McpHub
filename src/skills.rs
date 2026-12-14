@@ -108,6 +108,9 @@ pub fn catalog(agents: &Path, home: Option<&Path>) -> Result<Value, String> {
     if let Some(items) = root.get_mut("items").and_then(Value::as_array_mut) {
         // Plugin skills have distinct names even when two plugins use the same slug.
         for (name, _, dir) in mcp_hub::agents::skills::plugin_dirs(agents) {
+            if !dir.join("SKILL.md").is_file() {
+                continue;
+            }
             if let Ok(path) = dir.strip_prefix(agents) {
                 if !items
                     .iter()
