@@ -19,7 +19,7 @@ pub const READ_TOOL: &str = "skill_read";
 
 /// Description d'un skill dans `list_json`, coupée au-delà : la liste entière doit tenir dans
 /// une réponse, et le skill lu donne le reste.
-const LIST_DESCRIPTION_CHARS: usize = 300;
+const LIST_DESCRIPTION_CHARS: usize = 100;
 
 /// Provenance d'un skill de tiers (dépôt amont, commit), rangée à la racine de son dossier par
 /// le moteur : elle n'en fait pas partie et son adresse peut porter un identifiant.
@@ -570,6 +570,35 @@ mod tests {
             .unwrap();
             assert!(get_json(root.path(), "deploy", Some("link.md")).is_err());
         }
+    }
+
+    #[test]
+    fn list_limit_does_not_change_skill_documents() {
+        let root = fixture();
+        let prefix = "é猫".repeat(50);
+        assert_eq!(shortened(&prefix, LIST_DESCRIPTION_CHARS), prefix);
+        let desc = format!("{prefix} déploiement");
+        let text = format!("---\ndescription: {desc}\n---\nBody");
+        write(
+            &root.path().join("plugins/kit/skills/audit/SKILL.md"),
+            &text,
+        );
+        let data = list_json(root.path());
+        let row = data["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["name"] == "kit:audit")
+            .unwrap();
+        assert_eq!(row["description"], format!("{prefix}..."));
+        assert_eq!(
+            find(&list(root.path()), "kit:audit").unwrap().description,
+            desc
+        );
+        assert_eq!(
+            get_json(root.path(), "kit:audit", None).unwrap()["content"],
+            text
+        );
     }
 
     #[test]
