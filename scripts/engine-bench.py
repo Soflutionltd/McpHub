@@ -118,12 +118,12 @@ def milliseconds(start):
 
 
 class Agent:
-    def __init__(self, route, index, root, binary, port):
+    def __init__(self, route, index, root, binary, port, prepare=isolated_env):
         self.route = route
         self.index = index
         self.sequence = 0
         self.buffer = bytearray()
-        env = isolated_env(root, binary, port)
+        env = prepare(root, binary, port)
         command = MOCK if route == "direct" else [binary, route]
         self.start = time.perf_counter_ns()
         self.process = subprocess.Popen(command, cwd=root, env=env, stdin=subprocess.PIPE,
