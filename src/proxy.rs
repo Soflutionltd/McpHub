@@ -3708,7 +3708,11 @@ impl ProxyServer {
         let before = crate::config::read_raw(&crate::config::dedicated_config_path())?
             .unwrap_or_else(|| serde_json::json!({}));
         let mut after = before.clone();
-        let key = if after.get("servers").is_some() { "servers" } else { "mcpServers" };
+        let key = if after.get("servers").is_some() {
+            "servers"
+        } else {
+            "mcpServers"
+        };
         if let Some(servers) = after.get_mut(key).and_then(|v| v.as_object_mut()) {
             if tool == "server_remove" {
                 servers.remove(name);
@@ -8634,11 +8638,10 @@ done
             .expect("resultats")
             .iter()
             .filter_map(|entry| {
-                Some(format!(
-                    "{}/{}",
-                    entry["server"].as_str()?,
-                    entry["tool"].as_str()?
-                ))
+                let (server, tool) = (entry["server"].as_str()?, entry["tool"].as_str()?);
+                // A skill of this machine is read with mcphub/skill_read: not one of the test's tools.
+                (!(server == "mcphub" && tool == "skill_read"))
+                    .then(|| format!("{}/{}", server, tool))
             })
             .collect()
     }
