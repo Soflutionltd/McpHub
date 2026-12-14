@@ -192,6 +192,8 @@ pub struct GlobalMetrics {
     pub discover_routing: DiscoverRoutingMetrics,
     pub execute_routing: ExecuteRoutingMetrics,
     pub servers: HashMap<String, ServerMetrics>,
+    #[serde(skip)]
+    pub(crate) feedback: crate::feedback::Feedback,
     /// Per-tool call counts (key = "server__tool"). Used to boost BM25 ranking
     /// so frequently-used tools surface first. Persisted to ~/.McpHub/usage-stats.json.
     pub tool_calls: HashMap<String, u64>,
@@ -245,6 +247,7 @@ impl GlobalMetrics {
             discover_routing: DiscoverRoutingMetrics::default(),
             execute_routing: ExecuteRoutingMetrics::default(),
             servers: HashMap::new(),
+            feedback: Default::default(),
             tool_calls: load_usage_stats(),
             tools: HashMap::new(),
         }
@@ -2080,9 +2083,23 @@ impl ProxyServer {
         let debug = args.get("debug").and_then(|v| v.as_bool()).unwrap_or(false);
 
         // Snapshot per-tool usage counts to boost frequently-used tools in BM25 ranking.
-        let usage_boost: HashMap<String, u64> = {
+        let started = std::time::Instant::now();
+        let scope = crate::feedback::scope(
+            origin.session.as_ref(),
+            session_root(&origin).as_deref(),
+            ctx.tenant_id(),
+            current_profile().as_deref(),
+            crate::feedback::thread(&args),
+        );
+        let fingerprint = crate::feedback::key((query.trim(), &explicit_server_filter, expand));
+        let (usage_boost, preferences) = {
             let m = self.metrics.lock().await;
-            m.tool_calls.clone()
+            (
+                m.tool_calls.clone(),
+                scope
+                    .map(|s| m.feedback.preferences(s, fingerprint))
+                    .unwrap_or_default(),
+            )
         };
 
         // Always provide the full server list
@@ -2193,6 +2210,26 @@ impl ProxyServer {
             } else {
                 results
             };
+            let mut results = results;
+            if !preferences.is_empty() {
+                for group in results.chunk_by_mut(|a, b| a.0 == b.0) {
+                    if group.len() > 1
+                        && !group
+                            .iter()
+                            .any(|(_, t)| t.original_name.eq_ignore_ascii_case(query.trim()))
+                    {
+                        group.sort_by_key(|(_, t)| {
+                            -preferences
+                                .get(&crate::feedback::key((
+                                    t.server_name.as_str(),
+                                    t.original_name.as_str(),
+                                )))
+                                .copied()
+                                .unwrap_or_default()
+                        });
+                    }
+                }
+            }
             let results = merge_skill_hits(results, skill_hits);
             let total_matched = results.len();
 
@@ -2350,6 +2387,20 @@ impl ProxyServer {
             }
             let text = serde_json::to_string(&payload).unwrap();
 
+            {
+                let mut m = self.metrics.lock().await;
+                if let Some(s) = scope {
+                    m.feedback.offer(s, fingerprint, &tools_json);
+                }
+                if offset == 0 && top_k > 0 && !query.trim().is_empty() {
+                    m.feedback.sample(
+                        expand,
+                        started.elapsed().as_micros() as u64,
+                        text.len(),
+                        tools_json.is_empty(),
+                    );
+                }
+            }
             self.record_discover_route(DiscoverRouteStrategy::IndexedBm25, filter_source)
                 .await;
             return JsonRpcResponse::success(
@@ -4019,11 +4070,13 @@ impl ProxyServer {
             }
         };
         let tenant = ctx.tenant_id().map(String::from);
+        let thread = crate::feedback::thread(&args);
         let call = CALL_TENANT.scope(tenant, Box::pin(self.handle_execute_in(id, args, ctx)));
         // Le dossier et la conversation suivent l'appel jusqu'au serveur ; un appel qui ne les donne
         // pas (code mode) garde ceux du `mcphub_run` qui l'a lancé.
         let root = session_root(&origin).or_else(crate::child::call_root);
         let session = origin.session.or_else(crate::child::call_session);
+        let call = crate::feedback::THREAD.scope(thread, call);
         let call = crate::child::CALL_SESSION.scope(session, call);
         crate::child::CALL_ROOT.scope(root, call).await
     }
@@ -8461,6 +8514,37 @@ done
             .collect()
     }
 
+    #[tokio::test]
+    async fn feedback_only_reorders_ties_in_the_same_thread() {
+        let hub = routed_hub().await;
+        hub.search_engine.lock().await.build_index(vec![
+            routed_tool("files", "alpha", "Retrieve zebranotes"),
+            routed_tool("files", "bravo", "Retrieve zebranotes"),
+        ]);
+        let request = |thread| json!({"query":"zebranotes","_mcphub_context":{"cwd":"/fixture","session":"window","feedback_thread":thread}});
+        let before = found_tools(&search_payload(&hub, request(1)).await);
+        assert_eq!(before.len(), 2);
+        let origin = CallOrigin::from_args(&request(1));
+        let scope = crate::feedback::scope(
+            origin.session.as_ref(),
+            session_root(&origin).as_deref(),
+            None,
+            current_profile().as_deref(),
+            Some(1),
+        )
+        .unwrap();
+        {
+            let mut m = hub.metrics.lock().await;
+            let c = m
+                .feedback
+                .choose(scope, "files", before[0].strip_prefix("files/").unwrap())
+                .unwrap();
+            m.feedback.finish(c, false);
+        }
+        let after = found_tools(&search_payload(&hub, request(1)).await);
+        assert_eq!(after[0], before[1]);
+        assert_eq!(found_tools(&search_payload(&hub, request(2)).await), before);
+    }
     #[tokio::test]
     async fn mcphub_search_rend_les_serveurs_avec_la_premiere_page() {
         let hub = routed_hub().await;

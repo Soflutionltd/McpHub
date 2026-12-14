@@ -3185,6 +3185,24 @@ async function fetchMeasures(){
 }
 function pct(part,whole){return whole?(part/whole*100).toFixed(1)+'<small> %</small>':'<span class="muted">-</span>'}
 function ms(v){v=statsNum(v);return v>=1e3?(v/1e3).toFixed(1)+'<small> s</small>':count(Math.round(v))+'<small> ms</small>'}
+function contextMeasures(d){
+  const l=labelForLocale, rows=Object.entries(d.context||{});
+  const fields=['instructions','skillRead','rules','skills','guards','skillSkipped','memorySkipped'];
+  const headers=[l('Client','Client'),l('Instructions envoyées','Instructions sent'),l('Skills servis','Skills served'),l('Règles reçues','Rules received'),l('Skills reçus','Skills received'),l('Garde-fous reçus','Guardrails received'),l('Rappels de skills évités','Skill notices skipped'),l('Rappels mémoire évités','Memory notices skipped')];
+  const table=rows.length?`<div class="tbl-wrap"><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([app,v])=>`<tr><td>${esc(app)}</td>${fields.map(f=>`<td>${v[f]?count(v[f]):'—'}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`:l('Aucun signal sur cette période.','No signals for this period.');
+  const labels={latency:l('latence','latency'),tokens:l('jetons','tokens'),empty:l('recherches sans résultat','empty searches')};
+  const cards=(d.monitor||[]).map(x=>{
+    const mode=x.expanded?l('Détaillé','Expanded'):l('Compact','Compact');
+    const warn=x.alerts.map(a=>labels[a]).filter(Boolean).join(', ');
+    const status=x.n<64?l('Collecte en cours','Collecting data')+' '+x.n+'/64':warn?l('Hausse détectée','Increase detected')+' · '+warn:l('Aucune alerte','No alerts');
+    const values=x.n?` · ${(x.medianUs/1000).toLocaleString(l('fr','en'),{minimumFractionDigits:2,maximumFractionDigits:2})} ms · ≈ ${count(x.tokens)} ${labels.tokens} · ${x.empty}/${Math.min(x.n,32)} ${labels.empty}`:'';
+    return `<p><strong>${mode}</strong>${values} · <span class="${warn?'is-bad':'muted'}">${status}</span></p>`;
+  }).join('');
+  return `<section id="context-measures"><h2>${l('Contexte par application','Context by app')}</h2>${table}
+    <p class="note">${l('Les accusés de réception viennent du client. Un tiret indique une absence de signal. La réception ne garantit pas l’application des consignes.','Clients report receipt. A dash means no signal. Receipt does not guarantee compliance.')}</p>
+    <h2>${l('Recherche depuis le démarrage','Search since startup')}</h2>${cards}
+    <p class="note">${l('Comparaison des 32 dernières recherches indexées aux 32 précédentes. Latence médiane, jetons moyens estimés et recherches sans résultat. Ce dernier indicateur donne un indice sur la pertinence.','Compares the latest 32 indexed searches with the preceding 32. Median latency, estimated average tokens and empty searches. Empty searches are a proxy for relevance.')}</p></section>`;
+}
 function renderMeasures(){
   const box=document.getElementById('measures-body');
   if(measuresError){box.innerHTML=problemPanel('Measures unavailable',measuresError);return}
@@ -3224,7 +3242,7 @@ function renderMeasures(){
   notes.push('Fixed by McpHub: calls that went through because McpHub renamed an argument with only one possible meaning (read-only tools) or read a number, a boolean or a single value in the type the tool declares.');
   notes.push('Searches and their tokens are counted from the first search made with this version of the McpHub client; tokens are estimated the way Usage counts them.');
   if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
-  box.innerHTML=tiles+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+  box.innerHTML=tiles+contextMeasures(d)+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
 
 // ─── Statistics: Failures (same report and period as Measures) ───

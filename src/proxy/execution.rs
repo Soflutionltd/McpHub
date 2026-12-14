@@ -48,6 +48,25 @@ impl ProxyServer {
         base.agent = call_agent();
         base.remote_client = remote_client_label();
         base.tenant = CALL_TENANT.try_with(|t| t.clone()).ok().flatten();
+        let choice = if boost {
+            if let Some(scope) = crate::feedback::scope(
+                crate::child::call_session().as_ref(),
+                crate::child::call_root().as_deref(),
+                base.tenant.as_deref(),
+                super::current_profile().as_deref(),
+                crate::feedback::THREAD.try_with(|t| *t).ok().flatten(),
+            ) {
+                self.metrics
+                    .lock()
+                    .await
+                    .feedback
+                    .choose(scope, &base.server, &base.tool)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let server = base.server.clone();
         let tool = base.tool.clone();
         let key = process_key.to_owned();
@@ -80,6 +99,9 @@ impl ProxyServer {
             final_entry.error = audit_error(&outcome);
             {
                 let mut metrics = metrics.lock().await;
+                if let Some(c) = choice.filter(|_| !waiting) {
+                    metrics.feedback.finish(c, final_entry.error.is_none());
+                }
                 if waiting {
                     metrics
                         .tools

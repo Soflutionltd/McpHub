@@ -61,6 +61,7 @@ pub struct DaySearches {
 
 #[derive(Debug, Clone, Default)]
 pub struct DayUsage {
+    pub context: BTreeMap<String, BTreeMap<String, u64>>,
     pub conversations: u64,
     pub sessions: BTreeMap<String, Vec<String>>,
     pub hub_catalog: Option<HubCatalogSize>,
@@ -122,6 +123,13 @@ impl UsageDelta {
             }
             let total = self.by_day.entry(day.clone()).or_default();
             total.conversations += added_day.conversations;
+            for (app, events) in &added_day.context {
+                let dest = total.context.entry(app.clone()).or_default();
+                for (event, n) in events {
+                    let x = dest.entry(event.clone()).or_default();
+                    *x = x.saturating_add(*n);
+                }
+            }
             let mut session_count = total.sessions.len();
             for (session, servers) in &added_day.sessions {
                 if !total.sessions.contains_key(session) {
@@ -189,6 +197,10 @@ impl UsageDelta {
                 }
                 let mut d = DayUsage {
                     conversations: count_u64(entry.get("conversations")),
+                    context: entry
+                        .get("context")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default(),
                     ..Default::default()
                 };
                 if let Some(sessions) = entry.get("sessions").and_then(Value::as_object) {
@@ -259,6 +271,9 @@ impl UsageDelta {
         for (day, d) in &self.by_day {
             let mut obj = Map::new();
             obj.insert("conversations".to_string(), json!(d.conversations));
+            if !d.context.is_empty() {
+                obj.insert("context".into(), json!(d.context));
+            }
             if !d.sessions.is_empty() {
                 obj.insert("sessions".to_string(), json!(d.sessions));
             }
@@ -387,6 +402,19 @@ impl UsageTracker {
         self.pending.suggestions_served += 1;
     }
 
+    pub fn context_event(&mut self, client: &str, event: &str) {
+        let app = mcp_hub::agents::coverage::tool_of_client(client).unwrap_or("other");
+        *self
+            .pending
+            .by_day
+            .entry(today_utc())
+            .or_default()
+            .context
+            .entry(app.into())
+            .or_default()
+            .entry(event.into())
+            .or_default() += 1;
+    }
     pub fn record_bootstrap_conversation(&mut self) {
         self.pending.bootstrap_calls += 1;
         let day = today_utc();
@@ -678,6 +706,7 @@ mod tests {
             name_bytes: 120,
             routing_bytes: 400,
         });
+        win1.context_event("cursor", "skillRead");
         win1.record_call_count(1);
         win1.record_server_usage(
             "supabase",
@@ -689,7 +718,16 @@ mod tests {
         let mut win2 = UsageTracker::new(path.clone(), "s2".to_string());
         win2.record_call_count(2);
         win2.record_bootstrap_conversation();
+        win2.context_event("cursor", "skillRead");
         let (totals, started) = win2.read_shared_totals();
+        assert_eq!(
+            totals
+                .by_day
+                .values()
+                .map(|d| d.context["cursor"]["skillRead"])
+                .sum::<u64>(),
+            2
+        );
         assert!(!started.is_empty());
         assert_eq!(totals.calls, 3);
         assert_eq!(totals.bootstrap_calls, 1);

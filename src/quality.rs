@@ -312,7 +312,11 @@ fn durations(mut values: Vec<u64>) -> Value {
 
 /// Searches per day from the client's file: how many, and the tokens their results put in the
 /// context.
-fn searches_by_day(hub_dir: &Path, since: Option<&str>) -> BTreeMap<String, (u64, u64)> {
+fn searches_by_day(
+    context: &mut BTreeMap<String, BTreeMap<String, u64>>,
+    hub_dir: &Path,
+    since: Option<&str>,
+) -> BTreeMap<String, (u64, u64)> {
     let client: Value = std::fs::read_to_string(hub_dir.join(crate::stats::CLIENT_FILE))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -327,6 +331,19 @@ fn searches_by_day(hub_dir: &Path, since: Option<&str>) -> BTreeMap<String, (u64
         if !crate::stats::is_day(day) || since.is_some_and(|since| day.as_str() < since) {
             continue;
         }
+        for (app, events) in entry
+            .get("context")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+        {
+            let dest = context.entry(app.clone()).or_default();
+            for (event, n) in events.as_object().into_iter().flatten() {
+                let x = dest.entry(event.clone()).or_default();
+                *x = x.saturating_add(n.as_u64().unwrap_or_default());
+            }
+        }
+
         let Some(searches) = entry.get("searches") else {
             continue;
         };
@@ -347,7 +364,8 @@ fn searches_by_day(hub_dir: &Path, since: Option<&str>) -> BTreeMap<String, (u64
 /// holds): totals, one row per day, and the tools that drew the most mistakes.
 pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
     let audit = read_audit(hub_dir, since);
-    let searches = searches_by_day(hub_dir, since);
+    let mut context = BTreeMap::new();
+    let searches = searches_by_day(&mut context, hub_dir, since);
 
     let mut all_durations = Vec::new();
     let mut totals_mistakes: BTreeMap<&'static str, u64> = BTreeMap::new();
@@ -403,7 +421,7 @@ pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
 
     json!({
         "since": since,
-        "auditSince": audit.first_day,
+        "context":context,"auditSince": audit.first_day,
         "failures": failures_report(&audit.failures),
         "totals": {
             "attempts": attempts,

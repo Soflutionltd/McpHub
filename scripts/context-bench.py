@@ -95,7 +95,7 @@ def measure(binary, agent, i, j, q):
         if j == 3:
             params["expand"] = True
         if args.wired:
-            params["_mcphub_context"] = {"client": "codex", "session": "context-bench"}
+            params["_mcphub_context"] = {"client": "codex", "session": "context-bench", "cwd": "/fixture"}
         request = {"name": "mcphub_search", "arguments": params}
     t = time.perf_counter_ns()
     response = a.rpc("tools/call", request)

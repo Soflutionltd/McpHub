@@ -896,7 +896,7 @@ fn from_dashboard_page(req: &HttpRequest) -> bool {
 
 /// Qualité des appels (onglet Statistiques, Mesures) depuis `since` (`YYYY-MM-DD`, inclus),
 /// ou depuis le début du journal d'audit.
-async fn handle_get_quality(since: Option<String>) -> Vec<u8> {
+async fn handle_get_quality(proxy: Option<Arc<ProxyServer>>, since: Option<String>) -> Vec<u8> {
     if let Some(day) = &since {
         if !crate::stats::is_day(day) {
             return json_err(400, "since must be a day written YYYY-MM-DD");
@@ -906,7 +906,12 @@ async fn handle_get_quality(since: Option<String>) -> Vec<u8> {
     match tokio::task::spawn_blocking(move || crate::quality::report(&hub_dir, since.as_deref()))
         .await
     {
-        Ok(report) => json_ok(report),
+        Ok(mut report) => {
+            if let Some(p) = proxy {
+                report["monitor"] = p.metrics.lock().await.feedback.report();
+            }
+            json_ok(report)
+        }
         Err(e) => json_err(500, &format!("measures could not be read: {}", e)),
     }
 }
@@ -2927,7 +2932,7 @@ async fn route(
             }
         },
         ("GET", "/api/savings") => handle_get_savings(query_param(&req.path, "since")).await,
-        ("GET", "/api/quality") => handle_get_quality(query_param(&req.path, "since")).await,
+        ("GET", "/api/quality") => handle_get_quality(proxy,query_param(&req.path, "since")).await,
         ("GET", "/api/settings/view") => handle_settings_view(),
         ("GET", "/api/telemetry/preview") => handle_telemetry_preview().await,
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),

@@ -29,3 +29,32 @@ MCPHUB_TEST_LOCALE=en-US node scripts/test-dashboard-context.cjs
 ```
 
 The HTTP integration test `stale_category_edit_is_rejected_and_sync_preserves_assignments` uses the real local test daemon in a temporary home. It verifies stale revision rejection, sync and transfer separately from UI fixtures.
+
+## Context signals and search monitoring
+
+Run `python3 scripts/test-context-receipts.py target/release/McpHub` with a local build. It starts the native client in temporary homes with an inert status endpoint, simulates three client identities and verifies the daily counters. No editor or real project is used.
+
+A host may include these optional request metadata fields on tools/call:
+
+```json
+{
+  "_meta": {
+    "io.modelcontextprotocol/clientInfo": {"name": "cursor", "version": "1"},
+    "com.soflution.mcphub/conversationId": "current-thread",
+    "com.soflution.mcphub/contextReceipt": {
+      "rules": true,
+      "guards": true,
+      "skills": true,
+      "skillNoticeSha256": "<lowercase SHA-256 of exact UTF-8 bootstrap skills string>"
+    }
+  }
+}
+```
+
+Only send true flags on receipt. Repeating flags increments the counters again. These signals are untrusted and cannot change access, policy or memory recall. The digest can omit only the identical bootstrap skills notice on the current request. For Claude Code, the client can also omit the same notice already included at initialization. MemoryPilot still requires its separate fresh, conversation-specific injection trace. Explicit reads are always available subject to normal permissions.
+
+Measures groups daily counts by recognized client family, grouping unknown names under other. Native skills/get and successful mcphub/skill_read responses count as skills served. Instructions count initialization responses. A missing signal is unknown. The additional counters contain no conversation IDs, rule contents, prompts or project names.
+
+Indexed searches use a process-local history of up to 128 outstanding result pages and 256 outcomes. The first eligible execution within 90 seconds can contribute one outcome for a listed tool. The tie breaker applies to equal scores only, excluding groups containing the exact requested name. It expires after 30 minutes. Scope includes local session, client, absolute working directory, tenant, profile, optional host thread, query, server filter and response mode. Without a thread ID, isolation ends at the client session. Without a session or absolute directory it stays off. Existing aggregate popularity remains separate.
+
+The dashboard compares two consecutive rolling windows of 32 first-page indexed searches per mode since service startup, independently of the selected date range. An alert requires a median increase above 1.5 times the previous value plus 1 ms, average estimated response tokens above 1.25 times the previous average plus 100, or at least five additional empty searches. Token estimates use UTF-8 bytes divided by four, rounded up. Empty results are an indirect signal and cannot measure whether a user liked a recommendation.

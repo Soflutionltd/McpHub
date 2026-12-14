@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::future::Either;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, DiscoverResult, ErrorCode, ErrorData,
     GetSkillRequestParams, GetSkillResult, Implementation, InitializeRequestParams,
@@ -28,7 +29,6 @@ use rmcp::service::{
 use rmcp::transport::Transport;
 use rmcp::ServerHandler;
 use serde_json::{json, Map, Value};
-use futures_util::future::Either;
 use tokio::sync::broadcast;
 
 use crate::native_client::memory::{
@@ -36,8 +36,8 @@ use crate::native_client::memory::{
     HookConversation, MemoryConfigResult, MemorySource,
 };
 use crate::native_client::pending::PendingCallStore;
-use crate::native_client::relaunch::{self, RelaunchState};
 use crate::native_client::projects::{inside_workspace, server_key, ProjectConfig, ProjectsState};
+use crate::native_client::relaunch::{self, RelaunchState};
 use crate::native_client::routing::{
     append_routing_to_call_description, build_routing_table, routing_text_limit_for, RoutingServer,
     ROUTING_TEXT_LIMIT, ROUTING_TOOL_NAME,
@@ -77,6 +77,23 @@ fn hook_conversation(meta: &rmcp::model::MetaObject) -> Option<HookConversation>
     HookConversation::claude(meta.get(CONVERSATION_META_KEY)?.as_str()?)
 }
 
+// Self-reported evidence only. No effect on policies, identities or access.
+fn receipt(meta: &rmcp::model::MetaObject) -> Option<(&str, &Value)> {
+    let client = meta
+        .get(CLIENT_INFO_META_KEY)?
+        .get("name")?
+        .as_str()?
+        .trim();
+    let id = meta.get(CONVERSATION_META_KEY)?.as_str()?.trim();
+    if client.is_empty() || id.is_empty() || id.len() > 256 {
+        return None;
+    }
+    Some((client, meta.get("com.soflution.mcphub/contextReceipt")?))
+}
+fn acknowledged(notice: &str, digest: Option<&str>) -> bool {
+    use sha2::{Digest, Sha256};
+    digest.is_some_and(|d| d == format!("{:x}", Sha256::digest(notice.as_bytes())))
+}
 /// Transport wrapper that gates MCP 2026-07-28 `server/discover` when `serve_skills` is disabled:
 /// responds with JSON-RPC `-32601` (Method not found) instead of `rmcp`'s `-32602` /
 /// `UNSUPPORTED_PROTOCOL_VERSION`, preserving exact parity with `client/test-skills.js`.
@@ -106,9 +123,16 @@ impl<T> ProtocolGateTransport<T> {
 
     /// Tracks the conversation for [`crate::native_client::relaunch`] and replays a handover.
     #[cfg(unix)]
-    pub fn with_relaunch(mut self, state: Arc<RelaunchState>, handover: &relaunch::Handover) -> Self {
+    pub fn with_relaunch(
+        mut self,
+        state: Arc<RelaunchState>,
+        handover: &relaunch::Handover,
+    ) -> Self {
         self.replay = handover.replay();
-        self.swallow_answer = handover.initialize.as_ref().and(handover.initialize_id.clone());
+        self.swallow_answer = handover
+            .initialize
+            .as_ref()
+            .and(handover.initialize_id.clone());
         self.relaunch = Some(state);
         self
     }
@@ -206,6 +230,8 @@ struct ChildCallParams<'a> {
 pub struct NativeClientServer {
     ctx: Arc<ClientContext>,
     caller_name: Arc<Mutex<String>>,
+    feedback_thread: Option<u64>,
+    initialized: Arc<Mutex<Option<(String, String)>>>,
     legacy_peer: Arc<Mutex<Option<Peer<RoleServer>>>>,
     skills_changed_tx: broadcast::Sender<()>,
 }
@@ -231,6 +257,8 @@ impl NativeClientServer {
 
         Self {
             ctx,
+            feedback_thread: None,
+            initialized: Default::default(),
             caller_name: Arc::new(Mutex::new(String::new())),
             legacy_peer,
             skills_changed_tx,
@@ -248,6 +276,13 @@ impl NativeClientServer {
             .into_owned()
     }
 
+    fn event(&self, client: &str, event: &str) {
+        self.ctx
+            .usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .context_event(client, event);
+    }
     fn current_caller_name(&self) -> String {
         self.caller_name
             .lock()
@@ -329,6 +364,9 @@ impl NativeClientServer {
             inner.insert("working_dir".into(), Value::String(normalize_path_str(wd)));
         }
         inner.insert("cwd".into(), Value::String(cwd));
+        if let Some(thread) = self.feedback_thread {
+            inner.insert("feedback_thread".into(), Value::from(thread));
+        }
         inner.insert("session".into(), Value::String(self.ctx.session_id.clone()));
         if !agent.is_empty() {
             inner.insert("client".into(), Value::String(agent));
@@ -365,9 +403,10 @@ impl NativeClientServer {
         name: &str,
         args: Map<String, Value>,
         conversation: Option<&HookConversation>,
+        digest: Option<&str>,
     ) -> Result<CallToolResult, ErrorData> {
         let value = match name {
-            "mcphub_bootstrap" => self.handle_bootstrap(args, conversation).await,
+            "mcphub_bootstrap" => self.handle_bootstrap(args, conversation, digest).await,
             "mcphub_search" => self.handle_search(args).await,
             "mcphub_call" => self.handle_call(args).await,
             "mcphub_batch" => self.handle_batch(args).await,
@@ -388,6 +427,7 @@ impl NativeClientServer {
         &self,
         args: Map<String, Value>,
         conversation: Option<&HookConversation>,
+        digest: Option<&str>,
     ) -> Value {
         let project_arg = args.get("project").and_then(Value::as_str);
         let working_dir = args.get("working_dir").and_then(Value::as_str);
@@ -473,7 +513,17 @@ impl NativeClientServer {
 
         let mut out = Map::new();
         if let Some(s) = skills {
-            out.insert("skills".into(), Value::String(s));
+            let repeated = self
+                .initialized
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|(who, body)| who == &caller && body.ends_with(&s));
+            if repeated || acknowledged(&s, digest) {
+                self.event(&caller, "skillSkipped");
+            } else {
+                out.insert("skills".into(), Value::String(s));
+            }
         }
         if !security_alerts.is_empty() {
             out.insert("securityAlerts".into(), Value::Array(security_alerts));
@@ -563,6 +613,7 @@ impl NativeClientServer {
             &self.ctx.home_directory,
         ) {
             let mut m = Map::new();
+            self.event("claude-code", "memorySkipped");
             let suffix = if source.injected_arguments.is_some() {
                 " Only episodes matching the hints follow."
             } else {
@@ -1612,6 +1663,9 @@ impl NativeClientServer {
             Ok(res) => {
                 let val = serde_json::to_value(res).unwrap_or(Value::Null);
                 if val.get("isError").and_then(Value::as_bool) != Some(true) {
+                    if server == "mcphub" && tool == "skill_read" {
+                        self.event(&self.current_caller_name(), "skillRead");
+                    }
                     let metrics = result_metrics(&val);
                     self.record_child_result_bytes(metrics.bytes);
                     return Ok((val, Some(metrics)));
@@ -1732,6 +1786,10 @@ impl ServerHandler for NativeClientServer {
             .with_protocol_version(config.protocol_version)
             .with_server_info(config.server_info);
         if let Some(instructions) = config.instructions {
+            self.event(&client_name, "instructions");
+            *self.initialized.lock().unwrap_or_else(|e| e.into_inner()) =
+                crate::native_client::routing::reads_instructions(Some(&client_name))
+                    .then(|| (client_name, instructions.clone()));
             init = init.with_instructions(instructions);
         }
         std::future::ready(Ok(init))
@@ -1825,7 +1883,11 @@ impl ServerHandler for NativeClientServer {
                 >());
             };
             catalog.wait_first_read(SKILLS_FIRST_READ_WAIT).await;
-            catalog.get_skill(&request.uri)
+            let result = catalog.get_skill(&request.uri);
+            if result.is_ok() {
+                self.event(&self.current_caller_name(), "skillRead");
+            }
+            result
         }
     }
 
@@ -1915,9 +1977,28 @@ impl ServerHandler for NativeClientServer {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<rmcp::model::CallToolResponse, ErrorData>> + Send + '_ {
-        self.update_caller_from_meta(&context.meta);
+        let caller = self.update_caller_from_meta(&context.meta);
         let conversation = hook_conversation(&context.meta);
-        let server = self.clone();
+        let digest = receipt(&context.meta).and_then(|(client, r)| {
+            for event in ["skills", "rules", "guards"] {
+                if r.get(event).and_then(Value::as_bool) == Some(true) {
+                    self.event(client, event);
+                }
+            }
+            r.get("skillNoticeSha256")?
+                .as_str()
+                .filter(|d| d.len() == 64)
+                .map(str::to_owned)
+        });
+        let mut server = self.clone();
+        server.caller_name = Arc::new(Mutex::new(caller));
+        server.feedback_thread = context
+            .meta
+            .get(CONVERSATION_META_KEY)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.len() <= 256)
+            .map(crate::feedback::key);
         async move {
             let refresh_err = {
                 let mut guard = server
@@ -1938,7 +2019,10 @@ impl ServerHandler for NativeClientServer {
                 .ctx
                 .pending
                 .answer_in_time(tool_name, async move {
-                    match server_inner.dispatch_tool(&name_inner, args, conversation.as_ref()).await {
+                    match server_inner
+                        .dispatch_tool(&name_inner, args, conversation.as_ref(), digest.as_deref())
+                        .await
+                    {
                         Ok(res) => serde_json::to_value(&res).unwrap_or(Value::Null),
                         Err(err) => error_value(&err.message, "error"),
                     }
@@ -2396,22 +2480,55 @@ mod tests {
     use tokio::io::duplex;
 
     #[test]
+    fn scoped_receipts() {
+        use sha2::{Digest, Sha256};
+        let mut meta = rmcp::model::MetaObject::default();
+        meta.insert(CLIENT_INFO_META_KEY.into(), json!({"name":"cursor"}));
+        meta.insert(
+            "com.soflution.mcphub/contextReceipt".into(),
+            json!({"rules":true}),
+        );
+        assert!(receipt(&meta).is_none());
+        meta.insert(CONVERSATION_META_KEY.into(), json!("thread"));
+        assert_eq!(receipt(&meta).unwrap().0, "cursor");
+        let hash = format!("{:x}", Sha256::digest(b"notice"));
+        assert!(acknowledged("notice", Some(&hash)));
+        assert!(!acknowledged("changed", Some(&hash)));
+    }
+    #[test]
     fn hook_identity_is_explicit_and_scoped_to_the_current_call() {
         let mut meta = rmcp::model::MetaObject::new();
         meta.insert(CLIENT_INFO_META_KEY.into(), json!({"name": "claude-code"}));
-        meta.insert("com.soflution.mcphub/session".into(), json!({"id": "window-one"}));
+        meta.insert(
+            "com.soflution.mcphub/session".into(),
+            json!({"id": "window-one"}),
+        );
         meta.insert("session_id".into(), json!("window-one"));
-        meta.insert("arguments".into(), json!({CONVERSATION_META_KEY: "window-one"}));
+        meta.insert(
+            "arguments".into(),
+            json!({CONVERSATION_META_KEY: "window-one"}),
+        );
         assert!(hook_conversation(&meta).is_none());
-        for invalid in [json!(""), json!(" "), json!(["one", "two"]), json!("x".repeat(129))] {
+        for invalid in [
+            json!(""),
+            json!(" "),
+            json!(["one", "two"]),
+            json!("x".repeat(129)),
+        ] {
             meta.insert(CONVERSATION_META_KEY.into(), invalid);
             assert!(hook_conversation(&meta).is_none());
         }
         meta.insert(CONVERSATION_META_KEY.into(), json!("window-one"));
         assert!(hook_conversation(&meta).is_some());
         meta.remove(CLIENT_INFO_META_KEY);
-        assert!(hook_conversation(&meta).is_none(), "no cached caller identity");
-        meta.insert(CLIENT_INFO_META_KEY.into(), json!({"name": "cursor-vscode"}));
+        assert!(
+            hook_conversation(&meta).is_none(),
+            "no cached caller identity"
+        );
+        meta.insert(
+            CLIENT_INFO_META_KEY.into(),
+            json!({"name": "cursor-vscode"}),
+        );
         assert!(hook_conversation(&meta).is_none());
     }
 
@@ -2488,7 +2605,9 @@ mod tests {
         let ctx = test_context(false);
         let full = format!("{}needle here{}", "a".repeat(100), "b".repeat(100));
         let handle = ctx.results.store(full, "brandcheck".to_string());
-        let rows = ctx.results.store(r#"[{"n":1},{"n":2}]"#.into(), "fake".into());
+        let rows = ctx
+            .results
+            .store(r#"[{"n":1},{"n":2}]"#.into(), "fake".into());
         let server = NativeClientServer::new(ctx);
         let args = json!({
             "calls": [
