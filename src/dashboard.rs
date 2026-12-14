@@ -1191,7 +1191,11 @@ async fn guard_server_write(
 ) -> Result<(), Vec<u8>> {
     let before = read_config()?;
     let mut after = before.clone();
-    let key = if after.get("servers").is_some() { "servers" } else { "mcpServers" };
+    let key = if after.get("servers").is_some() {
+        "servers"
+    } else {
+        "mcpServers"
+    };
     let Some(servers) = after.get_mut(key).and_then(Value::as_object_mut) else {
         return Ok(());
     };

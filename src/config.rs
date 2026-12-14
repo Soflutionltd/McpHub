@@ -32,6 +32,8 @@ pub struct ServerConfig {
     pub launch: crate::launcher::LaunchConfig,
     /// Noms que ce serveur peut créer dans le coffre par McpHub (`vaultWrite`), vide = aucun.
     pub vault_write: Vec<crate::vault_bridge::NamePattern>,
+    /// Noms que ce serveur peut relire dans le coffre par McpHub (`vaultRead`), vide = aucun.
+    pub vault_read: Vec<crate::vault_bridge::NamePattern>,
     /// Les skills que ce serveur livre (extension `io.modelcontextprotocol/skills`) sont relayées
     /// aux agents par le client (`serveSkills`). Faux par défaut : ce sont des consignes d'un
     /// tiers, qui n'entrent dans un agent qu'avec l'accord de l'utilisateur, serveur par serveur.
@@ -469,6 +471,7 @@ pub(crate) fn parse_server_entry(
                     .unwrap_or_default(),
             )?,
             vault_write: crate::vault_bridge::parse(name, config.get("vaultWrite"))?,
+            vault_read: crate::vault_bridge::parse_read(name, config.get("vaultRead"))?,
             serve_skills: serve_skills(name, config)?,
             permission_request,
         })
@@ -498,6 +501,7 @@ pub(crate) fn parse_server_entry(
             // Un serveur distant ne tourne pas sur cette machine : il n'y ouvre rien.
             launch: crate::launcher::LaunchConfig::new(),
             vault_write: Vec::new(),
+            vault_read: Vec::new(),
             serve_skills: serve_skills(name, config)?,
             // Un serveur distant ne tourne pas sur ce Mac : rien à y demander.
             permission_request: None,

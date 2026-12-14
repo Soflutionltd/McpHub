@@ -4,6 +4,10 @@ What changed for users, newest first. Earlier releases are listed on the [releas
 
 ## Unreleased
 
+### An isolated server can read back the secrets you allow
+
+- **`vaultRead` in a server's config** lists the vault names it may read back, with the same patterns as `vaultWrite` (`"vaultRead": ["CF_UPDATE_TOKEN_*"]`). McpHub reads the secret for the server, outside its sandbox, so a browser server can type a token it stored into a page without the agent ever seeing it. Nothing is readable without the list; at most 20 reads a minute per server, each in the audit log without its value.
+
 ### Each server owns its guardrails
 
 - **A server's guardrails are set in the server itself.** A server lists its rules and their modes in its `initialize` answer, and sends them again when you change them in its own settings. McpHub applies them as given and shows them read-only, under one generic switch per server: **Apply** or **Don't apply**. No button in McpHub is tied to a particular server.

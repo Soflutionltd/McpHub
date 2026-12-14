@@ -261,27 +261,27 @@ async fn run_async() -> Result<(), String> {
     let transport = {
         let relaunch_state = relaunch::RelaunchState::new(handover.pending_input.clone());
         relaunch_state.seed(&handover);
-        let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> = match relaunch::StdinLines::open(
-            Arc::clone(&relaunch_state),
-        ) {
-            Some(lines) => {
-                let usage_on_exec = Arc::clone(&usage);
-                relaunch::spawn_watcher(
-                    Arc::clone(&relaunch_state),
-                    hub_dir,
-                    relaunch::RelaunchHooks {
-                        session_id,
-                        busy: Box::new(move || pending_calls.has_running()),
-                        before_exec: Box::new(move || {
-                            let mut guard = usage_on_exec.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.flush();
-                        }),
-                    },
-                );
-                Box::new(lines)
-            }
-            None => Box::new(stdin),
-        };
+        let reader: Box<dyn tokio::io::AsyncRead + Send + Unpin> =
+            match relaunch::StdinLines::open(Arc::clone(&relaunch_state)) {
+                Some(lines) => {
+                    let usage_on_exec = Arc::clone(&usage);
+                    relaunch::spawn_watcher(
+                        Arc::clone(&relaunch_state),
+                        hub_dir,
+                        relaunch::RelaunchHooks {
+                            session_id,
+                            busy: Box::new(move || pending_calls.has_running()),
+                            before_exec: Box::new(move || {
+                                let mut guard =
+                                    usage_on_exec.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.flush();
+                            }),
+                        },
+                    );
+                    Box::new(lines)
+                }
+                None => Box::new(stdin),
+            };
         ProtocolGateTransport::new(AsyncRwTransport::new_server(reader, stdout), allow_modern)
             .with_relaunch(relaunch_state, &handover)
     };
@@ -419,5 +419,8 @@ fn format_uuid_v4_from_hex(hex: &str) -> String {
 fn generate_session_id() -> Result<String, String> {
     let mut bytes = [0; 16];
     getrandom::fill(&mut bytes).map_err(|err| format!("Cannot create session id: {err}"))?;
-    Ok(format_uuid_v4_from_hex(&format!("{:032x}", u128::from_le_bytes(bytes))))
+    Ok(format_uuid_v4_from_hex(&format!(
+        "{:032x}",
+        u128::from_le_bytes(bytes)
+    )))
 }

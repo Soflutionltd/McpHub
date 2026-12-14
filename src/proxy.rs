@@ -7639,6 +7639,7 @@ done
             idle_timeout: None,
             launch: Default::default(),
             vault_write: Vec::new(),
+            vault_read: Vec::new(),
             serve_skills: false,
             permission_request: None,
         };
