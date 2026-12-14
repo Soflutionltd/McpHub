@@ -1975,6 +1975,17 @@ fn la_recherche_trouve_un_skill_par_son_nom_et_sa_description() {
             query
         );
     }
+    let long = fx.hub.join("agents/skills/long");
+    std::fs::create_dir_all(&long).unwrap();
+    std::fs::write(
+        long.join("SKILL.md"),
+        format!("---\ndescription: {} facturation\n---\n", "é".repeat(120)),
+    )
+    .unwrap();
+    assert_eq!(
+        skills_found(&search_results(&mut hub, "facturation", app.clone())),
+        ["long"]
+    );
     // Un outil qui répond reste rendu, sans skill qui n'a rien à voir ; un appelant sans nom
     // d'application (connexion directe) est servi comme une application inconnue.
     let tools = search_results(&mut hub, "identity", app.clone());
@@ -2050,6 +2061,8 @@ fn la_recherche_ne_rend_aucun_skill_a_qui_ne_peut_pas_ou_n_a_pas_a_les_lire() {
     let mut hub = fx.start();
     for client in ["claude-code", "cursor-vscode"] {
         let wired = json!({ "session": "conv-3", "client": client });
+        let targeted=hub.request("tools/call",json!({"name":"mcphub_search","arguments":{"query":"demo","server":"mcphub","_mcphub_context":wired}}));
+        assert!(targeted.to_string().contains("demo:demo"), "{targeted}");
         for query in ["demo", "deploy", "landing page"] {
             assert!(
                 skills_found(&search_results(&mut hub, query, wired.clone())).is_empty(),

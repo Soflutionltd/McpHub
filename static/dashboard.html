@@ -1152,7 +1152,20 @@ function mark(label,cls,image){
 }
 
 let groups=[],filters={server:'*',skill:'*',rule:'*'},closedGroups=new Set();
-const ungrouped={id:'',name:'À classer'};
+const frenchUI=navigator.language.toLowerCase().startsWith('fr');
+const labelForLocale=(fr,en)=>frenchUI?fr:en;
+function displayGroup(g){
+  if(frenchUI||g.customName)return g.name;
+  const labels={web:['Navigateur et web','Browser and web'],system:['Fichiers et système','Files and system'],agents:['Agents et IA','Agents and AI']};
+  const pair=Object.hasOwn(labels,g.id)&&labels[g.id];
+  return pair&&pair[0]===g.name?pair[1]:g.name;
+}
+const conflictBox=document.getElementById('config-conflict');
+if(frenchUI){
+  conflictBox.firstChild.textContent='La configuration a changé. ';
+  conflictBox.querySelector('button').textContent='Recharger les données';
+}
+const ungrouped={id:'',name:labelForLocale('À classer','Unassigned')};
 function manual(kind,x){
   return kind==='server'?x.category:settings[kind+'Categories']?.[x.name];
 }
@@ -1162,21 +1175,21 @@ function groupId(kind,x){
   if(valid(choice))return choice;
   for(const key of [x.frontCategory,kind==='rule'?'agents':x.suggestion]){
     if(!key)continue;
-    const id=groups.find(g=>g.id===key||g.name===key)?.id||settings.categoryTransfers?.[key];
+    const id=groups.find(g=>g.id===key)?.id||groups.find(g=>g.name===key)?.id||settings.categoryTransfers?.[key];
     if(valid(id))return id;
   }
   return '';
 }
 function cat(n){
   const id=groupId('server',servers.find(s=>s.name===n)||{});
-  return groups.find(g=>g.id===id)?.name||ungrouped.name;
+  return displayGroup(groups.find(g=>g.id===id)||ungrouped);
 }
 function groupOptions(selected,skip){
-  return groups.filter(g=>g.id!==skip).map(g=>`<option value="${esc(g.id)}" ${selected===g.id?'selected':''}>${esc(g.name)}</option>`).join('');
+  return groups.filter(g=>g.id!==skip).map(g=>`<option value="${esc(g.id)}" ${selected===g.id?'selected':''}>${esc(displayGroup(g))}</option>`).join('');
 }
 function groupMenu(kind,x){
   if(!['server','skill','rule'].includes(kind))return '';
-  return `<select aria-label="Catégorie de ${esc(x.name)}" data-kind="${kind}" data-name="${esc(x.name)}" onchange="assignGroup(this)"><option value="">Automatique</option>${groupOptions(manual(kind,x))}</select>`;
+  return `<select aria-label="${labelForLocale("Catégorie de ","Category for ")}${esc(x.name)}" data-kind="${kind}" data-name="${esc(x.name)}" onchange="assignGroup(this)"><option value="">${labelForLocale("Automatique","Automatic")}</option>${groupOptions(manual(kind,x))}</select>`;
 }
 function groupMatch(kind,x){return filters[kind]==='*'||filters[kind]===groupId(kind,x)}
 function groupRows(kind,items,row){
@@ -1186,23 +1199,27 @@ function groupRows(kind,items,row){
   return groups.concat(ungrouped).map(g=>{
     const visible=rows.get(g.id)||[];
     const key=kind+'-'+g.id;
-    return visible.length?`<li class="group-block"><details data-group="${esc(key)}" ${closedGroups.has(key)?'':'open'} ontoggle="closedGroups[this.open?'delete':'add'](this.dataset.group)"><summary>${esc(g.name)} <span class="by">${count(visible.length)}</span></summary><ul class="rows">${visible.map(row).join('')}</ul></details></li>`:'';
+    return visible.length?`<li class="group-block"><details data-group="${esc(key)}" ${closedGroups.has(key)?'':'open'} ontoggle="closedGroups[this.open?'delete':'add'](this.dataset.group)"><summary>${esc(displayGroup(g))} <span class="by">${count(visible.length)}</span></summary><ul class="rows">${visible.map(row).join('')}</ul></details></li>`:'';
   }).join('');
 }
 function groupControls(kind){
   const box=document.getElementById(kind==='server'?'server-groups':'agent-groups');
   if(!Object.hasOwn(filters,kind)||(kind!=='server'&&!skillCatalog)||!groups.length){box.innerHTML='';box.template=null;return}
   if(filters[kind]&&filters[kind]!=='*'&&!groups.some(g=>g.id===filters[kind]))filters[kind]='*';
-  const markup=`<label>Catégorie <select onchange="filters['${kind}']=this.value;${kind==='server'?'renderGrid':'renderSkills'}()"><option value="*">Toutes</option>${groupOptions(filters[kind])}<option value="" ${filters[kind]===''?'selected':''}>À classer</option></select></label>
-  <details><summary>Gérer les catégories</summary>
-  ${groups.map((g,i)=>`<div class="group-edit" data-index="${i}"><input aria-label="Nom de ${esc(g.name)}" maxlength="64" value="${esc(g.name)}"><button class="btn" onclick="changeGroup(this,'rename')">Renommer</button><button class="btn" ${i?'':'disabled'} onclick="changeGroup(this,'up')">Monter</button><button class="btn" ${i+1===groups.length?'disabled':''} onclick="changeGroup(this,'down')">Descendre</button><select aria-label="Remplacer ${esc(g.name)} par" onchange="this.nextElementSibling.disabled=!this.value"><option value="">Transférer vers…</option>${groupOptions(null,g.id)}</select><button class="btn" disabled onclick="changeGroup(this,'delete')">Transférer et supprimer</button></div>`).join('')}
-  <div class="group-edit"><input maxlength="64" aria-label="Nouvelle catégorie" placeholder="Nouvelle catégorie"><button class="btn" onclick="changeGroup(this,'add')">Ajouter</button></div></details>`;
+  const markup=`<label>${labelForLocale("Catégorie","Category")} <select onchange="filters['${kind}']=this.value;${kind==='server'?'renderGrid':'renderSkills'}()"><option value="*">${labelForLocale("Toutes","All")}</option>${groupOptions(filters[kind])}<option value="" ${filters[kind]===''?'selected':''}>${labelForLocale("À classer","Unassigned")}</option></select></label>
+  <details><summary>${labelForLocale("Gérer les catégories","Manage categories")}</summary>
+  ${groups.map((g,i)=>`<div class="group-edit" data-index="${i}"><input aria-label="${labelForLocale("Nom de ","Name of ")}${esc(displayGroup(g))}" maxlength="64" value="${esc(displayGroup(g))}"><button class="btn" onclick="changeGroup(this,'rename')">${labelForLocale("Renommer","Rename")}</button><button class="btn" ${i?'':'disabled'} onclick="changeGroup(this,'up')">${labelForLocale("Monter","Move up")}</button><button class="btn" ${i+1===groups.length?'disabled':''} onclick="changeGroup(this,'down')">${labelForLocale("Descendre","Move down")}</button><select aria-label="${labelForLocale("Remplacer ","Replace ")}${esc(displayGroup(g))}${labelForLocale(" par"," with")}" onchange="this.nextElementSibling.disabled=!this.value"><option value="">${labelForLocale("Transférer vers…","Transfer to\u2026")}</option>${groupOptions(null,g.id)}</select><button class="btn" disabled onclick="changeGroup(this,'delete')">${labelForLocale("Transférer et supprimer","Transfer and delete")}</button></div>`).join('')}
+  <div class="group-edit"><input maxlength="64" aria-label="${labelForLocale("Nouvelle catégorie","New category")}" placeholder="${labelForLocale("Nouvelle catégorie","New category")}"><button class="btn" onclick="changeGroup(this,'add')">${labelForLocale("Ajouter","Add")}</button></div></details>`;
   if(box.template!==markup){box.innerHTML=markup;box.template=markup}
 }
 async function groupSave(url,body,method='PUT'){
   try{
     const r=await configWrite(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)},serverRevision);
-    if(!r.ok)throw Error((await r.json()).error||'Échec de la sauvegarde');
+    if(!r.ok){
+      const error=(await r.json()).error;
+      const messages={'Invalid or duplicate category':'Catégorie invalide ou en double','Unknown category':'Catégorie inconnue','Configuration changed. Reload before saving.':'La configuration a changé. Rechargez les données.','Choose a different replacement category':'Choisissez une autre catégorie de remplacement.'};
+      throw Error(frenchUI?(messages[error]||'Échec de la sauvegarde'):(error||'Save failed'));
+    }
     await fetchServers();
     if(skillCatalog)renderSkills();
     return true;
@@ -1217,7 +1234,7 @@ async function changeGroup(button,action){
   const row=button.parentElement,i=Number(row.dataset.index),next=groups.slice(),name=row.querySelector('input').value.trim();
   if(action==='delete')return groupSave('/api/categories/transfer',{old:groups[i].id,new:row.querySelector('select').value},'POST');
   if(action==='add')next.push({id:crypto.randomUUID(),name});
-  else if(action==='rename')next[i]={...next[i],name};
+  else if(action==='rename')next[i]={...next[i],name,customName:true};
   else {const j=i+(action==='up'?-1:1);[next[i],next[j]]=[next[j],next[i]]}
   await groupSave('/api/settings',{categories:next});
 }
@@ -1377,7 +1394,7 @@ function renderGrid(){
   if(list.length){grid.innerHTML=groupRows('server',list,isAsleep?asleepRow:activeRow);return}
   if(q||filters.server!=='*'){
     const elsewhere=other.filter(match).length;
-    grid.innerHTML=emptyState(`No ${isAsleep?'asleep':'active'} server matches “${esc(raw)}”`,
+    grid.innerHTML=emptyState(!q?labelForLocale("Aucun serveur dans cette catégorie","No servers in this category"):`No ${isAsleep?'asleep':'active'} server matches “${esc(raw)}”`,
       elsewhere?`${plural(elsewhere,'server')} under ${isAsleep?'Active':'Asleep'} ${elsewhere===1?'does':'do'}.`:'Search looks at the name and the category of your servers. The Library has thousands more.',
       elsewhere?`<button type="button" class="btn" onclick="setServerTab('${isAsleep?'active':'asleep'}')">Show ${isAsleep?'active':'asleep'}</button>`:`<button type="button" class="btn" onclick="switchView('library')">Open the Library</button>`);
   }else if(!servers.length){
@@ -1795,6 +1812,20 @@ function receivesHtml(status,wired){
     +`<p>“Written” means McpHub wrote it where the tool's documentation says it reads. McpHub cannot see what a tool actually loaded.${typeof status.session_note==='string'?' '+esc(status.session_note):''}</p>`
     +`<ul class="receives">${listed.map(t=>`<li><h3>${esc(t.name)}</h3><dl>${toolContents(t).map(receiveRow).join('')}</dl></li>`).join('')}</ul></details>`;
 }
+function contextReport(status,wired){
+  const states={documented:labelForLocale("Écrit","Written"),unconfirmed:labelForLocale("Lecture incertaine","May not be read"),unsupported:labelForLocale("Non pris en charge","Unsupported"),not_written:labelForLocale("Non écrit","Not written"),empty:labelForLocale("Aucun contenu","Empty")};
+  const names={rules:labelForLocale("Règles","Rules"),skills:'Skills',plugins:'Plugins',enforced:labelForLocale("Restrictions","Restrictions"),subagents:labelForLocale("Sous-agents","Subagents")};
+  const rows=wired.map(t=>`<li><strong>${esc(t.name)}</strong><p>${toolContents(t).map(c=>esc(names[c.kind])+' · '+esc(states[c.state])).join(' / ')}</p></li>`).join('');
+  const hooks=(status.hook_inventory||[]).map(h=>{
+    const d=h.summary;
+    return `<li>${esc(h.plugin)}${h.variant==='cursor'?' (Cursor)':''} · ${d.unreadable?labelForLocale("Fichier illisible","Unreadable file"):count(d.before)+labelForLocale(" avant utilisation d’un outil, "," before tool use, ")+count(d.other)+labelForLocale(" sur d’autres événements"," on other events")}</li>`;
+  }).join('');
+  return `<details><summary>${labelForLocale("Contexte et garde-fous","Context and guardrails")}</summary><ul>${rows}</ul>
+    <p>${labelForLocale("Pour chercher un skill absent de la liste locale, utilisez <code>mcphub_search</code> avec le serveur <code>mcphub</code>. Lisez ensuite le résultat avec <code>skill_read</code>.","Find a missing local skill with <code>mcphub_search</code> on server <code>mcphub</code>. Read the match with <code>skill_read</code>.")}</p>
+    <strong>${labelForLocale("Garde-fous et automatismes déclarés par les plugins","Plugin guardrails and automation")}</strong>
+    <ul>${hooks||labelForLocale("<li>Aucune déclaration détectée</li>","<li>No declarations found</li>")}</ul>
+    <p>${labelForLocale("Chaque application décide quels automatismes elle autorise. McpHub ne peut confirmer ni leur exécution ni la lecture des règles. Dans Codex, vérifiez les autorisations avec <code>/hooks</code>.","Each app controls which hooks can run. McpHub cannot confirm execution or whether rules were read. Check Codex approvals with <code>/hooks</code>.")}</p></details>`;
+}
 function agentsToolsHtml(status){
   const tools=agentTools(status),wired=tools.filter(t=>t.wired),found=tools.filter(t=>!t.wired&&t.detected),others=tools.filter(t=>!t.wired&&!t.detected);
   if(toolPending&&!wired.some(t=>t.id===toolPending))toolPending=null;
@@ -1803,6 +1834,7 @@ function agentsToolsHtml(status){
     +wired.map(agentToolPill).join('')
     +(found.length?'<span class="muted">Found on this machine</span>'+found.map(agentToolPill).join(''):'')
     +`<span class="by">Folder <span class="mono">${esc(status.agents_dir)}</span></span>`
+    +contextReport(status,wired)
     +receivesHtml(status,wired)
     +(typeof status.on_demand_note==='string'?`<details${onDemandOpen?' open':''} ontoggle="onDemandOpen=this.open"><summary>Apps without a skills folder (Claude desktop app)</summary><p>${esc(status.on_demand_note)}</p></details>`:'')
     +(asked?`<div class="confirm" role="alert" data-tool="${esc(asked.id)}" data-name="${esc(asked.name)}"><span>Disconnect <b>${esc(asked.name)}</b>? McpHub removes what it added there: your rules, the links to your skills, the plugins it installed and the enforced settings it wrote. Your agents folder keeps everything, and McpHub leaves alone what it did not write in ${esc(asked.name)}, a link you had made yourself included.</span><button type="button" class="btn" onclick="toolDisconnectCancel(this)">Keep connected</button><button type="button" class="btn btn-danger solid" onclick="toolDisconnect(this)">Disconnect</button></div>`:'')
@@ -1927,6 +1959,7 @@ function renderSkills(){
   const startupAll=sortable?`, about ${count(pool.reduce((sum,x)=>sum+(agentStartupTokens(x)||0),0))} estimated tokens at the start of every conversation`:'';
   document.getElementById('skill-count').textContent=!pool.length||skillKind==='rule'?'':shown.length===pool.length?plural(pool.length,text.one)+startupAll:`${count(shown.length)} of ${count(pool.length)} ${text.many}`;
   if(shown.length)list.innerHTML=groupRows(skillKind,shown,skillRow);
+  else if(pool.length&&filters[skillKind]!==undefined&&filters[skillKind]!=='*')list.innerHTML=emptyState(labelForLocale('Aucun résultat dans cette catégorie','No matches in this category'),'','<button class="btn" onclick="skillClear()">'+labelForLocale('Effacer les filtres','Clear filters')+'</button>');
   else if(pool.length)list.innerHTML=emptyState(raw?`No ${text.one} matches “${esc(raw)}”${filtered?' with this origin':''}`:`No ${text.one} with this origin`,'Search looks at names and descriptions.','<button type="button" class="btn" onclick="skillClear()">Clear search and filters</button>');
   else if(skillKind==='skill')list.innerHTML=emptyState('No skill yet',`Write one in <code>${dir}/skills/&lt;name&gt;/SKILL.md</code>, or add one that someone else wrote from its Git repository. Sync now then connects it to your tools.`,'<button type="button" class="btn btn-primary" aria-haspopup="dialog" onclick="skillAddOpen()">Add a skill</button>');
   else if(skillKind==='rule')list.innerHTML=emptyState('No rules file yet',`Write what every agent should always follow in <code>${dir}/rules/AGENTS.md</code>. Sync now then connects it to your tools.`);

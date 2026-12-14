@@ -345,6 +345,71 @@ fn third_party(agents: &Path, updates: &auto_update::Settings) -> Vec<Value> {
     out
 }
 
+/// Report declarations only. Never return commands, matchers or arguments.
+/// A declaration does not imply client approval or successful execution.
+fn hook_summary(path: &Path) -> Option<Value> {
+    use std::io::Read;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some(json!({"unreadable":true})),
+    };
+    let Ok(data) = serde_json::from_reader::<_, Value>(file.take(256 * 1024)) else {
+        return Some(json!({"unreadable":true}));
+    };
+    let Some(events) = data["hooks"].as_object() else {
+        return Some(json!({"unreadable":true}));
+    };
+    let mut before = 0;
+    let mut other = 0;
+    for (event, entries) in events {
+        let Some(rows) = entries.as_array() else {
+            return Some(json!({"unreadable":true}));
+        };
+        let count: usize = rows
+            .iter()
+            .map(|r| r["hooks"].as_array().map_or(1, Vec::len))
+            .sum();
+        if event.eq_ignore_ascii_case("PreToolUse") {
+            before += count
+        } else {
+            other += count
+        }
+    }
+    Some(json!({"before":before,"other":other}))
+}
+
+fn hook_inventory(agents: &Path) -> Vec<Value> {
+    let mut result = Vec::new();
+    for plugin in plugins::list(&agents.join("plugins")) {
+        for (variant, path) in [
+            ("plugin", plugin.dir.join("hooks/hooks.json")),
+            ("cursor", plugin.dir.join("cursor/hooks.json")),
+        ] {
+            if let Some(summary) = hook_summary(&path) {
+                result.push(json!({"plugin":plugin.name,"variant":variant,"summary":summary}));
+            }
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+#[test]
+fn hook_counts_are_redacted() {
+    let path = std::env::temp_dir().join(format!("mcphub-hooks-{}.json", std::process::id()));
+    std::fs::write(
+        &path,
+        r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":"private"},{}]}],"Stop":[{}]}}"#,
+    )
+    .unwrap();
+    assert_eq!(hook_summary(&path), Some(json!({"before":2,"other":1})));
+    std::fs::write(&path, "{").unwrap();
+    assert_eq!(hook_summary(&path), Some(json!({"unreadable":true})));
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(hook_summary(&path), None);
+}
+
 /// L'état du dossier des agents : outils connus (branchés ou non, détectés ou non), réglages et état des mises à jour
 /// automatiques, dernier compte rendu, éléments de tiers, dernières erreurs de
 /// synchronisation. Ne fait que lire.
@@ -382,6 +447,7 @@ pub fn status() -> Result<Value, String> {
         })
     });
     Ok(json!({
+        "hook_inventory":hook_inventory(&agents),
         "agents_dir": agents.display().to_string(),
         "exists": agents.is_dir(),
         "set_up": set_up,

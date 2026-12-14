@@ -320,10 +320,23 @@ fn request(
 ) -> (u16, Value) {
     let revision = if method == "PUT" && path == "/api/settings" {
         let (_, v) = request(port, "GET", "/api/settings/view", auth, None);
-        format!("X-Config-Revision: {}\r\n", v["revision"].as_str().unwrap())
+        Some(v["revision"].as_str().unwrap().to_string())
     } else {
-        String::new()
+        None
     };
+    request_version(port, method, path, auth, body, revision.as_deref())
+}
+fn request_version(
+    port: u16,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    body: Option<&Value>,
+    revision: Option<&str>,
+) -> (u16, Value) {
+    let revision = revision
+        .map(|v| format!("X-Config-Revision: {v}\r\n"))
+        .unwrap_or_default();
     let body = body.map(Value::to_string).unwrap_or_default();
     let auth = auth
         .map(|token| format!("Authorization: Bearer {}\r\n", token))
@@ -789,6 +802,59 @@ fn les_ecritures_sont_reservees_a_la_page() {
             audit
         );
     }
+}
+
+#[test]
+fn stale_category_edit_is_rejected_and_sync_preserves_assignments() {
+    let mut sandbox = fixture("categories");
+    sandbox.serve();
+    let (_, loaded) = sandbox.get("/api/servers");
+    let edit = |method, path, rev: &Value, body: Value| {
+        request_version(
+            sandbox.port,
+            method,
+            path,
+            Some(&sandbox.session),
+            Some(&body),
+            rev["revision"].as_str(),
+        )
+    };
+    assert_eq!(
+        edit(
+            "PUT",
+            "/api/settings",
+            &loaded,
+            json!({"skillCategories":{"demo:one":"code","other:one":"web"}})
+        )
+        .0,
+        200
+    );
+    assert_eq!(
+        edit(
+            "PUT",
+            "/api/settings",
+            &loaded,
+            json!({"skillCategories":{"demo:one":"design"}})
+        )
+        .0,
+        409
+    );
+    assert_eq!(sandbox.page("POST", "/api/agents/sync", json!({})).0, 200);
+    let (_, now) = sandbox.get("/api/settings/view");
+    assert_eq!(now["skillCategories"]["demo:one"], "code");
+    let (status, result) = edit(
+        "POST",
+        "/api/categories/transfer",
+        &now,
+        json!({"old":"code","new":"design"}),
+    );
+    assert_eq!(status, 200, "{result}");
+    let (_, after) = sandbox.get("/api/settings/view");
+    assert_eq!(
+        after["skillCategories"],
+        json!({"demo:one":"design","other:one":"web"})
+    );
+    assert_eq!(after["categories"].as_array().unwrap().len(), 5);
 }
 
 #[test]

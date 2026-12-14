@@ -406,16 +406,55 @@ pub fn search_entry(skill: &AgentSkill) -> Value {
 /// conversation ce que l'annonce évite). Rien quand il n'y a aucun skill. Le client McpHub
 /// écrit la même ligne pour l'application qui le lance (`skillsNotice` de `client/skills.js`).
 pub fn notice(root: &Path) -> Option<String> {
-    let count = list(root).len();
-    (count > 0).then(|| {
-        format!(
-            "The user has {} agent skill{} (playbooks) this app does not load by itself. List them: mcphub_call server \"mcphub\", tool \"{}\". Before a task one of them covers, read it: tool \"{}\", arguments {{\"name\":\"<skill>\"}}.",
-            count,
-            if count == 1 { "" } else { "s" },
-            LIST_TOOL,
-            READ_TOOL
-        )
-    })
+    discovery_notice(list(root).len())
+}
+
+pub fn discovery_notice(count: usize) -> Option<String> {
+    let plural = if count == 1 { "" } else { "s" };
+    (count>0).then(||format!("The user has {count} agent skill{plural} (playbooks) this app may need. Find by task with mcphub_search, then mcphub_call server \"mcphub\", tool \"skill_read\", arguments {{\"name\":\"<skill>\"}} before use. For the full list use skills_list."))
+}
+
+/// Use the last synchronization report. Never open individual skill bodies
+/// or inject text from a third-party skill into startup instructions.
+pub fn local_notice(root: &Path, client: &str) -> Option<String> {
+    let tool = super::coverage::tool_of_client(client)?;
+    let target = match tool {
+        "claude" => "claude_code",
+        "cursor" => "cursor",
+        other => other,
+    };
+    let mut hints = Vec::new();
+    if matches!(tool, "cursor" | "codex") && root.join("rules/AGENTS.md").is_file() {
+        hints.push(
+            "If shared rules are only referenced, read the local AGENTS.md import before editing.",
+        );
+    }
+    let catalog = root.join("catalog.json");
+    if std::fs::metadata(&catalog).is_ok_and(|m| m.len() <= 4 * 1024 * 1024) {
+        if let Some(data) = std::fs::read(catalog)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        {
+            let missing = data["items"].as_array().is_some_and(|items| {
+                items.iter().any(|i| {
+                    i["type"] == "skill"
+                        && i["origin"] != "external"
+                        && i["targets"][target] == false
+                })
+            });
+            if missing
+                || (tool == "codex"
+                    && data["items"].as_array().is_some_and(|items| {
+                        items
+                            .iter()
+                            .any(|i| i["type"] == "skill" && i["targets"].get(target).is_none())
+                    }))
+            {
+                hints.push("For missing local skills use mcphub_search with server \"mcphub\" and the task, then skill_read.");
+            }
+        }
+    }
+    (!hints.is_empty()).then(|| hints.join(" "))
 }
 
 #[cfg(test)]
@@ -710,6 +749,23 @@ mod tests {
         assert!(found.iter().all(|e| e["server"] == "mcphub"));
         assert_eq!(search_entries("user playbooks").len(), 2);
         assert!(search_entries("list invoices").is_empty());
+    }
+
+    #[test]
+    fn local_hints_follow_delivery_without_exposing_content() {
+        let root = fixture();
+        let path = root.path();
+        write(
+            &path.join("catalog.json"),
+            r#"{"items":[{"name":"test-hidden","type":"skill","targets":{"cursor":false,"claude_code":true}}]}"#,
+        );
+        assert!(local_notice(path, "claude-code").is_none());
+        let hint = local_notice(path, "cursor").unwrap();
+        assert!(hint.contains("mcphub_search") && !hint.contains("test-hidden"));
+        write(&path.join("rules/AGENTS.md"), "private rule");
+        let hint = local_notice(path, "codex").unwrap();
+        assert!(hint.contains("AGENTS.md") && !hint.contains("private rule"));
+        assert!(local_notice(path, "unknown").is_none());
     }
 
     #[test]

@@ -43,23 +43,7 @@ const FINGERPRINT_ENTRY_LIMIT: usize = 20_000;
 
 /// Tool whose description carries the skill notice for apps that do not load skills on disk.
 pub const SKILLS_TOOL_NAME: &str = "mcphub_call";
-pub const SKILLS_TOOL_NOTE: &str = " Also serves the user's agent skills (playbooks, how-tos) this app does not load: server \"mcphub\", tool \"skills_list\" lists them, tool \"skill_read\" with arguments {\"name\":\"<skill>\"} reads one before a task it covers.";
-
-/// Matches `clientTools` in `client/skills.js` and `tool_of_client` in `src/agents/coverage.rs`.
-const CLIENT_TOOLS: [(&str, &str); 12] = [
-    ("claude-code", "claude"),
-    ("cursor", "cursor"),
-    ("codex", "codex"),
-    ("gemini", "gemini"),
-    ("visual studio code", "copilot"),
-    ("vscode", "copilot"),
-    ("copilot", "copilot"),
-    ("windsurf", "windsurf"),
-    ("devin", "windsurf"),
-    ("opencode", "opencode"),
-    ("cline", "cline"),
-    ("roo", "roo"),
-];
+pub const SKILLS_TOOL_NOTE: &str = " Find playbooks by task with mcphub_search. Read a match on server \"mcphub\" with skill_read {\"name\":\"<skill>\"}. Use skills_list for the full catalog.";
 
 pub type LogFn = Arc<dyn Fn(&str) + Send + Sync>;
 pub type OnChangedFn = Arc<dyn Fn() + Send + Sync>;
@@ -263,31 +247,21 @@ fn count_skills(agents_directory: &Path) -> usize {
     count
 }
 
-fn skills_to_announce(agents_directory: &Path, client: Option<&str>) -> usize {
-    let name = client.unwrap_or("").trim().to_ascii_lowercase();
-    if let Some((_, tool)) = CLIENT_TOOLS.iter().find(|(word, _)| name.contains(word)) {
-        if wired_tools(agents_directory).iter().any(|t| t == tool) {
-            return 0;
-        }
-    }
-    count_skills(agents_directory)
+fn local_client(dir: &Path, client: Option<&str>) -> bool {
+    mcp_hub::agents::coverage::tool_of_client(client.unwrap_or_default())
+        .is_some_and(|tool| wired_tools(dir).iter().any(|t| t == tool))
 }
 
-/// Announcement line for apps that do not read agent skills from disk (e.g. Claude Desktop).
 pub fn skills_notice(agents_directory: &Path, client: Option<&str>) -> Option<String> {
-    let count = skills_to_announce(agents_directory, client);
-    if count == 0 {
-        return None;
+    if local_client(agents_directory, client) {
+        return mcp_hub::agents::skills::local_notice(agents_directory, client.unwrap_or_default());
     }
-    let plural = if count == 1 { "" } else { "s" };
-    Some(format!(
-        "The user has {count} agent skill{plural} (playbooks) this app does not load by itself. List them: mcphub_call server \"mcphub\", tool \"skills_list\". Before a task one of them covers, read it: tool \"skill_read\", arguments {{\"name\":\"<skill>\"}}."
-    ))
+    mcp_hub::agents::skills::discovery_notice(count_skills(agents_directory))
 }
 
 /// Append `SKILLS_TOOL_NOTE` to `mcphub_call` when the calling app does not read skills on disk.
 pub fn announce_skills_in_tools(tools: &mut [Tool], agents_directory: &Path, client: Option<&str>) {
-    if skills_to_announce(agents_directory, client) == 0 {
+    if local_client(agents_directory, client) || count_skills(agents_directory) == 0 {
         return;
     }
     for tool in tools.iter_mut() {
@@ -1852,7 +1826,7 @@ mod tests {
     // folder that suite builds (3 skills once the shadowed one is counted once).
     #[test]
     fn skills_notice_and_tool_note_match_client_test_offline_js() {
-        const NOTICE: &str = "The user has 3 agent skills (playbooks) this app does not load by itself. List them: mcphub_call server \"mcphub\", tool \"skills_list\". Before a task one of them covers, read it: tool \"skill_read\", arguments {\"name\":\"<skill>\"}.";
+        const NOTICE: &str = "The user has 3 agent skills (playbooks) this app may need. Find by task with mcphub_search, then mcphub_call server \"mcphub\", tool \"skill_read\", arguments {\"name\":\"<skill>\"} before use. For the full list use skills_list.";
         const CALL_DESCRIPTION: &str = "Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the tool's signature. For a list result, pass fields and max_rows to keep it small.";
 
         let root = temp_dir("notice");
@@ -1895,7 +1869,7 @@ mod tests {
 
         assert_eq!(
             SKILLS_TOOL_NOTE,
-            " Also serves the user's agent skills (playbooks, how-tos) this app does not load: server \"mcphub\", tool \"skills_list\" lists them, tool \"skill_read\" with arguments {\"name\":\"<skill>\"} reads one before a task it covers."
+            " Find playbooks by task with mcphub_search. Read a match on server \"mcphub\" with skill_read {\"name\":\"<skill>\"}. Use skills_list for the full catalog."
         );
         let schema = Arc::new(serde_json::Map::new());
         let plain_tools = vec![

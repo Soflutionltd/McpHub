@@ -1730,8 +1730,15 @@ impl ProxyServer {
     /// son disque, il n'y en a aucun, ou son profil ou une règle lui refuse de les lire.
     async fn skills_notice(&self, client: &str) -> Option<String> {
         use mcp_hub::agents::skills::{notice, LIST_TOOL, READ_TOOL};
-        self.skills_served_to(client, &[LIST_TOOL, READ_TOOL], notice)
-            .await
+        let caller = client.to_owned();
+        self.skills_served_to(client, &[LIST_TOOL, READ_TOOL], move |root, local| {
+            if local {
+                mcp_hub::agents::skills::local_notice(root, &caller)
+            } else {
+                notice(root)
+            }
+        })
+        .await
     }
 
     /// Ce que `read` tire du dossier des agents pour un client (`clientInfo.name`) à qui le hub
@@ -1741,7 +1748,7 @@ impl ProxyServer {
         &self,
         client: &str,
         tools: &[&str],
-        read: impl FnOnce(&std::path::Path) -> Option<T> + Send + 'static,
+        read: impl FnOnce(&std::path::Path, bool) -> Option<T> + Send + 'static,
     ) -> Option<T> {
         let profile = current_profile();
         let permissions = self.config.lock().await.permissions.clone();
@@ -1756,10 +1763,8 @@ impl ProxyServer {
         }
         let client = client.to_string();
         tokio::task::spawn_blocking(move || {
-            if mcp_hub::agents::sync::client_reads_skills_on_disk(&client) {
-                return None;
-            }
-            read(&mcp_hub::agents::layout::agents_dir()?)
+            let local = mcp_hub::agents::sync::client_reads_skills_on_disk(&client);
+            read(&mcp_hub::agents::layout::agents_dir()?, local)
         })
         .await
         .ok()
@@ -2531,7 +2536,11 @@ impl ProxyServer {
             return Vec::new();
         }
         let query = query.to_string();
-        self.skills_served_to(client, &[skills::READ_TOOL], move |root| {
+        let targeted = server_filter.is_some();
+        self.skills_served_to(client, &[skills::READ_TOOL], move |root, local| {
+            if local && !targeted {
+                return None;
+            }
             let found = skills::list(root);
             let documents: Vec<(String, String)> = found
                 .iter()
