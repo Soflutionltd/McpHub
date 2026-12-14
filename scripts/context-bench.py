@@ -112,4 +112,4 @@ for n in range(40 if args.startup_only else 7):
 for b, result in samples.items():
     for key, values in result.items():
         print(b.name, key, len(values), round(statistics.median(values), 4),
-              round(sorted(values)[int(.95 * len(values))], 4))
+              round(sorted(values)[(95 * len(values) - 1) // 100], 4))
