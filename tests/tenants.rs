@@ -1932,6 +1932,67 @@ fn write_searchable_skills(fx: &Fixture) {
 }
 
 #[test]
+fn dashboard_categories_scope_tools_and_skills() {
+    let fx = Fixture::new("category-search");
+    write_searchable_skills(&fx);
+    let path = fx.hub.join("config.json");
+    let mut config = read_json(&path);
+    config["servers"]["svc"]["category"] = json!("design");
+    config["settings"]["skillCategories"] = json!({"demo:demo":"design","audit":"system"});
+    std::fs::write(&path, config.to_string()).unwrap();
+    let mut hub = fx.start();
+    let context = json!({"session":"window","client":"codex"});
+    let all = search_results(&mut hub, "category:design", context.clone());
+    assert_eq!(skills_found(&all), ["demo:demo"]);
+    assert!(all.iter().any(|r| r["server"] == "svc"), "{all:?}");
+    assert!(search_results(&mut hub, "category:design deploy", context.clone()).is_empty());
+    let (listed, err) = hub_tool_json(&hub_tool(
+        &mut hub,
+        "skills_list",
+        json!({"category":"design"}),
+        None,
+    ));
+    assert!(!err, "{listed}");
+    assert_eq!(listed["count"], 1);
+    assert_eq!(listed["skills"][0]["name"], "demo:demo");
+    let page=hub.request("tools/call",json!({"name":"mcphub_search","arguments":{"query":"category:design","offset":1,"top_k":1}}));
+    let p: Value =
+        serde_json::from_str(page["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p["results"][0], all[1]);
+    let restricted = hub.request(
+        "tools/call",
+        json!({
+        "name":"mcphub_search","arguments":{"query":"category:design","top_k":1,
+        "_mcphub_context":{"category_scope":{"allow":["mcphub"],"deny":["svc"]}}}
+        }),
+    );
+    let p: Value =
+        serde_json::from_str(restricted["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(p["results"][0]["arguments"]["name"], "demo:demo");
+    assert_eq!(p["total_servers"], 0);
+    assert_eq!(p["pagination"]["has_more"], false);
+    config["settings"]["skillCategories"]["demo:demo"] = json!("system");
+    std::fs::write(&path, config.to_string()).unwrap();
+    assert!(skills_found(&search_results(
+        &mut hub,
+        "category:design",
+        context.clone()
+    ))
+    .is_empty());
+    assert!(
+        skills_found(&search_results(&mut hub, "category:system", context))
+            .contains(&"demo:demo".into())
+    );
+    let bad = hub.request(
+        "tools/call",
+        json!({"name":"mcphub_search","arguments":{"query":"category:missing"}}),
+    );
+    assert!(bad.get("error").is_some(), "{bad}");
+    let tenant=hub.request("tools/call",json!({"name":"mcphub_search","arguments":{"query":"category:*","_mcphub_context":{"working_dir":fx.acme}}}));
+    assert!(tenant.get("error").is_some(), "{tenant}");
+    hub.finish();
+}
+#[test]
 fn la_recherche_trouve_un_skill_par_son_nom_et_sa_description() {
     let fx = Fixture::new("skills-search");
     write_searchable_skills(&fx);

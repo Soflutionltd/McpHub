@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 /// Longueur maximale d'une description rendue à la page, en caractères.
 const DESCRIPTION_MAX: usize = 320;
 /// Un front matter tient dans les premiers kilo-octets : inutile de lire un fichier entier.
-const FRONT_MATTER_MAX: u64 = 16 * 1024;
+pub(crate) const FRONT_MATTER_MAX: u64 = 16 * 1024;
 
 /// Dossier `agents` (voir `agents/layout.rs` pour son emplacement).
 pub use mcp_hub::agents::agents_dir;
@@ -136,14 +136,10 @@ pub fn catalog(agents: &Path, home: Option<&Path>) -> Result<Value, String> {
                 let head = String::from_utf8_lossy(&bytes);
                 description = front_matter_description(&head);
                 let field = mcp_hub::agents::skills::frontmatter_field;
-                let info = format!(
-                    "{} {}",
-                    item["origin"].as_str().unwrap_or_default(),
-                    field(&head, "description").unwrap_or_default()
-                );
-                item["suggestion"] = json!(crate::categories::suggestion(
+                item["suggestion"] = json!(crate::categories::skill_suggestion(
                     item["name"].as_str().unwrap_or_default(),
-                    &info
+                    item["origin"].as_str().unwrap_or_default(),
+                    &field(&head, "description").unwrap_or_default()
                 ));
                 item["frontCategory"] = json!(field(&head, "category"));
             }

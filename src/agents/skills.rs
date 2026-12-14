@@ -118,8 +118,16 @@ pub fn body(text: &str) -> &str {
     text
 }
 
-fn read_skill(dir: &Path, name: String, origin: String) -> Option<AgentSkill> {
+fn read_skill(
+    dir: &Path,
+    name: String,
+    origin: String,
+    keep: &mut impl FnMut(&str, &str, &str) -> bool,
+) -> Option<AgentSkill> {
     let text = std::fs::read_to_string(dir.join("SKILL.md")).ok()?;
+    if !keep(&name, &origin, &text) {
+        return None;
+    }
     let description = frontmatter_field(&text, "description");
     Some(AgentSkill {
         name,
@@ -132,6 +140,10 @@ fn read_skill(dir: &Path, name: String, origin: String) -> Option<AgentSkill> {
 /// Tous les skills du dossier des agents : perso d'abord, puis vendor, puis plugins.
 /// Un skill de `vendor/` qui porte le nom d'un skill perso est laissé de côté.
 pub fn list(root: &Path) -> Vec<AgentSkill> {
+    list_filtered(root, |_, _, _| true)
+}
+pub fn list_filtered(root: &Path, keep: impl Fn(&str, &str, &str) -> bool) -> Vec<AgentSkill> {
+    let mut seen = std::collections::HashSet::new();
     let mut skills: Vec<AgentSkill> = Vec::new();
     for (folder, origin) in [("skills", "perso"), ("vendor", "vendor")] {
         for dir in sorted_dirs(&root.join(folder)) {
@@ -140,16 +152,19 @@ pub fn list(root: &Path) -> Vec<AgentSkill> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            if skills.iter().any(|s| s.name == name) {
+            if seen.contains(&name) {
                 continue;
             }
-            if let Some(skill) = read_skill(&dir, name, origin.to_string()) {
+            if let Some(skill) = read_skill(&dir, name, origin.to_string(), &mut |n, o, text| {
+                seen.insert(n.to_string());
+                keep(n, o, text)
+            }) {
                 skills.push(skill);
             }
         }
     }
     for (name, origin, dir) in plugin_dirs(root) {
-        if let Some(skill) = read_skill(&dir, name, origin) {
+        if let Some(skill) = read_skill(&dir, name, origin, &mut |n, o, text| keep(n, o, text)) {
             skills.push(skill);
         }
     }
@@ -267,7 +282,9 @@ pub(crate) fn read_skill_file(dir: &Path, file: &str) -> Result<String, String> 
 }
 
 pub fn list_json(root: &Path) -> Value {
-    let skills = list(root);
+    list_rows(&list(root))
+}
+fn list_rows(skills: &[AgentSkill]) -> Value {
     json!({
         "count": skills.len(),
         "skills": skills.iter().map(|s| json!({
@@ -329,6 +346,11 @@ pub fn is_skill_tool(tool: &str) -> bool {
     matches!(tool, LIST_TOOL | READ_TOOL)
 }
 
+pub fn list_reply(skills: &[AgentSkill]) -> Value {
+    let mut listed = list_rows(skills);
+    listed["next"]=json!(format!("mcphub_call server=mcphub tool={} arguments={{\"name\": \"<skill>\"}} before a task the skill covers.",READ_TOOL));
+    listed
+}
 /// `skills_list` et `skill_read` sur le dossier des agents `root`.
 pub fn call(root: &Path, tool: &str, arguments: &Value) -> Result<Value, String> {
     let text = |key: &str| {
@@ -339,14 +361,7 @@ pub fn call(root: &Path, tool: &str, arguments: &Value) -> Result<Value, String>
             .filter(|v| !v.is_empty())
     };
     match tool {
-        LIST_TOOL => {
-            let mut listed = list_json(root);
-            listed["next"] = json!(format!(
-                "mcphub_call server=mcphub tool={} arguments={{\"name\": \"<skill>\"}} before a task the skill covers.",
-                READ_TOOL
-            ));
-            Ok(listed)
-        }
+        LIST_TOOL => Ok(list_reply(&list(root))),
         READ_TOOL => {
             let name = text("name").ok_or_else(|| {
                 format!(

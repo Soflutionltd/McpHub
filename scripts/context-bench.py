@@ -18,6 +18,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("fixture", type=Path)
 parser.add_argument("binaries", type=Path, nargs="+")
 parser.add_argument("--wired", action="store_true")
+parser.add_argument("--categories", action="store_true",
+                    help="Compare schemas and ordinary category words, then test category filters on the last binary")
 modes = parser.add_mutually_exclusive_group()
 modes.add_argument("--startup-only", action="store_true")
 modes.add_argument("--paired", action="store_true")
@@ -117,6 +119,86 @@ def measure(binary, agent, i, j, q):
         raise ValueError(f"{binary} response drift for {q}")
     if not i and len(samples[binary]["startup"]) == 1:
         print(binary.name, j, len(raw), len(ids), digest[:12], flush=True)
+
+
+def measure_categories():
+    queries = ["design", "code", "web", "business", "agents", "system"]
+    times = {b: [] for b in binaries}
+    membership = {}
+    changed_order = set()
+
+    def search(a, q, **kwargs):
+        result = a.rpc("tools/call", {"name": "mcphub_search", "arguments": {"query": q, **kwargs}})
+        return json.loads(result["content"][0]["text"])
+
+    with ExitStack() as stack:
+        agents = {}
+        for route in ("client", "stdio"):
+            sizes = []
+            for b in binaries:
+                root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+                if route == "stdio":
+                    a, _ = stack.enter_context(process(b, root))
+                    agents[b] = a
+                else:
+                    with socket.socket() as sock:
+                        sock.bind(("127.0.0.1", 0))
+                        a = Agent(route, 0, root, b, sock.getsockname()[1], prepare=prepare)
+                    stack.callback(a.close)
+                    a.rpc("initialize", engine["INIT"])
+                    a.process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+                    a.process.stdin.flush()
+                sizes.append(len(encode(a.rpc("tools/list", {}))))
+            print(route, "tools/list bytes", sizes, flush=True)
+            assert sizes[-1] <= sizes[0]
+        for i in range(22):
+            for j, q in enumerate(queries):
+                for b in binaries[::(-1 if (i+j) % 2 else 1)]:
+                    start = time.perf_counter_ns()
+                    data = search(agents[b], q)
+                    if i >= 2:
+                        times[b].append(engine["milliseconds"](start))
+                        ids = [(x["server"], x["tool"], x.get("arguments", {}).get("name", ""))
+                               for x in data["results"]]
+                        previous = membership.setdefault(q, ids)
+                        assert sorted(previous) == sorted(ids), q
+                        if previous != ids:
+                            changed_order.add(q)
+        print("words with different tie order", sorted(changed_order))
+        for b, measured in times.items():
+            print(b.name, "category words", len(measured), round(statistics.median(measured), 4))
+        a = agents[binaries[-1]]
+        groups = search(a, "category:*")["categories"]
+        assert [x["id"] for x in groups] == ["code", "design", "web", "business", "system", "agents"]
+        seen = set()
+        for item in groups:
+            key = item["id"]
+            q = "category:" + key
+            group = search(a, q)
+            assert group["category"] == key
+            servers = set(group["available_servers"])
+            assert all(x["server"] in servers | {"mcphub"} for x in group["results"])
+            result = a.rpc("tools/call", {"name": "mcphub_call", "arguments": {
+                "server": "mcphub", "tool": "skills_list", "arguments": {"category": key}, "raw": True}})
+            listed = json.loads(result["content"][0]["text"])
+            names = [s["name"] for s in listed["skills"]]
+            assert not seen.intersection(names)
+            seen.update(names)
+            page = []
+            while True:
+                data = search(a, q, server="mcphub", offset=len(page), top_k=50)
+                page.extend(row["arguments"]["name"] for row in data["results"])
+                if not data["pagination"]["has_more"]:
+                    break
+                assert data["results"] and len(page) <= len(names)
+            assert page == names
+            print(key, len(servers), len(names))
+        print("classified skills", len(seen))
+
+
+if args.categories:
+    measure_categories()
+    raise SystemExit(0)
 
 
 for n in range(40 if args.startup_only else (1 if args.paired else 7)):

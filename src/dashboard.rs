@@ -510,6 +510,84 @@ fn requested_profile(full_path: &str) -> Result<Option<String>, Vec<u8>> {
 
 // ─── API Handlers ────────────────────────────────────────────
 
+fn server_suggestion(name: &str, srv: &Value, tools: &[String]) -> Option<&'static str> {
+    let info = format!(
+        "{} {}",
+        srv["intent"].as_str().unwrap_or_default(),
+        tools.join(" ")
+    );
+    crate::categories::suggestion(name, &info)
+}
+
+type CategoryStamp = (PathBuf, CacheStamp, Option<CacheStamp>);
+static INDEX: Mutex<Option<(CategoryStamp, Arc<crate::categories::Index>)>> = Mutex::new(None);
+fn category_stamp() -> Option<CategoryStamp> {
+    let stamp = |path: &std::path::Path| {
+        let m = fs::metadata(path).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    };
+    let path = config_path();
+    stamp(&path).map(|s| (path, s, stamp(&cache_path())))
+}
+
+/// Ordinary keyword searches never wait on a cold category index.
+pub(crate) fn warm_categories() -> Option<Arc<crate::categories::Index>> {
+    let key = category_stamp()?;
+    let slot = INDEX.try_lock().ok()?;
+    if let Some((saved, index)) = slot.as_ref() {
+        if saved == &key {
+            return Some(index.clone());
+        }
+    }
+    drop(slot);
+    static REFRESH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::Ordering;
+    if !REFRESH.swap(true, Ordering::Relaxed) {
+        tokio::task::spawn_blocking(|| {
+            category_index();
+            REFRESH.store(false, Ordering::Relaxed);
+        });
+    }
+    None
+}
+
+/// Built on demand only. Cache assignments, never the source config or credentials.
+pub(crate) fn category_index() -> Option<Arc<crate::categories::Index>> {
+    let key = category_stamp();
+    let mut slot = INDEX.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((saved, index)) = slot.as_ref() {
+        if key.as_ref() == Some(saved) {
+            return Some(index.clone());
+        }
+    }
+    let config = read_config().ok()?;
+    let cache = read_cache_summary();
+    let mut index = crate::categories::Index::new(&config["settings"]);
+    for (name, srv) in config
+        .get("mcpServers")
+        .or_else(|| config.get("servers"))
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+    {
+        let tools = cache
+            .as_ref()
+            .and_then(|c| c.servers.get(name))
+            .map(|s| s.tool_names.as_slice())
+            .unwrap_or_default();
+        if let Some(id) = index.resolve(
+            srv["category"].as_str(),
+            None,
+            server_suggestion(name, srv, tools),
+        ) {
+            index.servers.insert(name.clone(), id.to_owned());
+        }
+    }
+    let index = Arc::new(index);
+    *slot = key.map(|k| (k, index.clone()));
+    Some(index)
+}
+
 fn handle_get_servers() -> Vec<u8> {
     let (config, revision) = match snapshot() {
         Ok(c) => c,
@@ -524,6 +602,7 @@ fn handle_get_servers() -> Vec<u8> {
         .unwrap_or_default();
 
     let mut result: Vec<Value> = Vec::new();
+    let groups = crate::categories::Index::new(&config["settings"]);
     let mut names: Vec<String> = servers_obj.keys().cloned().collect();
     names.sort();
     // Noms seulement : connexions OAuth et jetons présents dans le coffre de McpHub.
@@ -535,12 +614,7 @@ fn handle_get_servers() -> Vec<u8> {
         let cached = cache.as_ref().and_then(|c| c.servers.get(name));
         let tools: Vec<String> = cached.map(|c| c.tool_names.clone()).unwrap_or_default();
         let tool_count = tools.len();
-        let info = format!(
-            "{} {}",
-            srv["intent"].as_str().unwrap_or_default(),
-            tools.join(" ")
-        );
-        let suggestion = crate::categories::suggestion(name, &info);
+        let suggestion = server_suggestion(name, srv, &tools);
 
         let error_msg = cache
             .as_ref()
@@ -550,7 +624,7 @@ fn handle_get_servers() -> Vec<u8> {
 
         result.push(json!({
             "name": name,
-            "category":srv["category"],"suggestion":suggestion,
+            "category":srv["category"],"suggestion":suggestion,"resolvedCategory":groups.resolve(srv["category"].as_str(),None,suggestion),
             "command": srv.get("command").and_then(|v| v.as_str()).unwrap_or(""),
             "args": srv.get("args").unwrap_or(&json!([])),
             "env": srv.get("env").unwrap_or(&json!({})),
@@ -3184,7 +3258,18 @@ async fn route(
         ("GET", "/api/skills") => match crate::skills::agents_dir() {
             None => json_ok(json!({"available": false})),
             Some(dir) => match crate::skills::catalog(&dir, dirs::home_dir().as_deref()) {
-                Ok(catalog) => json_ok(catalog),
+                Ok(mut catalog) => {
+ if let Ok((config,revision))=snapshot(){
+ let groups=crate::categories::Index::new(&config["settings"]);
+ catalog["categoryRevision"]=json!(revision);
+ for item in catalog.get_mut("items").and_then(Value::as_array_mut).into_iter().flatten(){
+ if item["type"]=="skill"{
+ item["resolvedCategory"]=json!(groups.skill(item["name"].as_str().unwrap_or_default(),item["frontCategory"].as_str(),item["suggestion"].as_str()));
+ }
+ }
+ }
+ json_ok(catalog)
+ },
                 Err(e) => json_err(500, &e),
             },
         },

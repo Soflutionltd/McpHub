@@ -1,4 +1,4 @@
-//! Dashboard-only grouping. Array order is display order. A transfer keeps
+//! Shared dashboard and MCP search grouping. Array order is display order. A transfer keeps
 //! future automatic suggestions separate from explicit per-item choices.
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -74,7 +74,32 @@ fn family(name: &str) -> Option<&'static str> {
         "docix" | "stripe" | "revenuecat" | "lavillart" | "sociomator" | "tiktok-ads" | "x"
         | "courly" | "resend" | "ms365" | "producthunt" | "lightframe-recette" => Some("business"),
         "kilnshell" | "alto-pdf" | "aqara" | "localvault" => Some("system"),
-        "memorypilot" | "huggingface" => Some("agents"),
+        "memorypilot" | "huggingface" | "rename-chat" | "match-settings-to-the-task" => {
+            Some("agents")
+        }
+        "amplitude"
+        | "amplitude-eu"
+        | "apollo"
+        | "clay"
+        | "close"
+        | "crunchbase"
+        | "definite"
+        | "fireflies"
+        | "gong"
+        | "guru"
+        | "hex"
+        | "lusha"
+        | "monday"
+        | "otter-ai"
+        | "outreach"
+        | "zoominfo"
+        | "internal-comms"
+        | "pricing-strategy"
+        | "replica-entrepreneur" => Some("business"),
+        "shell" | "update-cli-config" => Some("system"),
+        "web-perf" => Some("web"),
+        "theme-factory" => Some("design"),
+        "split-to-prs" | "workers-best-practices" => Some("code"),
         _ => None,
     }
 }
@@ -82,9 +107,9 @@ const TERMS:[(&str,&str);6]=[
  ("agents","agents agent hook hooks garde-fous automatismes statusline create-skill loop pets esprit-critique english-first regles-detaillees memory llm prompt"),
  ("system","files filesystem file disk pdf docx xlsx pptx google-workspace installation-mac computer-use box egnyte microsoft-365 gogcli"),
  ("web","browser navigateur chrome built-in-browser deep-research veille concurrentielle crawl scrape search similarweb"),
- ("design","design impeccable charte hyperframes video vidéo image images figma recraft stitch animation motion"),
+ ("design","design gsap impeccable charte hyperframes video vidéo image images figma recraft stitch animation motion"),
  ("business","business docix facture factures blog morning lightframe sales legal customer-support data email calendar crm invoice payment salesforce slack notion hubspot asana intercom calendly zoom bigquery docusign"),
- ("code","code coding deploy deployment déploiement saas stores flutter review git github mcp xcode xcodemcp api typescript rust svelte build test database linear atlassian")];
+ ("code","code coding i18n dart kotlin deploy deployment déploiement saas stores flutter review git github mcp xcode xcodemcp api typescript rust svelte build test database linear atlassian")];
 fn guess(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
     let mut best = None;
@@ -142,6 +167,115 @@ pub fn suggestion(name: &str, info: &str) -> Option<&'static str> {
     cache.insert(key, id);
     id
 }
+/// Keep the same input for plugin skills on disk and in the dashboard catalog.
+pub fn skill_suggestion(name: &str, origin: &str, description: &str) -> Option<&'static str> {
+    let origin = if origin.starts_with("plugin:") {
+        "plugin"
+    } else {
+        origin
+    };
+    suggestion(name, &format!("{origin} {description}"))
+}
+
+#[derive(Default)]
+pub struct Index {
+    pub labels: Vec<(String, String)>,
+    transfers: std::collections::HashMap<String, String>,
+    manual: std::collections::HashMap<String, String>,
+    pub servers: std::collections::HashMap<String, String>,
+}
+impl Index {
+    pub fn new(settings: &Value) -> Self {
+        let mappings = |field: &str| {
+            settings[field]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_owned())))
+                .collect()
+        };
+        Self {
+            labels: groups(settings)
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|g| {
+                    Some((g["id"].as_str()?.to_owned(), g["name"].as_str()?.to_owned()))
+                })
+                .collect(),
+            transfers: mappings("categoryTransfers"),
+            manual: mappings("skillCategories"),
+            ..Default::default()
+        }
+    }
+    fn id(&self, key: &str) -> Option<&str> {
+        self.labels
+            .iter()
+            .find(|(id, _)| id == key)
+            .map(|(id, _)| id.as_str())
+    }
+    pub fn lookup(&self, key: &str) -> Option<&str> {
+        self.id(key).or_else(|| {
+            self.labels
+                .iter()
+                .find(|(_, name)| name == key)
+                .map(|(id, _)| id.as_str())
+        })
+    }
+    pub fn resolve(
+        &self,
+        choice: Option<&str>,
+        front: Option<&str>,
+        suggested: Option<&str>,
+    ) -> Option<&str> {
+        choice.and_then(|key| self.id(key)).or_else(|| {
+            [front, suggested].into_iter().flatten().find_map(|key| {
+                self.lookup(key)
+                    .or_else(|| self.transfers.get(key).and_then(|id| self.id(id)))
+            })
+        })
+    }
+    pub fn skill(&self, name: &str, front: Option<&str>, suggested: Option<&str>) -> Option<&str> {
+        self.resolve(self.manual.get(name).map(String::as_str), front, suggested)
+    }
+}
+
+#[derive(Clone)]
+pub struct Filter {
+    pub index: std::sync::Arc<Index>,
+    pub id: String,
+}
+impl Filter {
+    pub fn server(&self, name: &str) -> bool {
+        self.index.servers.get(name) == Some(&self.id)
+    }
+    pub fn skills(&self, root: &std::path::Path) -> Vec<mcp_hub::agents::skills::AgentSkill> {
+        use mcp_hub::agents::skills;
+        skills::list_filtered(root, |name, origin, text| {
+            let head = String::from_utf8_lossy(
+                &text.as_bytes()[..text.len().min(crate::skills::FRONT_MATTER_MAX as usize)],
+            );
+            let field = skills::frontmatter_field;
+            self.index.skill(
+                name,
+                field(&head, "category").as_deref(),
+                skill_suggestion(
+                    name,
+                    origin,
+                    &field(&head, "description").unwrap_or_default(),
+                ),
+            ) == Some(self.id.as_str())
+        })
+    }
+}
+pub fn split(query: &str) -> (Option<&str>, &str) {
+    let Some(rest) = query.trim_start().strip_prefix("category:") else {
+        return (None, query);
+    };
+    let (id, terms) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    (Some(id), terms.trim())
+}
+
 pub fn transfer(config: &mut Value, old: &str, new: &str) -> Result<(), String> {
     if config.get("settings").is_some_and(|s| !s.is_object()) {
         return Err("Invalid settings".into());
@@ -179,6 +313,35 @@ pub fn transfer(config: &mut Value, old: &str, new: &str) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_category_priority() {
+        let index = Index::new(
+            &json!({"skillCategories":{"p:s":"business"},"categoryTransfers":{"old":"system"}}),
+        );
+        assert_eq!(
+            index.skill("p:s", Some("Design"), Some("code")),
+            Some("business")
+        );
+        assert_eq!(
+            index.skill("s", Some("Design"), Some("code")),
+            Some("design")
+        );
+        assert_eq!(index.skill("s", Some("old"), None), Some("system"));
+        assert_eq!(index.skill("s", Some("bad"), Some("code")), Some("code"));
+        assert_eq!(split("category:design  photo"), (Some("design"), "photo"));
+        assert_eq!(split("category:code"), (Some("code"), ""));
+        assert_eq!(split("git"), (None, "git"));
+        for name in [
+            "zoominfo",
+            "dart-collect-coverage",
+            "gsap-utils",
+            "web-perf",
+            "shell",
+            "rename-chat",
+        ] {
+            assert!(suggestion(name, "").is_some());
+        }
+    }
     #[test]
     fn stable_groups() {
         assert_eq!(suggestion("navigateur-agent", ""), Some("web"));

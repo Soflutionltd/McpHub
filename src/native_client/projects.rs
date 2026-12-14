@@ -738,6 +738,27 @@ impl ProjectsState {
         Some(Value::Object(policy))
     }
 
+    /// Optional pre-pagination restriction. The response is still independently filtered.
+    pub fn category_scope(
+        &self,
+        cfg: Option<&ProjectConfig>,
+        working_dir: Option<&str>,
+        cwd: &str,
+    ) -> Value {
+        let allow = cfg.filter(|c| !self.allows_every_server(c)).map(|c| {
+            self.allowed_servers_of(c)
+                .iter()
+                .map(|name| server_key(name))
+                .collect::<Vec<_>>()
+        });
+        let deny: Vec<_> = self
+            .server_owners
+            .keys()
+            .filter(|name| !self.owner_allows(name, working_dir, cwd))
+            .collect();
+        serde_json::json!({"allow":allow,"deny":deny})
+    }
+
     /// Filters a `mcphub_search` JSON payload to only include servers visible in the current
     /// workspace/project.
     pub fn filter_search_result(

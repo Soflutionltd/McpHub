@@ -1200,6 +1200,7 @@ function manual(kind,x){
   return kind==='server'?x.category:settings[kind+'Categories']?.[x.name];
 }
 function groupId(kind,x){
+  if(Object.hasOwn(x,'resolvedCategory')&&(kind==='server'||(kind==='skill'&&skillCatalog?.categoryRevision===serverRevision)))return x.resolvedCategory||'';
   const valid=id=>groups.some(g=>g.id===id);
   const choice=manual(kind,x);
   if(valid(choice))return choice;

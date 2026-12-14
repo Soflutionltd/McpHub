@@ -10,8 +10,8 @@ if(out)fs.mkdirSync(out,{recursive:true});
  page.setDefaultTimeout(20000);
  const errors=[];
  page.on('pageerror',e=>errors.push(e.stack));
- const data={revision:'first',categories:[{id:'code',name:'Code'},{id:'design',name:'Design'},{id:'agents',name:'Agents et IA'}],settings:{skillCategories:{'one:alpha':'design'}},servers:[{name:'example',status:'cached',env:{},args:[],tools:2,toolNames:['build','test'],suggestion:'code'},{name:'unknown',env:{},args:[],tools:0,toolNames:[]},{name:'sleeper',disabled:true,env:{},args:[],tools:0,toolNames:[],suggestion:'design'}],totalTools:2};
- const catalog={available:true,items:[{type:'skill',origin:'plugin',name:'one:alpha',description:'A test plugin',frontCategory:'code'},{type:'skill',origin:'plugin',name:'two:alpha',description:'A second plugin',frontCategory:'code',suggestion:'design'},{type:'rule',name:'AGENTS.md',origin:'perso'}]};
+ const data={revision:'first',categories:[{id:'code',name:'Code'},{id:'design',name:'Design'},{id:'agents',name:'Agents et IA'}],settings:{skillCategories:{'one:alpha':'design'}},servers:[{name:'example',status:'cached',env:{},args:[],tools:2,toolNames:['build','test'],suggestion:'design',resolvedCategory:'code'},{name:'unknown',env:{},args:[],tools:0,toolNames:[]},{name:'sleeper',disabled:true,env:{},args:[],tools:0,toolNames:[],suggestion:'design'}],totalTools:2};
+ const catalog={available:true,categoryRevision:data.revision,items:[{type:'skill',origin:'plugin',name:'one:alpha',resolvedCategory:'design',description:'A test plugin',frontCategory:'code'},{type:'skill',origin:'plugin',name:'two:alpha',resolvedCategory:'code',description:'A second plugin',frontCategory:'code',suggestion:'design'},{type:'rule',name:'AGENTS.md',origin:'perso'}]};
  const status={agents_dir:'/example/agents',set_up:true,tools:[{id:'codex',name:'Codex',wired:true,contents:[{kind:'skills',state:'documented'}]}],hook_inventory:[{plugin:'demo',summary:{before:2,other:1}}]};
  let stale=false;
  await page.route('**/*',async r=>{
@@ -40,6 +40,7 @@ if(out)fs.mkdirSync(out,{recursive:true});
  await page.locator('#welcome-modal button').last().click();
  assert.equal(await page.locator('#server-groups label option').first().textContent(), (process.env.MCPHUB_TEST_LOCALE||'fr').startsWith('fr')?'Toutes':'All');
  await shot('servers','#server-grid');
+ assert.equal(await page.evaluate(()=>groupId('server',servers.find(x=>x.name==='example'))),'code');
  await page.locator('#server-groups label select').selectOption('design');
  assert.match(await page.locator('#server-grid').innerText(),/Aucun serveur actif|No active servers/);
  await page.locator('#server-grid button').click();

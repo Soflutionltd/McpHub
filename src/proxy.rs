@@ -1842,7 +1842,7 @@ impl ProxyServer {
         let mut tools = serde_json::json!([
             {
                 "name": "mcphub_search",
-                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default: a one-line signature per tool (`?` = optional); expand=true gives the full inputSchema. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke). A McpHub route guard blocks a call with no allowed path? server=mcphub tool=guardrails_list, then guardrail_set {target: <rule id>|server:<name>|trust:<name>|all|engine, mode: auto|ask|off|default}: a weaker mode waits for the owner's Touch ID or password.",
+                "description": "Search tools and skills first, then use `mcphub_call`. Query category:* lists groups; category:design filters. Compact signatures (? optional); expand=true for schemas. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke). A McpHub route guard blocks a call with no allowed path? server=mcphub tool=guardrails_list, then guardrail_set {target: <rule id>|server:<name>|trust:<name>|all|engine, mode: auto|ask|off|default}: a weaker mode waits for the owner's Touch ID or password.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -2075,6 +2075,68 @@ impl ProxyServer {
                     .await
             }
         };
+        let started = std::time::Instant::now();
+        let (category_key, query) = crate::categories::split(query);
+        let category = if let Some(key) = category_key {
+            if is_remote_call() || !matches!(ctx, Context::Hub) {
+                return JsonRpcResponse::error(
+                    id,
+                    -32602,
+                    "Dashboard categories are local to the hub owner.".into(),
+                );
+            }
+            let Some(index) = tokio::task::spawn_blocking(crate::dashboard::category_index)
+                .await
+                .ok()
+                .flatten()
+            else {
+                return JsonRpcResponse::error(
+                    id,
+                    -32603,
+                    "Cannot read dashboard categories.".into(),
+                );
+            };
+            if key == "*" {
+                let groups: Vec<_> = index
+                    .labels
+                    .iter()
+                    .map(|(id, name)| serde_json::json!({"id":id,"name":name}))
+                    .collect();
+                let body = serde_json::json!({"categories":groups,"results":[],"hint":"Use category:<id> followed by optional keywords. Set server=mcphub for skills only."});
+                return JsonRpcResponse::success(
+                    id,
+                    serde_json::json!({"content":[{"type":"text","text":body.to_string()}]}),
+                );
+            }
+            let Some(group) = index.lookup(key).map(str::to_owned) else {
+                return JsonRpcResponse::error(
+                    id,
+                    -32602,
+                    "Unknown category. Search category:* for IDs.".into(),
+                );
+            };
+            Some(crate::categories::Filter { index, id: group })
+        } else {
+            None
+        };
+        // A category word may break a tie, never remove an otherwise relevant hit.
+        let preferred = if category.is_none() && !is_remote_call() && matches!(ctx, Context::Hub) {
+            let hint = query.split_ascii_whitespace().find_map(|word| {
+                ["design", "business", "code", "web", "agents", "system"]
+                    .into_iter()
+                    .find(|id| id.eq_ignore_ascii_case(word))
+            });
+            if let Some(key) = hint {
+                crate::dashboard::warm_categories().and_then(|index| {
+                    let id = index.resolve(None, None, Some(key))?.to_owned();
+                    Some(crate::categories::Filter { index, id })
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let explicit_server_filter = args
             .get("server")
             .and_then(|v| v.as_str())
@@ -2094,7 +2156,6 @@ impl ProxyServer {
         let debug = args.get("debug").and_then(|v| v.as_bool()).unwrap_or(false);
 
         // Snapshot per-tool usage counts to boost frequently-used tools in BM25 ranking.
-        let started = std::time::Instant::now();
         let scope = crate::feedback::scope(
             origin.session.as_ref(),
             session_root(&origin).as_deref(),
@@ -2102,7 +2163,8 @@ impl ProxyServer {
             current_profile().as_deref(),
             crate::feedback::thread(&args),
         );
-        let fingerprint = crate::feedback::key((query.trim(), &explicit_server_filter, expand));
+        let fingerprint =
+            crate::feedback::key((query.trim(), &explicit_server_filter, expand, category_key));
         let (usage_boost, preferences) = {
             let m = self.metrics.lock().await;
             (
@@ -2128,14 +2190,15 @@ impl ProxyServer {
         let tenant_scoped = matches!(ctx, Context::Tenant(_));
         // Services connus pas encore connectés qui répondent à la demande : une ligne chacun,
         // sans leurs outils (compte McpHub seulement, un client ne connecte rien lui-même).
-        let connectable: Vec<serde_json::Value> = if tenant_scoped || query.trim().is_empty() {
-            Vec::new()
-        } else {
-            crate::catalog::suggestions(query, &self.configured_list().await)
-                .into_iter()
-                .map(crate::catalog::suggestion_json)
-                .collect()
-        };
+        let connectable: Vec<serde_json::Value> =
+            if category.is_some() || tenant_scoped || query.trim().is_empty() {
+                Vec::new()
+            } else {
+                crate::catalog::suggestions(query, &self.configured_list().await)
+                    .into_iter()
+                    .map(crate::catalog::suggestion_json)
+                    .collect()
+            };
         let open = self.tenants.open_servers();
         // Noms des secrets du coffre du tenant (jamais les valeurs) : un serveur à compte qu'il
         // n'a pas déclaré n'apparaît qu'une fois ses secrets déposés.
@@ -2150,7 +2213,22 @@ impl ProxyServer {
         all_server_names.retain(|s| crate::tenant::visible(&ctx, s, &open, &stored));
         // Les opérations internes qui servent les skills, quand la demande en parle : en tête
         // de la première page, hors pagination des outils indexés.
-        let skill_tools = if offset == 0 {
+        // Project constraints can only narrow the visible set. Apply them before pagination.
+        let mut include_skills = true;
+        if let Some(group) = &category {
+            let scope = &args["_mcphub_context"]["category_scope"];
+            let allows = |name: &str| {
+                let normalized = normalize_server_key(name);
+                let contains = |list: &Vec<serde_json::Value>| {
+                    list.iter().any(|n| n.as_str() == Some(normalized.as_str()))
+                };
+                scope["allow"].as_array().is_none_or(contains)
+                    && !scope["deny"].as_array().is_some_and(contains)
+            };
+            all_server_names.retain(|name| group.server(name) && allows(name));
+            include_skills = allows("mcphub");
+        }
+        let skill_tools = if offset == 0 && category.is_none() {
             self.skill_search_entries(query, &ctx, explicit_server_filter.as_deref())
                 .await
         } else {
@@ -2163,17 +2241,35 @@ impl ProxyServer {
             .as_ref()
             .and_then(|session| session.client.as_deref())
             .unwrap_or("");
-        let skill_hits = self
-            .skill_search_hits(query, caller, &ctx, explicit_server_filter.as_deref())
-            .await;
+        let skill_hits = if include_skills {
+            self.skill_search_hits(
+                query,
+                caller,
+                &ctx,
+                explicit_server_filter.as_deref(),
+                category.clone(),
+            )
+            .await
+        } else {
+            Vec::new()
+        };
         self.wait_for_index().await;
         let engine = self.search_engine.lock().await;
-        let (effective_server_filter, filter_source) = infer_discover_server_filter(
-            query,
-            explicit_server_filter.as_deref(),
-            &all_server_names,
-            &engine,
-        );
+        let (effective_server_filter, filter_source) = if category.is_some() {
+            (
+                explicit_server_filter.clone(),
+                explicit_server_filter
+                    .as_ref()
+                    .map(|_| DiscoverFilterSource::ExplicitServer),
+            )
+        } else {
+            infer_discover_server_filter(
+                query,
+                explicit_server_filter.as_deref(),
+                &all_server_names,
+                &engine,
+            )
+        };
 
         let visible_server_names: Vec<String> =
             if let Some(filter) = effective_server_filter.as_ref() {
@@ -2190,18 +2286,21 @@ impl ProxyServer {
             .map(|filter| !engine.has_server(filter))
             .unwrap_or(false);
 
-        if engine.tool_count() > 0 && !should_try_live_discovery {
-            let allowed_servers =
-                if effective_server_filter.is_some() || profile.is_some() || tenant_scoped {
-                    Some(
-                        visible_server_names
-                            .iter()
-                            .cloned()
-                            .collect::<HashSet<String>>(),
-                    )
-                } else {
-                    None
-                };
+        if category.is_some() || (engine.tool_count() > 0 && !should_try_live_discovery) {
+            let allowed_servers = if category.is_some()
+                || effective_server_filter.is_some()
+                || profile.is_some()
+                || tenant_scoped
+            {
+                Some(
+                    visible_server_names
+                        .iter()
+                        .cloned()
+                        .collect::<HashSet<String>>(),
+                )
+            } else {
+                None
+            };
             // Tous les résultats classés (des références, quelques milliers au plus) : le filtre de
             // profil passe avant la pagination, et offset/has_more restent justes au-delà de 50.
             let results = engine.search_scored(query, allowed_servers.as_ref(), &usage_boost);
@@ -2222,26 +2321,58 @@ impl ProxyServer {
                 results
             };
             let mut results = results;
-            if !preferences.is_empty() {
+            if !preferences.is_empty() || preferred.is_some() {
+                let mut tool_offset = 0;
                 for group in results.chunk_by_mut(|a, b| a.0 == b.0) {
-                    if group.len() > 1
+                    // A background refresh between requests must not move tied tools
+                    // across a page boundary. Account for skills merged ahead of them.
+                    let start = tool_offset;
+                    tool_offset += group.len();
+                    let page_preference = preferred.as_ref().filter(|_| {
+                        let ahead = skill_hits
+                            .iter()
+                            .take_while(|(score, _)| *score > group[0].0)
+                            .count();
+                        start + ahead >= offset
+                            && tool_offset + ahead <= offset.saturating_add(top_k)
+                    });
+                    if (page_preference.is_some() || !preferences.is_empty())
+                        && group.len() > 1
                         && !group
                             .iter()
                             .any(|(_, t)| t.original_name.eq_ignore_ascii_case(query.trim()))
                     {
                         group.sort_by_key(|(_, t)| {
-                            -preferences
+                            let score = preferences
                                 .get(&crate::feedback::key((
                                     t.server_name.as_str(),
                                     t.original_name.as_str(),
                                 )))
                                 .copied()
-                                .unwrap_or_default()
+                                .unwrap_or_default();
+                            (
+                                -score,
+                                !page_preference.is_some_and(|group| group.server(&t.server_name)),
+                            )
                         });
                     }
                 }
             }
-            let results = merge_skill_hits(results, skill_hits);
+            let results = if category.is_some() && query.is_empty() {
+                // Alternate tools and skills before pagination so neither catalog hides the other.
+                let mut mixed = Vec::with_capacity(results.len() + skill_hits.len());
+                let mut skills = skill_hits.into_iter();
+                for (_, tool) in results {
+                    mixed.push(SearchHit::Tool(tool));
+                    if let Some((_, entry)) = skills.next() {
+                        mixed.push(SearchHit::Skill(entry));
+                    }
+                }
+                mixed.extend(skills.map(|(_, entry)| SearchHit::Skill(entry)));
+                mixed
+            } else {
+                merge_skill_hits(results, skill_hits)
+            };
             let total_matched = results.len();
 
             // Apply pagination offset.
@@ -2316,7 +2447,11 @@ impl ProxyServer {
                     )
                     .is_none()
             };
-            let servers_json = if offset == 0 && !asked_by_name && !query.trim().is_empty() {
+            let servers_json = if category.is_none()
+                && offset == 0
+                && !asked_by_name
+                && !query.trim().is_empty()
+            {
                 let intents: Vec<(String, String)> = visible_server_names
                     .iter()
                     .filter_map(|name| {
@@ -2355,6 +2490,12 @@ impl ProxyServer {
                 "pagination": pagination,
                 "compact": !expand,
             });
+            if let Some(group) = &category {
+                payload["category"] = serde_json::json!(group.id);
+                if query.is_empty() && offset == 0 {
+                    payload["available_servers"] = serde_json::json!(visible_server_names);
+                }
+            }
             if !servers_json.is_empty() {
                 payload["servers"] = serde_json::json!(servers_json);
             }
@@ -2376,7 +2517,9 @@ impl ProxyServer {
                 payload["connectable"] = serde_json::json!(connectable);
             }
             if tools_json.is_empty() {
-                payload["hint"] = serde_json::json!(if !servers_json.is_empty() {
+                payload["hint"] = serde_json::json!(if category.is_some() {
+                    "No match in this category."
+                } else if !servers_json.is_empty() {
                     SEARCH_HINT_SERVERS_ONLY
                 } else if connectable.is_empty() {
                     "No tool matches. To find an MCP server to install: mcphub_call server=mcphub tool=registry_search arguments={\"query\": \"...\"}"
@@ -2589,6 +2732,7 @@ impl ProxyServer {
         client: &str,
         ctx: &Context,
         server_filter: Option<&str>,
+        category: Option<crate::categories::Filter>,
     ) -> Vec<(f64, serde_json::Value)> {
         use mcp_hub::agents::skills;
         if server_filter.is_some_and(|filter| !filter.eq_ignore_ascii_case("mcphub")) {
@@ -2600,19 +2744,38 @@ impl ProxyServer {
         let query = query.to_string();
         let targeted = server_filter.is_some();
         self.skills_served_to(client, &[skills::READ_TOOL], move |root, local| {
-            if local && !targeted {
+            if local && !targeted && category.is_none() {
                 return None;
             }
-            let found = skills::list(root);
+            let found = match &category {
+                Some(group) => group.skills(root),
+                None => skills::list(root),
+            };
+            if category.is_some() && query.is_empty() {
+                return Some(
+                    found
+                        .iter()
+                        .map(|s| (0.0, skills::search_entry(s)))
+                        .collect(),
+                );
+            }
             let documents: Vec<(String, String)> = found
                 .iter()
                 .map(|skill| (skill.name.clone(), skill.description.clone()))
                 .collect();
             Some(
-                crate::search::rank_documents(&documents, &query, skills::SEARCH_LIMIT)
-                    .into_iter()
-                    .map(|(score, idx)| (score, skills::search_entry(&found[idx])))
-                    .collect(),
+                crate::search::rank_documents(
+                    &documents,
+                    &query,
+                    if category.is_some() {
+                        found.len()
+                    } else {
+                        skills::SEARCH_LIMIT
+                    },
+                )
+                .into_iter()
+                .map(|(score, idx)| (score, skills::search_entry(&found[idx])))
+                .collect(),
             )
         })
         .await
@@ -3634,6 +3797,8 @@ impl ProxyServer {
         let started = std::time::Instant::now();
         let tool_owned = tool.to_string();
         let args = arguments.clone();
+        let local_categories =
+            !is_remote_call() && !CALL_TENANT.try_with(|t| t.is_some()).unwrap_or(false);
         // Un nom de skill qui n'existe pas : les noms proches sont proposés, aucun n'est lu à
         // sa place (comme pour un serveur mal tapé).
         let (outcome, close) = tokio::task::spawn_blocking(move || {
@@ -3641,7 +3806,21 @@ impl ProxyServer {
             let Some(root) = mcp_hub::agents::layout::agents_dir() else {
                 return (Err("Cannot find home directory".to_string()), Vec::new());
             };
-            let outcome = skills::call(&root, &tool_owned, &args);
+            let outcome = if tool_owned == skills::LIST_TOOL && args.get("category").is_some() {
+                if !local_categories {
+                    Err("Dashboard categories are local to the hub owner.".to_string())
+                } else {
+                    crate::dashboard::category_index()
+                        .and_then(|index| {
+                            let id = index.lookup(args["category"].as_str()?)?.to_owned();
+                            let filter = crate::categories::Filter { index, id };
+                            Some(skills::list_reply(&filter.skills(&root)))
+                        })
+                        .ok_or_else(|| "Unknown category. Search category:* for IDs.".to_string())
+                }
+            } else {
+                skills::call(&root, &tool_owned, &args)
+            };
             let asked = args
                 .get("name")
                 .and_then(|name| name.as_str())

@@ -58,3 +58,18 @@ Measures groups daily counts by recognized client family, grouping unknown names
 Indexed searches use a process-local history of up to 128 outstanding result pages and 256 outcomes. The first eligible execution within 90 seconds can contribute one outcome for a listed tool. The tie breaker applies to equal scores only, excluding groups containing the exact requested name. It expires after 30 minutes. Scope includes local session, client, absolute working directory, tenant, profile, optional host thread, query, server filter and response mode. Without a thread ID, isolation ends at the client session. Without a session or absolute directory it stays off. Existing aggregate popularity remains separate.
 
 The dashboard compares two consecutive rolling windows of 32 first-page indexed searches per mode since service startup, independently of the selected date range. An alert requires a median increase above 1.5 times the previous value plus 1 ms, average estimated response tokens above 1.25 times the previous average plus 100, or at least five additional empty searches. Token estimates use UTF-8 bytes divided by four, rounded up. Empty results are an indirect signal and cannot measure whether a user liked a recommendation.
+
+## Shared dashboard categories
+
+Use `mcphub_search` with these queries from a local owner session.
+
+- `category:*` returns the ordered dashboard IDs and labels on demand.
+- `category:design` browses the matching indexed tools and readable skills. The first page includes visible server names. Use `offset` and `top_k` to page through results.
+- `category:design animation` searches within the category. Set `server` to an MCP server for its tools or to `mcphub` for skills alone.
+- `mcphub_call` also accepts `server=mcphub`, `tool=skills_list`, `arguments={"category":"design"}`.
+
+Use IDs for renamed categories and names containing spaces. Manual assignments take priority over front matter, then automatic suggestions. A transfer redirects old automatic assignments. Dashboard-only external skills, sleeping servers and tools hidden by project permissions remain subject to normal visibility rules. An unknown ID fails closed. Remote and tenant sessions do not expose the owner's private taxonomy.
+
+Normal responses carry no group list or per-result category field. When the index is warm, a built-in category word can break a tie between equally ranked tools after usage feedback. It cannot remove a candidate. Explicit category searches use the current dashboard assignments. Project restrictions apply before pagination and the client filters the response again.
+
+Run `python3 scripts/context-bench.py --categories FIXTURE BEFORE AFTER` with the same sanitized, default-category fixture. This checks descriptor size on both transports, times ordinary category words and compares paginated skill results with filtered listings. Run the existing paired tests separately for full-response equivalence on ordinary searches.

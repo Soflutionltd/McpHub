@@ -792,6 +792,19 @@ impl NativeClientServer {
             args.insert(k, v);
         }
 
+        if args
+            .get("query")
+            .and_then(Value::as_str)
+            .is_some_and(|q| q.trim_start().starts_with("category:"))
+        {
+            let guard = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(Value::Object(ctx)) = args.get_mut("_mcphub_context") {
+                ctx.insert(
+                    "category_scope".into(),
+                    guard.category_scope(project_config.as_ref(), working_dir.as_deref(), &cwd),
+                );
+            }
+        }
         let res = match self
             .ctx
             .bridge
@@ -2171,7 +2184,7 @@ pub fn build_base_tools(hub_config_path: &Path, home_dir: &Path) -> Vec<Tool> {
         ),
         Tool::new(
             "mcphub_search",
-            "Find the tool for a task across every server connected through McpHub (BM25 over the persistent schema cache). Search before concluding that a capability is missing, and before a built-in tool or a CLI does a connected server's job: a tool you cannot name may still exist. Not needed when the server and tool are known: mcphub_call returns suggestions on an unknown tool and the input schema on an argument error. Project permissions are applied automatically.",
+            "Search connected tools and skills before reporting a missing capability or using a built-in or CLI for a server's job. Query category:* lists dashboard groups. Prefix a query with category:design to filter. For known tools call directly. mcphub_call suggests matches for unknown tools and returns schemas on argument errors. Project permissions apply.",
             Arc::new(search_schema),
         ),
         Tool::new(
