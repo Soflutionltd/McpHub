@@ -551,6 +551,8 @@ Under the sandbox your server can neither run `/usr/bin/security` nor write `~/.
   "params": { "name": "CLOUDFLARE_BRANDCHECK", "value": "…", "tenant": "acme" } }
 ```
 
+To read a secret back (to type it into a page, for example), ask `com.soflution.mcphub/vault/read` with `{ "name": "CF_UPDATE_TOKEN_SITE", "tenant": "acme" }`: the answer is `{ "value": "…" }`, only for a name of the `vaultRead` list the user wrote for your server (same patterns as `vaultWrite`; a name your server may write is not readable unless it is in `vaultRead` too). McpHub lists those names at `initialize` in `experimental["com.soflution.mcphub/vault"].read`. At most 20 reads a minute; each goes to the audit log without its value.
+
 `tenant` is optional (the vault of that tenant instead of McpHub's). The answer is `{ "stored": true }`, or an error (`-32602`: name outside the list, reserved, or already in the vault, which a server never replaces; `-32000`: the vault failed, or more than 10 writes in a minute). The value is never logged: the audit log keeps the name only. McpHub lists the allowed names at `initialize` in `experimental["com.soflution.mcphub/vault"].names` (absent when the user allowed none).
 
 ## 🧠 Code mode
@@ -672,7 +674,7 @@ Per server: `"sandbox": false`, `"strict"` (no writes outside temp folders and c
 
 **Skills a server ships.** A server that declares the MCP skills extension (`io.modelcontextprotocol/skills`) can hand its own playbooks to your agents. McpHub relays them only for a server whose entry says `"serveSkills": true`: they are instructions written by that server's author, so none reaches an agent before you allow it, server by server. The McpHub client then serves them next to yours, under the name the server gives them (`McpHub:<skill>` in Claude Code 2.1.331 or later), and only in the projects allowed to call that server. Each file is checked against the sha256 digest and size the server listed, and a skill whose bytes differ is left out; McpHub never rewrites a file. A skill with the name of one of yours, or of a skill already served, is left out and the client log says so. The list is read when the client starts (that starts those servers), and again when your agents folder changes if McpHub also serves your own skills (`agents.serveSkills`), never on a timer: a server updated during a conversation shows its new skills in the next one. `GET /api/server-skills` and `GET /api/server-skills/file?server=&uri=` give what the daemon relays; every read is in the audit log.
 
-**Storing a secret from an isolated server.** `vaultWrite` lists the names a server may create in the vault, McpHub writing them for it: `"vaultWrite": ["CLOUDFLARE_*", "acme/STRIPE_*"]` (`tenant/NAME` for a tenant's vault; a pattern is a name of at least 3 characters, optionally ending in `*`). A name already in the vault is never replaced by a server: you replace it yourself with `McpHub vault set`. At most 10 writes a minute per server, each in the audit log without its value.
+**Storing a secret from an isolated server.** `vaultWrite` lists the names a server may create in the vault, McpHub writing them for it: `"vaultWrite": ["CLOUDFLARE_*", "acme/STRIPE_*"]` (`tenant/NAME` for a tenant's vault; a pattern is a name of at least 3 characters, optionally ending in `*`). A name already in the vault is never replaced by a server: you replace it yourself with `McpHub vault set`. At most 10 writes a minute per server, each in the audit log without its value. `vaultRead` lists, with the same patterns, the names a server may read back through McpHub (to type a stored token into a page without the agent seeing it): `"vaultRead": ["CF_UPDATE_TOKEN_*"]`.
 
 
 ```bash
@@ -1079,7 +1081,7 @@ Then install the hook once: `McpHub hook install` (it writes `~/.claude/settings
 - What `match` reads depends on the tool. **Bash**, **Monitor** and **PowerShell**: each command of the line, split on `&&`, `||`, `;`, `|`, `&` and new lines outside quotes, read **from its start**: the expression must match at the beginning of the command, after `VAR=x` assignments, the prefixes `env`, `sudo`, `time`, `timeout N`, `nice`, `nohup`, `command`, `exec`, `npx`, `bunx`, `pnpx`, `pnpm dlx`, `pnpm exec`, `yarn dlx`, `npm exec`, `bun x` (and their options) and the shell keywords `then`, `do`, `else`, `elif`, `!`, `{`, `(`, with the program's path reduced to its name. So `cd site && npx wrangler deploy` is caught, while `git commit -m "wrangler deploy"`, `echo "wrangler deploy"` and the body of a here-document (`<<'EOF'`) are not; `which X`, `command -v X` and `type X` never match. The text given to `bash -c`, `sh -c`, `zsh -c` and `eval`, and the inside of `$(…)` and backquotes, are read as command lines in turn (best effort; `pnpm <script>` is not looked into). Variable assignments (`NAME=value`: the value, the whole word, and a command made only of assignments) are matched anywhere in their text, so a route on `\\.cf-orchestrator/projects\\.json` catches `f=~/.cf-orchestrator/projects.json; jq . "$f"`; a value holding a space is text (a message, a command kept for later) and is never matched. **WebFetch**: the URL. **WebSearch**: the query. **Agent** (subagents): `subagent_type`, to catch a `web-fetch` subagent. **`mcp__McpHub__mcphub_call`**: `server/tool`; `mcphub_batch`: each `server/tool` of `calls`; `mcphub_run`: each `call('server', 'tool'` written literally in the script; a call to the route's own server is never refused. **Any other tool**: its `url` field, otherwise its input as compact JSON.
 - A disabled server never triggers, nor one the project of the agent's folder cannot see (`projects.json`: `allowedServers`, `ownedServers`, client accounts).
 - The hook reads `config.json` itself (no daemon round trip): about 4 ms per call, process start included. A config it cannot read, or any other error, never blocks the agent: the call goes through and one line goes to stderr. A rule with an invalid expression is refused when the config loads, with the server named. Set `MCPHUB_ROUTE_GUARD=0` in the environment to turn the guard off.
-- `McpHub hook status` says whether it is installed and lists the active routes; `McpHub hook uninstall` removes only its own entry; `McpHub doctor` checks it. Installing merges with your other hooks, keeps the order of your settings, saves a copy next to the file first (`settings.json.avant-mcphub-hook-*`, only the latest one is kept), writes through a symbolic link to its target (the link stays) and does nothing the second time. The hook runs for `Bash`, `Monitor`, `PowerShell`, `WebFetch`, `WebSearch`, `Agent`, McpHub's `mcphub_call`, `mcphub_batch` and `mcphub_run`, and the `claude-in-chrome`, `Claude_Browser` and `computer-use` tools; routes decide first.
+- `McpHub hook status` says whether it is installed and lists the active routes with their mode; `McpHub hook uninstall` removes only its own entry; `McpHub doctor` checks it. Installing merges with your other hooks, keeps the order of your settings, saves a copy next to the file first (`settings.json.avant-mcphub-hook-*`, only the latest one is kept), writes through a symbolic link to its target (the link stays) and does nothing the second time. The hook runs for `Bash`, `Monitor`, `PowerShell`, `WebFetch`, `WebSearch`, `Agent`, McpHub's `mcphub_call`, `mcphub_batch` and `mcphub_run`, and the `claude-in-chrome`, `Claude_Browser` and `computer-use` tools; routes decide first.
 
 **Without a route, the hub's own search decides.** A call no route names is read against a built-in table of what common commands are for, in plain words and naming no server: `xcrun simctl io booted screenshot` is "iOS simulator screenshot", `npm outdated` "outdated dependencies", `curl https://api.stripe.com/...` "Stripe", a WebSearch "web search", a WebFetch "read web page". The hook asks the running daemon (`GET /api/route-hint`, the same search as `mcphub_search`, on `127.0.0.1` with the dashboard token) which connected server does that job, among those the project of the agent's folder can see, and acts on how sure the answer is:
 
@@ -1088,6 +1090,53 @@ Then install the hook once: `McpHub hook install` (it writes `~/.claude/settings
 - Otherwise, or when the daemon is not running or does not answer within 1.5 seconds: nothing, the call goes through.
 
 Keep `routes` for what must never go elsewhere (deploys, pages behind your sign-in): a route refuses every time, the search refuses once.
+
+#### Guardrail modes
+
+Every route is a guardrail with a mode, like Claude Code's permission modes:
+
+- `auto` (the default): the call is refused and the agent is sent to the server, as above.
+- `ask`: the call waits for your OK in Claude Code's own permission prompt, which shows even in a mode that skips prompts; where nobody can be asked, it is refused.
+- `off`: the call goes through.
+
+Set one on a route (`"mode": "ask"`), or for every route without one in `settings.routeGuard`, with the switch of the automatic second pass:
+
+```json
+"settings": { "routeGuard": { "mode": "auto", "engine": true } }
+```
+
+Nothing written means `auto` everywhere and the second pass on. When several routes name the same call, the strictest mode wins. A new install has no routes and no hook: guardrails are added case by case.
+
+McpHub knows no guardrail of its own: each one belongs to a server. **Settings > Guardrails** holds only what applies to all of them (the default mode and the automatic second pass) and lists the servers that have guardrails. A server's guardrails are in its own settings (click the server): the ones it brings under one Apply switch (their modes are set in the server itself), and the ones you added, each with its mode and one for all of them: what each one stops in plain words (the expression under Details) and where it sends the agent. A banner stays at the top of every page while any guardrail is below `auto` or the second pass is off.
+
+A server's settings also add, edit and remove its guardrails: **Add a guardrail** asks for the server the agent is sent to, the agent tool watched (`Bash`, `WebFetch`, a `*` pattern…), the expression, the server's tool to call instead and the reason shown to the agent; each guardrail has **Edit** and **Delete** under Details. Each one is checked as the hook will read it before it is saved, and a guardrail that already exists on the same tool and expression is refused. Changing only where a guardrail sends the agent, or why, is applied at once; changing what an active guardrail watches, or removing it, counts as weakening it (below). Only the dashboard page can do this: the MCP tools can change a mode, never a rule.
+
+#### Guardrails a server brings
+
+A server can ship its own guardrails and let its users set them in its own settings, the way a browser extension has its own options page. McpHub stays generic: it knows nothing of any server's rules in advance and shows no button tied to one of them. The server lists them in its `initialize` answer, under an experimental capability:
+
+```json
+{
+  "capabilities": {
+    "tools": {},
+    "experimental": {
+      "com.soflution.mcphub/guardrails": {
+        "routes": [
+          { "tool": "Bash", "match": "^xcrun\\s+simctl\\b", "use": "sim_device", "why": "The simulator is driven through this server.", "mode": "auto" }
+        ]
+      }
+    }
+  }
+}
+```
+
+Each rule takes `tool`, `match`, `use`, `why` and an optional `mode` (`auto`, `ask` or `off`; absent: the default mode), the one its user chose in the server's own settings. At most 50 rules; a rule on every call of every tool is refused. When its user changes them while it runs, the server sends the whole list again in a `notifications/com.soflution.mcphub/guardrails` notification with the same `{ "routes": [...] }`.
+
+McpHub writes the list into the server's entry of `config.json`, each rule marked `"from": "server"`, exactly as the server gives it: a rule it no longer lists goes. A server never changes a rule you wrote: when it brings one on the same tool and expression as yours, yours stays and its own is left out. A notification without a `routes` list changes nothing. The server's settings in McpHub show these rules read-only, under one generic switch, **Apply** or **Don't apply** (`"serverGuardrails": false`), so a server you do not trust cannot steer your agent. Turning a server's guardrails off counts as weakening them (below). The rules you add yourself to a server keep their own mode and buttons. Other MCP clients ignore the capability.
+
+Making a guardrail stronger is applied at once. Making one weaker (`auto` → `ask` → `off`, the second pass off), or disabling, removing or renaming a server whose guardrails run, needs the owner of the machine: on macOS, Touch ID or else the session password (LocalAuthentication, `deviceOwnerAuthentication`). An agent can only ask, with `mcphub_call` on server `mcphub`: `guardrails_list` gives each guardrail's id, `guardrail_set {target: <id> | "server:<name>" | "trust:<name>" | "all" | "engine", mode: "auto" | "ask" | "off" | "default"}` asks for the change (`trust:<name>`: whether the guardrails a server brings are applied), which is written only once the owner confirms. Where the system offers no owner check (Windows and Linux for now, or a Mac without a session password), an agent's request is refused, and only the dashboard page can weaken a guardrail, through McpHub's confirmation window. Every change, granted or refused, is written to the audit log. A refusal names the guardrail's id, so an agent stuck without an allowed path can tell you which one to look at.
+
+This holds for every change made through McpHub (its tools, its dashboard and API). It does not stop an agent that can run shell commands or edit files from rewriting `config.json` itself, from setting `MCPHUB_ROUTE_GUARD=0`, or from writing an invalid `settings.routeGuard`, which the hook treats like any unreadable config: every call goes through. Keep Claude Code's own permissions on writes to `~/.McpHub` for that.
 
 ### Profiles per client
 

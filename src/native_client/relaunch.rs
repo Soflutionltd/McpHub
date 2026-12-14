@@ -106,8 +106,13 @@ impl RelaunchState {
     pub fn on_receive(&self, msg: &RxJsonRpcMessage<RoleServer>) {
         match msg {
             JsonRpcMessage::Request(request) => {
-                let Ok(value) = serde_json::to_value(msg) else { return };
-                let method = value.get("method").and_then(Value::as_str).unwrap_or_default();
+                let Ok(value) = serde_json::to_value(msg) else {
+                    return;
+                };
+                let method = value
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
                 if method == "initialize" {
                     *lock(&self.initialize) = Some(value.clone());
                 }
@@ -156,7 +161,8 @@ impl RelaunchState {
         if let Some(init) = &handover.initialize {
             *lock(&self.initialize) = serde_json::to_value(init).ok();
         }
-        self.initialized.store(handover.initialized, Ordering::SeqCst);
+        self.initialized
+            .store(handover.initialized, Ordering::SeqCst);
     }
 
     /// No call in progress, nothing being written and no line half handed to rmcp.
@@ -201,7 +207,13 @@ pub struct Handover {
 impl Handover {
     #[cfg(unix)]
     pub fn empty() -> Self {
-        Self { session_id: None, initialize: None, initialize_id: None, initialized: false, pending_input: Vec::new() }
+        Self {
+            session_id: None,
+            initialize: None,
+            initialize_id: None,
+            initialized: false,
+            pending_input: Vec::new(),
+        }
     }
 
     /// Messages to give rmcp before reading stdin.
@@ -210,9 +222,9 @@ impl Handover {
         if let Some(init) = &self.initialize {
             queue.push_back(init.clone());
             if self.initialized {
-                if let Ok(notification) =
-                    serde_json::from_value(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-                {
+                if let Ok(notification) = serde_json::from_value(
+                    json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                ) {
                     queue.push_back(notification);
                 }
             }
@@ -231,10 +243,16 @@ pub fn take_handover() -> Handover {
     let path = PathBuf::from(path);
     let text = std::fs::read_to_string(&path);
     let _ = std::fs::remove_file(&path);
-    let value: Value = match text.map_err(|e| e.to_string()).and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string())) {
+    let value: Value = match text
+        .map_err(|e| e.to_string())
+        .and_then(|t| serde_json::from_str(&t).map_err(|e| e.to_string()))
+    {
         Ok(value) => value,
         Err(err) => {
-            log_line(&format!("relaunch: handover file {} unreadable ({err}); starting fresh", path.display()));
+            log_line(&format!(
+                "relaunch: handover file {} unreadable ({err}); starting fresh",
+                path.display()
+            ));
             return Handover::empty();
         }
     };
@@ -243,20 +261,30 @@ pub fn take_handover() -> Handover {
 
 #[cfg(any(unix, test))]
 fn decode_handover(value: Value) -> Handover {
-    let initialize: Option<RxJsonRpcMessage<RoleServer>> =
-        value.get("initialize").filter(|v| !v.is_null()).and_then(|v| serde_json::from_value(v.clone()).ok());
-    let initialize_id = value.get("initialize").and_then(|v| v.get("id")).map(|id| id.to_string());
+    let initialize: Option<RxJsonRpcMessage<RoleServer>> = value
+        .get("initialize")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value(v.clone()).ok());
+    let initialize_id = value
+        .get("initialize")
+        .and_then(|v| v.get("id"))
+        .map(|id| id.to_string());
     let pending_input: Vec<u8> = value
         .get("pendingInput")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
     Handover {
-        session_id: value.get("session").and_then(Value::as_str)
+        session_id: value
+            .get("session")
+            .and_then(Value::as_str)
             .filter(|id| id.len() == 36 && super::format_uuid_v4_from_hex(id) == *id)
             .map(str::to_owned),
         initialize,
         initialize_id,
-        initialized: value.get("initialized").and_then(Value::as_bool).unwrap_or(false),
+        initialized: value
+            .get("initialized")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         pending_input,
     }
 }
@@ -279,7 +307,11 @@ fn set_nonblocking(fd: RawFd, on: bool) -> io::Result<()> {
         if flags < 0 {
             return Err(io::Error::last_os_error());
         }
-        let wanted = if on { flags | libc::O_NONBLOCK } else { flags & !libc::O_NONBLOCK };
+        let wanted = if on {
+            flags | libc::O_NONBLOCK
+        } else {
+            flags & !libc::O_NONBLOCK
+        };
         if wanted != flags && libc::fcntl(fd, libc::F_SETFL, wanted) < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -332,7 +364,11 @@ impl StdinLines {
 
 #[cfg(unix)]
 impl AsyncRead for StdinLines {
-    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         loop {
             {
@@ -399,7 +435,12 @@ fn identity(path: &Path) -> Option<(BinaryIdentity, SystemTime)> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta.modified().ok();
     Some((
-        BinaryIdentity { dev: meta.dev(), ino: meta.ino(), len: meta.len(), modified },
+        BinaryIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            modified,
+        },
         modified.unwrap_or(SystemTime::UNIX_EPOCH),
     ))
 }
@@ -420,14 +461,20 @@ pub fn spawn_watcher(state: Arc<RelaunchState>, hub_dir: PathBuf, hooks: Relaunc
     if std::env::var(RELAUNCH_ENV).is_ok_and(|v| v == "0") {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else { return };
-    let Some((mut started_with, _)) = identity(&exe) else { return };
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some((mut started_with, _)) = identity(&exe) else {
+        return;
+    };
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(CHECK_INTERVAL);
         interval.tick().await;
         loop {
             interval.tick().await;
-            let Some((now, modified)) = identity(&exe) else { continue };
+            let Some((now, modified)) = identity(&exe) else {
+                continue;
+            };
             if now == started_with {
                 continue;
             }
@@ -495,14 +542,21 @@ fn relaunch(
     });
     let dir = hub_dir.join("relaunch");
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let path = dir.join(format!("{}-{}.json", std::process::id(), super::generate_session_id()?));
+    let path = dir.join(format!(
+        "{}-{}.json",
+        std::process::id(),
+        super::generate_session_id()?
+    ));
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    if let Err(err) = file.write_all(handover.to_string().as_bytes()).and_then(|_| file.sync_all()) {
+    if let Err(err) = file
+        .write_all(handover.to_string().as_bytes())
+        .and_then(|_| file.sync_all())
+    {
         let _ = std::fs::remove_file(&path);
         return Err(format!("{}: {err}", path.display()));
     }
@@ -512,7 +566,10 @@ fn relaunch(
     let _ = set_nonblocking(0, false);
     log_line("relaunch: McpHub was updated, moving this conversation onto the new binary");
     let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let err = std::process::Command::new(exe).args(args).env(RESUME_FILE_ENV, &path).exec();
+    let err = std::process::Command::new(exe)
+        .args(args)
+        .env(RESUME_FILE_ENV, &path)
+        .exec();
     // Only reached when exec failed: the client keeps running as it was.
     let _ = set_nonblocking(0, true);
     let _ = std::fs::remove_file(&path);
@@ -527,7 +584,9 @@ mod tests {
     fn relaunch_preserves_only_well_formed_session_ids() {
         let id = super::super::generate_session_id().unwrap();
         assert_eq!(decode_handover(json!({"session":id})).session_id, Some(id));
-        assert!(decode_handover(json!({"session":"id?other=1"})).session_id.is_none());
+        assert!(decode_handover(json!({"session":"id?other=1"}))
+            .session_id
+            .is_none());
         assert!(decode_handover(json!({})).session_id.is_none());
     }
 
@@ -551,7 +610,8 @@ mod tests {
         let init = json!({"jsonrpc": "2.0", "id": 7, "method": "initialize", "params": {
             "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "claude-code", "version": "1"}
         }});
-        let message: RxJsonRpcMessage<RoleServer> = serde_json::from_value(init.clone()).expect("initialize parses");
+        let message: RxJsonRpcMessage<RoleServer> =
+            serde_json::from_value(init.clone()).expect("initialize parses");
         let handover = Handover {
             session_id: None,
             initialize: Some(message),
@@ -559,7 +619,11 @@ mod tests {
             initialized: true,
             pending_input: Vec::new(),
         };
-        let replay: Vec<Value> = handover.replay().iter().map(|m| serde_json::to_value(m).unwrap()).collect();
+        let replay: Vec<Value> = handover
+            .replay()
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap())
+            .collect();
         assert_eq!(replay.len(), 2);
         assert_eq!(replay[0]["method"], "initialize");
         assert_eq!(replay[0]["id"], 7);
@@ -576,10 +640,15 @@ mod tests {
         state.on_receive(&call);
         assert!(!state.idle());
         let answer: TxJsonRpcMessage<RoleServer> =
-            serde_json::from_value(json!({"jsonrpc": "2.0", "id": "a1", "result": {"tools": []}})).unwrap();
-        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            serde_json::from_value(json!({"jsonrpc": "2.0", "id": "a1", "result": {"tools": []}}))
+                .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
         runtime
-            .block_on(state.track_send(answered_id(&answer), async { Ok::<(), std::io::Error>(()) }))
+            .block_on(
+                state.track_send(answered_id(&answer), async { Ok::<(), std::io::Error>(()) }),
+            )
             .unwrap();
         assert!(state.idle());
     }

@@ -1,4 +1,7 @@
-//! Confirmation humaine : fenêtre macOS native (Autoriser / Refuser) ouverte par le démon.
+//! Confirmation humaine : fenêtre McpHub (Autoriser / Refuser) ouverte par le démon.
+//!
+//! Sur macOS et Windows, la fenêtre McpHub (`confirm_window.rs`) flotte au-dessus de toutes les
+//! autres. Si elle ne peut pas s'ouvrir, macOS retombe sur la boîte de dialogue système.
 //!
 //! Pourquoi : avec le jeton de confirmation, c'est l'agent qui rappelle l'outil avec le jeton ;
 //! un agent mal réglé peut le faire sans avoir demandé. Ici seul un humain devant l'écran peut
@@ -83,10 +86,12 @@ pub fn build_message(
         pretty
     };
     format!(
-        "Une IA veut executer une action sensible.\n\nServeur : {}\nOutil : {}\nMotif : {}\nDepuis : {}\n\nArguments :\n{}\n\nAutoriser cette action une seule fois ?",
+        "Autoriser cette action ?\n\nUne IA veut utiliser « {} » de {}, une seule fois. Motif : {}.\n\nServeur : {}\nOutil : {}\nDepuis : {}\n\nArguments :\n{}",
+        shorten(tool, 120),
+        shorten(server, 80),
+        shorten(reason, 160),
         shorten(server, 80),
         shorten(tool, 120),
-        shorten(reason, 160),
         shorten(origin, 80),
         args_block
     )
@@ -97,19 +102,37 @@ pub fn build_message(
 #[derive(Debug, Clone, Copy)]
 pub struct DialogLabels {
     pub title: &'static str,
+    /// Titre affiché dans la fenêtre McpHub quand le message n'en apporte pas.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub heading: &'static str,
     pub deny: &'static str,
     pub allow: &'static str,
 }
 
 pub const CONFIRM_LABELS: DialogLabels = DialogLabels {
     title: "McpHub : confirmation",
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    heading: "Autoriser cette action ?",
     deny: "Refuser",
     allow: "Autoriser",
 };
 
 /// Bloquant : à appeler via `spawn_blocking`.
 pub fn ask_blocking(message: &str, timeout_secs: u64, labels: DialogLabels) -> DialogAnswer {
-    if !cfg!(target_os = "macos") || std::env::var_os("MCPHUB_NO_DIALOG").is_some() {
+    if std::env::var_os("MCPHUB_NO_DIALOG").is_some() {
+        return DialogAnswer::Unavailable;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use crate::confirm_window::WindowAnswer;
+        match ask_window(window_request(message, labels, false, timeout_secs)) {
+            Some(WindowAnswer::Allow) => return DialogAnswer::Allow,
+            Some(WindowAnswer::Deny) | Some(WindowAnswer::Code(_)) => return DialogAnswer::Deny,
+            Some(WindowAnswer::Timeout) => return DialogAnswer::Timeout,
+            None => {}
+        }
+    }
+    if !cfg!(target_os = "macos") {
         return DialogAnswer::Unavailable;
     }
     let script = [
@@ -156,6 +179,158 @@ pub fn ask_blocking(message: &str, timeout_secs: u64, labels: DialogLabels) -> D
     }
 }
 
+/// Fenêtre de connexion distante : un titre à elle, et le code à recopier.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const CODE_LABELS: DialogLabels = DialogLabels {
+    title: "McpHub : connexion depuis Internet",
+    heading: "Connexion depuis Internet",
+    deny: "Refuser",
+    allow: "Autoriser",
+};
+
+/// Découpe un message en titre, phrase et détails. Un premier paragraphe qui se termine par
+/// « ? » sert de titre ; le paragraphe suivant devient la phrase ; le reste passe sous
+/// « Détails », replié.
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn split_message(message: &str, heading: &str) -> (String, String, String) {
+    let paragraphs: Vec<&str> = message
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .collect();
+    let (heading, rest) = match paragraphs.first() {
+        Some(first)
+            if first.ends_with('?') && !first.contains('\n') && first.chars().count() <= 90 =>
+        {
+            (first.to_string(), &paragraphs[1..])
+        }
+        _ => (heading.to_string(), &paragraphs[..]),
+    };
+    let summary = rest.first().map(|p| p.to_string()).unwrap_or_default();
+    let details = rest
+        .iter()
+        .skip(1)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    (heading, summary, details)
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn window_request(
+    message: &str,
+    labels: DialogLabels,
+    code: bool,
+    timeout_secs: u64,
+) -> crate::confirm_window::WindowRequest {
+    let (heading, mut summary, details) = split_message(message, labels.heading);
+    if code {
+        summary.push_str("\nTapez le code affiché sur la page de connexion pour autoriser.");
+    }
+    crate::confirm_window::WindowRequest {
+        heading,
+        summary,
+        details,
+        deny: labels.deny.to_string(),
+        allow: labels.allow.to_string(),
+        code,
+        timeout_secs: timeout_secs.clamp(10, 900),
+    }
+}
+
+/// Ouvre la fenêtre McpHub dans un processus enfant et attend sa réponse. `None` : aucune
+/// fenêtre n'a pu s'afficher, l'appelant passe au repli.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn ask_window(
+    request: crate::confirm_window::WindowRequest,
+) -> Option<crate::confirm_window::WindowAnswer> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let exe = std::env::current_exe().ok()?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("_confirm_window")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        // Pas de console noire derrière la fenêtre.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!(
+                "[McpHub][CONFIRM] Fenetre McpHub impossible a lancer : {}",
+                error
+            );
+            return None;
+        }
+    };
+    let payload = serde_json::to_vec(&request).ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        if stdin.write_all(&payload).is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+    }
+    // Lecture en parallèle : un journal bavard sur stderr ne doit pas bloquer l'enfant.
+    let mut stdout = child.stdout.take()?;
+    let stderr = child.stderr.take()?;
+    let out = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.take(64 * 1024).read_to_string(&mut text);
+        text
+    });
+    // La fenêtre se ferme seule à son délai ; ce garde-fou couvre un enfant bloqué.
+    let deadline = Instant::now() + Duration::from_secs(request.timeout_secs + 15);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(150)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let text = out.join().unwrap_or_default();
+    let log = err.join().unwrap_or_default();
+    match status {
+        None => Some(crate::confirm_window::WindowAnswer::Timeout),
+        Some(status) if status.success() => {
+            let answer = text
+                .lines()
+                .find_map(crate::confirm_window::WindowAnswer::parse);
+            if answer.is_none() {
+                eprintln!(
+                    "[McpHub][CONFIRM] Fenetre McpHub sans reponse lisible : {}",
+                    log.trim()
+                );
+            }
+            answer
+        }
+        Some(_) => {
+            eprintln!(
+                "[McpHub][CONFIRM] Fenetre McpHub indisponible : {}",
+                log.trim()
+            );
+            None
+        }
+    }
+}
+
 /// Une seule fenêtre à la fois : les demandes simultanées attendent leur tour.
 pub async fn ask(message: String, timeout_secs: u64) -> DialogAnswer {
     ask_with(message, timeout_secs, CONFIRM_LABELS).await
@@ -187,7 +362,20 @@ pub enum CodeAnswer {
 /// Fenêtre de connexion distante : titre distinct des confirmations d'actions, et un code à
 /// recopier depuis la page de connexion. Un clic réflexe ne suffit donc pas à autoriser.
 pub fn ask_code_blocking(message: &str, timeout_secs: u64) -> CodeAnswer {
-    if !cfg!(target_os = "macos") || std::env::var_os("MCPHUB_NO_DIALOG").is_some() {
+    if std::env::var_os("MCPHUB_NO_DIALOG").is_some() {
+        return CodeAnswer::Unavailable;
+    }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        use crate::confirm_window::WindowAnswer;
+        match ask_window(window_request(message, CODE_LABELS, true, timeout_secs)) {
+            Some(WindowAnswer::Code(code)) => return CodeAnswer::Entered(code),
+            Some(WindowAnswer::Allow) | Some(WindowAnswer::Deny) => return CodeAnswer::Deny,
+            Some(WindowAnswer::Timeout) => return CodeAnswer::Timeout,
+            None => {}
+        }
+    }
+    if !cfg!(target_os = "macos") {
         return CodeAnswer::Unavailable;
     }
     let script = [
@@ -267,6 +455,36 @@ mod tests {
         let id = serde_json::json!({"id": 1});
         let short = build_message("s", "t", "r", &id, &id, "o");
         assert!(!short.contains("ATTENTION"));
+    }
+
+    #[test]
+    fn la_fenetre_montre_un_titre_une_phrase_et_replie_le_reste() {
+        let id = serde_json::json!({"item_id": "abc"});
+        let m = build_message(
+            "localvault",
+            "get_item",
+            "revele un mot de passe",
+            &id,
+            &id,
+            "Claude",
+        );
+        let (heading, summary, details) = split_message(&m, "Autoriser cette action ?");
+        assert_eq!(heading, "Autoriser cette action ?");
+        assert!(
+            summary.contains("« get_item » de localvault"),
+            "{}",
+            summary
+        );
+        assert!(details.contains("item_id"), "{}", details);
+        assert!(!summary.contains("item_id"));
+
+        let (heading, summary, details) = split_message(
+            "Un service veut se connecter.\n\nClient : x",
+            "Connexion depuis Internet",
+        );
+        assert_eq!(heading, "Connexion depuis Internet");
+        assert_eq!(summary, "Un service veut se connecter.");
+        assert_eq!(details, "Client : x");
     }
 
     #[test]

@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::routing::{Route, ServerRouting};
+use crate::routing::{GuardMode, Route, ServerRouting};
 
 /// Outils de Claude Code pour lesquels le hook est lancé (les règles décident ensuite).
 use crate::route_engine::Advice;
@@ -127,6 +127,7 @@ fn pre_tool_use() -> i32 {
     }
     match decide(&input) {
         Ok(Some(Advice::Refuse(reason))) => println!("{}", deny_output(&reason)),
+        Ok(Some(Advice::Ask(reason))) => println!("{}", ask_output(&reason)),
         Ok(Some(Advice::Note(note))) => println!("{}", note_output(&note)),
         Ok(None) => {}
         Err(e) => eprintln!("[McpHub][route guard] {}", e),
@@ -143,6 +144,39 @@ pub fn deny_output(reason: &str) -> Value {
             "permissionDecisionReason": reason,
         }
     })
+}
+
+/// Output that puts the call to the user: Claude Code shows its permission prompt, in every
+/// permission mode; where nobody can be asked it refuses, and the agent reads the reason.
+pub fn ask_output(reason: &str) -> Value {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "ask",
+            "permissionDecisionReason": reason,
+        }
+    })
+}
+
+/// Marker at the start of each guardrail question (not a refusal: the routing measures do not
+/// count it).
+pub const ASK_MARKER: &str = "[McpHub guardrail]";
+
+/// What the user reads in the permission prompt of a rule set to Ask.
+pub fn ask_reason(server: &str, route: &Route) -> String {
+    let instead = match &route.use_tool {
+        Some(tool) => format!("its tool {}", tool),
+        None => "its tools".to_string(),
+    };
+    let mut reason = format!(
+        "{} This call is normally sent to the McpHub server {} ({}). The guardrail is set to Ask: allow it to run as it is?",
+        ASK_MARKER, server, instead
+    );
+    if let Some(why) = &route.why {
+        reason.push(' ');
+        reason.push_str(why);
+    }
+    reason
 }
 
 /// Sortie qui laisse passer l'appel avec une note pour l'agent.
@@ -181,20 +215,38 @@ fn decide(input: &str) -> Result<Option<Advice>, String> {
     let Some(config) = crate::config::read_raw(&crate::config::dedicated_config_path())? else {
         return Ok(None);
     };
+    let guard = crate::guardrails::settings(&config)?;
     let routing = crate::routing::parse_for_tool(&config, tool)?;
     let matched = matching_routes(&routing, tool, tool_input);
-    let engine_need =
-        matched.is_empty() && crate::route_engine::need_of(tool, tool_input).is_some();
+    let engine_need = guard.engine
+        && matched.is_empty()
+        && crate::route_engine::need_of(tool, tool_input).is_some();
     if matched.is_empty() && !engine_need {
         return Ok(None);
     }
     let projects = crate::config::read_raw(&crate::tenant::projects_path())?;
     let visibility = Visibility::load(cwd.as_deref(), &config, projects.as_ref())?;
-    if let Some((server, route)) = matched
+    // The strongest mode among the rules that name this call, the first such rule by server.
+    let named = matched
         .into_iter()
-        .find(|(server, _)| visibility.allows(server))
-    {
-        return Ok(Some(Advice::Refuse(deny_reason(server, route))));
+        .filter(|(server, _)| visibility.allows(server))
+        .map(|(server, route)| (crate::guardrails::effective(route, &guard), server, route))
+        .fold(
+            None,
+            |best: Option<(GuardMode, &str, &Route)>, rule| match best {
+                Some(best) if best.0 >= rule.0 => Some(best),
+                _ => Some(rule),
+            },
+        );
+    if let Some((mode, server, route)) = named {
+        return Ok(match mode {
+            GuardMode::Auto => Some(Advice::Refuse(deny_reason(server, route))),
+            GuardMode::Ask => Some(Advice::Ask(ask_reason(server, route))),
+            GuardMode::Off => None,
+        });
+    }
+    if !guard.engine {
+        return Ok(None);
     }
     let session = input
         .get("session_id")
@@ -255,6 +307,15 @@ pub fn deny_reason(server: &str, route: &Route) -> String {
         reason.push(' ');
         reason.push_str(why);
     }
+    reason.push_str(&format!(
+        " If {} cannot do it, tell the user: only they can lower this guardrail ({}), in the McpHub dashboard or by confirming guardrail_set.",
+        server,
+        crate::guardrails::route_id(
+            server,
+            &route.tool,
+            route.pattern.as_ref().map(regex::Regex::as_str)
+        )
+    ));
     reason.push(' ');
     reason.push_str(DENY_FOOTER);
     reason
@@ -1161,10 +1222,20 @@ pub fn status(path: &Path) -> Result<String, String> {
     if std::env::var("MCPHUB_ROUTE_GUARD").as_deref() == Ok("0") {
         out.push_str("\n  disabled by MCPHUB_ROUTE_GUARD=0");
     }
+    let guard = match &config {
+        Some(config) => crate::guardrails::settings(config)?,
+        None => crate::guardrails::GuardSettings::default(),
+    };
+    out.push_str(&format!(
+        "\nGuardrails: {} by default, automatic second pass {}",
+        guard.mode.as_str(),
+        if guard.engine { "on" } else { "off" }
+    ));
     out.push_str(&format!("\nActive routes: {}", routes.len()));
     for (server, route) in &routes {
         out.push_str(&format!(
-            "\n  {} <- {}{}{}",
+            "\n  [{}] {} <- {}{}{}",
+            crate::guardrails::effective(route, &guard).as_str(),
             server,
             route.tool,
             route
@@ -1180,6 +1251,14 @@ pub fn status(path: &Path) -> Result<String, String> {
         ));
     }
     Ok(out)
+}
+
+/// Whether the hook is in Claude Code's user settings (`~/.claude/settings.json`).
+pub fn installed_globally() -> Result<bool, String> {
+    Ok(read_settings(&default_settings_path()?)?
+        .as_ref()
+        .and_then(installed_command)
+        .is_some())
 }
 
 /// Contrôle de `McpHub doctor` : (statut, détail).
@@ -1701,7 +1780,12 @@ mod tests {
         assert_eq!(
             reason,
             format!(
-                "[McpHub route] Use the McpHub server cf-orchestrator for this: mcphub_call {{\"server\":\"cf-orchestrator\",\"tool\":\"deploy\"}}. Deploys are isolated per project. {}",
+                "[McpHub route] Use the McpHub server cf-orchestrator for this: mcphub_call {{\"server\":\"cf-orchestrator\",\"tool\":\"deploy\"}}. Deploys are isolated per project. If cf-orchestrator cannot do it, tell the user: only they can lower this guardrail ({}), in the McpHub dashboard or by confirming guardrail_set. {}",
+                crate::guardrails::route_id(
+                    "cf-orchestrator",
+                    "Bash",
+                    route.pattern.as_ref().map(regex::Regex::as_str)
+                ),
                 DENY_FOOTER
             )
         );
@@ -1710,6 +1794,7 @@ mod tests {
             pattern: None,
             use_tool: None,
             why: None,
+            mode: None,
         };
         let reason = deny_reason("phonesimulator", &without_use);
         assert!(

@@ -50,6 +50,9 @@ pub const SESSION_CLOSED_NOTIFICATION: &str = "notifications/com.soflution.mcphu
 /// (premier onglet ouvert, simulateur démarré) et quand il n'en garde plus : `{"holdsState": bool}`.
 /// Tant qu'il en garde un, il n'est pas arrêté pour inactivité.
 pub const STATE_NOTIFICATION: &str = "notifications/com.soflution.mcphub/state";
+/// Un serveur renvoie les garde-fous qu'il apporte, quand son utilisateur les a changés dans ses
+/// propres réglages : `{"routes": [...]}`, comme dans sa réponse à `initialize`.
+pub const GUARDRAILS_NOTIFICATION: &str = "notifications/com.soflution.mcphub/guardrails";
 
 /// La conversation dont vient un appel, telle que son client McpHub la déclare.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -342,7 +345,7 @@ struct StdioShared {
     holds_state: AtomicBool,
     /// Applications que McpHub ouvre à la demande de ce serveur (`launch` de sa config).
     launcher: crate::launcher::Launcher,
-    /// Noms que ce serveur peut créer dans le coffre (`vaultWrite` de sa config).
+    /// Noms que ce serveur peut créer (`vaultWrite`) et relire (`vaultRead`) dans le coffre.
     vault: crate::vault_bridge::VaultBridge,
 }
 
@@ -424,6 +427,14 @@ impl StdioShared {
                             );
                         }
                     }
+                }
+                None if server_method == GUARDRAILS_NOTIFICATION => {
+                    // The server's user changed its guardrails in the server's own settings.
+                    let server = self.server_name.clone();
+                    let params = parsed.get("params").cloned().unwrap_or_default();
+                    tokio::task::spawn_blocking(move || {
+                        crate::guardrails::sync_from_notification(&server, &params)
+                    });
                 }
                 None if server_method == "notifications/message" => {
                     if let Some(params) = parsed.get("params") {
@@ -547,6 +558,7 @@ impl StdioProcess {
         stdout: tokio::process::ChildStdout,
         launch: crate::launcher::LaunchConfig,
         vault_write: Vec<crate::vault_bridge::NamePattern>,
+        vault_read: Vec<crate::vault_bridge::NamePattern>,
     ) -> Self {
         let shared = Arc::new(StdioShared {
             server_name: server_name.to_string(),
@@ -556,7 +568,7 @@ impl StdioProcess {
             root: std::sync::Mutex::new(None),
             holds_state: AtomicBool::new(false),
             launcher: crate::launcher::Launcher::new(launch),
-            vault: crate::vault_bridge::VaultBridge::new(vault_write),
+            vault: crate::vault_bridge::VaultBridge::new(vault_write, vault_read),
         });
         let pid = child.id();
         tokio::spawn(read_replies(shared.clone(), BufReader::new(stdout), pid));
@@ -2201,6 +2213,7 @@ async fn start_instance(
                 stdout,
                 config.launch.clone(),
                 config.vault_write.clone(),
+                config.vault_read.clone(),
             ))),
             KillHandle::Pid(pid),
         )
@@ -2250,15 +2263,24 @@ fn client_capabilities(config: &ServerConfig) -> serde_json::Value {
                     .collect::<Vec<_>>()
             });
         }
-        if !config.vault_write.is_empty() {
-            // Les noms que le serveur peut créer : il sait d'avance ce que McpHub acceptera.
-            experimental[crate::vault_bridge::VAULT_METHOD] = serde_json::json!({
+        if !config.vault_write.is_empty() || !config.vault_read.is_empty() {
+            // Les noms que le serveur peut créer, et ceux qu'il peut relire : il sait d'avance ce
+            // que McpHub acceptera.
+            let mut vault = serde_json::json!({
                 "names": config
                     .vault_write
                     .iter()
                     .map(crate::vault_bridge::NamePattern::text)
                     .collect::<Vec<_>>()
             });
+            if !config.vault_read.is_empty() {
+                vault["read"] = serde_json::json!(config
+                    .vault_read
+                    .iter()
+                    .map(crate::vault_bridge::NamePattern::text)
+                    .collect::<Vec<_>>());
+            }
+            experimental[crate::vault_bridge::VAULT_METHOD] = vault;
         }
         capabilities["experimental"] = experimental;
     }
@@ -2328,6 +2350,13 @@ async fn initialize(
         config.serve_skills && declares_skills(&init_result),
         Ordering::SeqCst,
     );
+    // The guardrails the server brings go into config.json, as the server sets them; once per
+    // start, from the first instance.
+    if index == 0 {
+        let server = name.to_string();
+        let init = init_result.clone();
+        tokio::task::spawn_blocking(move || crate::guardrails::sync_from_init(&server, &init));
+    }
 
     proc.notify("notifications/initialized", serde_json::json!({}))
         .await?;
@@ -2469,6 +2498,15 @@ async fn answer_server_request(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": { "roots": roots_value(root.as_deref()) } })
+    } else if method == crate::vault_bridge::VAULT_READ_METHOD {
+        match shared.vault.handle_read(&shared.server_name, &params).await {
+            Ok(result) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Err((code, message)) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message }
+            }),
+        }
     } else if method == crate::vault_bridge::VAULT_METHOD {
         match shared.vault.handle(&shared.server_name, &params).await {
             Ok(result) => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": result }),
@@ -2614,6 +2652,7 @@ done
             idle_timeout: None,
             launch: Default::default(),
             vault_write: Vec::new(),
+            vault_read: Vec::new(),
             serve_skills: false,
             permission_request: None,
         }
@@ -2744,6 +2783,7 @@ done
             idle_timeout: None,
             launch: Default::default(),
             vault_write: Vec::new(),
+            vault_read: Vec::new(),
             serve_skills: false,
             permission_request: None,
         }
@@ -3083,6 +3123,18 @@ done
         assert_eq!(
             with["experimental"][crate::vault_bridge::VAULT_METHOD],
             serde_json::json!({ "names": ["CLOUDFLARE_*"] })
+        );
+        let reader = client_capabilities(&ServerConfig {
+            vault_read: crate::vault_bridge::parse_read(
+                "srv",
+                Some(&serde_json::json!(["CF_UPDATE_TOKEN_*"])),
+            )
+            .unwrap(),
+            ..fake_config(&dir, &[], 10)
+        });
+        assert_eq!(
+            reader["experimental"][crate::vault_bridge::VAULT_METHOD],
+            serde_json::json!({ "names": [], "read": ["CF_UPDATE_TOKEN_*"] })
         );
     }
 
