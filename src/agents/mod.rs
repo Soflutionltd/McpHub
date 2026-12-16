@@ -34,6 +34,7 @@ pub mod cost;
 pub mod coverage;
 pub mod enforced;
 pub mod enforced_codex;
+pub mod executable;
 pub mod layout;
 mod link;
 pub mod manage;

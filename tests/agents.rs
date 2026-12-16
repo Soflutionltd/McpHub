@@ -4499,3 +4499,30 @@ fn le_cout_d_un_dossier_vide_ne_compte_rien() {
     assert!(text.contains("Findings: none"), "{}", text);
     assert!(!home.p("agents").exists(), "la lecture ne crée rien");
 }
+
+#[test]
+fn sync_discovers_versioned_cli_without_shell_startup() {
+    let home = Home::new("nvm-cli");
+    home.mkdirs(&[".claude", ".nvm/versions/node/v27.1.4/bin"]);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    home.write(
+        ".McpHub/agents/plugins/kit/.claude-plugin/plugin.json",
+        r#"{"name":"kit"}"#,
+    );
+    fake_claude(&home);
+    std::fs::rename(
+        home.p("bin/claude"),
+        home.p(".nvm/versions/node/v27.1.4/bin/claude"),
+    )
+    .unwrap();
+    home.write(".zshrc", "touch \"$HOME/profile-executed\"");
+    home.run(&["agents", "sync"]);
+    assert!(!home.p("profile-executed").exists());
+    assert_eq!(
+        claude_calls(&home).last().unwrap(),
+        "plugin install kit@memorypilot --scope user"
+    );
+    let health: serde_json::Value =
+        serde_json::from_str(&home.read(".McpHub/agents-state/state/agent-health.json")).unwrap();
+    assert!(health["last_success"].is_number());
+}

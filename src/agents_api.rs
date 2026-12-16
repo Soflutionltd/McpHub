@@ -509,6 +509,8 @@ pub async fn auto_sync_loop() {
 /// Une route d'écriture de `/api/agents/`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Write {
+    TestExecutable,
+    SetExecutable,
     Sync,
     ImportSubagents,
     Check,
@@ -534,6 +536,8 @@ impl Write {
     /// une méthode que le chemin n'accepte pas.
     pub fn route(method: &str, path: &str) -> Result<Write, Reply> {
         let (expected, write) = match path {
+            "/api/agents/executables/test" => ("POST", Write::TestExecutable),
+            "/api/agents/executables" => ("PUT", Write::SetExecutable),
             "/api/agents/sync" => ("POST", Write::Sync),
             "/api/agents/subagents/import" => ("POST", Write::ImportSubagents),
             "/api/agents/updates/check" => ("POST", Write::Check),
@@ -567,6 +571,8 @@ impl Write {
     /// Nom de l'action au journal d'audit.
     pub fn action(self) -> &'static str {
         match self {
+            Write::TestExecutable => "agents.executable.test",
+            Write::SetExecutable => "agents.executable.set",
             Write::Sync => "agents.sync",
             Write::ImportSubagents => "agents.subagents.import",
             Write::Check => "agents.updates.check",
@@ -714,6 +720,69 @@ fn settings(data: &Value) -> (Option<String>, Reply) {
     }
 }
 
+async fn test_executable(id: &str) -> Result<Value, String> {
+    use mcp_hub::agents::executable;
+    use tokio::io::AsyncReadExt;
+    let home = dirs::home_dir().ok_or("Home directory unavailable")?;
+    let bin = executable::resolve(&home, id, &executable::overrides()?, true)?
+        .ok_or("Executable not found")?;
+    let mut child = tokio::process::Command::new(&bin.path)
+        .arg("--version")
+        .current_dir(&home)
+        .env("PATH", executable::search_path(&bin)?)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "Cannot start this executable")?;
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or("Missing version output")?
+        .take(4096);
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(6), async {
+        output.read_to_end(&mut bytes).await?;
+        child.wait().await
+    })
+    .await
+    .map_err(|_| "The version check timed out")?
+    .map_err(|_| "Cannot read the version")?
+    .success()
+    .then_some(())
+    .ok_or("The version check failed")?;
+    let text = String::from_utf8_lossy(&bytes);
+    let version = text
+        .split_ascii_whitespace()
+        .map(|word| word.trim_start_matches('v'))
+        .find(|word| {
+            word.len() < 48
+                && word.split('.').count() >= 2
+                && word
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .ok_or("No readable version reported")?;
+    Ok(json!({"path":bin.path,"resolved":bin.real,"version":version,"state":"tested"}))
+}
+
+fn set_executable(id: &str, path: &str) -> Result<Value, String> {
+    use mcp_hub::agents::executable;
+    executable::validate_setting(id, path)?;
+    let mut config = executable::overrides()?;
+    if path.is_empty() {
+        config
+            .as_object_mut()
+            .ok_or("Invalid executable configuration")?
+            .remove(id);
+    } else {
+        config[id] = json!(path);
+    }
+    crate::config::write_raw_atomic(&executable::config_path(), &config)?;
+    executable::listing()
+}
+
 /// Exécute une écriture demandée par la page. `body` est le corps de la requête.
 pub async fn write(write: Write, body: &str) -> Outcome {
     let data = match parse_body(body) {
@@ -722,6 +791,26 @@ pub async fn write(write: Write, body: &str) -> Outcome {
     };
     // Tout est validé avant de prendre la place : une requête refusée n'en bloque aucune.
     match write {
+        Write::TestExecutable | Write::SetExecutable => {
+            let Some(id) = data.get("id").and_then(Value::as_str) else {
+                return outcome(write, None, Reply::invalid("An agent is required"));
+            };
+            let _guard = match Running::begin("executable check") {
+                Ok(guard) => guard,
+                Err(busy) => return outcome(write, None, busy),
+            };
+            let checked = if write == Write::TestExecutable {
+                test_executable(id).await
+            } else if let Some(path) = data.get("path").and_then(Value::as_str) {
+                set_executable(id, path)
+            } else {
+                Err("A path is required".into())
+            };
+            match checked {
+                Ok(body) => outcome(write, Some(id), Reply::ok(body)),
+                Err(error) => outcome(write, None, Reply::invalid(error)),
+            }
+        }
         Write::Sync => {
             let reply = match Running::begin("sync") {
                 Ok(_running) => run(&["sync"], SYNC_LIMIT).await,

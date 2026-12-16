@@ -3098,6 +3098,11 @@ async fn route(
         ("GET", "/api/settings/view") => handle_settings_view(),
         ("GET", "/api/guardrails") => handle_guardrails_view().await,
         ("GET", "/api/telemetry/preview") => handle_telemetry_preview().await,
+        ("GET", "/api/agents/executables") if !from_dashboard_page(req) => json_err(403, "Dashboard session required"),
+        ("GET", "/api/agents/executables") => match mcp_hub::agents::executable::listing() {
+            Ok(list) => json_ok(list),
+            Err(error) => json_err(500, &error),
+        },
         ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
         ("GET", "/api/agents/profiles") => agents_reply(crate::agents_api::profiles()),
         ("GET", "/api/agents/item") => agents_reply(crate::agents_api::item(

@@ -198,36 +198,17 @@ pub fn render_marketplace(root: &Path, hub: Option<&super::plugin_servers::Hub>)
 
 // ─── CLI de Claude Code ──────────────────────────────────────────────────
 
-/// Exécutable `claude` : `MCPHUB_CLAUDE_BIN` (ou `MEMORYPILOT_CLAUDE_BIN`, celui de
-/// MemoryPilot), puis le PATH, puis les emplacements habituels de l'installeur.
-fn claude_bin(home: &Path) -> Option<PathBuf> {
-    let from_env = ["MCPHUB_CLAUDE_BIN", "MEMORYPILOT_CLAUDE_BIN"]
-        .into_iter()
-        .find_map(|key| std::env::var_os(key).filter(|v| !v.is_empty()));
-    if let Some(bin) = from_env {
-        return Some(PathBuf::from(bin));
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        if let Some(dir) = std::env::split_paths(&path).find(|d| d.join("claude").is_file()) {
-            return Some(dir.join("claude"));
-        }
-    }
-    [
-        home.join(".local/bin/claude"),
-        home.join(".claude/local/claude"),
-    ]
-    .into_iter()
-    .find(|p| p.is_file())
-}
-
 pub fn claude_cli(home: &Path, args: &[&str]) -> Result<(), String> {
     claude_cli_output(home, args).map(|_| ())
 }
 
 /// `claude_cli`, et ce que la commande a écrit sur sa sortie standard.
 pub fn claude_cli_output(home: &Path, args: &[&str]) -> Result<String, String> {
-    let bin = claude_bin(home).ok_or("claude command not found (set MCPHUB_CLAUDE_BIN)")?;
-    let out = std::process::Command::new(&bin)
+    let config = super::executable::overrides()?;
+    let bin = super::executable::resolve(home, "claude", &config, false)?
+        .ok_or("claude command not found (set MCPHUB_CLAUDE_BIN)")?;
+    let out = std::process::Command::new(&bin.path)
+        .env("PATH", super::executable::search_path(&bin)?)
         .args(args)
         .stdin(std::process::Stdio::null())
         .output()
