@@ -75,6 +75,10 @@ impl Scope {
         let agent = super::coverage::tool_of_client(client)
             .unwrap_or(client)
             .to_ascii_lowercase();
+        let agent = match agent.as_str() {
+            "claude desktop" | "claude-desktop" => "claude-ai".to_owned(),
+            _ => agent,
+        };
         let folder = folder
             .filter(|p| p.is_absolute())
             .and_then(|p| p.canonicalize().ok());
@@ -112,6 +116,15 @@ impl Scope {
             .strip_prefix("plugin:")
             .is_none_or(|id| self.allows(id))
     }
+}
+
+#[test]
+fn desktop_aliases_share_an_override_independent_of_claude_code() {
+    let rules = json!({"kit":{"*":{"claude-ai":false,"claude":true}}});
+    for app in ["claude-ai", "Claude Desktop", "claude-desktop"] {
+        assert!(!Scope::new(rules.clone(), app, None).allows("kit"));
+    }
+    assert!(Scope::new(rules, "claude-code", None).allows("kit"));
 }
 
 fn digest(bytes: &[u8]) -> String {

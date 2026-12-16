@@ -1452,6 +1452,7 @@ async function loadOverrides(){
     overridePlugins=inventory.items.filter(x=>x.kind==='plugin'&&!x.protected);
     const projects=new Map(profiles.projects.map(x=>[x.root,x.names?.join(', ')||x.root]));
     const apps=new Map(status.tools.map(x=>[x.id,x.name]));
+    apps.set('claude-ai','Claude Desktop');
     for(const entries of Object.values(settings.pluginSwitches||{}))for(const [root,row] of Object.entries(entries)){
       if(root!=='*'&&!projects.has(root))projects.set(root,root);
       for(const key of Object.keys(row))if(key!=='*'&&!apps.has(key))apps.set(key,key);
