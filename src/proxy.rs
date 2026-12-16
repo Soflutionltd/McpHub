@@ -93,7 +93,7 @@ impl Drop for DialogOpen {
 
 /// Serveur capable de piloter l'ordinateur : reconnu à son nom, ou déclaré dans sa config
 /// (`"controlsComputer": true`, liste `declared`).
-fn controls_computer(server: &str, declared: &HashSet<String>) -> bool {
+pub(crate) fn controls_computer(server: &str, declared: &HashSet<String>) -> bool {
     let s = server.to_ascii_lowercase();
     declared.contains(server)
         || [
@@ -504,6 +504,7 @@ impl ProxyServer {
             config.idle_timeout_ms,
             config.request_timeout_secs,
         ));
+        child_manager.set_exclusive(config.controls_computer.clone());
 
         Self {
             navigation: Default::default(),
@@ -4027,6 +4028,19 @@ impl ProxyServer {
         )
     }
 
+    pub async fn reload_running_server(&self, name: &str) -> Result<serde_json::Value, String> {
+        if !self.config.lock().await.servers.contains_key(name)
+            || crate::child::is_root_instance(name)
+            || crate::tenant::is_instance_name(name)
+        {
+            return Err("Unknown or unavailable server".into());
+        }
+        let count = self.child_manager.restart_server(name).await?;
+        Ok(
+            serde_json::json!({"state":if count.is_some(){"reloaded"}else{"pending"},"tools":count,"reason":self.child_manager.kept_alive_reason(name).await}),
+        )
+    }
+
     /// Relit la config tout de suite (au lieu d'attendre le surveillant, absent en mode stdio).
     pub async fn reload_config_now(&self) {
         apply_config_change(
@@ -6802,6 +6816,7 @@ async fn apply_config_change(
     let search_intents = crate::routing::search_intents(&new_config.routing);
     let keep_preloaded_warm = new_config.keep_preloaded_warm;
     let new_preload = new_config.preload.clone();
+    child_manager.set_exclusive(new_config.controls_computer.clone());
     {
         let mut cfg = config_store.lock().await;
         *cfg = new_config;

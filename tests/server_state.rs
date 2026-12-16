@@ -338,6 +338,20 @@ fn a_server_that_works_again_is_no_longer_reported_in_error() {
     assert_eq!(server["error"], "");
     assert_eq!(server["toolNames"], json!(["ping_me"]));
 
+    let route = "/api/servers/flaky/reload";
+    assert_eq!(daemon.http("GET", route, "").0, 405);
+    assert_eq!(
+        daemon.http("POST", "/api/servers/missing/reload", "{}").0,
+        409
+    );
+    let (status, result) = daemon.http("POST", route, "{}");
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap()["state"],
+        "reloaded"
+    );
+    assert_eq!(daemon.call("flaky", "ping_me"), "pong");
+
     drop(daemon);
     let _ = std::fs::remove_file(&ready);
     let _ = std::fs::remove_dir_all(&script_dir);

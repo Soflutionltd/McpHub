@@ -821,6 +821,7 @@ fn vault_digest(command: &str) -> Option<String> {
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 struct ServerPool {
+    revoked: AtomicBool,
     generation: u64,
     vault_hash: Option<String>,
     procs: Vec<Arc<Instance>>,
@@ -1195,15 +1196,11 @@ pub struct ChildManager {
     epoch: AtomicU64,
     /// Serveurs préchauffés, épargnés par l'arrêt d'inactivité (voir `set_keep_warm`).
     keep_warm: std::sync::RwLock<HashSet<String>>,
-    /// Serveurs dont la config a changé pendant qu'ils gardaient un état ou répondaient à un
-    /// appel, avec l'instant du changement : relancés dès qu'ils l'ont rendu (voir
-    /// `restart_deferred`), au plus tard après `CONFIG_DEFER_MAX`.
-    deferred: std::sync::Mutex<HashMap<String, Instant>>,
+    deferred: std::sync::Mutex<HashMap<String, u64>>,
+    exclusive: std::sync::RwLock<HashSet<String>>,
 }
 
-/// Attente maximale avant d'appliquer la nouvelle config d'un serveur qui garde un état : un
-/// serveur qui ne le rend jamais ne garde pas une ancienne config (bac à sable, secrets) indéfiniment.
-const CONFIG_DEFER_MAX: Duration = Duration::from_secs(30 * 60);
+mod reload;
 
 /// Attente maximale des appels en cours d'un serveur qu'on arrête (relance, config changée, arrêt
 /// du démon) : un clic à moitié fait ne meurt pas avec son processus. Sous les 20 s que launchd
@@ -1251,6 +1248,7 @@ impl ChildManager {
             epoch: AtomicU64::new(0),
             keep_warm: std::sync::RwLock::new(HashSet::new()),
             deferred: std::sync::Mutex::new(HashMap::new()),
+            exclusive: Default::default(),
         }
     }
 
@@ -1260,71 +1258,6 @@ impl ChildManager {
 
     fn bump_epoch(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
-    }
-
-    pub async fn update_configs(&self, new_configs: HashMap<String, ServerConfig>) {
-        let to_stop: Vec<String> = {
-            let mut current_configs = self.configs.lock().await;
-            let changed = current_configs
-                .iter()
-                .filter(|(name, old_cfg)| new_configs.get(*name) != Some(*old_cfg))
-                .map(|(name, _)| name.clone())
-                .collect();
-            *current_configs = new_configs;
-            changed
-        };
-        for name in to_stop {
-            // Un serveur qui garde un état (les onglets d'un navigateur) ou répond à un appel n'est
-            // pas coupé en plein travail : il garde l'ancienne config jusqu'à ce qu'il l'ait rendu.
-            if let Some(pool) = self.pool(&name).await {
-                if pool.holds_state() || pool.busy() {
-                    self.deferred
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .entry(name.clone())
-                        .or_insert_with(Instant::now);
-                    eprintln!(
-                        "[McpHub][INFO] {} : config changee, relance reportee jusqu'a ce qu'il rende son etat (30 min au plus)",
-                        name
-                    );
-                    continue;
-                }
-            }
-            self.deferred
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&name);
-            self.stop_server(&name).await;
-        }
-    }
-
-    /// Relance (arrête : le prochain appel le redémarre avec la nouvelle config) les serveurs dont
-    /// la relance a été reportée, dès qu'ils ne gardent plus d'état ni d'appel en cours, ou une fois
-    /// `CONFIG_DEFER_MAX` passé. Un serveur arrêté entre-temps n'attend plus rien.
-    pub async fn restart_deferred(&self) {
-        let waiting: Vec<(String, Instant)> = self
-            .deferred
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .map(|(name, since)| (name.clone(), *since))
-            .collect();
-        for (name, since) in waiting {
-            let due = match self.pool(&name).await {
-                None => true,
-                Some(pool) => {
-                    since.elapsed() >= CONFIG_DEFER_MAX || !(pool.holds_state() || pool.busy())
-                }
-            };
-            if !due {
-                continue;
-            }
-            self.deferred
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&name);
-            self.stop_server(&name).await;
-        }
     }
 
     /// Installe ou remplace la config d'une instance de tenant. Une instance dont la config
@@ -1545,6 +1478,7 @@ impl ChildManager {
         let _in_flight = InFlight::enter(&proc.in_flight);
         let result = list_tools(&proc, name, pool.request_timeout_secs).await;
         Some(result.map(|definitions| {
+            crate::toolguard::review(pin_key(name), &definitions);
             let tools = Arc::new(LiveTools::new(definitions));
             *pool
                 .tools
@@ -1635,16 +1569,19 @@ impl ChildManager {
     /// The caller has already resolved the exact process name.
     async fn ensure_pool(&self, name: &str) -> Result<Arc<ServerPool>, String> {
         if let Some(pool) = self.pool(name).await {
+            if pool.revoked.load(Ordering::SeqCst) {
+                return Err("Server permissions changed. No call was sent.".into());
+            }
             pool.touch();
             return Ok(pool);
         }
 
-        let gate = {
-            let mut starting = self.starting.lock().await;
-            starting.entry(name.to_string()).or_default().clone()
-        };
+        let gate = self.start_gate(name).await;
         let mut last_failure = gate.lock().await;
         if let Some(pool) = self.pool(name).await {
+            if pool.revoked.load(Ordering::SeqCst) {
+                return Err("Server permissions changed. No call was sent.".into());
+            }
             pool.touch();
             return Ok(pool);
         }
@@ -1674,7 +1611,7 @@ impl ChildManager {
                 tokio::time::sleep(Duration::from_millis(delay)).await;
             }
 
-            match self.try_start_pool(name).await {
+            match self.try_start_pool(name, None).await {
                 Ok(pool) => {
                     *last_failure = None;
                     return Ok(pool);
@@ -1707,7 +1644,11 @@ impl ChildManager {
         Err(error)
     }
 
-    async fn try_start_pool(&self, name: &str) -> Result<Arc<ServerPool>, String> {
+    async fn try_start_pool(
+        &self,
+        name: &str,
+        expected: Option<&Arc<ServerPool>>,
+    ) -> Result<Arc<ServerPool>, String> {
         let config = {
             let configs = self.configs.lock().await;
             configs
@@ -1737,6 +1678,17 @@ impl ChildManager {
         for i in 0..pool_size {
             match start_instance(name, &config, i, pool_size, request_timeout_secs).await {
                 Ok((proc, handle, tools)) => {
+                    if let Some(old) = expected {
+                        if !old.accepts_catalog(name, &tools) {
+                            proc.kill().await;
+                            for p in &procs {
+                                p.kill().await;
+                            }
+                            return Err("Replacement catalog changed or was refused".into());
+                        }
+                    } else {
+                        crate::toolguard::review(pin_key(name), &tools);
+                    }
                     if i == 0 {
                         first_tools = tools;
                     }
@@ -1753,6 +1705,7 @@ impl ChildManager {
         }
 
         let pool = Arc::new(ServerPool {
+            revoked: AtomicBool::new(false),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             vault_hash,
             procs,
@@ -1769,25 +1722,55 @@ impl ChildManager {
         // La config a pu être retirée (instance de tenant supprimée) ou changée (secret modifié)
         // pendant le démarrage : vérifié sous le verrou des configs, jamais un pool lancé avec
         // une config périmée dans la table.
-        let previous = {
-            let configs = self.configs.lock().await;
-            if configs.get(name) != Some(&config) {
-                drop(configs);
-                pool.kill_now().await;
-                return Err(format!(
-                    "{} : configuration retiree ou modifiee pendant le demarrage, instance arretee",
-                    name
-                ));
-            }
-            self.pools
-                .lock()
-                .await
-                .insert(name.to_string(), pool.clone())
-        };
-        if let Some(previous) = previous {
-            previous.kill_now().await;
+        // A running call can still acquire state. Publish only after a stable idle boundary.
+        if let Some(old) = expected {
+            old.drain(Duration::from_secs(3)).await;
         }
-
+        let ready = {
+            let configs = self.configs.lock().await;
+            let mut pools = self.pools.lock().await;
+            let valid = match expected {
+                Some(old) => {
+                    pools.get(name).is_some_and(|p| Arc::ptr_eq(p, old))
+                        && self.parallel(name, &config, old)
+                        && !pool.stateful()
+                        && old.accepts_catalog(name, &pool.tools().definitions)
+                }
+                None => !pools.contains_key(name),
+            };
+            let can_swap = valid
+                && configs.get(name) == Some(&config)
+                && expected.is_none_or(|old| {
+                    old.revoked.store(true, Ordering::SeqCst);
+                    if old.busy() || old.stateful() {
+                        old.revoked.store(false, Ordering::SeqCst);
+                        return false;
+                    }
+                    true
+                });
+            if can_swap {
+                if let Some(previous) = pools.insert(name.to_owned(), pool.clone()) {
+                    previous.revoked.store(true, Ordering::SeqCst);
+                    self.bump_epoch();
+                    tokio::spawn(async move {
+                        while previous.busy() {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        previous.kill_now().await;
+                    });
+                }
+                true
+            } else {
+                false
+            }
+        };
+        if !ready {
+            pool.kill_now().await;
+            return Err(format!(
+                "{name}: stale generation or configuration changed during startup"
+            ));
+        }
+        notify_tools_changed(name);
         Ok(pool)
     }
 
@@ -1802,6 +1785,11 @@ impl ChildManager {
         pool.touch();
         let instance = pool.pick();
         let _in_flight = InFlight::enter(&instance.in_flight);
+        if pool.revoked.load(Ordering::SeqCst) {
+            return Err(CallError::Busy(
+                "Server generation retired before dispatch".into(),
+            ));
+        }
         if method == "tools/call" {
             pool.note_tool_use(now_ms());
             if let Some(root) = call_root() {
@@ -2159,6 +2147,15 @@ impl ChildManager {
     /// Pour `mcphub_status` : la raison pour laquelle ce serveur n'est pas arrêté pour inactivité.
     pub async fn kept_alive_reason(&self, name: &str) -> Option<&'static str> {
         let pool = self.pools.lock().await.get(name).cloned()?;
+        if self.pending().get(name) == Some(&pool.generation) {
+            return Some(if pool.revoked.load(Ordering::SeqCst) {
+                "reload pending: draining revoked generation"
+            } else if pool.busy() {
+                "reload pending: active call"
+            } else {
+                "reload pending: active state"
+            });
+        }
         self.kept_alive(name, &pool)
     }
 
@@ -2193,6 +2190,7 @@ impl ChildManager {
 
         for (name, pool) in self.snapshot().await {
             let mut reason: Option<String> = None;
+            let mut exited = false;
 
             for instance in &pool.procs {
                 if instance.busy() {
@@ -2201,6 +2199,7 @@ impl ChildManager {
                 if let Link::Stdio(proc) = &instance.link {
                     match proc.exited().await {
                         Ok(Some(status)) => {
+                            exited = true;
                             reason = Some(format!("Process exited: {}", status));
                             break;
                         }
@@ -2237,7 +2236,17 @@ impl ChildManager {
             }
 
             if let Some(reason) = reason {
+                let gate = self.start_gate(&name).await;
+                let _guard = gate.lock().await;
+                if pool.busy() || (!exited && (pool.has_sessions() || pool.holds_state())) {
+                    continue;
+                }
                 if self.remove_if_same(&name, &pool).await {
+                    pool.revoked.store(true, Ordering::SeqCst);
+                    self.bump_epoch();
+                    while pool.busy() {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
                     pool.kill_now().await;
                     dead_servers.push((name, reason));
                 }
@@ -2245,15 +2254,6 @@ impl ChildManager {
         }
 
         dead_servers
-    }
-
-    pub async fn restart_server(&self, name: &str) -> Result<usize, String> {
-        if let Some(pool) = self.pool(name).await {
-            wait_calls(name, &pool).await;
-            self.discard(name, &pool).await;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        Ok(self.start_pool(name).await?.tools().definitions.len())
     }
 }
 
@@ -2448,10 +2448,6 @@ async fn initialize(
     proc.notify("notifications/initialized", serde_json::json!({}))
         .await?;
     let tools = list_tools(proc, name, request_timeout_secs).await?;
-    // Un serveur mis à jour sur place (nouvelle version, même configuration) démarre avec des outils
-    // nouveaux ou modifiés sans rien annoncer : le catalogue est comparé à ce qu'il annonce, comme
-    // après un `tools/list_changed`, sinon ses nouveaux paramètres seraient refusés comme inconnus.
-    notify_tools_changed(name);
     Ok(tools)
 }
 
@@ -2492,10 +2488,6 @@ async fn list_tools(
         }
     }
 
-    // Épinglage / détection d'empoisonnement sur la définition réellement annoncée,
-    // pour chaque instance du pool.
-    // Les instances de dossier et de tenant partagent les épingles du serveur de base.
-    crate::toolguard::review(pin_key(name), &tools);
     Ok(tools)
 }
 
@@ -3415,6 +3407,186 @@ done
     }
 
     #[tokio::test]
+    async fn reload_swaps_once_and_rejects_bad_replacements() {
+        let dir = fake_dir("reload-parallel");
+        let mut cfg = fake_config(&dir, &[], 10);
+        cfg.pool = 2;
+        let manager = Arc::new(ChildManager::new(
+            HashMap::from([("service".into(), cfg)]),
+            300_000,
+            10,
+        ));
+        manager.start_server("service").await.unwrap();
+        let first = manager.generation("service").await;
+        let worker = manager.clone();
+        let active = tokio::spawn(async move {
+            worker
+                .call_tool("service", "slow", serde_json::json!({}))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !manager.pool("service").await.unwrap().busy() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let (one, two) = tokio::join!(
+            manager.restart_server("service"),
+            manager.restart_server("service")
+        );
+        assert!(one.unwrap().is_some() && two.unwrap().is_some());
+        assert_eq!(lines(&dir.join("pids")).len(), 4);
+        let second = manager.generation("service").await;
+        assert_ne!(first, second);
+        assert!(active.await.unwrap().is_ok());
+        std::fs::write(dir.join("grown"), "").unwrap();
+        assert!(manager.restart_server("service").await.is_err());
+        assert_eq!(manager.generation("service").await, second);
+        std::fs::write(dir.join("server.sh"), "exit 1\n").unwrap();
+        assert!(manager.restart_server("service").await.is_err());
+        assert_eq!(manager.generation("service").await, second);
+        assert!(manager.recover_server("service").await.is_ok());
+        assert_eq!(manager.generation("service").await, second);
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn reload_never_kills_a_long_write_or_revives_a_removed_server() {
+        let dir = fake_dir("reload-long");
+        let script = FAKE_SERVER.replace(
+            "      sleep 2\n",
+            "      echo once >> \"$FAKE_DIR/effects\"\n      sleep 16\n",
+        );
+        std::fs::write(dir.join("server.sh"), script).unwrap();
+        let cfg = fake_config(&dir, &[], 30);
+        let other = fake_config(&fake_dir("reload-other"), &[], 10);
+        let manager = Arc::new(ChildManager::new(
+            HashMap::from([("worker".into(), cfg), ("other".into(), other.clone())]),
+            300_000,
+            30,
+        ));
+        manager.start_server("other").await.unwrap();
+        let untouched = manager.generation("other").await;
+        let worker = manager.clone();
+        let active = tokio::spawn(async move {
+            worker
+                .call_tool("worker", "slow", serde_json::json!({}))
+                .await
+        });
+        wait_lines(&dir.join("effects"), 1).await;
+        assert_eq!(manager.restart_server("worker").await.unwrap(), None);
+        assert_eq!(
+            manager.kept_alive_reason("worker").await,
+            Some("reload pending: active call")
+        );
+        manager
+            .update_configs(HashMap::from([("other".into(), other)]))
+            .await;
+        assert!(manager
+            .call_tool("worker", "slow", serde_json::json!({}))
+            .await
+            .is_err());
+        assert!(manager.recover_server("worker").await.is_err());
+        assert!(active.await.unwrap().is_ok());
+        assert_eq!(lines(&dir.join("effects")).len(), 1);
+        manager.restart_deferred().await;
+        assert!(!manager.is_running("worker").await);
+        assert_eq!(manager.generation("other").await, untouched);
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn reload_keeps_an_exclusive_process_until_its_state_is_released() {
+        let dir = fake_dir("reload-state");
+        let mut cfg = fake_config(&dir, &[], 10);
+        cfg.pool = 1;
+        let manager = ChildManager::new(HashMap::from([("rocketwright".into(), cfg)]), 300_000, 10);
+        manager
+            .call_tool("rocketwright", "hold", serde_json::json!({}))
+            .await
+            .unwrap();
+        assert_eq!(manager.restart_server("rocketwright").await.unwrap(), None);
+        manager.restart_deferred().await;
+        assert_eq!(
+            manager.kept_alive_reason("rocketwright").await,
+            Some("reload pending: active state")
+        );
+        assert_eq!(lines(&dir.join("pids")).len(), 1);
+        manager
+            .call_tool("rocketwright", "release", serde_json::json!({}))
+            .await
+            .unwrap();
+        manager.restart_deferred().await;
+        assert!(!manager.is_running("rocketwright").await);
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn reload_never_discards_state_announced_by_an_inflight_call() {
+        let dir = fake_dir("reload-late-hold");
+        let script=FAKE_SERVER.replace("      sleep 2\n",r#"      echo entered > "$FAKE_DIR/effects"
+      sleep 1
+      printf '{"jsonrpc":"2.0","method":"notifications/com.soflution.mcphub/state","params":{"holdsState":true}}\n'
+"#);
+        std::fs::write(dir.join("server.sh"), script).unwrap();
+        let mut cfg = fake_config(&dir, &[], 10);
+        cfg.pool = 2;
+        let manager = Arc::new(ChildManager::new(
+            HashMap::from([("service".into(), cfg)]),
+            300_000,
+            10,
+        ));
+        let worker = manager.clone();
+        let active = tokio::spawn(async move {
+            worker
+                .call_tool("service", "slow", serde_json::json!({}))
+                .await
+        });
+        wait_lines(&dir.join("effects"), 1).await;
+        let old = manager.generation("service").await;
+        assert_eq!(manager.restart_server("service").await.unwrap(), None);
+        assert!(active.await.unwrap().is_ok());
+        assert_eq!(manager.generation("service").await, old);
+        assert_eq!(
+            manager.kept_alive_reason("service").await,
+            Some("reload pending: active state")
+        );
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn reload_an_added_domain_restriction_revokes_the_previous_generation() {
+        let dir = fake_dir("reload-restrict");
+        let cfg = fake_config(&dir, &[], 10);
+        let manager = ChildManager::new(
+            HashMap::from([("rocketwright".into(), cfg.clone())]),
+            300_000,
+            10,
+        );
+        manager
+            .call_tool("rocketwright", "hold", serde_json::json!({}))
+            .await
+            .unwrap();
+        let old = manager.pool("rocketwright").await.unwrap();
+        let mut restricted = cfg;
+        restricted.env.insert(
+            "ROCKETWRIGHT_ALLOWED_DOMAINS".into(),
+            "example.invalid".into(),
+        );
+        manager
+            .update_configs(HashMap::from([("rocketwright".into(), restricted)]))
+            .await;
+        assert!(old.revoked.load(Ordering::SeqCst));
+        assert!(!manager.is_running("rocketwright").await);
+        assert!(manager
+            .exchange(&old, "tools/call", serde_json::json!({"name":"mutate"}))
+            .await
+            .is_err());
+        assert!(!dir.join("mutations").exists());
+    }
+
+    #[tokio::test]
     async fn config_changee_pendant_un_etat_relance_reportee() {
         let dir = fake_dir("etat-config");
         let mut configs = HashMap::new();
@@ -3428,7 +3600,7 @@ done
         let first = manager.pool("etat").await.unwrap();
         // Sa config change pendant qu'il garde un état : il n'est pas coupé.
         let mut changed = configs.clone();
-        changed.insert("etat".to_string(), fake_config(&dir, &[("AUTRE", "1")], 10));
+        changed.insert("etat".to_string(), fake_config(&dir, &[], 12));
         manager.update_configs(changed.clone()).await;
         manager.restart_deferred().await;
         assert!(

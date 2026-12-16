@@ -2921,7 +2921,15 @@ async fn route(
                 };
             }
             if let Some(rest) = path.strip_prefix("/api/servers/") {
-                if let Some(name) = rest.strip_suffix("/permissions") {
+                if let Some(name) = rest.strip_suffix("/reload"){
+                    match (&req.method[..],&proxy) {
+                        ("POST",Some(hub))=>match hub.reload_running_server(&urldecode(name)).await{
+                            Ok(status)=>json_ok(status),Err(_)=>json_err(409,"Server reload refused or unavailable")
+                        },
+                        ("POST",None)=>json_err(503,"Hub is unavailable"),
+                        _=>json_err(405,"Method not allowed")
+                    }
+                } else if let Some(name) = rest.strip_suffix("/permissions") {
                     let decoded = urldecode(name);
                     match &req.method[..] {
                         "GET" => handle_server_permissions(&decoded).await,
