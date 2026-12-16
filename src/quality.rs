@@ -231,6 +231,8 @@ struct Line {
     #[serde(default)]
     error: Option<String>,
     #[serde(default)]
+    corrected: bool,
+    #[serde(default)]
     renamed_arguments: Option<Vec<String>>,
     #[serde(default)]
     coerced_arguments: Option<Vec<String>>,
@@ -307,10 +309,11 @@ fn add_line(audit: &mut Audit, mut line: Line, since: Option<&str>) {
                 && valid_trace(&t.call_id)
                 && t.parent_id.as_deref().is_none_or(valid_trace)
         }) {
-            let corrected = line
-                .renamed_arguments
-                .as_ref()
-                .is_some_and(|v| !v.is_empty())
+            let corrected = line.corrected
+                || line
+                    .renamed_arguments
+                    .as_ref()
+                    .is_some_and(|v| !v.is_empty())
                 || line
                     .coerced_arguments
                     .as_ref()

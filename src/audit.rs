@@ -172,6 +172,11 @@ pub fn format_entry(cfg: &AuditConfig, e: &AuditEntry) -> String {
         }
     }
     if sensitive(e) {
+        if e.renamed_arguments.as_ref().is_some_and(|v| !v.is_empty())
+            || e.coerced_arguments.as_ref().is_some_and(|v| !v.is_empty())
+        {
+            obj["corrected"] = json!(true);
+        }
         if e.error.is_some() {
             obj["error"] = json!(e.status);
         }
@@ -497,11 +502,16 @@ mod tests {
                     server: server.into(),
                     tool: tool.into(),
                     arguments: Some(json!({"value":"private-marker"})),
+                    renamed_arguments: Some(vec!["private-name".into()]),
                     error: Some("private-marker".into()),
                     ..Default::default()
                 };
                 let line = format_entry(&AuditConfig::default(), &entry);
-                assert!(line.contains("call_id") && !line.contains("private-"));
+                assert!(
+                    line.contains("call_id")
+                        && line.contains("\"corrected\":true")
+                        && !line.contains("private-")
+                );
                 let disabled = AuditConfig::from_json(&json!({"conversations":false}));
                 assert!(!format_entry(&disabled, &entry).contains("call_id"));
             }
