@@ -12,7 +12,7 @@ An owner must create a regular, user-owned file named `credentialed-read.json` i
 * `executable_sha256` pins the trusted local vault executable. Verify the new executable separately before rotating this pin.
 * `issuer_fixture` and `recipient_fixture` are distinct authorized test identifiers. Preserve all leading zeros. Nine digits use 0002 and fourteen use 0009.
 
-The binding grants no permissions. The local project policy, client profile, tool approvals and LocalVault access must independently permit the read. A locked vault or mismatched identity stops the operation. Remove the binding to disable future reads. Allow up to 15 seconds for an in-flight lookup to finish after DNS resolution.
+The binding grants no permissions. The local project policy, client profile, tool approvals and LocalVault access must independently permit the read. A locked vault or mismatched identity stops the operation. Interactive vault confirmation challenges are refused without forwarding a private item-specific token or prompt to the caller. This pilot requires an independently permitted direct read. Remove the binding to disable future reads. Allow up to 15 seconds for an in-flight lookup to finish after DNS resolution.
 
 ## Client contract
 

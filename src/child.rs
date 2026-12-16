@@ -794,6 +794,9 @@ impl LiveTools {
     }
 }
 
+#[derive(Debug)]
+pub struct VaultUnavailable;
+
 fn trusted_vault_shape(config: &ServerConfig) -> bool {
     config.url.is_none()
         && config.args.is_empty()
@@ -1577,20 +1580,20 @@ impl ChildManager {
 
     // Bind this private read to a local stdio process, never an HTTP endpoint, alias or
     // tenant override. Reject stale generations and bypass caches, jobs and response logging.
-    pub async fn check_vault_pin(&self, expected: &str) -> Result<(), ()> {
+    pub async fn check_vault_pin(&self, expected: &str) -> Result<(), VaultUnavailable> {
         let command = {
             let configs = self.configs.lock().await;
-            let config = configs.get("localvault").ok_or(())?;
+            let config = configs.get("localvault").ok_or(VaultUnavailable)?;
             if !trusted_vault_shape(config) {
-                return Err(());
+                return Err(VaultUnavailable);
             }
             config.command.clone()
         };
         let actual = tokio::task::spawn_blocking(move || vault_digest(&command))
             .await
-            .map_err(|_| ())?;
+            .map_err(|_| VaultUnavailable)?;
         if actual.as_deref() != Some(expected) {
-            return Err(());
+            return Err(VaultUnavailable);
         }
         Ok(())
     }
@@ -1599,9 +1602,9 @@ impl ChildManager {
         &self,
         expected: &str,
         args: serde_json::Value,
-    ) -> Result<serde_json::Value, ()> {
+    ) -> Result<serde_json::Value, VaultUnavailable> {
         self.check_vault_pin(expected).await?;
-        let pool = self.pool("localvault").await.ok_or(())?;
+        let pool = self.pool("localvault").await.ok_or(VaultUnavailable)?;
         if pool.vault_hash.as_deref() != Some(expected)
             || self
                 .deferred
@@ -1610,7 +1613,7 @@ impl ChildManager {
                 .contains_key("localvault")
             || crate::toolguard::quarantined("localvault", "get_item").is_some()
         {
-            return Err(());
+            return Err(VaultUnavailable);
         }
         self.exchange(
             &pool,
@@ -1618,7 +1621,7 @@ impl ChildManager {
             serde_json::json!({"name":"get_item","arguments":args}),
         )
         .await
-        .map_err(|_| ())
+        .map_err(|_| VaultUnavailable)
     }
 
     async fn start_pool(&self, name: &str) -> Result<Arc<ServerPool>, String> {

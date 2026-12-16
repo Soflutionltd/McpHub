@@ -4223,6 +4223,28 @@ impl ProxyServer {
                 .await;
         }
         if server.eq_ignore_ascii_case("mcphub") {
+            if tool == crate::credentialed_read::TOOL {
+                let origin = CallOrigin::from_args(&args);
+                let root = crate::child::call_root();
+                if !crate::credentialed_read::same_workspace(origin.cwd.as_deref(), root.as_deref())
+                {
+                    self.record_audit(AuditEntry {
+                        server,
+                        tool,
+                        mode: "discover",
+                        policy: "directory.workspace".into(),
+                        decision: "deny",
+                        status: "blocked",
+                        ..Default::default()
+                    })
+                    .await;
+                    return JsonRpcResponse::error(
+                        id,
+                        -32001,
+                        crate::credentialed_read::DENIED.to_owned(),
+                    );
+                }
+            }
             // Outils internes (bibliothèque, installation dans la config McpHub) : pas depuis le
             // dossier d'un tenant, sauf "mcphub" dans ses sharedServers.
             if let Context::Tenant(t) = &ctx {

@@ -128,6 +128,12 @@ fn load(_dir: &Path, _project: &Path) -> Option<Binding> {
     None
 }
 
+pub fn same_workspace(cwd: Option<&Path>, root: Option<&Path>) -> bool {
+    cwd.and_then(|p| p.canonicalize().ok())
+        .zip(root.and_then(|p| p.canonicalize().ok()))
+        .is_some_and(|(a, b)| a == b && a.is_dir())
+}
+
 pub fn binding(project: &Path) -> Option<Binding> {
     load(&crate::instance::hub_dir(), project)
 }
@@ -271,9 +277,9 @@ fn verified(body: &Value, identifier: &str) -> bool {
             .iter()
             .filter_map(|k| company[*k].as_str())
             .any(|x| x == identifier)
-        && company[key]
-            .as_str()
-            .is_none_or(|value| value == identifier)
+        && company
+            .get(key)
+            .is_none_or(|value| value.as_str() == Some(identifier))
 }
 
 async fn lookup<F, Fut>(alias: &str, id: &str, mut request: F) -> Value
@@ -394,6 +400,13 @@ mod tests {
         assert!(scheme("1234/5678").is_none());
     }
     #[test]
+    fn explicit_working_dir_cannot_replace_the_client_workspace() {
+        let here = std::env::current_dir().unwrap();
+        assert!(same_workspace(Some(&here), Some(&here)));
+        assert!(!same_workspace(None, Some(&here)));
+        assert!(!same_workspace(here.parent(), Some(&here)));
+    }
+    #[test]
     fn directory_matches_only_exact_french_identifiers() {
         let id = "012345678";
         assert!(verified(&json!({"country":"FR","cin_value":id}), id));
@@ -407,6 +420,10 @@ mod tests {
         ));
         assert!(!verified(
             &json!({"country":"fr","cin_value":id,"siren":"999999999"}),
+            id
+        ));
+        assert!(!verified(
+            &json!({"country":"fr","cin_value":id,"siren":999999999}),
             id
         ));
         assert!(!verified(&json!({"country":"us","pin_value":id}), id));
