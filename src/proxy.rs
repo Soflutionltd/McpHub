@@ -160,6 +160,21 @@ pub fn is_remote_call() -> bool {
     REMOTE_CLIENT.try_with(|c| c.is_some()).unwrap_or(false)
 }
 
+fn is_visual_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "visual_windows"
+            | "visual_inspect"
+            | "visual_action"
+            | "visual_permissions"
+            | "visual_focus"
+    )
+}
+
+fn remote_visual_denied(tool: &str) -> bool {
+    is_remote_call() && is_visual_tool(tool)
+}
+
 pub(crate) fn remote_client_label() -> Option<String> {
     REMOTE_CLIENT.try_with(|c| c.clone()).ok().flatten()
 }
@@ -556,19 +571,6 @@ impl ProxyServer {
         }
     }
 
-    /// Erreur `macos_permission_missing:` : McpHub lance la commande `permissionRequest` de la
-    /// config de ce serveur (jamais rien tiré du message) et rend une note pour l'agent.
-    async fn permission_note(&self, process_key: &str, error_text: &str) -> Option<String> {
-        if !error_text
-            .trim_start()
-            .starts_with(crate::permission_request::ERROR_CODE)
-        {
-            return None;
-        }
-        let config = self.child_manager.permission_request(process_key).await;
-        crate::permission_request::handle(process_key, error_text, config.as_ref()).await
-    }
-
     fn record_cooldown(&self, process_key: &str, kind: CooldownKind, reason: &str) {
         let mut map = self
             .server_cooldowns
@@ -852,6 +854,14 @@ impl ProxyServer {
         arguments: &serde_json::Value,
         confirmation_token: Option<&str>,
     ) -> Result<AuthorizedTool, Box<JsonRpcResponse>> {
+        // Check the trusted transport before dispatch, even if downstream metadata is rebuilt.
+        if remote_visual_denied(tool) {
+            return Err(Box::new(JsonRpcResponse::error(
+                id.clone(),
+                -32601,
+                format!("{tool} is only available to local clients"),
+            )));
+        }
         // Permissions et épinglage portent sur le serveur de base ; le processus démarré est
         // l'instance du tenant le cas échéant.
         let server = route.server();
@@ -4631,6 +4641,8 @@ impl ProxyServer {
                 config.defer_after_secs,
             )
         };
+        // Window state and single-use input tokens must never be replayed or shared.
+        let cache_ttl = cache_ttl.filter(|_| !is_visual_tool(&tool));
         let scoped_args = cache_ttl.map(|_| {
             let mut scoped = shared_reads::scoped_args(&audit_base, &arguments, media_profile);
             scoped["project"] = serde_json::json!(project_digest);
@@ -4827,9 +4839,9 @@ impl ProxyServer {
                         },
                     );
                 }
-                // Après le cache : la note dépend de l'instant (demande faite ou déjà faite).
+                // Add the trusted server name only when presenting the error.
                 if let Some(err_text) = extract_tool_error_text(&normalized) {
-                    if let Some(note) = self.permission_note(&process_key, &err_text).await {
+                    if let Some(note) = crate::permission_request::note(&server, &err_text) {
                         if let Some(content) =
                             normalized.get_mut("content").and_then(|c| c.as_array_mut())
                         {
@@ -4847,7 +4859,7 @@ impl ProxyServer {
                 let mut data = serde_json::json!({
                     "server": server,
                     "tool": tool,
-                    "args_received": arguments,
+                    "args_received": if tool == "visual_action" { serde_json::Value::Null } else { arguments },
                 });
                 if let Some(kind) = classify_cooldown_error(&e) {
                     self.record_cooldown(&process_key, kind, &e);
@@ -4879,7 +4891,7 @@ impl ProxyServer {
                         });
                     }
                 }
-                if let Some(note) = self.permission_note(&process_key, &e).await {
+                if let Some(note) = crate::permission_request::note(&server, &e) {
                     e = format!("{}\n\n{}", e, note);
                     data["permission_request"] = serde_json::json!(note);
                 }
@@ -6952,6 +6964,29 @@ async fn config_and_cache_watcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn visual_tools_are_local_only_even_without_client_metadata() {
+        let tools = [
+            "visual_windows",
+            "visual_inspect",
+            "visual_focus",
+            "visual_action",
+            "visual_permissions",
+        ];
+        for tool in tools {
+            assert!(is_visual_tool(tool));
+            assert!(!remote_visual_denied(tool));
+        }
+        REMOTE_CLIENT
+            .scope(Some("test".into()), async {
+                for tool in tools {
+                    assert!(remote_visual_denied(tool));
+                }
+                assert!(!remote_visual_denied("list_files"));
+            })
+            .await;
+    }
 
     #[test]
     fn metrics_follow_the_audit_and_never_boost_failed_tools() {

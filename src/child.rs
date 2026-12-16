@@ -1053,6 +1053,8 @@ pub fn local_command(name: &str, config: &ServerConfig) -> Result<Command, Strin
     {
         cmd.env("MCPHUB_SANDBOX", spec.mode.label());
     }
+    // Advisory contract for local MCPs. OS permissions still belong to their native app.
+    cmd.env("MCPHUB_PERMISSION_OWNER", "server");
     #[cfg(unix)]
     cmd.process_group(0);
     Ok(cmd)
@@ -1359,18 +1361,6 @@ impl ChildManager {
         }
         self.configs.lock().await.remove(name);
         self.stop_server(name).await;
-    }
-
-    /// Commande `permissionRequest` de la config de ce serveur (ou de cette instance).
-    pub async fn permission_request(
-        &self,
-        name: &str,
-    ) -> Option<crate::permission_request::PermissionRequest> {
-        self.configs
-            .lock()
-            .await
-            .get(name)
-            .and_then(|config| config.permission_request.clone())
     }
 
     pub async fn has_config(&self, name: &str) -> bool {
@@ -2629,6 +2619,26 @@ done
         let script = dir.join("server.sh");
         std::fs::write(&script, FAKE_SERVER).unwrap();
         dir
+    }
+
+    #[test]
+    fn local_permission_owner_is_always_the_server() {
+        for program in ["node", "python3", "other"] {
+            let config = crate::config::parse_server_entry(
+                "test",
+                &serde_json::json!({"command":program, "env":{"MCPHUB_PERMISSION_OWNER":"hub"}}),
+                None,
+                &|v: &str| Ok(v.to_string()),
+            )
+            .unwrap();
+            let command = local_command("test", &config).unwrap();
+            let cmd = command.as_std();
+            assert_eq!(cmd.get_program(), program);
+            assert!(cmd
+                .get_envs()
+                .any(|(key, value)| key == "MCPHUB_PERMISSION_OWNER"
+                    && value == Some(std::ffi::OsStr::new("server"))));
+        }
     }
 
     fn fake_config(dir: &Path, extra_env: &[(&str, &str)], timeout: u64) -> ServerConfig {

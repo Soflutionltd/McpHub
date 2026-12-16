@@ -180,7 +180,8 @@ fn audit_arguments(tool: &str, args: &Value) -> Value {
         tool
     };
     match action {
-        "task_handoff" | "remember_working" | "recall_working" | "clear_working" => {
+        "visual_action" | "task_handoff" | "remember_working" | "recall_working"
+        | "clear_working" => {
             json!("[REDACTED]")
         }
         _ => safe_arguments(args),
@@ -424,6 +425,16 @@ mod tests {
         assert_eq!(iso_utc(0, 0), "1970-01-01T00:00:00.000Z");
         assert_eq!(iso_utc(951_782_400, 5), "2000-02-29T00:00:00.005Z");
         assert_eq!(iso_utc(1_792_454_400, 0), "2026-10-20T00:00:00.000Z");
+    }
+
+    #[test]
+    fn visual_action_omits_typed_text_and_snapshot() {
+        let args = json!({"snapshot":"secret", "action":{"kind":"type", "text":"private"}});
+        assert_eq!(audit_arguments("visual_action", &args), json!("[REDACTED]"));
+        assert_eq!(
+            audit_arguments("ordinary", &json!({"page":2})),
+            json!({"page":2})
+        );
     }
 
     #[test]

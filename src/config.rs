@@ -38,8 +38,7 @@ pub struct ServerConfig {
     /// aux agents par le client (`serveSkills`). Faux par défaut : ce sont des consignes d'un
     /// tiers, qui n'entrent dans un agent qu'avec l'accord de l'utilisateur, serveur par serveur.
     pub serve_skills: bool,
-    /// Commande qui fait apparaître la demande d'autorisation de macOS quand un outil répond
-    /// `macos_permission_missing:` (`permissionRequest`), None = aucune.
+    /// Legacy configuration metadata only. Never executed on a permission error.
     pub permission_request: Option<crate::permission_request::PermissionRequest>,
 }
 
