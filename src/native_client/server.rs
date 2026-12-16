@@ -1,6 +1,6 @@
 //! Native MCP server exposed over stdio by `McpHub client`.
 //!
-//! Exposes the 7 McpHub tools (`mcphub_bootstrap`, `mcphub_search`, `mcphub_call`,
+//! Exposes the 7 base McpHub tools (`mcphub_bootstrap`, `mcphub_search`, `mcphub_call`,
 //! `mcphub_batch`, `mcphub_run`, `mcphub_status`, `mcphub_savings`), local virtual tools
 //! (`mcphub/read_result`, `mcphub/search_result`, `mcphub/call_result`), and optional
 //! SEP-2640 Agent Skills (`skills/list`, `skills/get`, `resources/list`, `resources/read`,
@@ -410,6 +410,7 @@ impl NativeClientServer {
             "mcphub_bootstrap" => self.handle_bootstrap(args, conversation, digest).await,
             "mcphub_search" => self.handle_search(args).await,
             "mcphub_call" => self.handle_call(args).await,
+            PLUGIN_READ => self.handle_call(plugin_read_request(&args)?).await,
             "mcphub_batch" => self.handle_batch(args).await,
             "mcphub_run" => self.handle_run(args).await,
             "mcphub_status" => self.handle_status(args).await,
@@ -1983,6 +1984,9 @@ impl ServerHandler for NativeClientServer {
             Some(client_name.as_str())
         };
         let mut tools = self.ctx.base_tools.clone();
+        if self.ctx.agents_directory.join("plugins").is_dir() {
+            tools.push(plugin_read_tool());
+        }
         announce_skills_in_tools(&mut tools, &self.ctx.agents_directory, name_opt);
         for tool in &mut tools {
             if tool.name == ROUTING_TOOL_NAME {
@@ -2057,6 +2061,38 @@ impl ServerHandler for NativeClientServer {
             Ok(value_to_call_tool_result(val).into())
         }
     }
+}
+
+const PLUGIN_READ: &str = "mcphub_plugin_read";
+
+fn plugin_read_tool() -> Tool {
+    let mut schema = merge_schema_props(
+        &[
+            &json!({"name":{"type":"string","description":"Exact plugin:skill or plugin:agent:name, optionally with cursor: after the plugin."}}),
+        ],
+        &["name"],
+    );
+    schema.insert("additionalProperties".into(), json!(false));
+    Tool::new(PLUGIN_READ, "Read one enabled McpHub plugin instruction in this workspace. No attachments, execution or changes.", Arc::new(schema))
+        .with_annotations(rmcp::model::ToolAnnotations::new().read_only(true).destructive(false).open_world(false))
+}
+
+// Only the qualified identifier crosses this boundary. Route through the normal
+// project, tenant, permission and audit pipeline with no caller-supplied overrides.
+fn plugin_read_request(args: &Map<String, Value>) -> Result<Map<String, Value>, ErrorData> {
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| args.len() == 1 && mcp_hub::agents::skills::plugin_reference(s))
+        .ok_or_else(|| {
+            ErrorData::invalid_params("Expected only a qualified plugin instruction name", None)
+        })?;
+    Ok(Map::from_iter([
+        ("server".into(), json!("mcphub")),
+        ("tool".into(), json!("skill_read")),
+        ("arguments".into(), json!({"name":name,"plugin_only":true})),
+        ("bypass_cache".into(), json!(true)),
+    ]))
 }
 
 /// Builds the 7 base McpHub tool definitions with exact JSON Schemas and descriptions.
@@ -2514,6 +2550,30 @@ mod tests {
     use rmcp::transport::async_rw::AsyncRwTransport;
     use rmcp::ServiceExt;
     use tokio::io::duplex;
+
+    #[test]
+    fn plugin_reader_has_no_dispatch_or_path_parameters() {
+        let tool = serde_json::to_value(plugin_read_tool()).unwrap();
+        assert_eq!(tool["annotations"]["readOnlyHint"], true);
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        let request = |v: Value| plugin_read_request(v.as_object().unwrap());
+        for v in [
+            json!({"name":"kit:audit","server":"other"}),
+            json!({"name":"kit:audit","file":"a.md"}),
+            json!({"name":"kit:audit","working_dir":"/"}),
+            json!({"name":"../kit:audit"}),
+            json!({"name":"deploy"}),
+        ] {
+            assert!(request(v).is_err());
+        }
+        let call = request(json!({"name":"kit:cursor:agent:expert"})).unwrap();
+        assert_eq!(call["server"], "mcphub");
+        assert_eq!(call["tool"], "skill_read");
+        assert_eq!(
+            call["arguments"],
+            json!({"name":"kit:cursor:agent:expert","plugin_only":true})
+        );
+    }
 
     #[test]
     fn scoped_receipts() {

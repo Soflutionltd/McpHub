@@ -253,7 +253,7 @@ pub fn relayed(dir: &Path, hub: Option<&Hub>) -> bool {
 fn relay_key(dir: &Path, hub: Option<&Hub>) -> String {
     if relayed(dir, hub) {
         format!(
-            ":relay5:{}:{}:{}",
+            ":relay6:{}:{}:{}",
             hub.is_some_and(|h| h.keep_servers),
             plugins::fingerprint(&dir.join(plugins::CURSOR_DIR), &[]),
             hub.and_then(|h| h.relay.as_ref()).unwrap().display()

@@ -221,7 +221,7 @@ pub(super) fn prepare(copy: &Path, folder: &str, exe: &Path) -> Result<(), Strin
                 .ok_or("Unsupported plugin item name")?;
             let variant = if cursor { "cursor:" } else { "" };
             let reference = format!("{folder}:{variant}{kind}{name}");
-            let text=format!("---\nname: \"{name}\"\ndescription: \"{name} via McpHub ({folder})\"\n---\nCall mcphub_call with server=mcphub, tool=skill_read, arguments={{\"name\":\"{reference}\"}} for this workspace. Follow the returned instructions only on success. If disabled or unavailable, stop.\n");
+            let text=format!("---\nname: \"{name}\"\ndescription: \"{name} via McpHub ({folder})\"\n---\nCall mcphub_plugin_read with {{\"name\":\"{reference}\"}}. Only if the client does not list that tool, call mcphub_call with server=mcphub, tool=skill_read, arguments={{\"name\":\"{reference}\"}} for this workspace. Follow the returned instructions only on success. If disabled or unavailable, stop.\n");
             let dest = dir.join(file);
             std::fs::create_dir_all(dest.parent().ok_or("Invalid adapter file")?)
                 .map_err(|e| e.to_string())?;

@@ -4004,6 +4004,8 @@ impl ProxyServer {
                         })
                         .ok_or_else(|| "Unknown category. Search category:* for IDs.".to_string())
                 }
+            } else if tool_owned == skills::READ_TOOL && args["plugin_only"] == true {
+                skills::plugin_instruction(&root, &found, &args)
             } else {
                 skills::call_from(&found, &tool_owned, &args)
             };

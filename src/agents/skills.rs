@@ -416,6 +416,47 @@ fn served(dir: &Path, file: &str) -> bool {
     !hidden && !source
 }
 
+pub fn plugin_reference(name: &str) -> bool {
+    name.len() <= 270
+        && name.split(':').all(super::relay::valid_id)
+        && matches!(
+            name.split(':').collect::<Vec<_>>().as_slice(),
+            [_, _] | [_, "agent" | "cursor", _] | [_, "cursor", "agent", _]
+        )
+}
+
+pub fn plugin_instruction(
+    root: &Path,
+    visible: &[AgentSkill],
+    args: &Value,
+) -> Result<Value, String> {
+    let missing = "Plugin instruction unavailable";
+    let name = args["name"]
+        .as_str()
+        .filter(|n| plugin_reference(n))
+        .ok_or(missing)?;
+    let (id, _) = name.split_once(':').ok_or(missing)?;
+    let skill = visible
+        .iter()
+        .find(|s| s.name == name && s.origin.strip_prefix("plugin:") == Some(id))
+        .ok_or(missing)?;
+    let plugins = root.join("plugins");
+    let file = agent_filename(skill).unwrap_or_else(|| "SKILL.md".into());
+    let path = skill.dir.join(&file);
+    if args.get("file").is_some()
+        || !path.starts_with(plugins.join(id))
+        || path
+            .ancestors()
+            .take_while(|p| *p != root)
+            .any(Path::is_symlink)
+    {
+        return Err(missing.into());
+    }
+    Ok(
+        json!({"name": name, "origin": skill.origin, "content": read_skill_file(&skill.dir, &file)?}),
+    )
+}
+
 pub fn is_skill_tool(tool: &str) -> bool {
     matches!(tool, LIST_TOOL | READ_TOOL)
 }
@@ -629,6 +670,46 @@ mod tests {
             skill_files(&dir),
             vec!["again", "references/back", "references/steps.md"]
         );
+    }
+
+    #[test]
+    fn plugin_reader_requires_an_exact_visible_instruction() {
+        let root = fixture();
+        let found = list(root.path());
+        let read =
+            |visible: &[AgentSkill], args: Value| plugin_instruction(root.path(), visible, &args);
+        let args = json!({"name":"kit:audit"});
+        let reply = read(&found, args.clone()).unwrap();
+        assert_eq!(reply["origin"], "plugin:kit");
+        assert!(reply.get("files").is_none());
+        assert!(read(&[], args).is_err());
+        for name in [
+            "audit",
+            "deploy",
+            "kit:deploy",
+            "kit:../audit",
+            "bad:extra:audit",
+        ] {
+            assert!(read(&found, json!({"name":name})).is_err());
+        }
+        assert!(read(&found, json!({"name":"kit:audit","file":"reference/a.md"})).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_reader_refuses_linked_folders() {
+        let root = fixture();
+        std::os::unix::fs::symlink(
+            root.path().join("skills/deploy"),
+            root.path().join("plugins/kit/skills/linked"),
+        )
+        .unwrap();
+        assert!(plugin_instruction(
+            root.path(),
+            &list(root.path()),
+            &json!({"name":"kit:linked"})
+        )
+        .is_err());
     }
 
     #[test]
