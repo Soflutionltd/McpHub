@@ -318,7 +318,12 @@ impl Ctx<'_> {
             .map(|p| {
                 let source = super::plugins::read_source(&p.dir);
                 let claude_code = installed["plugins"].get(format!("{}@{}", p.name, super::plugins::MARKETPLACE)).is_some();
-                let cursor_variant = p.cursor_dir.as_ref().is_some_and(|c| links_to(&self.home.join(".cursor/plugins/local").join(&p.name), c));
+                let cursor_variant = p.cursor_dir.as_ref().is_some_and(|c| {
+                    let link = self.home.join(".cursor/plugins/local").join(&p.name);
+                    let relayed = self.agents.join("plugins").join(super::plugin_servers::DELIVERED_DIR)
+                        .join(p.dir.file_name().unwrap_or_default()).join(super::plugins::CURSOR_DIR);
+                    links_to(&link, c) || links_to(&link, &relayed)
+                });
                 // Cursor importe les plugins de Claude Code (réglage des tiers) : avec les deux
                 // branchés, cet import est sa seule copie.
                 let cursor_via = if cursor_variant {

@@ -168,22 +168,86 @@ pub fn list_filtered(root: &Path, keep: impl Fn(&str, &str, &str) -> bool) -> Ve
             skills.push(skill);
         }
     }
+    // Native plugin agent descriptions are also accessible to clients without
+    // a plugin loader. Never enumerate attachments or follow links for these.
+    for (id, prefix, plugin) in plugin_sources(root) {
+        let dir = plugin.join("agents");
+        if !super::relay::valid_id(&id) || plugin.is_symlink() || dir.is_symlink() {
+            continue;
+        }
+        let mut files = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+            .map(|f| f.file_name())
+            .collect::<Vec<_>>();
+        files.sort();
+        for filename in files {
+            let Some(stem) = filename
+                .to_str()
+                .and_then(|s| s.strip_suffix(".md"))
+                .filter(|s| super::relay::valid_id(s))
+            else {
+                continue;
+            };
+            let Ok(text) = read_skill_file(&dir, &format!("{stem}.md")) else {
+                continue;
+            };
+            let name = format!("{prefix}:agent:{stem}");
+            let origin = format!("plugin:{id}");
+            if keep(&name, &origin, &text) {
+                skills.push(AgentSkill {
+                    name,
+                    description: frontmatter_field(&text, "description").unwrap_or_default(),
+                    origin,
+                    dir: dir.clone(),
+                });
+            }
+        }
+    }
     skills
+}
+
+fn agent_filename(skill: &AgentSkill) -> Option<String> {
+    let id = skill.origin.strip_prefix("plugin:")?;
+    let stem = skill
+        .name
+        .strip_prefix(&format!("{id}:agent:"))
+        .or_else(|| skill.name.strip_prefix(&format!("{id}:cursor:agent:")))?;
+    (skill.dir.ends_with("agents") && super::relay::valid_id(stem)).then(|| format!("{stem}.md"))
+}
+
+// A client variant can ship different instructions under the same file name.
+// Its namespace differs, but the owner (and therefore the switch) stays the same.
+fn plugin_sources(root: &Path) -> Vec<(String, String, PathBuf)> {
+    let mut sources = Vec::new();
+    for dir in sorted_dirs(&root.join("plugins")) {
+        let id = dir
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let cursor = dir.join(super::plugins::CURSOR_DIR);
+        if !dir.is_symlink()
+            && !cursor.is_symlink()
+            && cursor.join(".cursor-plugin/plugin.json").is_file()
+        {
+            sources.push((id.clone(), format!("{id}:cursor"), cursor));
+        }
+        sources.push((id.clone(), id, dir));
+    }
+    sources
 }
 
 /// Candidate directories. The caller checks SKILL.md when reading it.
 pub fn plugin_dirs(root: &Path) -> Vec<(String, String, PathBuf)> {
     let mut dirs = Vec::new();
-    for plugin in sorted_dirs(&root.join("plugins")) {
-        let plugin_name = plugin
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_string();
+    for (plugin_name, prefix, plugin) in plugin_sources(root) {
         for dir in sorted_dirs(&plugin.join("skills")) {
             let name = format!(
                 "{}:{}",
-                plugin_name,
+                prefix,
                 dir.file_name().unwrap_or_default().to_string_lossy()
             );
             dirs.push((name, format!("plugin:{}", plugin_name), dir));
@@ -201,7 +265,7 @@ pub fn find<'a>(skills: &'a [AgentSkill], name: &str) -> Result<&'a AgentSkill, 
     let suffix = format!(":{}", name);
     let matches: Vec<&AgentSkill> = skills
         .iter()
-        .filter(|s| s.name.ends_with(&suffix))
+        .filter(|s| s.name.ends_with(&suffix) && !s.name.contains(":cursor:"))
         .collect();
     match matches.as_slice() {
         [one] => Ok(one),
@@ -304,8 +368,18 @@ fn shortened(text: &str, limit: usize) -> String {
 }
 
 pub fn get_json(root: &Path, name: &str, file: Option<&str>) -> Result<Value, String> {
-    let skills = list(root);
-    let skill = find(&skills, name)?;
+    read_from(&list(root), name, file)
+}
+fn read_from(skills: &[AgentSkill], name: &str, file: Option<&str>) -> Result<Value, String> {
+    let skill = find(skills, name)?;
+    if let Some(agent) = agent_filename(skill) {
+        if file.is_some() {
+            return Err("No attachment on an agent instruction".into());
+        }
+        return Ok(
+            json!({"name":skill.name,"origin":skill.origin,"content":read_skill_file(&skill.dir,&agent)?,"files":[]}),
+        );
+    }
     match file {
         Some(file) if !served(&skill.dir, file) => {
             Err(format!("No file '{}' in this skill.", file))
@@ -353,6 +427,9 @@ pub fn list_reply(skills: &[AgentSkill]) -> Value {
 }
 /// `skills_list` et `skill_read` sur le dossier des agents `root`.
 pub fn call(root: &Path, tool: &str, arguments: &Value) -> Result<Value, String> {
+    call_from(&list(root), tool, arguments)
+}
+pub fn call_from(available: &[AgentSkill], tool: &str, arguments: &Value) -> Result<Value, String> {
     let text = |key: &str| {
         arguments
             .get(key)
@@ -361,7 +438,7 @@ pub fn call(root: &Path, tool: &str, arguments: &Value) -> Result<Value, String>
             .filter(|v| !v.is_empty())
     };
     match tool {
-        LIST_TOOL => Ok(list_reply(&list(root))),
+        LIST_TOOL => Ok(list_reply(available)),
         READ_TOOL => {
             let name = text("name").ok_or_else(|| {
                 format!(
@@ -369,7 +446,7 @@ pub fn call(root: &Path, tool: &str, arguments: &Value) -> Result<Value, String>
                     LIST_TOOL
                 )
             })?;
-            get_json(root, name, text("file"))
+            read_from(available, name, text("file"))
         }
         other => Err(format!("unknown skill tool {}", other)),
     }
@@ -551,6 +628,30 @@ mod tests {
         assert_eq!(
             skill_files(&dir),
             vec!["again", "references/back", "references/steps.md"]
+        );
+    }
+
+    #[test]
+    fn cursor_variants_keep_their_own_contents_and_share_one_switch() {
+        let root = fixture();
+        let dir = root.path().join("plugins/kit");
+        write(&dir.join("cursor/.cursor-plugin/plugin.json"), "{}");
+        write(&dir.join("cursor/skills/audit/SKILL.md"), "Cursor review");
+        write(&dir.join("cursor/agents/expert.md"), "Cursor expert");
+        write(&dir.join("agents/expert.md"), "General expert");
+        for (id, body) in [
+            ("kit:cursor:audit", "Cursor review"),
+            ("kit:cursor:agent:expert", "Cursor expert"),
+            ("kit:agent:expert", "General expert"),
+        ] {
+            let item = get_json(root.path(), id, None).unwrap();
+            assert_eq!(item["origin"], "plugin:kit");
+            assert_eq!(item["content"], body);
+        }
+        assert!(
+            list_filtered(root.path(), |_, origin, _| origin != "plugin:kit")
+                .iter()
+                .all(|s| !s.name.starts_with("kit:"))
         );
     }
 

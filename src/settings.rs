@@ -18,6 +18,7 @@ pub const SECURITY_KEYS: &[&str] = &[
     "telemetry",
     "toolSecurity",
     "audit",
+    "pluginSwitches",
 ];
 
 /// Outils d'administration qu'un agent peut demander et dont la confirmation se règle ici.
@@ -93,6 +94,7 @@ fn object(
 /// Valeur complète d'un réglage (après fusion avec l'existant) : valide ou refusée avec la raison.
 fn validate(key: &str, value: &Value) -> Result<(), Refusal> {
     match key {
+        "pluginSwitches" => mcp_hub::agents::relay::validate(value).map_err(invalid),
         k if crate::categories::KEYS.contains(&k) => Ok(()),
         "mode" => one_of(key, value, &["discover", "passthrough"]),
         "mediaProfile" => one_of(key, value, &["safe", "cursor-rich", "raw"]),
@@ -423,6 +425,8 @@ pub fn view(config: &Value) -> Result<Value, String> {
     Ok(json!({
         "categories":crate::categories::groups(&settings),
         "skillCategories":settings.get("skillCategories").cloned().unwrap_or_else(||json!({})),
+        "pluginCategories":settings.get("pluginCategories").cloned().unwrap_or_else(||json!({})),
+        "guardrailCategories":settings.get("guardrailCategories").cloned().unwrap_or_else(||json!({})),
         "ruleCategories":settings.get("ruleCategories").cloned().unwrap_or_else(||json!({})),
         "categoryTransfers":settings.get("categoryTransfers").cloned().unwrap_or_else(||json!({})),
         "mode": match parsed.mode {

@@ -573,6 +573,26 @@
 .group-block{list-style:none;padding-inline:12px}
 .group-block select,.group-bar select,.group-edit input{max-width:100%;font:inherit;background:transparent;color:inherit;border:1px solid currentColor;border-radius:7px;padding:4px 7px}
 .group-block select{font-size:12px;margin:4px 0}
+.catalog-head,.catalog-row,.catalog-tools,.catalog-tabs{display:flex;align-items:center;gap:12px}
+.catalog-head,.catalog-tools{flex-wrap:wrap;margin-bottom:16px}
+.catalog-head h1{margin:0 auto 0 0}
+.catalog-tools input{flex:1;min-width:160px;width:auto}
+.catalog-tabs{gap:4px;padding:4px;background:var(--panel);border-radius:13px;overflow:auto;margin:16px 0}
+.catalog-tabs button{font:inherit;font-weight:550;white-space:nowrap;flex:1;color:var(--ink-soft);background:transparent;border:none;border-radius:10px;padding:10px 14px;cursor:pointer}
+.catalog-tabs button:hover{background:var(--accent-wash)}
+.catalog-tabs [aria-pressed=true]{color:var(--accent);background:var(--ground);box-shadow:var(--lift)}
+.catalog-row{padding:14px 16px}
+.catalog-row+.catalog-row{border-top:1px solid var(--hairline)}
+.catalog-row>div{flex:1;min-width:120px;overflow-wrap:anywhere}
+.catalog-row strong,.catalog-row .by{display:block}
+.catalog-row select{max-width:min(160px,35vw)}
+.catalog-row .switch{flex-shrink:0}.catalog-row .switch i{pointer-events:none}
+#catalog-scope select{max-width:min(340px,78vw)}
+#catalog-list{padding:0}
+#catalog-list .group-block{padding:0;margin:0 0 14px}
+#catalog-list .rows,#catalog-overrides:not(:empty){border:1px solid var(--hairline-strong);border-radius:var(--radius);padding:0}
+@media(max-width:680px){.catalog-tabs{gap:1px}.catalog-tabs button{font-size:clamp(11px,3.2vw,13px);padding:10px 4px}.catalog-row{gap:8px;flex-wrap:wrap}.catalog-row>div{min-width:100%}.catalog-row .switch{margin-left:auto}.catalog-tools{display:block}.catalog-tools input{width:100%}}
+@media(prefers-reduced-motion:reduce){.catalog-row .switch i,.catalog-row .switch i:after{transition:none}}
 </style>
 </head>
 <body>
@@ -583,6 +603,8 @@
     McpHub
   </div>
   <nav class="nav" aria-label="Sections">
+    <button type="button" data-view="catalogue" onclick="switchView('catalogue')">Catalog</button>
+    <button type="button" data-view="settings" onclick="switchView('settings')">Settings</button>
     <button type="button" data-view="servers" aria-current="page" onclick="switchView('servers')">Servers</button>
     <button type="button" data-view="library" onclick="switchView('library')">Library</button>
     <button type="button" data-view="tools" onclick="switchView('tools')">Tools</button>
@@ -595,7 +617,6 @@
     <button type="button" data-view="remote" onclick="switchView('remote')">Remote access</button>
     <button type="button" data-view="stats" onclick="switchView('stats')">Statistics</button>
     <button type="button" data-view="logs" onclick="switchView('logs')">Logs</button>
-    <button type="button" data-view="settings" onclick="switchView('settings')">Settings</button>
   </nav>
   <div class="status" id="hub-status" role="status"></div>
 </header>
@@ -603,6 +624,14 @@
 <main id="main-content">
   <div id="token-alerts"></div>
   <div id="guardrail-banner"></div>
+
+  <section id="view-catalogue" class="hidden">
+    <div class="catalog-head"><h1 id="catalog-title"></h1><button type="button" class="btn" id="catalog-more" onclick="catalogManage()"></button></div>
+    <nav class="catalog-tabs" id="catalog-tabs"></nav>
+    <div class="catalog-tools"><input id="catalog-search" type="search" class="inp" oninput="renderCatalogue()"><div id="catalog-controls" class="group-bar"></div></div>
+    <p class="note" id="catalog-note"></p>
+    <ul id="catalog-list" aria-live="polite"></ul>
+  </section>
 
   <!-- Servers -->
   <section id="view-servers">
@@ -892,6 +921,7 @@
   <section id="view-settings" class="hidden">
     <h1>Settings</h1>
     <p class="lede">Every setting McpHub reads from config.json. A change is saved as soon as you make it.</p>
+    <details id="catalog-settings" class="group-block"><summary id="catalog-exceptions"></summary><div id="catalog-scope"></div></details>
     <div id="settings-body"></div>
     <div id="guardrails-body"></div>
     <h2>Cache</h2>
@@ -1181,7 +1211,7 @@ function mark(label,cls,image){
   return `${open}>${letters}</span>`;
 }
 
-let groups=[],filters={server:'*',skill:'*',rule:'*'},closedGroups=new Set();
+let groups=[],filters={server:'*',skill:'*',rule:'*',plugin:'*',guardrail:'*'},closedGroups=new Set();
 const frenchUI=navigator.language.toLowerCase().startsWith('fr');
 const labelForLocale=(fr,en)=>frenchUI?fr:en;
 function displayGroup(g){
@@ -1204,7 +1234,7 @@ function groupId(kind,x){
   const valid=id=>groups.some(g=>g.id===id);
   const choice=manual(kind,x);
   if(valid(choice))return choice;
-  for(const key of [x.frontCategory,kind==='rule'?'agents':x.suggestion]){
+  for(const key of [x.frontCategory,kind==='rule'?(x.suggestion||'agents'):x.suggestion]){
     if(!key)continue;
     const id=groups.find(g=>g.id===key)?.id||groups.find(g=>g.name===key)?.id||settings.categoryTransfers?.[key];
     if(valid(id))return id;
@@ -1219,12 +1249,12 @@ function groupOptions(selected,skip){
   return groups.filter(g=>g.id!==skip).map(g=>`<option value="${esc(g.id)}" ${selected===g.id?'selected':''}>${esc(displayGroup(g))}</option>`).join('');
 }
 function groupMenu(kind,x){
-  if(!['server','skill','rule'].includes(kind))return '';
+  if(!['server','skill','rule','plugin','guardrail'].includes(kind))return '';
   return `<select aria-label="${labelForLocale("Catégorie de ","Category for ")}${esc(x.name)}" data-kind="${kind}" data-name="${esc(x.name)}" onchange="assignGroup(this)"><option value="">${labelForLocale("Automatique","Automatic")}</option>${groupOptions(manual(kind,x))}</select>`;
 }
 function groupMatch(kind,x){return filters[kind]==='*'||filters[kind]===groupId(kind,x)}
 function groupRows(kind,items,row){
-  if(!['server','skill','rule'].includes(kind))return items.map(row).join('');
+  if(!['server','skill','rule','plugin','guardrail'].includes(kind))return items.map(row).join('');
   const rows=new Map();
   for(const item of items){const id=groupId(kind,item);if(!rows.has(id))rows.set(id,[]);rows.get(id).push(item)}
   return groups.concat(ungrouped).map(g=>{
@@ -1233,11 +1263,11 @@ function groupRows(kind,items,row){
     return visible.length?`<li class="group-block"><details data-group="${esc(key)}" ${closedGroups.has(key)?'':'open'} ontoggle="closedGroups[this.open?'delete':'add'](this.dataset.group)"><summary>${esc(displayGroup(g))} <span class="by">${count(visible.length)}</span></summary><ul class="rows">${visible.map(row).join('')}</ul></details></li>`:'';
   }).join('');
 }
-function groupControls(kind){
-  const box=document.getElementById(kind==='server'?'server-groups':'agent-groups');
-  if(!Object.hasOwn(filters,kind)||(kind!=='server'&&!skillCatalog)||!groups.length){box.innerHTML='';box.template=null;return}
+function groupControls(kind,destination){
+  const box=destination||document.getElementById(kind==='server'?'server-groups':'agent-groups');
+  if(!Object.hasOwn(filters,kind)||(!destination&&kind!=='server'&&!skillCatalog)||!groups.length){box.innerHTML='';box.template=null;return}
   if(filters[kind]&&filters[kind]!=='*'&&!groups.some(g=>g.id===filters[kind]))filters[kind]='*';
-  const markup=`<label>${labelForLocale("Catégorie","Category")} <select onchange="filters['${kind}']=this.value;${kind==='server'?'renderGrid':'renderSkills'}()"><option value="*">${labelForLocale("Toutes","All")}</option>${groupOptions(filters[kind])}<option value="" ${filters[kind]===''?'selected':''}>${labelForLocale("À classer","Unassigned")}</option></select></label>
+  const markup=`<label>${labelForLocale("Catégorie","Category")} <select onchange="filters['${kind}']=this.value;${destination?'renderCatalogue':kind==='server'?'renderGrid':'renderSkills'}()"><option value="*">${labelForLocale("Toutes","All")}</option>${groupOptions(filters[kind])}<option value="" ${filters[kind]===''?'selected':''}>${labelForLocale("À classer","Unassigned")}</option></select></label>
   <details><summary>${labelForLocale("Gérer les catégories","Manage categories")}</summary>
   ${groups.map((g,i)=>`<div class="group-edit" data-index="${i}"><input aria-label="${labelForLocale("Nom de ","Name of ")}${esc(displayGroup(g))}" maxlength="64" value="${esc(displayGroup(g))}"><button class="btn" onclick="changeGroup(this,'rename')">${labelForLocale("Renommer","Rename")}</button><button class="btn" ${i?'':'disabled'} onclick="changeGroup(this,'up')">${labelForLocale("Monter","Move up")}</button><button class="btn" ${i+1===groups.length?'disabled':''} onclick="changeGroup(this,'down')">${labelForLocale("Descendre","Move down")}</button><select aria-label="${labelForLocale("Remplacer ","Replace ")}${esc(displayGroup(g))}${labelForLocale(" par"," with")}" onchange="this.nextElementSibling.disabled=!this.value"><option value="">${labelForLocale("Transférer vers…","Transfer to\u2026")}</option>${groupOptions(null,g.id)}</select><button class="btn" disabled onclick="changeGroup(this,'delete')">${labelForLocale("Transférer et supprimer","Transfer and delete")}</button></div>`).join('')}
   <div class="group-edit"><input maxlength="64" aria-label="${labelForLocale("Nouvelle catégorie","New category")}" placeholder="${labelForLocale("Nouvelle catégorie","New category")}"><button class="btn" onclick="changeGroup(this,'add')">${labelForLocale("Ajouter","Add")}</button></div></details>`;
@@ -1252,6 +1282,8 @@ async function groupSave(url,body,method='PUT'){
       throw Error(frenchUI?(messages[error]||'Échec de la sauvegarde'):(error||'Save failed'));
     }
     await fetchServers();
+    if(serversError)throw Error(serversError);
+    if(currentView==='catalogue')renderCatalogue();
     if(skillCatalog)renderSkills();
     return true;
   }catch(e){notify(e.message,'danger');return false}
@@ -1259,7 +1291,7 @@ async function groupSave(url,body,method='PUT'){
 async function assignGroup(el){
   const {kind,name}=el.dataset,id=el.value||null;
   const ok=kind==='server'?await groupSave('/api/servers/'+encodeURIComponent(name),{category:id}):await groupSave('/api/settings',{[kind+'Categories']:{[name]:id}});
-  if(!ok){renderGrid();if(skillCatalog)renderSkills()}
+  if(!ok){renderGrid();if(skillCatalog)renderSkills();if(currentView==='catalogue')renderCatalogue()}
 }
 async function changeGroup(button,action){
   const row=button.parentElement,i=Number(row.dataset.index),next=groups.slice(),name=row.querySelector('input').value.trim();
@@ -1302,16 +1334,149 @@ function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" ari
 function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
 function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
-const VIEWS=['servers','library','tools','skills','rules','subagents','plugins','enforced','clients','remote','stats','logs','settings'];
+const VIEWS=['catalogue','servers','library','tools','skills','rules','subagents','plugins','enforced','clients','remote','stats','logs','settings'];
 // Skills, Rules, Subagents, Plugins et Enforced settings partagent une section : la vue choisit le genre
 // qu'elle liste.
 const AGENT_VIEWS={skills:'skill',rules:'rule',subagents:'subagent',plugins:'plugin',enforced:'enforced'};
 function sectionOf(view){return AGENT_VIEWS[view]?'skills':view}
+// The catalogue edits the global switch. Only Settings can add a scoped exception.
+const catalogueLabels={plugin:'Plugins',skill:'Skills',server:'MCP',rule:labelForLocale('Règles','Rules'),guardrail:labelForLocale('Garde-fous','Guardrails')};
+const catalogEl=id=>document.getElementById('catalog-'+id);
+let catalogKind='plugin',catalogItems=[],catalogGuards=[],catalogRead=0,catalogBusy=false;
+function catalogInit(){
+  document.querySelector('[data-view="catalogue"]').textContent=labelForLocale('Catalogue','Catalog');
+  catalogEl('title').textContent=labelForLocale('Catalogue','Catalog');
+  if(frenchUI){
+    const labels={settings:'Paramètres',servers:'Serveurs',library:'Bibliothèque',tools:'Outils',rules:'Règles',subagents:'Sous-agents',enforced:'Réglages imposés',clients:'Comptes clients',remote:'Accès distant',stats:'Statistiques',logs:'Journaux'};
+    for(const button of document.querySelectorAll('.nav [data-view]')){
+      if(labels[button.dataset.view])button.textContent=labels[button.dataset.view];
+    }
+    document.querySelector('#view-settings h1').textContent='Paramètres';
+    document.querySelector('#view-settings .lede').textContent='Les paramètres de McpHub sont enregistrés immédiatement dans config.json.';
+  }
+  catalogEl('tabs').setAttribute('aria-label',labelForLocale('Rubriques','Sections'));
+  catalogEl('tabs').innerHTML=Object.entries(catalogueLabels).map(([id,title])=>`<button type="button" data-kind="${id}" onclick="catalogChoose(this.dataset.kind)">${title}</button>`).join('');
+  catalogEl('search').placeholder=labelForLocale('Rechercher par nom ou description','Search by name or description');
+  catalogEl('search').setAttribute('aria-label',catalogEl('search').placeholder);
+  catalogEl('more').textContent=labelForLocale('Gérer','Manage');
+  catalogEl('exceptions').textContent=labelForLocale('Exceptions des plugins','Plugin overrides');
+}
+function catalogChoose(kind){
+  catalogKind=kind;
+  catalogEl('search').value='';
+  renderCatalogue();
+}
+async function loadCatalogue(){
+  const stamp=++catalogRead;
+  catalogEl('list').innerHTML=skeleton(4);
+  catalogEl('controls').replaceChildren();
+  try{
+    const [inventory,guards]=await Promise.all([agentsCall('/api/catalogue'),agentsCall('/api/guardrails'),fetchServers()]);
+    if(stamp!==catalogRead)return;
+    if(serversError)throw Error(serversError);
+    catalogItems=inventory.items;
+    catalogGuards=guards.servers.flatMap(s=>[...s.routes,...s.brought].map(r=>({
+      name:r.id,label:s.server+' · '+r.tool,description:r.why||r.blocks,suggestion:groupId('server',servers.find(x=>x.name===s.server)||{})||'system'
+    })));
+    renderCatalogue();
+  }catch(e){
+    if(stamp===catalogRead)catalogEl('list').innerHTML=problemPanel(labelForLocale('Catalogue indisponible','Catalog unavailable'),labelForLocale('Rouvrez le tableau de bord depuis McpHub et réessayez.','Reopen the dashboard from McpHub and try again.'));
+  }
+}
+function catalogManage(){
+  if(catalogKind==='guardrail')settingsOpenAt('settings-guardrails');
+  else switchView({plugin:'plugins',server:'servers',rule:'rules',skill:'skills'}[catalogKind]);
+}
+function catalogSwitch(item,scope=false){
+  const t=labelForLocale;
+  const {name,protected:locked,routed}=item;
+  if(locked||!routed)return `<span class="by">${locked?t('Protégé','Protected'):t('Géré par l’application','Managed by the app')}</span>`;
+  const [project,app]=scope?[catalogEl('project').value,catalogEl('app').value]:['*','*'];
+  const policy=settings.pluginSwitches?.[name]||{};
+  const selected=policy[project]?.[app];
+  const parents=project==='*'?[]:Object.keys(policy).filter(path=>path!=='*'&&(project.startsWith(path+'/')||project.startsWith(path+'\\'))).sort((a,b)=>b.length-a.length);
+  const inheritedProject=parents.map(path=>policy[path][app]??policy[path]['*']).find(v=>v!=null);
+  const active=selected??policy[project]?.['*']??inheritedProject??policy['*']?.[app]??policy['*']?.['*']??true;
+  const inherited=scope&&selected==null;
+  const count=Object.entries(policy).reduce((n,[root,apps])=>n+Object.keys(apps).filter(a=>root!=='*'||a!=='*').length,0);
+  const note=scope?(inherited?t('Hérité','Inherited'):t('Personnalisé','Custom')):count?t('Exceptions','Overrides')+' · '+count:'';
+  return `<span class="by">${note}</span>`+(scope&&!inherited?`<button type="button" class="link" data-plugin="${esc(name)}" onclick="catalogSet(this,null,true)">${t('Rétablir','Reset')}</button>`:'')+
+   `<label class="switch"><input type="checkbox" role="switch" aria-label="${esc(name)}" data-plugin="${esc(name)}" ${active?'checked':''} ${catalogBusy?'disabled':''} onchange="catalogSet(this,this.checked,${scope})"><i aria-hidden="true"></i></label>`;
+}
+async function catalogSet(control,enabled,scope){
+  if(catalogBusy)return;
+  const [project,app]=scope?[catalogEl('project').value,catalogEl('app').value]:['*','*'];
+  if(scope&&project==='*'&&app==='*')return;
+  const name=control.dataset.plugin;
+  const rules={...settings.pluginSwitches?.[name]};
+  const row={...rules[project]};
+  if(enabled===null)delete row[app];else row[app]=enabled;
+  if(Object.keys(row).length)rules[project]=row;else delete rules[project];
+  catalogBusy=true;
+  const host=catalogEl(scope?'overrides':'list');
+  host.querySelectorAll('input,button').forEach(el=>el.disabled=true);
+  try{
+    const ok=await groupSave('/api/settings',{pluginSwitches:{[name]:Object.keys(rules).length?rules:null}});
+    if(ok&&scope)await fetchSettings();
+  }finally{
+    catalogBusy=false;
+    if(scope)renderOverrides();else renderCatalogue();
+    [...host.querySelectorAll('input[data-plugin]')].find(el=>el.dataset.plugin===name)?.focus({preventScroll:true});
+  }
+}
+function renderCatalogue(){
+  const t=labelForLocale,kind=catalogKind;
+  for(const btn of catalogEl('tabs').children)btn.setAttribute('aria-pressed',String(btn.dataset.kind===kind));
+  const query=catalogEl('search').value.toLocaleLowerCase().trim();
+  const pool=kind==='server'?servers:kind==='guardrail'?[...catalogGuards,...catalogItems.filter(x=>x.protected)]:catalogItems.filter(x=>x.kind===kind&&!x.protected);
+  groupControls(kind,catalogEl('controls'));
+  const visible=pool.filter(x=>groupMatch(kind,x)&&[x.name,x.label,x.description,x.origin].join(' ').toLocaleLowerCase().includes(query));
+  const row=x=>{
+    const title=x.label||x.name,desc=x.description||x.origin||'';
+    const extra=kind==='plugin'||x.protected?catalogSwitch(x):kind==='server'?`<span class="by">${x.disabled?t('Désactivé','Disabled'):t('Activé','Enabled')}</span>`:'';
+    return `<li class="catalog-row"><div><strong>${esc(title)}</strong><span class="by">${esc(desc)}</span></div>${groupMenu(kind,x)}${extra}</li>`;
+  };
+  catalogEl('list').innerHTML=visible.length?groupRows(kind,visible,row):emptyState(t('Aucun résultat','No results'),t('Essayez un autre filtre.','Try another filter.'));
+  catalogEl('note').textContent=kind==='plugin'?t('Réglage général pour toutes les applications et tous les projets. Les exceptions restent prioritaires.','Default for every app and project. Overrides take priority.'):'';
+  if(kind==='plugin'&&pool.some(x=>x.routed))catalogEl('note').textContent+=' '+t('Seuls les skills, sous-agents et contrôles relayés sont concernés. Les serveurs MCP et les commandes natives restent indépendants.','Switches apply to relayed skills, agents and hooks. MCP servers and native commands stay independent.');
+  if(kind==='plugin'&&pool.some(x=>x.pending))catalogEl('note').textContent+=' '+t('Synchronisez les plugins puis rechargez les applications pour actualiser les raccourcis.','Sync plugins and reload apps to update shortcuts.');
+}
+let overridePlugins=[];
+async function loadOverrides(){
+  const t=labelForLocale;
+  const host=catalogEl('scope');
+  host.textContent=t('Chargement…','Loading…');
+  try{
+    const [inventory,profiles,status]=await Promise.all([agentsCall('/api/catalogue'),agentsCall('/api/agents/profiles'),agentsCall('/api/agents/status'),fetchServers()]);
+    if(serversError)throw Error(serversError);
+    overridePlugins=inventory.items.filter(x=>x.kind==='plugin'&&!x.protected);
+    const projects=new Map(profiles.projects.map(x=>[x.root,x.names?.join(', ')||x.root]));
+    const apps=new Map(status.tools.map(x=>[x.id,x.name]));
+    for(const entries of Object.values(settings.pluginSwitches||{}))for(const [root,row] of Object.entries(entries)){
+      if(root!=='*'&&!projects.has(root))projects.set(root,root);
+      for(const key of Object.keys(row))if(key!=='*'&&!apps.has(key))apps.set(key,key);
+    }
+    const options=map=>[...map].map(([value,label])=>`<option value="${esc(value)}">${esc(label)}</option>`).join('');
+    host.replaceChildren();
+    host.insertAdjacentHTML('beforeend',`<p class="note">${t('Choisissez une application, un projet ou les deux. Une exception de projet passe avant celle d’une application.','Choose an app, a project or both. Project overrides take precedence over app overrides.')}</p>
+      <div class="group-bar"><label>${t('Application','App')} <select id="catalog-app" onchange="renderOverrides()"><option value="*">${t('Toutes les applications','All apps')}</option>${options(apps)}</select></label>
+      <label>${t('Projet','Project')} <select id="catalog-project" onchange="renderOverrides()"><option value="*">${t('Tous les projets','All projects')}</option>${options(projects)}</select></label></div><ul id="catalog-overrides" class="rows"></ul>`);
+    renderOverrides();
+  }catch(e){host.innerHTML=problemPanel(t('Exceptions indisponibles','Overrides unavailable'),t('Rouvrez le tableau de bord depuis McpHub et réessayez.','Reopen the dashboard from McpHub and try again.'))}
+}
+function renderOverrides(){
+  if(!catalogEl('overrides'))return;
+  const empty=catalogEl('project').value==='*'&&catalogEl('app').value==='*';
+  catalogEl('overrides').innerHTML=empty?'':overridePlugins.map(x=>`<li class="catalog-row"><div><strong>${esc(x.label)}</strong></div>${catalogSwitch(x,true)}</li>`).join('');
+}
+catalogInit();
+catalogEl('settings').addEventListener('toggle',()=>{if(catalogEl('settings').open)loadOverrides()});
 function switchView(view){
   currentView=view;
   document.querySelectorAll('.nav button').forEach(b=>{if(b.dataset.view===view)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
   const shown=sectionOf(view);
   [...new Set(VIEWS.map(sectionOf))].forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==shown));
+  if(view==='catalogue')loadCatalogue();
   if(view==='tools')renderTools();
   if(view==='stats'){fetchStats();fetchMetrics();if(statsTab==='measures'||statsTab==='failures')fetchMeasures();if(statsTab==='savings')fetchSavings();if(statsTab==='resources')resourcesWatch(true)}
   if(view==='clients')fetchClients();
@@ -1348,8 +1513,8 @@ function renderAll(){
   document.getElementById('stat-servers').textContent=count(enabled.length);
   document.getElementById('stat-tools').textContent=count(totalTools);
   document.getElementById('hub-status').innerHTML=serversError
-    ?'<i class="dot bad" aria-hidden="true"></i><span>Not responding</span>'
-    :`<i class="dot${failed>0?' bad':''}" aria-hidden="true"></i><span>Running, ${plural(enabled.length,'server')}${failed>0?', '+count(failed)+' failing':''}</span>`;
+    ?'<i class="dot bad" aria-hidden="true"></i><span>'+labelForLocale('Aucune réponse','Not responding')+'</span>'
+    :`<i class="dot${failed>0?' bad':''}" aria-hidden="true"></i><span>${labelForLocale('En ligne','Running')}, ${frenchUI&&enabled.length===0?'0 serveur':plural(enabled.length,labelForLocale('serveur','server'))}${failed>0?', '+count(failed)+labelForLocale(' en erreur',' failing'):''}</span>`;
   // Coût réel des définitions d'outils (taille JSON / 4), contre les 3 outils de McpHub.
   const DISCOVER_OVERHEAD=920;
   const mode=settings.mode||'discover';

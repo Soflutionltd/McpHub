@@ -40,6 +40,7 @@ pub mod manage;
 pub mod plugin_servers;
 pub mod plugins;
 pub mod profiles;
+pub mod relay;
 pub mod relocate;
 pub mod skill_overrides;
 pub mod skills;
@@ -328,6 +329,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     }
     match args.first().map(String::as_str) {
+        Some("plugin-hook") => relay::cli(rest),
         Some("setup") => sync::setup_agents(rest),
         Some("list-tools") => sync::list_tools(),
         Some("sync") => {

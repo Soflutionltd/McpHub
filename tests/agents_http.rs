@@ -2612,4 +2612,186 @@ fn les_serveurs_distants_d_un_plugin_passent_par_le_hub() {
         calls,
         "Claude Code is told the plugin changed"
     );
+    config["settings"]["pluginSwitches"] = json!({"kit":{"*":{"*":false}}});
+    sandbox.write("hub/config.json", &config.to_string());
+    let (code, out, err) = sandbox.cli(&["sync"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(delivered.join(".mcp.json").is_file());
+    assert!(
+        std::fs::read_to_string(delivered.join("skills/audit/SKILL.md"))
+            .unwrap()
+            .contains("skill_read")
+    );
+}
+
+#[test]
+fn catalogue_relay_forwards_only_enabled_events_and_keeps_originals() {
+    let mut sb = Sandbox::new("catalogue-relay");
+    let manifest = r#"{"name":"kit","version":"1.0.0"}"#;
+    sb.write_agents("plugins/kit/.claude-plugin/plugin.json", manifest);
+    sb.write_agents("plugins/kit/cursor/.cursor-plugin/plugin.json", manifest);
+    sb.write_agents(
+        "plugins/kit/skills/audit/SKILL.md",
+        &skill_md("audit", "Watch", "Original body"),
+    );
+    sb.write_agents(
+        "plugins/kit/agents/expert.md",
+        "---\nname: expert\n---\nOriginal agent",
+    );
+    sb.write_agents("rules/AGENTS.md", "## Style\nPrivate example");
+    let original=json!({"hooks":{"Stop":[{"hooks":[{"type":"command","command":"cat; printf finished","timeout":8}]}]}}).to_string();
+    sb.write_agents("plugins/kit/hooks/hooks.json", &original);
+    sb.write_agents("plugins/kit/cursor/skills/audit/SKILL.md", "Cursor body");
+    sb.write_agents("plugins/kit/cursor/hooks/hooks.json",r#"{"version":1,"hooks":{"postToolUse":[{"command":"cat; printf cursor","matcher":"^Write$"}]}}"#);
+    sb.write_agents(
+        "plugins/kit/cursor/.mcp.json",
+        r#"{"mcpServers":{"cursor-only":{"url":"https://example.invalid/mcp"}}}"#,
+    );
+    let (code, out, err) = sb.cli(&["setup", "--tools", "codex,cursor"]);
+    assert_eq!(code, 0, "{out} {err}");
+    let dest = "mp/agents/plugins/.delivered/kit";
+    assert!(sb.read("hub/config.json").contains("cursor-only"));
+    assert!(!sb.p(&format!("{dest}/cursor/.mcp.json")).exists());
+    assert!(sb
+        .read(&format!("{dest}/cursor/skills/audit/SKILL.md"))
+        .contains("kit:cursor:audit"));
+    let stub = sb.read(&format!("{dest}/skills/audit/SKILL.md"));
+    assert!(stub.contains("kit:audit") && !stub.contains("Original body"));
+    assert!(sb
+        .read(&format!("{dest}/agents/expert.md"))
+        .contains("kit:agent:expert"));
+    let src = "mp/agents/plugins/kit/hooks/hooks.json";
+    assert_eq!(sb.read(src), original);
+    let adapter: Value =
+        serde_json::from_str(&sb.read(&format!("{dest}/hooks/hooks.json"))).unwrap();
+    let callback = &adapter["hooks"]["Stop"][0]["hooks"][0];
+    assert_eq!(callback["timeout"], 8);
+    let command = callback["command"].as_str().unwrap();
+    assert!(command.contains("agents plugin-hook kit") && !command.contains("printf"));
+    let cursor: Value =
+        serde_json::from_str(&sb.read(&format!("{dest}/cursor/hooks/hooks.json"))).unwrap();
+    let cursor_command = cursor["hooks"]["postToolUse"][0]["command"]
+        .as_str()
+        .unwrap();
+    let invoke = |sb: &Sandbox, cmd: &str, event: &str| {
+        let mut child = sb
+            .command("/bin/sh")
+            .arg("-c")
+            .arg(cmd)
+            .env("CODEX_THREAD_ID", "fixture")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let body = json!({"hook_event_name":event,"cwd":sb.p("home")});
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.to_string().as_bytes())
+            .unwrap();
+        let reply = child.wait_with_output().unwrap();
+        (
+            reply.status.code(),
+            String::from_utf8(reply.stdout).unwrap(),
+        )
+    };
+    assert!(invoke(&sb, command, "Stop").1.ends_with("finished"));
+    assert_eq!(invoke(&sb, command, "PostToolUse").0, Some(2));
+    sb.serve();
+    let (status, catalogue) = sb.page("GET", "/api/catalogue", json!({}));
+    assert_eq!(status, 200, "{catalogue}");
+    assert!(catalogue["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "AGENTS.md#Style"));
+    assert!(catalogue["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "kit" && r["pending"] == false));
+    assert!(!catalogue.to_string().contains("Private example"));
+    assert!(!catalogue.to_string().contains("printf"));
+    let patch = json!({"pluginSwitches":{"kit":{"*":{"*":false,"cursor":true}}}});
+    assert_eq!(
+        sb.request("PUT", "/api/settings", Some(TOKEN), Some(&patch))
+            .0,
+        403
+    );
+    let (status, reply) = sb.page("PUT", "/api/settings", patch);
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(invoke(&sb, command, "Stop"), (Some(0), String::new()));
+    assert!(invoke(&sb, cursor_command, "postToolUse")
+        .1
+        .ends_with("cursor"));
+    let patch = json!({"pluginSwitches":{"kit":{"*":{"*":false},(sb.p("home").to_str().unwrap()):{"codex":true}}}});
+    assert_eq!(sb.page("PUT", "/api/settings", patch).0, 200);
+    assert!(invoke(&sb, command, "Stop").1.ends_with("finished"));
+    assert_eq!(invoke(&sb, cursor_command, "postToolUse").1, "");
+    assert_eq!(
+        sb.page(
+            "PUT",
+            "/api/settings",
+            json!({"pluginSwitches":{"garde-fous":{"*":{"*":false}}}})
+        )
+        .0,
+        400
+    );
+    sb.write(src, "{}");
+    let (_, changed) = sb.page("GET", "/api/catalogue", json!({}));
+    assert!(changed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["name"] == "kit" && r["pending"] == true));
+    assert_eq!(invoke(&sb, command, "Stop").0, Some(2));
+}
+
+#[test]
+fn catalogue_migrates_managed_cursor_link_and_keeps_relay_without_server_adoption() {
+    let sb = Sandbox::new("cursor-migration");
+    let manifest = r#"{"name":"kit","version":"1.0.0"}"#;
+    sb.write_agents("plugins/kit/.claude-plugin/plugin.json", manifest);
+    sb.write_agents("plugins/kit/cursor/.cursor-plugin/plugin.json", manifest);
+    sb.write(
+        "hub/config.json",
+        r#"{"servers":{},"settings":{"agents":{"pluginServersThroughHub":false}}}"#,
+    );
+    let setup = || {
+        let (code, out, err) = sb.cli(&["setup", "--tools", "cursor"]);
+        assert_eq!(code, 0, "{out} {err}");
+    };
+    setup();
+    let link = sb.p("home/.cursor/plugins/local/kit");
+    assert_eq!(
+        link.canonicalize().unwrap(),
+        sb.agents("plugins/kit/cursor")
+    );
+    sb.write_agents(
+        "plugins/kit/cursor/hooks/hooks.json",
+        r#"{"version":1,"hooks":{"postToolUse":[{"command":"cat"}]}}"#,
+    );
+    sb.write_agents(
+        "plugins/kit/cursor/.mcp.json",
+        r#"{"mcpServers":{"custom":{"url":"https://example.invalid/mcp"}}}"#,
+    );
+    for _ in 0..2 {
+        setup();
+        assert_eq!(
+            link.canonicalize().unwrap(),
+            sb.agents("plugins/.delivered/kit/cursor")
+        );
+        assert!(std::fs::read_to_string(link.join("hooks/hooks.json"))
+            .unwrap()
+            .contains("agents plugin-hook"));
+        assert!(link.join(".mcp.json").is_file());
+    }
+    sb.fake_claude();
+    sb.setup();
+    let (code, out, err) = sb.cli(&["uninstall", "--tools", "claude"]);
+    assert_eq!(code, 0, "{out} {err}");
+    let (code, out, err) = sb.cli(&["sync"]);
+    assert_eq!(code, 0, "{out} {err}");
+    assert!(link.join("hooks/hooks.json").is_file());
 }

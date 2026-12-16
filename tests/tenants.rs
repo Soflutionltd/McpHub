@@ -2313,3 +2313,79 @@ fn tenant_rm_en_terminal_arrete_les_instances_du_demon() {
     assert!(out.status.success(), "{}", text);
     assert!(!text.contains("le demon"), "{}", text);
 }
+
+#[test]
+fn plugin_policy_filters_search_listing_and_direct_reads() {
+    let fx = Fixture::new("plugin-scope");
+    write_searchable_skills(&fx);
+    let plugin = fx.hub.join("agents/plugins/demo/.claude-plugin");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name":"demo","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    let setup = fx
+        .command()
+        .args(["agents", "setup", "--tools", "codex"])
+        .output()
+        .unwrap();
+    assert!(
+        setup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+    let path = fx.hub.join("config.json");
+    let mut config = read_json(&path);
+    config["settings"]["skillCategories"] = json!({"demo:demo":"design"});
+    config["settings"]["pluginSwitches"] = json!({"demo":{"*":{"*":false,"codex":true}}});
+    std::fs::write(&path, config.to_string()).unwrap();
+    let mut hub = fx.start();
+    assert_eq!(
+        skills_found(&search_results(
+            &mut hub,
+            "demo",
+            json!({"session":"window","client":"codex"})
+        )),
+        ["demo:demo"]
+    );
+    for client in ["cursor", "other"] {
+        assert!(skills_found(&search_results(
+            &mut hub,
+            "category:design",
+            json!({"session":"window","client":client})
+        ))
+        .is_empty());
+    }
+    assert_eq!(
+        skills_found(&search_results(
+            &mut hub,
+            "category:design",
+            json!({"session":"window","client":"codex"})
+        )),
+        ["demo:demo"]
+    );
+    for arg in [json!({}), json!({"category":"design"})] {
+        let (listed, err) = hub_tool_json(&hub_tool(&mut hub, "skills_list", arg, None));
+        assert!(
+            !err && !listed.to_string().contains("demo:demo"),
+            "{listed}"
+        );
+    }
+    for name in ["demo", "demo:demo"] {
+        let (doc, err) = hub_tool_json(&hub_tool(
+            &mut hub,
+            "skill_read",
+            json!({"name":name}),
+            None,
+        ));
+        assert!(err && !doc.to_string().contains("# Demo"), "{doc}");
+    }
+    let (_, err) = hub_tool_json(&hub_tool(
+        &mut hub,
+        "skill_read",
+        json!({"name":"deploy"}),
+        None,
+    ));
+    assert!(!err);
+}

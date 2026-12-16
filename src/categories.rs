@@ -3,10 +3,12 @@
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-pub const KEYS: [&str; 4] = [
+pub const KEYS: [&str; 6] = [
     "categories",
     "skillCategories",
     "ruleCategories",
+    "pluginCategories",
+    "guardrailCategories",
     "categoryTransfers",
 ];
 pub fn defaults() -> Value {
@@ -49,7 +51,9 @@ pub fn validate(settings: &Value) -> Result<(), String> {
                 if name.is_empty()
                     || name.len() > 512
                     || !id.as_str().is_some_and(|s| ids.contains(s))
-                    || (*key == "ruleCategories" && name != "AGENTS.md")
+                    || (*key == "ruleCategories"
+                        && name != "AGENTS.md"
+                        && !name.starts_with("AGENTS.md#"))
                     || (*key == "categoryTransfers"
                         && (!valid_id(name) || ids.contains(name.as_str())))
                 {

@@ -376,7 +376,7 @@ fn inputs_fingerprint(paths: &Paths, tools: &[String]) -> String {
     let rules = std::fs::read(paths.rules())
         .map(|b| sha256_hex(&b))
         .unwrap_or_else(|_| "none".into());
-    let hub = plugin_servers::hub(&paths.hub_config);
+    let hub = plugin_servers::delivery_hub(&paths.hub_config);
     let plugins: Vec<String> = plugins::list(&paths.plugins())
         .iter()
         .map(|p| {
@@ -917,7 +917,7 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
             _ => true,
         });
     }
-    let hub = plugin_servers::hub(&paths.hub_config);
+    let hub = plugin_servers::delivery_hub(&paths.hub_config);
     for plugin in plugins::list(&paths.plugins()) {
         if has("claude") {
             out.push(Entry::ClaudePlugin {
@@ -937,11 +937,21 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
             out.push(Entry::Link {
                 tool: "cursor".into(),
                 path: paths.home.join(".cursor/plugins/local").join(&plugin.name),
-                target: cursor_dir.clone(),
+                target: if plugin_servers::relayed(&plugin.dir, hub.as_ref()) {
+                    paths
+                        .plugins()
+                        .join(plugin_servers::DELIVERED_DIR)
+                        .join(plugin.dir.file_name().unwrap_or_default())
+                        .join(plugins::CURSOR_DIR)
+                } else {
+                    cursor_dir.clone()
+                },
                 adopted: false,
             });
         }
-        if plugin_skills_shared(tools, plugin.cursor_dir.is_some(), legacy) {
+        if !plugin_servers::relayed(&plugin.dir, hub.as_ref())
+            && plugin_skills_shared(tools, plugin.cursor_dir.is_some(), legacy)
+        {
             for dir in list_plugin_skills(&plugin.dir) {
                 let name = dir.file_name().unwrap_or_default().to_os_string();
                 out.push(Entry::Link {
@@ -1083,6 +1093,21 @@ fn list_plugin_skills(plugin: &Path) -> Vec<PathBuf> {
 }
 
 fn same_slot(a: &Entry, b: &Entry) -> bool {
+    if let (
+        Entry::Link {
+            target: left,
+            adopted: false,
+            ..
+        },
+        Entry::Link {
+            target: right,
+            adopted: false,
+            ..
+        },
+    ) = (a, b)
+    {
+        return a.path() == b.path() && left == right;
+    }
     if let (Entry::ClaudePlugin { name: a_name, .. }, Entry::ClaudePlugin { name: b_name, .. }) =
         (a, b)
     {
@@ -1470,7 +1495,7 @@ impl Ctx<'_> {
                     &market,
                     &plugins::render_marketplace(
                         &root,
-                        plugin_servers::hub(&self.paths.hub_config).as_ref(),
+                        plugin_servers::delivery_hub(&self.paths.hub_config).as_ref(),
                     ),
                     format!("generate {}", display(self.paths, &market)),
                 ) {
@@ -1610,8 +1635,12 @@ impl Ctx<'_> {
                 }
             }
         }
-        let hub = plugin_servers::hub(&self.paths.hub_config);
+        let hub = plugin_servers::delivery_hub(&self.paths.hub_config);
         match plugin_servers::deliver(root, dir, hub.as_ref()) {
+            Ok(true) if plugin_servers::relayed(dir, hub.as_ref()) => {
+                self.did(format!("route plugin {} through McpHub", name));
+                true
+            }
             Ok(true) if plugin_servers::takes_servers(dir, hub.as_ref()) => {
                 self.did(format!(
                     "prepare plugin {} without its MCP servers (McpHub holds them)",
@@ -2336,17 +2365,41 @@ impl Ctx<'_> {
         if tools.iter().any(|t| t == "cursor") {
             self.remove_legacy_cursor_links();
         }
+        // The shared marketplace and adapters also exist on machines without Claude.
+        let standalone = !tools.is_empty() && !tools.iter().any(|t| t == "claude");
+        let root = self.paths.plugins();
+        if standalone
+            && !self.dry_run
+            && plugin_servers::delivery_hub(&self.paths.hub_config).is_some()
+        {
+            for plugin in plugins::list(&root) {
+                if !self.hand_servers_to_hub(&root, &plugin.dir, &plugin.name) {
+                    return old.to_vec();
+                }
+            }
+        }
         let wanted = desired(self.paths, tools);
         let mut kept = Vec::new();
         for entry in old {
             if matches!(entry, Entry::DenyRule { .. } | Entry::CodexSetting { .. }) {
                 continue;
             }
-            if !wanted
+            if wanted
                 .iter()
                 .any(|w| same_slot(w, entry) && w.tool() == entry.tool())
-                && !self.remove(entry)
             {
+                continue;
+            }
+            // The standalone marketplace still references the shared adapter.
+            if let Entry::ClaudePlugin { name, path, .. } = entry {
+                if standalone && path.is_dir() {
+                    if !self.uninstall_claude_plugin(name) {
+                        kept.push(entry.clone());
+                    }
+                    continue;
+                }
+            }
+            if !self.remove(entry) {
                 kept.push(entry.clone());
             }
         }
@@ -2358,6 +2411,16 @@ impl Ctx<'_> {
         }
         if old.iter().any(|e| matches!(e, Entry::ClaudePlugin { .. })) {
             self.drop_marketplace_if_unused(&kept);
+        }
+        if standalone && !self.dry_run && !plugins::list(&root).is_empty() {
+            let hub = plugin_servers::delivery_hub(&self.paths.hub_config);
+            if hub.is_some() {
+                self.write(
+                    &plugins::marketplace_path(&root),
+                    &plugins::render_marketplace(&root, hub.as_ref()),
+                    "refresh shared plugin marketplace".into(),
+                );
+            }
         }
         kept.extend(self.reconcile_enforced(old, tools));
         kept

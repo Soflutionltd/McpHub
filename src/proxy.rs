@@ -2245,6 +2245,7 @@ impl ProxyServer {
             self.skill_search_hits(
                 query,
                 caller,
+                session_root(&origin),
                 &ctx,
                 explicit_server_filter.as_deref(),
                 category.clone(),
@@ -2730,6 +2731,7 @@ impl ProxyServer {
         &self,
         query: &str,
         client: &str,
+        folder: Option<std::path::PathBuf>,
         ctx: &Context,
         server_filter: Option<&str>,
         category: Option<crate::categories::Filter>,
@@ -2743,14 +2745,24 @@ impl ProxyServer {
         }
         let query = query.to_string();
         let targeted = server_filter.is_some();
+        let agent = client.to_owned();
         self.skills_served_to(client, &[skills::READ_TOOL], move |root, local| {
-            if local && !targeted && category.is_none() {
-                return None;
-            }
-            let found = match &category {
+            let only_relayed = local && !targeted && category.is_none();
+            let policy = mcp_hub::agents::relay::Scope::current(&agent, folder.as_deref()).ok()?;
+            let mut found = match &category {
                 Some(group) => group.skills(root),
                 None => skills::list(root),
             };
+            found.retain(|s| {
+                policy.visible(&s.origin)
+                    && (!only_relayed
+                        || s.origin.strip_prefix("plugin:").is_some_and(|id| {
+                            root.join("plugins")
+                                .join(id)
+                                .join(".claude-plugin/plugin.json")
+                                .is_file()
+                        }))
+            });
             if category.is_some() && query.is_empty() {
                 return Some(
                     found
@@ -3801,11 +3813,18 @@ impl ProxyServer {
             !is_remote_call() && !CALL_TENANT.try_with(|t| t.is_some()).unwrap_or(false);
         // Un nom de skill qui n'existe pas : les noms proches sont proposés, aucun n'est lu à
         // sa place (comme pour un serveur mal tapé).
+        let app = call_agent().unwrap_or_default();
+        let folder = crate::child::call_root();
         let (outcome, close) = tokio::task::spawn_blocking(move || {
             use mcp_hub::agents::skills;
+            let policy = match mcp_hub::agents::relay::Scope::current(&app, folder.as_deref()) {
+                Ok(scope) => scope,
+                Err(e) => return (Err(e), Vec::new()),
+            };
             let Some(root) = mcp_hub::agents::layout::agents_dir() else {
                 return (Err("Cannot find home directory".to_string()), Vec::new());
             };
+            let found = skills::list_filtered(&root, |_, origin, _| policy.visible(origin));
             let outcome = if tool_owned == skills::LIST_TOOL && args.get("category").is_some() {
                 if !local_categories {
                     Err("Dashboard categories are local to the hub owner.".to_string())
@@ -3814,12 +3833,14 @@ impl ProxyServer {
                         .and_then(|index| {
                             let id = index.lookup(args["category"].as_str()?)?.to_owned();
                             let filter = crate::categories::Filter { index, id };
-                            Some(skills::list_reply(&filter.skills(&root)))
+                            let mut visible = filter.skills(&root);
+                            visible.retain(|s| policy.visible(&s.origin));
+                            Some(skills::list_reply(&visible))
                         })
                         .ok_or_else(|| "Unknown category. Search category:* for IDs.".to_string())
                 }
             } else {
-                skills::call(&root, &tool_owned, &args)
+                skills::call_from(&found, &tool_owned, &args)
             };
             let asked = args
                 .get("name")
@@ -3827,7 +3848,6 @@ impl ProxyServer {
                 .map(str::trim);
             let close = match (&outcome, asked) {
                 (Err(_), Some(asked)) if tool_owned == skills::READ_TOOL => {
-                    let found = skills::list(&root);
                     if skills::find(&found, asked).is_err() {
                         close_skill_names(found.iter().map(|skill| skill.name.as_str()), asked)
                     } else {

@@ -24,6 +24,79 @@ fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+// Inventory from the managed sources, even before a client has synchronized.
+// Never return hook command lines, server credentials or rule bodies.
+fn handle_catalogue() -> Vec<u8> {
+    use mcp_hub::agents::{layout, plugin_servers, plugins, skills};
+    let Some(agents) = layout::agents_dir() else {
+        return json_err(503, "Missing agents directory");
+    };
+    let hub = plugin_servers::delivery_hub(&config_path());
+    let mut items = Vec::new();
+    for plugin in plugins::list(&agents.join("plugins")) {
+        let Some(id) = plugin.dir.file_name().and_then(|f| f.to_str()) else {
+            continue;
+        };
+        let group = match id {
+            "design" | "impeccable" => "design",
+            "customer-support" | "legal" | "sales" | "data" => "business",
+            _ => crate::categories::suggestion(id, &plugin.description).unwrap_or("agents"),
+        };
+        let routed = plugin_servers::relayed(&plugin.dir, hub.as_ref());
+        let fingerprint = plugin_servers::delivery_fingerprint(&plugin.dir, hub.as_ref());
+        items.push(
+            json!({"kind":"plugin","name":id,"label":plugin.name,"description":plugin.description,
+            "suggestion":group,"protected":id.eq_ignore_ascii_case("garde-fous"),"routed":routed,
+            "pending":routed && !plugin_servers::delivery_in_place(&plugin.dir,&fingerprint)}),
+        );
+    }
+    for skill in skills::list(&agents) {
+        let category =
+            crate::categories::skill_suggestion(&skill.name, &skill.origin, &skill.description);
+        let front = std::fs::read_to_string(skill.dir.join("SKILL.md"))
+            .ok()
+            .and_then(|s| skills::frontmatter_field(&s, "category"));
+        items.push(json!({"kind":"skill","name":skill.name,"origin":skill.origin,
+            "description":skill.description.chars().take(240).collect::<String>(),"suggestion":category,"frontCategory":front}));
+    }
+    let rules = agents.join("rules/AGENTS.md");
+    if rules.is_file() {
+        let Ok(raw) = fs::read_to_string(rules) else {
+            return json_err(500, "Could not read rules");
+        };
+        let mut sections = std::collections::HashSet::new();
+        let mut code = false;
+        for line in raw.lines() {
+            if line.starts_with("```") {
+                code = !code;
+            }
+            if code {
+                continue;
+            }
+            if let Some(title) = line
+                .strip_prefix("## ")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !sections.insert(title) {
+                    continue;
+                }
+                let id = format!("AGENTS.md#{title}");
+                if id.len() <= 512 {
+                    items.push(
+                        json!({"kind":"rule","name":id,"label":title,"description":"AGENTS.md",
+                        "suggestion":crate::categories::suggestion("",title).unwrap_or("agents")}),
+                    );
+                }
+            }
+        }
+        if sections.is_empty() {
+            items.push(json!({"kind":"rule","name":"AGENTS.md","suggestion":"agents"}));
+        }
+    }
+    json_ok(json!({"items":items}))
+}
+
 fn cache_path() -> PathBuf {
     config_dir().join("schema-cache.json")
 }
@@ -3226,6 +3299,7 @@ async fn route(
             Ok(removed) => json_ok(json!({"ok": true, "removed": removed})),
             Err(e) => json_err(400, &e),
         },
+        ("GET", "/api/catalogue") if from_dashboard_page(req) => tokio::task::spawn_blocking(handle_catalogue).await.unwrap_or_else(|_|json_err(500,"Catalogue unavailable")),
         ("GET", "/api/servers") => handle_get_servers(),
         ("POST", "/api/servers") => handle_add_server(req),
         ("GET", "/api/settings") => handle_get_settings(),

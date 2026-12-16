@@ -32,6 +32,10 @@ const ROOT_FILE: &str = ".mcp.json";
 const SETTING: &str = "/settings/agents/pluginServersThroughHub";
 
 fn manifest_path(dir: &Path) -> PathBuf {
+    let cursor = dir.join(".cursor-plugin/plugin.json");
+    if cursor.is_file() && dir.ends_with(plugins::CURSOR_DIR) {
+        return cursor;
+    }
     dir.join(".claude-plugin").join("plugin.json")
 }
 
@@ -125,6 +129,17 @@ pub fn remote_servers(dir: &Path) -> Vec<(String, Value)> {
             take(servers);
         }
     }
+    let variant = dir.join(plugins::CURSOR_DIR);
+    if variant.join(".cursor-plugin/plugin.json").is_file()
+        && !dir.ends_with(plugins::CURSOR_DIR)
+        && !variant.is_symlink()
+    {
+        for (name, entry) in remote_servers(&variant) {
+            if !found.iter().any(|(known, _)| known == &name) {
+                found.push((name, entry));
+            }
+        }
+    }
     found.sort_by(|a, b| a.0.cmp(&b.0));
     found
 }
@@ -133,6 +148,9 @@ pub fn remote_servers(dir: &Path) -> Vec<(String, Value)> {
 #[derive(Debug, Default, Clone)]
 pub struct Hub {
     known: Vec<(String, String)>,
+    relay: Option<PathBuf>,
+    keep_servers: bool,
+    has_switches: bool,
 }
 
 impl Hub {
@@ -149,10 +167,13 @@ impl Hub {
 /// manque ou ne se lit pas : sans lui, les serveurs retirés des plugins ne seraient rangés nulle
 /// part.
 pub fn hub(config: &Path) -> Option<Hub> {
+    delivery_hub(config).filter(|hub| !hub.keep_servers)
+}
+
+// Native MCP server delivery is independent from plugin activation.
+pub fn delivery_hub(config: &Path) -> Option<Hub> {
     let config = read_json(config).filter(Value::is_object)?;
-    if config.pointer(SETTING) == Some(&json!(false)) {
-        return None;
-    }
+    let keep_servers = config.pointer(SETTING) == Some(&json!(false));
     let mut known = Vec::new();
     for key in ["servers", "mcpServers"] {
         for (name, entry) in config[key].as_object().into_iter().flatten() {
@@ -160,7 +181,13 @@ pub fn hub(config: &Path) -> Option<Hub> {
             known.push((name.clone(), url.to_string()));
         }
     }
-    Some(Hub { known })
+    let relay = std::env::current_exe().ok();
+    Some(Hub {
+        known,
+        relay,
+        keep_servers,
+        has_switches: config.pointer("/settings/pluginSwitches").is_some(),
+    })
 }
 
 /// Un serveur sans commande ni adresse : rien que Claude Code puisse joindre.
@@ -181,6 +208,9 @@ fn leaves(name: &str, entry: &Value, hub: &Hub) -> bool {
 
 /// Les noms des serveurs que la copie livrée retire, triés.
 fn dropped(dir: &Path, hub: &Hub) -> Vec<String> {
+    if hub.keep_servers {
+        return vec![];
+    }
     let mut names: Vec<String> = Vec::new();
     let mut take = |servers: &Map<String, Value>| {
         for (name, entry) in servers {
@@ -208,9 +238,34 @@ pub fn takes_servers(dir: &Path, hub: Option<&Hub>) -> bool {
     hub.is_some_and(|hub| !dropped(dir, hub).is_empty())
 }
 
+pub fn relayed(dir: &Path, hub: Option<&Hub>) -> bool {
+    // Keep an explicitly native legacy skill installation until a switch is configured.
+    // Once configured, no MCP server preference can bypass plugin policy.
+    hub.is_some_and(|h| {
+        h.relay.is_some()
+            && (!h.keep_servers
+                || h.has_switches
+                || dir.join("hooks/hooks.json").is_file()
+                || dir.join("cursor/hooks/hooks.json").is_file())
+    }) && super::relay::portable(dir)
+}
+
+fn relay_key(dir: &Path, hub: Option<&Hub>) -> String {
+    if relayed(dir, hub) {
+        format!(
+            ":relay5:{}:{}:{}",
+            hub.is_some_and(|h| h.keep_servers),
+            plugins::fingerprint(&dir.join(plugins::CURSOR_DIR), &[]),
+            hub.and_then(|h| h.relay.as_ref()).unwrap().display()
+        )
+    } else {
+        String::new()
+    }
+}
+
 /// La source du plugin dans la place de marché, relative à `plugins/`.
 pub fn source_of(folder: &str, dir: &Path, hub: Option<&Hub>) -> String {
-    if takes_servers(dir, hub) {
+    if takes_servers(dir, hub) || relayed(dir, hub) {
         format!("./{}/{}", DELIVERED_DIR, folder)
     } else {
         format!("./{}", folder)
@@ -222,8 +277,14 @@ pub fn source_of(folder: &str, dir: &Path, hub: Option<&Hub>) -> String {
 pub fn delivery_fingerprint(dir: &Path, hub: Option<&Hub>) -> String {
     let content = plugins::claude_fingerprint(dir);
     match hub.map(|hub| dropped(dir, hub)) {
-        Some(names) if !names.is_empty() => {
-            format!("{}:{}+hub{}", content, names.join(","), RECIPE)
+        Some(names) if !names.is_empty() || relayed(dir, hub) => {
+            format!(
+                "{}:{}{}+hub{}",
+                content,
+                names.join(","),
+                relay_key(dir, hub),
+                RECIPE
+            )
         }
         _ => content,
     }
@@ -236,7 +297,14 @@ pub fn delivery_in_place(dir: &Path, fingerprint: &str) -> bool {
         return true;
     }
     match (dir.parent(), dir.file_name()) {
-        (Some(root), Some(folder)) => delivered_root(root).join(folder).is_dir(),
+        (Some(root), Some(folder)) => {
+            let Some(contents) = fingerprint.strip_suffix(&format!("+hub{RECIPE}")) else {
+                return false;
+            };
+            delivered_root(root).join(folder).is_dir()
+                && std::fs::read_to_string(stamp_path(root, &folder.to_string_lossy()))
+                    .is_ok_and(|stamp| stamp == format!("{RECIPE}:{contents}"))
+        }
         _ => true,
     }
 }
@@ -248,6 +316,9 @@ fn write_json(path: &Path, value: &Value) -> Result<(), String> {
 
 /// Retire d'une copie de plugin les serveurs que `leaves` désigne.
 fn strip(copy: &Path, hub: &Hub) -> Result<(), String> {
+    if hub.keep_servers {
+        return Ok(());
+    }
     for file in server_files(copy) {
         let path = copy.join(&file);
         let Some(mut content) = read_json(&path) else {
@@ -309,7 +380,8 @@ pub fn deliver(root: &Path, dir: &Path, hub: Option<&Hub>) -> Result<bool, Strin
         .to_string();
     let target = delivered_root(root).join(&folder);
     let stamp_file = stamp_path(root, &folder);
-    let Some(hub) = hub.filter(|hub| !dropped(dir, hub).is_empty()) else {
+    let Some(hub) = hub.filter(|hub| relayed(dir, Some(hub)) || !dropped(dir, hub).is_empty())
+    else {
         let existed = target.exists() || stamp_file.exists();
         drop_delivered(root, &folder);
         return Ok(existed);
@@ -318,7 +390,7 @@ pub fn deliver(root: &Path, dir: &Path, hub: Option<&Hub>) -> Result<bool, Strin
         "{}:{}:{}",
         RECIPE,
         plugins::claude_fingerprint(dir),
-        dropped(dir, hub).join(",")
+        dropped(dir, hub).join(",") + &relay_key(dir, Some(hub))
     );
     if target.is_dir() && std::fs::read_to_string(&stamp_file).is_ok_and(|have| have == wanted) {
         return Ok(false);
@@ -327,10 +399,23 @@ pub fn deliver(root: &Path, dir: &Path, hub: Option<&Hub>) -> Result<bool, Strin
     let staging = delivered_root(root).join(format!("{}.new-{}", folder, std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     let built = plugins::copy_dir(dir, &staging).and_then(|_| {
-        // Ni la variante de Cursor ni l'origine du plugin ne concernent Claude Code.
-        let _ = std::fs::remove_dir_all(staging.join(plugins::CURSOR_DIR));
+        let cursor = staging.join(plugins::CURSOR_DIR);
+        if let Some(exe) = hub
+            .relay
+            .as_ref()
+            .filter(|_| cursor.join(".cursor-plugin/plugin.json").is_file())
+        {
+            strip(&cursor, hub)?;
+            super::relay::prepare(&cursor, &folder, exe)?;
+        } else if cursor.is_dir() {
+            std::fs::remove_dir_all(cursor).map_err(|e| e.to_string())?;
+        }
         let _ = std::fs::remove_file(staging.join(plugins::SOURCE_FILE));
-        strip(&staging, hub)
+        strip(&staging, hub)?;
+        if let Some(exe) = hub.relay.as_ref().filter(|_| super::relay::portable(dir)) {
+            super::relay::prepare(&staging, &folder, exe)?;
+        }
+        Ok(())
     });
     if let Err(error) = built {
         let _ = std::fs::remove_dir_all(&staging);
