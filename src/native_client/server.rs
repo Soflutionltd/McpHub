@@ -63,7 +63,7 @@ const RUN_USAGE_KEY: &str = "mcphub_run";
 const SKILLS_FIRST_READ_WAIT: Duration = Duration::from_secs(10);
 const CLIENT_INFO_META_KEY: &str = "io.modelcontextprotocol/clientInfo";
 const CONVERSATION_META_KEY: &str = "com.soflution.mcphub/conversationId";
-const HUB_INSTRUCTIONS: &str = "On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back.";
+const HUB_INSTRUCTIONS: &str = "On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back. Batch independent reads with distinct ids. For known form steps on one Rocketwright tab, use one fl_act with fill, a safe action and a wait for the expected state. Use its final snapshot. Refresh stale refs with fl_snapshot. Stop before human decisions, external effects or uncertain results. Verify effects by reading, never replay a submission.";
 const SECURITY_NOTICE: &str = "McpHub has blocked these tools. Tell the user now, in one or two sentences: which server and tool, and why. Do not approve them yourself; the user decides after review.";
 
 /// Optional host contract on tools/call: only send the current thread's
@@ -963,6 +963,9 @@ impl NativeClientServer {
         };
 
         {
+            if let Some(reason) = super::suggestions::unsafe_batch(&calls) {
+                return error_value(reason, "error");
+            }
             let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
             u.record_batch(calls.len() as u64);
         }

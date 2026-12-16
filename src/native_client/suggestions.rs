@@ -15,6 +15,45 @@ use serde_json::{json, Map, Value};
 
 use super::usage::{SchemaCatalogMetrics, CURSOR_CATALOG_DESCRIPTION_LIMIT};
 
+/// Reject dependent tab calls before dispatching any sibling, even if a tool is qualified.
+pub fn unsafe_batch(calls: &[Value]) -> Option<&'static str> {
+    let mut ids = std::collections::HashSet::new();
+    let mut tabs = std::collections::HashSet::new();
+    for call in calls {
+        if let Some(id) = call["id"].as_str() {
+            if !id.is_empty() && !ids.insert(id) {
+                return Some("Use distinct batch ids. No calls were sent.");
+            }
+        }
+        let Ok((server, _)) =
+            split_qualified_tool(call["server"].as_str(), call["tool"].as_str().unwrap_or(""))
+        else {
+            continue;
+        };
+        if server.eq_ignore_ascii_case("rocketwright") {
+            if let Some(tab) = call["arguments"]["tab"].as_str() {
+                if !tabs.insert(tab) {
+                    return Some("One operation per tab in a parallel batch. Group known safe steps in one fl_act and use its final snapshot. Stop before a decision or submission. No calls were sent.");
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn navigation_preflight_checks_every_call_before_dispatch() {
+    let mut calls = [
+        json!({"id":"a","tool":"rocketwright.fl_act","arguments":{"tab":"t1"}}),
+        json!({"id":"b","server":"Rocketwright","tool":"fl_snapshot","arguments":{"tab":"t1"}}),
+    ];
+    assert!(unsafe_batch(&calls).is_some());
+    calls[1]["arguments"]["tab"] = json!("t2");
+    assert!(unsafe_batch(&calls).is_none());
+    calls[1]["id"] = json!("a");
+    assert!(unsafe_batch(&calls).is_some());
+}
+
 const UNKNOWN_SUGGESTION_COUNT: usize = 5;
 const ARGUMENT_SCHEMA_MAX_CHARS: usize = 6_000;
 const JS_MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
