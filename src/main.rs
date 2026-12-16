@@ -25,6 +25,7 @@ mod launcher;
 mod logs;
 mod metrics;
 mod native_client;
+mod navigation;
 mod oauth;
 mod permission_request;
 mod permissions;

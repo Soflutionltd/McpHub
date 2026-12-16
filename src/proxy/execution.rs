@@ -53,6 +53,32 @@ impl ProxyServer {
         let key = process_key.to_owned();
         let name = tool.clone();
         let manager = self.child_manager.clone();
+        let tracked = if server.eq_ignore_ascii_case("rocketwright") {
+            if let (Some(t), Some(owner)) =
+                (crate::call_trace::current(), crate::child::call_session())
+            {
+                let generation = manager.generation(&key).await;
+                match self
+                    .navigation
+                    .start(t.session, owner.id, &tool, &arguments, generation)
+                {
+                    Ok(ticket) => Some(ticket),
+                    Err(reason) => {
+                        base.status = "blocked";
+                        base.decision = "deny";
+                        base.policy = "navigation".into();
+                        self.record_audit(base).await;
+                        return ToolReply::Complete(Ok(
+                            serde_json::json!({"isError":true,"content":[{"type":"text","text":reason}],"_meta":{"mcphub":{"status":"blocked"}}}),
+                        ));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         // Register synchronously and hand ownership directly to execute's
         // detached task. Dropping the first request cannot cancel the exchange.
         let reader = self
@@ -76,7 +102,10 @@ impl ProxyServer {
         let mut final_entry = base.clone();
         let delivery = execute(call, fence, timeout, move |joined, elapsed| async move {
             let preparing = Instant::now();
-            let outcome = joined_result(joined, &final_entry.server, &final_entry.tool);
+            let mut outcome = joined_result(joined, &final_entry.server, &final_entry.tool);
+            if let Some(ticket) = tracked {
+                ticket.finish(&final_entry.tool, &mut outcome);
+            }
             let elapsed = elapsed.as_millis() as u64;
             final_entry.status = audit_status(&outcome);
             final_entry.duration_ms = Some(elapsed);

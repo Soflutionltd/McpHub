@@ -815,7 +815,10 @@ fn vault_digest(command: &str) -> Option<String> {
     Some(format!("{:x}", digest.finalize()))
 }
 
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
 struct ServerPool {
+    generation: u64,
     vault_hash: Option<String>,
     procs: Vec<Arc<Instance>>,
     handles: Vec<KillHandle>,
@@ -1458,6 +1461,13 @@ impl ChildManager {
         None
     }
 
+    pub async fn generation(&self, name: &str) -> u64 {
+        let Ok(resolved) = self.tool_server(name).await else {
+            return 0;
+        };
+        self.pool(&resolved).await.map_or(0, |p| p.generation)
+    }
+
     async fn pool(&self, name: &str) -> Option<Arc<ServerPool>> {
         self.pools.lock().await.get(name).cloned()
     }
@@ -1740,6 +1750,7 @@ impl ChildManager {
         }
 
         let pool = Arc::new(ServerPool {
+            generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             vault_hash,
             procs,
             handles,
@@ -1933,6 +1944,12 @@ impl ChildManager {
         };
         if let Some(meta) = call_meta(remote) {
             params["_meta"] = meta;
+        }
+        if !remote
+            && base_server(server_name).eq_ignore_ascii_case("rocketwright")
+            && call_session().is_some()
+        {
+            params["_meta"][crate::navigation::META] = serde_json::json!(1);
         }
         let session = call_session().filter(|_| !remote);
         if let Some(session) = &session {

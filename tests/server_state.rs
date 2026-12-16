@@ -516,6 +516,42 @@ fn login_expired_lists_only_dead_connections_and_tries_a_refresh_first() {
 /// An audit line names the application the McpHub client declared with the call; a call that
 /// declares none is logged without a name.
 #[test]
+fn human_wait_blocks_only_the_matching_conversation_before_dispatch() {
+    let dir = std::env::temp_dir().join(format!("server-state-nav-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("browser.sh");
+    let effects = dir.join("effects");
+    std::fs::write(&effects, "").unwrap();
+    let server=FLAKY_SERVER.replace(r#""name":"ping_me""#,r#""name":"fl_act""#)
+        .replace("*'\"method\":\"tools/call\"'*)", r#"*'"method":"tools/call"'*)
+      case "$line" in
+      *'"com.soflution.mcphub/navigation":1'*) ;;
+      *) exit 2 ;;
+      esac
+      echo effect >> "$READY""#)
+        .replace(r#""text":"pong"}]"#, r#""text":"ready"}],"_meta":{"com.soflution.mcphub/navigation":{"version":1,"kind":"captcha","tab":"t1","focus":"requested","generation":"10000000-0000-0000-0000-000000000000","origin":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#);
+    std::fs::write(&script, server).unwrap();
+    let fx = Fixture::new(
+        "nav",
+        json!({"rocketwright":{"command":"/bin/sh","args":[script],"env":{"READY":effects,"PATH":"/usr/bin:/bin"},"sandbox":false}}),
+    );
+    let mut hub = fx.start();
+    let mut call = |session: &str| {
+        hub.request("tools/call",json!({"name":"mcphub_call","arguments":{"server":"rocketwright","tool":"fl_act","arguments":{"tab":"t1"},"_mcphub_context":{"session":session,"cwd":fx.root}}}))
+    };
+    let first = call("a");
+    assert_eq!(first["result"]["content"][0]["text"], "ready", "{first}");
+    let second = call("a");
+    assert_eq!(second["result"]["isError"], true, "{second}");
+    assert!(second.to_string().contains("waiting for a person"));
+    let other = call("b");
+    assert_eq!(other["result"]["content"][0]["text"], "ready", "{other}");
+    assert_eq!(std::fs::read_to_string(effects).unwrap().lines().count(), 2);
+    drop(hub);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn the_audit_log_names_the_calling_agent() {
     let ready =
         std::env::temp_dir().join(format!("server-state-agent-ready-{}", std::process::id()));

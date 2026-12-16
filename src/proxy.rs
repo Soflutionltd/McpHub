@@ -431,6 +431,7 @@ fn short_cooldown_reason(text: &str) -> String {
 }
 
 pub struct ProxyServer {
+    navigation: crate::navigation::Journal,
     projects: Arc<project_gate::ProjectGate>,
     config: Arc<Mutex<ProxyConfig>>,
     child_manager: Arc<ChildManager>,
@@ -505,6 +506,7 @@ impl ProxyServer {
         ));
 
         Self {
+            navigation: Default::default(),
             projects: Arc::new(project_gate::ProjectGate::local()),
             config: Arc::new(Mutex::new(config)),
             child_manager,
@@ -3444,6 +3446,7 @@ impl ProxyServer {
     /// Le client McpHub d'une conversation s'est déconnecté pour de bon : les serveurs locaux
     /// qu'elle a appelés l'apprennent.
     pub async fn conversation_closed(&self, session: &crate::child::CallSession) {
+        self.navigation.close(&session.id);
         self.child_manager.session_closed(session).await;
     }
 
@@ -4596,7 +4599,13 @@ impl ProxyServer {
             let settings = &config.response_cache;
             self.response_cache.set_ttl_secs(settings.ttl_secs);
             (
-                settings.cache_ttl(&server, &tool, read_only_hint),
+                if server.eq_ignore_ascii_case("rocketwright")
+                    || server.eq_ignore_ascii_case("localvault")
+                {
+                    None
+                } else {
+                    settings.cache_ttl(&server, &tool, read_only_hint)
+                },
                 settings.shares_stateless_reads(&server, &tool),
                 !settings.is_read(&server, &tool, read_only_hint),
                 config.media_profile.as_str(),
