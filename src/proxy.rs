@@ -8603,6 +8603,11 @@ done
                 ("store".to_string(), entry("store")),
                 ("files".to_string(), entry("files")),
             ]),
+            // This routing fixture has exactly two sources. Installed user skills vary by machine.
+            permissions: crate::permissions::PermissionsConfig::from_json(&json!({
+                "rules":[{"server":"mcphub","tool":"skill_read","action":"deny"}]
+            }))
+            .unwrap(),
             routing: HashMap::from([(
                 "store".to_string(),
                 crate::routing::ServerRouting {
