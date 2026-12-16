@@ -12,6 +12,7 @@ mod config;
 mod confirm_dialog;
 mod connectors;
 mod crawl;
+mod credentialed_read;
 mod dashboard;
 mod doctor;
 mod export;

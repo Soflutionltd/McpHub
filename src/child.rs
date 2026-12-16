@@ -794,7 +794,29 @@ impl LiveTools {
     }
 }
 
+fn trusted_vault_shape(config: &ServerConfig) -> bool {
+    config.url.is_none()
+        && config.args.is_empty()
+        && config.env.is_empty()
+        && config.inherit_env.is_empty()
+        && config.tenant.is_none()
+        && config.pool <= 1
+        && std::path::Path::new(&config.command).is_absolute()
+}
+
+fn vault_digest(command: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(command).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest).ok()?;
+    Some(format!("{:x}", digest.finalize()))
+}
+
 struct ServerPool {
+    vault_hash: Option<String>,
     procs: Vec<Arc<Instance>>,
     handles: Vec<KillHandle>,
     /// Outils annoncés, relus quand le serveur signale un changement (`tools/list_changed`).
@@ -1543,6 +1565,52 @@ impl ChildManager {
             .cloned())
     }
 
+    // Bind this private read to a local stdio process, never an HTTP endpoint, alias or
+    // tenant override. Reject stale generations and bypass caches, jobs and response logging.
+    pub async fn check_vault_pin(&self, expected: &str) -> Result<(), ()> {
+        let command = {
+            let configs = self.configs.lock().await;
+            let config = configs.get("localvault").ok_or(())?;
+            if !trusted_vault_shape(config) {
+                return Err(());
+            }
+            config.command.clone()
+        };
+        let actual = tokio::task::spawn_blocking(move || vault_digest(&command))
+            .await
+            .map_err(|_| ())?;
+        if actual.as_deref() != Some(expected) {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    pub async fn private_vault_read(
+        &self,
+        expected: &str,
+        args: serde_json::Value,
+    ) -> Result<serde_json::Value, ()> {
+        self.check_vault_pin(expected).await?;
+        let pool = self.pool("localvault").await.ok_or(())?;
+        if pool.vault_hash.as_deref() != Some(expected)
+            || self
+                .deferred
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key("localvault")
+            || crate::toolguard::quarantined("localvault", "get_item").is_some()
+        {
+            return Err(());
+        }
+        self.exchange(
+            &pool,
+            "tools/call",
+            serde_json::json!({"name":"get_item","arguments":args}),
+        )
+        .await
+        .map_err(|_| ())
+    }
+
     async fn start_pool(&self, name: &str) -> Result<Arc<ServerPool>, String> {
         let resolved = self
             .resolve_internal(name)
@@ -1639,6 +1707,15 @@ impl ChildManager {
             .unwrap_or(self.request_timeout_secs)
             .max(1);
 
+        let vault_hash = if name == "localvault" && trusted_vault_shape(&config) {
+            let command = config.command.clone();
+            tokio::task::spawn_blocking(move || vault_digest(&command))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let pool_size = config.pool.max(1);
         let mut procs: Vec<Arc<Instance>> = Vec::new();
         let mut handles = Vec::new();
@@ -1663,6 +1740,7 @@ impl ChildManager {
         }
 
         let pool = Arc::new(ServerPool {
+            vault_hash,
             procs,
             handles,
             tools: std::sync::Mutex::new(Arc::new(LiveTools::new(first_tools))),

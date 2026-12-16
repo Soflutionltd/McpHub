@@ -2117,12 +2117,42 @@ impl ProxyServer {
         all_server_names.retain(|s| crate::tenant::visible(&ctx, s, &open, &stored));
         // Les opérations internes qui servent les skills, quand la demande en parle : en tête
         // de la première page, hors pagination des outils indexés.
-        let skill_tools = if offset == 0 {
+        let mut skill_tools = if offset == 0 {
             self.skill_search_entries(query, &ctx, explicit_server_filter.as_deref())
                 .await
         } else {
             Vec::new()
         };
+        if offset == 0
+            && !is_remote_call()
+            && matches!(ctx, Context::Hub)
+            && explicit_server_filter
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("mcphub"))
+            && ["b2brouter", "credentialed_read", "directory.lookup"]
+                .iter()
+                .any(|key| query.to_ascii_lowercase().contains(key))
+            && session_root(&origin)
+                .as_deref()
+                .and_then(crate::credentialed_read::binding)
+                .is_some()
+            && self
+                .config
+                .lock()
+                .await
+                .permissions
+                .decide("mcphub", crate::credentialed_read::TOOL)
+                .action
+                == Action::Allow
+            && crate::toolguard::hub_block_reason(
+                crate::credentialed_read::TOOL,
+                false,
+                current_profile().as_deref(),
+            )
+            .is_none()
+        {
+            skill_tools.push(crate::credentialed_read::discovery());
+        }
         // Les skills que la demande nomme ou décrit, pour l'application qui ne les a pas sur
         // son disque : rangés plus bas parmi les outils, par score.
         let caller = origin
@@ -3417,6 +3447,128 @@ impl ProxyServer {
         self.child_manager.session_closed(session).await;
     }
 
+    async fn directory_read(
+        &self,
+        id: Option<serde_json::Value>,
+        args: serde_json::Value,
+        token: Option<&str>,
+    ) -> JsonRpcResponse {
+        use crate::credentialed_read as directory;
+        let started = Instant::now();
+        let tool = directory::TOOL;
+        let run = async {
+            if is_remote_call()
+                || CODE_RUN.try_with(|_| ()).is_ok()
+                || crate::child::call_session().is_none()
+            {
+                return Err(directory::DENIED);
+            }
+            let root = crate::child::call_root().ok_or(directory::DENIED)?;
+            let aliases = directory::targets(&args)?;
+            let binding = directory::binding(&root).ok_or(directory::DENIED)?;
+            let digest = self
+                .projects
+                .check("mcphub", tool, &args, Some(&root))
+                .map_err(|_| directory::DENIED)?
+                .ok_or(directory::DENIED)?;
+            if self
+                .config
+                .lock()
+                .await
+                .permissions
+                .decide("mcphub", tool)
+                .action
+                != Action::Allow
+            {
+                return Err(directory::DENIED);
+            }
+            let item = serde_json::json!({"item_id":binding.item_id});
+            let route = Route::Hub("localvault".to_owned());
+            self.child_manager
+                .check_vault_pin(&binding.executable_sha256)
+                .await
+                .map_err(|_| directory::UNAVAILABLE)?;
+            let guard = self
+                .policy_gate(&id, "discover", &route, "get_item", &item, token)
+                .await
+                .map_err(|_| directory::DENIED)?;
+            if guard.project_digest != Some(digest) {
+                return Err(directory::DENIED);
+            }
+            let reply = self
+                .child_manager
+                .private_vault_read(&binding.executable_sha256, item)
+                .await
+                .map_err(|_| directory::UNAVAILABLE)?;
+            let secret = directory::header(reply, &binding)?;
+            self.child_manager
+                .check_vault_pin(&binding.executable_sha256)
+                .await
+                .map_err(|_| directory::UNAVAILABLE)?;
+            if self
+                .config
+                .lock()
+                .await
+                .permissions
+                .decide("localvault", "get_item")
+                .action
+                == Action::Deny
+                || crate::toolguard::quarantined("localvault", "get_item").is_some()
+            {
+                return Err(directory::DENIED);
+            }
+            if directory::binding(&root).as_ref() != Some(&binding)
+                || self.projects.check("mcphub", tool, &args, Some(&root)).ok()
+                    != Some(Some(digest))
+                || self
+                    .config
+                    .lock()
+                    .await
+                    .permissions
+                    .decide("mcphub", tool)
+                    .action
+                    != Action::Allow
+            {
+                return Err(directory::DENIED);
+            }
+            directory::directory(&binding, &aliases, secret).await
+        }
+        .await;
+        let (payload, status) = match run {
+            Ok(data) => {
+                let failed = data["targets"].as_array().is_none_or(|rows| {
+                    rows.iter().any(|r| {
+                        !matches!(r["status"].as_str(), Some("found" | "absent" | "pending"))
+                    })
+                });
+                (data, if failed { "tool_error" } else { "ok" })
+            }
+            Err(why) => (
+                serde_json::json!({"error":why}),
+                if why == directory::DENIED {
+                    "blocked"
+                } else {
+                    "tool_error"
+                },
+            ),
+        };
+        self.record_audit(AuditEntry {
+            server: "mcphub".into(),
+            tool: tool.into(),
+            mode: "discover",
+            policy: "directory.staging".into(),
+            decision: if status == "blocked" { "deny" } else { "allow" },
+            status,
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            ..Default::default()
+        })
+        .await;
+        JsonRpcResponse::success(
+            id,
+            serde_json::json!({"content":[{"type":"text","text":payload.to_string()}],"isError":status!="ok"}),
+        )
+    }
+
     /// Outils internes de McpHub (`mcphub_call` avec `server: "mcphub"`) : bibliothèque du
     /// registre officiel. Une installation est appliquée tout de suite et ses outils indexés.
     async fn handle_hub_tool(
@@ -3451,6 +3603,9 @@ impl ProxyServer {
                 -32001,
                 format!("Bloque par McpHub : mcphub/{} : {}", tool, reason),
             );
+        }
+        if tool == crate::credentialed_read::TOOL {
+            return self.directory_read(id, arguments, confirmation_token).await;
         }
         if crate::server_admin::is_admin_tool(tool) {
             return self
@@ -4070,7 +4225,8 @@ impl ProxyServer {
             if let Context::Tenant(t) = &ctx {
                 // Lister aussi : la liste nomme les serveurs et les comptes clients qui les utilisent.
                 // Catalogue et diagnostic aussi : ils décrivent les serveurs et jetons de McpHub.
-                if crate::server_admin::is_admin_tool(&tool)
+                if tool == crate::credentialed_read::TOOL
+                    || crate::server_admin::is_admin_tool(&tool)
                     || crate::server_permissions::is_permission_tool(&tool)
                     || crate::catalog::is_catalog_tool(&tool)
                 {
