@@ -83,6 +83,14 @@ echo '1.2.3 (Test only)'
     assert_eq!(status, 200);
     assert_eq!(info["daemon"], true);
     assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    let (status, summary) = sandbox.get("/api/agents/status?summary=1");
+    assert_eq!(status, 200);
+    assert!(summary.get("cost").is_none());
+    assert!(summary["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == "claude" && row["detected"] == true));
 }
 
 impl Sandbox {
@@ -556,6 +564,18 @@ fn l_etat_et_le_contenu_se_lisent_avec_le_jeton_ou_la_session() {
         state["sync_errors"],
         json!(["2026-12-01 10:00:01 sync error: claude plugin install kit: boom"])
     );
+    let (page_status, page_state) = sandbox.request(
+        "GET",
+        "/api/agents/status?errors=summary",
+        Some(&sandbox.session),
+        None,
+    );
+    assert_eq!(page_status, 200);
+    assert_eq!(
+        page_state["sync_errors"],
+        json!(["Previous synchronization error"])
+    );
+    assert!(!page_state.to_string().contains("plugin install kit: boom"));
     let third: Vec<(&str, &str)> = state["third_party"]
         .as_array()
         .unwrap()

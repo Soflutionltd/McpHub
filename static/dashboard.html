@@ -67,29 +67,7 @@
   .scroll { scrollbar-width: thin; scrollbar-color: rgba(0, 0, 0, 0.28) transparent; }
   svg.ic { flex: none; width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 
-  /* Top bar: the one translucent surface, because the content scrolls under it. */
-  .bar {
-    position: sticky; top: 0; z-index: 10;
-    display: flex; align-items: center; gap: 20px;
-    height: 52px; padding: 0 24px;
-    background: rgba(255, 255, 255, 0.78);
-    -webkit-backdrop-filter: saturate(180%) blur(20px);
-    backdrop-filter: saturate(180%) blur(20px);
-    border-bottom: 1px solid var(--hairline);
-  }
-  .brand { display: flex; align-items: center; gap: 9px; font-weight: 600; letter-spacing: -0.01em; }
-  .brand svg { width: 20px; height: 20px; }
-  .nav { display: flex; gap: 2px; margin-left: 8px; overflow-x: auto; scrollbar-width: none; }
-  .nav::-webkit-scrollbar { display: none; }
-  .nav button {
-    flex: none; min-height: 32px; padding: 0 12px; border: 0; border-radius: 8px; background: none;
-    color: var(--ink-soft); font-size: 0.875rem; white-space: nowrap;
-    transition: background-color 160ms var(--ease), color 160ms var(--ease);
-  }
-  .nav button:hover { background: var(--panel); color: var(--ink); }
-  .nav button:active { background: var(--panel-strong); }
-  .nav button[aria-current="page"] { background: var(--panel-strong); color: var(--ink); font-weight: 600; }
-  .status { margin-left: auto; display: flex; align-items: center; gap: 8px; font-size: 0.8125rem; color: var(--ink-muted); white-space: nowrap; }
+
   .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--good); }
   .dot.bad { background: var(--bad); }
   .dot.off { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ink-muted); }
@@ -257,7 +235,7 @@
   .panel.quiet { border-color: transparent; background: var(--panel); }
   .panel.fair { border-color: rgba(138, 90, 0, 0.32); background: rgba(138, 90, 0, 0.06); }
   .panel.fair .panel-title { color: var(--fair); }
-  #guardrail-banner .panel { margin: 0 0 20px; }
+
   .setting details { margin-top: 6px; font-size: 0.8125rem; color: var(--ink-muted); }
   .setting details summary { cursor: pointer; width: fit-content; }
   .setting details dl { display: grid; grid-template-columns: max-content 1fr; gap: 2px 12px; margin: 6px 0 0; }
@@ -282,16 +260,7 @@
   .agent-tools summary:hover { color: var(--ink); }
   .agent-tools details p { max-width: 68ch; }
   .agent-tools details .connect { margin-top: 10px; color: var(--ink); }
-  .agent-tools .svc .tag { margin-left: 0; }
-  .receives { margin-top: 4px; color: var(--ink); }
-  .receives > li { padding: 10px 0; border-top: 1px solid var(--hairline); }
-  .receives h3 { margin: 0 0 4px; font-size: 0.875rem; font-weight: 600; }
-  .receives dl { display: grid; grid-template-columns: 9.5em minmax(0, 1fr); gap: 6px 12px; }
-  .receives dt { color: var(--ink-muted); }
-  .receives dd { overflow-wrap: anywhere; }
-  .receives dd .tag { margin: 0 6px 0 0; }
-  .receives dd p { max-width: 72ch; margin-top: 2px; color: var(--ink-soft); }
-  .receives dd p.todo { color: var(--ink); font-weight: 500; }
+
   .layers { margin-top: 12px; max-width: 68ch; font-size: 0.875rem; color: var(--ink-soft); }
   .layers .link { display: inline; min-height: 0; margin: 0; padding: 0; font-size: inherit; text-align: left; }
   .rows .first-tools { padding: 8px 8px 28px; }
@@ -531,12 +500,12 @@
     .status span { display: none; }
   }
   @media (max-width: 560px) {
-    .bar { padding: 0 16px; gap: 12px; }
-    .status { display: none; }
+
+
     main { padding: 28px 16px 72px; }
     h1 { font-size: 1.5rem; }
     .count { margin-left: 0; width: 100%; }
-    .nav button { min-height: 36px; }
+
     .btn { min-height: 36px; }
     .btn-primary, .btn-tint { min-height: 44px; padding: 0 18px; }
     .segmented button { min-height: 36px; }
@@ -565,44 +534,54 @@
     .toast { border-radius: 16px; text-align: center; }
   }
   @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
-  @media (prefers-reduced-transparency: reduce) { .bar { background: #fff; -webkit-backdrop-filter: none; backdrop-filter: none; } }
+
   @media (prefers-contrast: more) { :root { --hairline: rgba(0, 0, 0, 0.3); --hairline-strong: rgba(0, 0, 0, 0.5); --ink-muted: #424245; } }
+/*HUB_CSS*/
 </style>
 </head>
 <body>
-<header class="bar">
-  <div class="brand">
-    <svg viewBox="0 0 64 64" aria-hidden="true"><rect x="11" y="10" width="11" height="44" rx="5.5" fill="#1d1d1f"/><rect x="42" y="10" width="11" height="44" rx="5.5" fill="#1d1d1f"/><rect x="22" y="28.5" width="20" height="7" fill="#a9c4e6"/><circle cx="32" cy="32" r="8.5" fill="#0066cc"/></svg>
-    McpHub
-  </div>
+<a href="#main-content" class="skip">Skip to content</a>
+<aside id="rail" aria-label="Workspace">
+  <div class="hub-brand" translate="no"><svg viewBox="0 0 64 64" aria-hidden="true"><rect x="11" y="10" width="11" height="44" rx="5.5" fill="currentColor"/><rect x="42" y="10" width="11" height="44" rx="5.5" fill="currentColor"/><rect x="22" y="28.5" width="20" height="7" fill="#a9c4e6"/><circle cx="32" cy="32" r="8.5" fill="#0066cc"/></svg><b>McpHub</b><button type="button" class="icon-btn mobile-close" aria-label="Close navigation" onclick="toggleRail()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button></div>
   <nav class="nav" aria-label="Sections">
-    <button type="button" data-view="servers" aria-current="page" onclick="switchView('servers')">Servers</button>
-    <button type="button" data-view="library" onclick="switchView('library')">Library</button>
-    <button type="button" data-view="tools" onclick="switchView('tools')">Tools</button>
-    <button type="button" data-view="skills" onclick="switchView('skills')">Skills</button>
-    <button type="button" data-view="rules" onclick="switchView('rules')">Rules</button>
-    <button type="button" data-view="subagents" onclick="switchView('subagents')">Subagents</button>
-    <button type="button" data-view="plugins" onclick="switchView('plugins')">Plugins</button>
-    <button type="button" data-view="enforced" onclick="switchView('enforced')">Enforced settings</button>
-    <button type="button" data-view="clients" onclick="switchView('clients')">Client accounts</button>
-    <button type="button" data-view="remote" onclick="switchView('remote')">Remote access</button>
-    <button type="button" data-view="stats" onclick="switchView('stats')">Statistics</button>
-    <button type="button" data-view="logs" onclick="switchView('logs')">Logs</button>
-    <button type="button" data-view="settings" onclick="switchView('settings')">Settings</button>
+  <section aria-label="Overview"><h2>Overview</h2><button type="button" data-view="overview" title="Dashboard" aria-label="Dashboard" aria-current="page" onclick="switchView('overview')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg><span>Dashboard</span></button></section>
+<section aria-label="Infrastructure"><h2>Infrastructure</h2><button type="button" data-view="servers" title="Servers" aria-label="Servers" onclick="switchView('servers')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h.2M7 17h.2"/></svg><span>Servers</span></button>
+<button type="button" data-view="library" title="Library" aria-label="Library" onclick="switchView('library')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4v16M8 4v16M12 5v15M16 4l5 15"/></svg><span>Library</span></button>
+<button type="button" data-view="tools" title="Tools" aria-label="Tools" onclick="switchView('tools')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 6a5 5 0 0 0-5 7l-6 6 2 2 6-6a5 5 0 0 0 7-5l-3 3-4-4z"/></svg><span>Tools</span></button></section>
+<section aria-label="Agents"><h2>Agents</h2><button type="button" data-view="skills" title="Skills" aria-label="Skills" onclick="switchView('skills')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l2.4 6.6L21 12l-6.6 2.4L12 21l-2.4-6.6L3 12l6.6-2.4zM20 2v4M18 4h4"/></svg><span>Skills</span></button>
+<button type="button" data-view="rules" title="Rules" aria-label="Rules" onclick="switchView('rules')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14v18H5zM9 8h6M9 12h6M9 16h3"/></svg><span>Rules</span></button>
+<button type="button" data-view="subagents" title="Subagents" aria-label="Subagents" onclick="switchView('subagents')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 3a3 3 0 1 0 .1 0M18 15a3 3 0 1 0 .1 0M6 9v9h9M6 12c7 0 12-1 12-8m-3 3 3-3 3 3"/></svg><span>Subagents</span></button>
+<button type="button" data-view="plugins" title="Plugins" aria-label="Plugins" onclick="switchView('plugins')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 3v6m8-6v6M5 9h14v2a7 7 0 0 1-14 0zM12 18v3"/></svg><span>Plugins</span></button></section>
+<section aria-label="Configuration"><h2>Configuration</h2><button type="button" data-view="enforced" title="Enforced settings" aria-label="Enforced settings" onclick="switchView('enforced')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2l8 3v6q0 7-8 11-8-4-8-11V5zM8.5 11.5l2.5 2.5 5-5"/></svg><span>Enforced settings</span></button>
+<button type="button" data-view="clients" title="Client accounts" aria-label="Client accounts" onclick="switchView('clients')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 20v-1a6 5 0 0 1 12 0v1M9 4a4 4 0 1 0 .01 0M16 4q6 4 0 8m1 3q4 0 4 5"/></svg><span>Client accounts</span></button>
+<button type="button" data-view="remote" title="Remote access" aria-label="Remote access" onclick="switchView('remote')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3a9 9 0 1 0 .01 0M12 3a4 9 0 1 0 .01 0M3 12h18"/></svg><span>Remote access</span></button></section>
+<section aria-label="Monitoring"><h2>Monitoring</h2><button type="button" data-view="stats" title="Statistics" aria-label="Statistics" onclick="switchView('stats')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 19V9m5 10V4m6 15v-7m5 7V7"/></svg><span>Statistics</span></button>
+<button type="button" data-view="logs" title="Logs" aria-label="Logs" onclick="switchView('logs')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v16H3zM7 9l3 3-3 3m6 0h4"/></svg><span>Logs</span></button></section>
   </nav>
-  <div class="status" id="hub-status" role="status"></div>
+  <div class="rail-foot"><button type="button" data-view="settings" title="Settings" aria-label="Settings" onclick="switchView('settings')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h5m5 0h6M4 17h8m5 0h3M11.5 3.5a2.5 2.5 0 1 0 .01 0m3 11a2.5 2.5 0 1 0 .01 0"/></svg><span>Settings</span></button><a id="hub-version" href="https://github.com/Soflutionltd/McpHub/releases" target="_blank" rel="noopener noreferrer" aria-label="McpHub releases" title="McpHub releases"><span>Releases</span><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14m-5-5 5 5-5 5"/></svg></a></div>
+</aside>
+<div id="rail-scrim" hidden onclick="toggleRail()"></div>
+<header class="hub-head">
+<button type="button" id="toggle-rail" class="icon-btn" aria-controls="rail" aria-expanded="true" aria-label="Toggle navigation" onclick="toggleRail()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
+<span id="crumb">Dashboard</span><div class="head-end">
+<button id="hub-status" class="health-btn" aria-haspopup="dialog" type="button" onclick="showHubPanel('health')">Checking</button>
+<button type="button" class="icon-btn" id="alerts-trigger" aria-label="Notifications" aria-haspopup="dialog" onclick="showHubPanel('alerts')"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 17h16l-2-4V9a6 6 0 0 0-12 0v4zM10 20q2 2 4 0"/></svg><span id="alert-count" hidden></span></button></div>
 </header>
+<dialog id="hub-panel" aria-labelledby="hub-panel-title"><div class="panel-top"><h2 id="hub-panel-title">Notifications</h2><button type="button" class="icon-btn" aria-label="Close" onclick="this.closest('dialog').close()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 5l14 14M19 5L5 19"/></svg></button></div><div id="hub-panel-body"></div></dialog>
 
-<main id="main-content">
-  <div id="token-alerts"></div>
-  <div id="guardrail-banner"></div>
+<main id="main-content" tabindex="-1">
+  <div id="critical-summary" role="alert"></div>
+  <section id="view-overview">
+    <div class="hub-heading"><h1>Dashboard</h1><button type="button" class="btn" id="refresh-hub" onclick="refreshOverview()"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></svg>Refresh</button></div>
+    <div id="overview-data" aria-live="polite"></div>
+  </section>
 
   <!-- Servers -->
-  <section id="view-servers">
+  <section id="view-servers" class="hidden">
     <h1>Servers</h1>
-    <p class="lede">The MCP servers behind your agents. An active server answers calls. An asleep one is stopped and hidden from agents until you wake it up.</p>
+    <p class="lede">Enabled servers are available on demand. A sleeping process starts on the next call. Disabled servers stay hidden until you enable them.</p>
     <dl class="stats">
-      <div><dt>Active servers</dt><dd id="stat-servers">0</dd></div>
+      <div><dt>Enabled servers</dt><dd id="stat-servers">0</dd></div>
       <div><dt>Tools indexed</dt><dd id="stat-tools">0</dd></div>
       <div><dt>Cached, failing</dt><dd><span id="online-count">0</span><small>, </small><span id="fail-count">0</span></dd></div>
       <div><dt>Tokens saved</dt><dd id="stat-tokens-saved">n/a</dd></div>
@@ -619,8 +598,8 @@
     <div id="catalog-box"></div>
     <div class="controls">
       <div class="segmented" role="tablist" aria-label="Server state">
-        <button type="button" role="tab" id="tab-active" aria-selected="true" aria-controls="server-grid" onclick="setServerTab('active')">Active<span class="n num" id="count-active">0</span></button>
-        <button type="button" role="tab" id="tab-asleep" aria-selected="false" aria-controls="server-grid" onclick="setServerTab('asleep')">Asleep<span class="n num" id="count-asleep">0</span></button>
+        <button type="button" role="tab" id="tab-active" aria-selected="true" aria-controls="server-grid" onclick="setServerTab('active')">Enabled<span class="n num" id="count-active">0</span></button>
+        <button type="button" role="tab" id="tab-asleep" aria-selected="false" aria-controls="server-grid" onclick="setServerTab('asleep')">Disabled<span class="n num" id="count-asleep">0</span></button>
       </div>
     </div>
     <ul class="rows servers" id="server-grid" role="tabpanel" aria-live="polite"></ul>
@@ -700,7 +679,7 @@
         <button type="button" class="btn" id="agents-check" onclick="agentsCheck()">Check for updates</button>
       </div>
       <div id="agents-result"></div>
-      <div class="connect agent-tools" id="agents-tools" role="group" aria-label="Connected tools"></div>
+      <div class="connect agent-tools" id="agents-tools" role="group" aria-label="Agents"></div>
       <div id="agents-notices"></div>
       <form class="field hidden" id="enforced-form" onsubmit="enforcedAdd(event)">
         <label for="enforced-rule">Deny a tool to Claude Code</label>
@@ -882,6 +861,25 @@
   <section id="view-settings" class="hidden">
     <h1>Settings</h1>
     <p class="lede">Every setting McpHub reads from config.json. A change is saved as soon as you make it.</p>
+  <section class="preferences">
+    <h2>Appearance</h2>
+    <div role="group" aria-label="Color scheme" class="segmented theme-switch">
+      <button type="button" data-theme-choice="system" aria-pressed="false" onclick="setTheme('system')">System</button>
+      <button type="button" data-theme-choice="light" aria-pressed="false" onclick="setTheme('light')">Light</button>
+      <button type="button" data-theme-choice="dark" aria-pressed="false" onclick="setTheme('dark')">Dark</button>
+    </div>
+    <h2>Permissions and approvals</h2>
+    <dl class="delivery">
+      <dt>McpHub policies</dt><dd>Internal guardrails and server permissions decide which requests McpHub accepts. <button class="link" onclick="settingsOpenAt('settings-guardrails')">Review guardrails</button></dd>
+      <dt>MCP clients</dt><dd>Codex and other clients can independently ask for approval. Allowing a request in McpHub does not remove client prompts. <button class="link" onclick="switchView('enforced')">Enforced settings</button></dd>
+      <dt>OAuth</dt><dd>Each provider controls account access and scopes. Reconnect a service to authorize it again. <button class="link" onclick="switchView('servers')">Servers</button></dd>
+      <dt>Operating system</dt><dd>Files, network access and system dialogs are controlled by your operating system and sandbox.</dd>
+      <dt>Tool confirmations</dt><dd>A tool may require approval for every call. The checks below apply only within McpHub.</dd>
+    </dl>
+    <h2 id="agent-binaries" tabindex="-1">Agent executables</h2>
+    <p class="hub-note">Test runs only the version command. Manual paths must match a supported executable in a trusted installation directory. Editor extensions such as Roo Code have no standalone CLI.</p>
+    <div id="binary-list"></div>
+  </section>
     <div id="settings-body"></div>
     <div id="guardrails-body"></div>
     <h2>Cache</h2>
@@ -994,7 +992,7 @@
 <div class="overlay hidden" id="client-export-modal" onclick="clientHide('client-export-modal')">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="client-export-title" onclick="event.stopPropagation()">
     <div class="modal-head"><h2 id="client-export-title">Export this client account</h2><button type="button" class="x" aria-label="Close" onclick="clientHide('client-export-modal')"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M2 2l8 8M10 2l-8 8"/></svg></button></div>
-    <p class="note">Writes a file with this client's servers and the secrets of its own vault, encrypted with the passphrase below. The client imports it with <span class="mono">McpHub sync import FILE --secrets</span>. None of your own secrets is in it. You will confirm in a macOS dialog.</p>
+    <p class="note">Writes a file with this client's servers and the secrets of its own vault, encrypted with the passphrase below. The client imports it with <span class="mono" translate="no">McpHub sync import FILE --secrets</span>. None of your own secrets is in it. You will confirm in a macOS dialog.</p>
     <div class="field"><label for="client-export-pass">Passphrase</label><div class="hint">12 characters or more. Send it to the client by another channel than the file.</div><input class="inp" id="client-export-pass" type="password" autocomplete="new-password" spellcheck="false"></div>
     <div class="field"><label for="client-export-pass2">Same passphrase again</label><input class="inp" id="client-export-pass2" type="password" autocomplete="new-password" spellcheck="false"></div>
     <pre class="note hidden" id="client-export-summary" style="white-space:pre-wrap"></pre>
@@ -1058,7 +1056,7 @@
 <div class="overlay hidden" id="welcome-modal">
   <div class="modal" role="dialog" aria-modal="true" aria-labelledby="welcome-title" onclick="event.stopPropagation()">
     <h2 id="welcome-title" style="margin:0">Welcome to McpHub</h2>
-    <p class="lede">All your MCP servers are managed from this page: add one, put one to sleep, wake it up, remove it, and rebuild the cache in one click.</p>
+    <p class="lede">All your MCP servers are managed from this page: add one, disable it, enable it, remove it, and rebuild the cache in one click.</p>
     <p class="note" style="margin-top:16px">Bookmark this address:</p>
     <div class="url" id="welcome-url" style="margin-top:6px">http://127.0.0.1:24680</div>
     <p class="note">Run <code>McpHub dashboard</code> anytime to open it again.</p>
@@ -1108,7 +1106,7 @@ window.fetch = async (url, opts = {}) => {
 };
 
 let servers=[], serversLoaded=false, serversError=null, settings={mode:'discover',idleTimeout:300}, totalTools=0, cacheExists=false;
-let currentView='servers', editingServerName=null, serverTab='active', pendingRemove=null;
+let currentView='overview', editingServerName=null, serverTab='active', pendingRemove=null;
 
 // Everything shown here can come from third parties: always escaped.
 function esc(v){return String(v==null?'':v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
@@ -1205,16 +1203,19 @@ function skeleton(n){return Array.from({length:n},(_,i)=>`<li class="sk-row" ari
 function emptyState(title,text,actions){return `<li class="empty"><strong>${title}</strong><p>${text}</p>${actions?`<div class="act">${actions}</div>`:''}</li>`}
 function problemPanel(title,text){return `<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${esc(title)}</div><div class="panel-text">${esc(text)}</div></div>`}
 
-const VIEWS=['servers','library','tools','skills','rules','subagents','plugins','enforced','clients','remote','stats','logs','settings'];
+const VIEWS=['overview','servers','library','tools','skills','rules','subagents','plugins','enforced','clients','remote','stats','logs','settings'];
 // Skills, Rules, Subagents, Plugins et Enforced settings partagent une section : la vue choisit le genre
 // qu'elle liste.
 const AGENT_VIEWS={skills:'skill',rules:'rule',subagents:'subagent',plugins:'plugin',enforced:'enforced'};
 function sectionOf(view){return AGENT_VIEWS[view]?'skills':view}
-function switchView(view){
+function switchView(view,initial=false){
+  if(!VIEWS.includes(view))return;
   currentView=view;
-  document.querySelectorAll('.nav button').forEach(b=>{if(b.dataset.view===view)b.setAttribute('aria-current','page');else b.removeAttribute('aria-current')});
+
   const shown=sectionOf(view);
   [...new Set(VIEWS.map(sectionOf))].forEach(v=>document.getElementById('view-'+v).classList.toggle('hidden',v!==shown));
+  route(view,initial);
+  if(view==='servers'){renderGrid();if(!statsSettingsLoaded)fetchStats()}
   if(view==='tools')renderTools();
   if(view==='stats'){fetchStats();fetchMetrics();if(statsTab==='measures'||statsTab==='failures')fetchMeasures();if(statsTab==='savings')fetchSavings();if(statsTab==='resources')resourcesWatch(true)}
   if(view==='clients')fetchClients();
@@ -1227,9 +1228,11 @@ async function fetchServers(){
   try{
     const res=await fetch('/api/servers');const data=await res.json();
     if(!res.ok)throw new Error(data.error||('HTTP '+res.status));
-    servers=data.servers||[];settings=data.settings||settings;totalTools=data.totalTools||0;cacheExists=data.cacheExists||false;
-    serversError=null;
-  }catch(e){serversError=e.message}
+    if(!Array.isArray(data.servers))throw new Error('Invalid server list');
+    servers=data.servers;settings=data.settings||settings;totalTools=data.totalTools??0;cacheExists=data.cacheExists||false;
+    serversError=null;sourceState('Servers',true);serverIssues(data);
+  }catch(e){serversError=e.message;sourceState('Servers',false,e.message)}
+  if(sessionRefused)return;
   serversLoaded=true;
   renderAll();
 }
@@ -1237,16 +1240,14 @@ async function fetchServers(){
 function renderAll(){
   // Les serveurs désactivés ne sont ni actifs ni en échec.
   const enabled=servers.filter(s=>!s.disabled);
-  const active=enabled.filter(s=>s.status==='cached').length;
-  const failed=enabled.filter(s=>s.status!=='cached').length;
+  const active=enabled.filter(s=>s.status==='cached'&&!s.error).length;
+  const failed=enabled.filter(s=>serverState(s)==='failed').length;
   document.getElementById('online-count').textContent=count(active);
   const failEl=document.getElementById('fail-count');
   failEl.textContent=count(failed);failEl.className=failed>0?'is-bad':'';
   document.getElementById('stat-servers').textContent=count(enabled.length);
   document.getElementById('stat-tools').textContent=count(totalTools);
-  document.getElementById('hub-status').innerHTML=serversError
-    ?'<i class="dot bad" aria-hidden="true"></i><span>Not responding</span>'
-    :`<i class="dot${failed>0?' bad':''}" aria-hidden="true"></i><span>Running, ${plural(enabled.length,'server')}${failed>0?', '+count(failed)+' failing':''}</span>`;
+  paintHealth();
   // Coût réel des définitions d'outils (taille JSON / 4), contre les 3 outils de McpHub.
   const DISCOVER_OVERHEAD=920;
   const mode=settings.mode||'discover';
@@ -1265,7 +1266,7 @@ function renderAll(){
     pctEl.textContent='n/a';
   }
   document.getElementById('cache-info').textContent=cacheExists?plural(totalTools,'tool')+' cached':'No cache';
-  renderGrid();
+  if(currentView==='servers')renderGrid();
   if(currentView==='tools')renderTools();
 }
 
@@ -1273,20 +1274,19 @@ function renderAll(){
 function setServerTab(tab){serverTab=tab;pendingRemove=null;renderGrid()}
 function serverName(el){return el.closest('.row').dataset.name}
 function activeRow(s){
-  const ok=s.status==='cached',n=esc(s.name);
-  const err=s.error||'Not cached yet. Rebuild the cache, or diagnose this server.';
-  const state=ok?'<span class="state"><i class="dot" aria-hidden="true"></i>Ready</span>'
-    :`<span class="state bad">${IC.alert}${s.status==='error'?'Failing':'Not cached'}</span>`;
+  const status=serverState(s),ok=status!=='failed'&&status!=='pending',n=esc(s.name);
+  const label={running:'Running',asleep:'Asleep',indexed:'Indexed',pending:'Pending',failed:'Failing'}[status];
+  const state='<span class="state'+(status==='failed'?' bad':'')+'">'+(status==='failed'?IC.alert:'<i class="dot'+(status==='running'?'':' off')+'" aria-hidden="true"></i>')+label+'</span>';
   return `<li class="row" data-name="${n}">
     ${mark(s.name)}
     <div class="what">
       <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button><span class="by">${esc(cat(s.name))}</span></div>
       ${ok?`<div class="meta"><span class="num">${plural(s.tools,'tool')}</span>${statsServerLine(s.name)}</div>`
-        :`<div class="problem" title="${esc(s.error||'')}">${IC.alert}<span>${esc(err.length>180?err.slice(0,177)+'...':err)}</span></div>`}
+        :status==='failed'?problemEntry(s):'<span class="hub-note">Not yet indexed</span>'}
       ${connLine(s,ok?'':'<button type="button" class="link" onclick="openEdit(serverName(this))">Diagnose</button>')}
     </div>
     ${state}
-    <div class="act"><label class="switch" title="Put to sleep"><input type="checkbox" role="switch" checked aria-label="${n} is active. Turn off to put it to sleep." onchange="toggleServer(serverName(this),this.checked)"><i></i></label></div>
+    <div class="act"><label class="switch" title="Disable"><input type="checkbox" role="switch" checked aria-label="${n} is active. Turn off to disable it." onchange="toggleServer(serverName(this),this.checked)"><i></i></label></div>
   </li>`;
 }
 function asleepRow(s){
@@ -1298,8 +1298,8 @@ function asleepRow(s){
       <div class="name"><button type="button" onclick="openEdit(serverName(this))">${n}</button><span class="by">${esc(cat(s.name))}</span></div>
       <div class="meta"><span>Stopped and hidden from agents. Configuration and connections kept.</span></div>
     </div>
-    <span class="state"><i class="dot off" aria-hidden="true"></i>Asleep</span>
-    <div class="act"><button type="button" class="btn btn-tint" onclick="toggleServer(serverName(this),true)">Wake up</button><button type="button" class="btn btn-danger" ${ask?'disabled':''} onclick="removeAsk(serverName(this))">Remove</button></div>
+    <span class="state"><i class="dot off" aria-hidden="true"></i>Disabled</span>
+    <div class="act"><button type="button" class="btn btn-tint" onclick="toggleServer(serverName(this),true)">Enable</button><button type="button" class="btn btn-danger" ${ask?'disabled':''} onclick="removeAsk(serverName(this))">Remove</button></div>
     ${ask}
   </li>`;
 }
@@ -1321,17 +1321,17 @@ function renderGrid(){
   if(list.length){grid.innerHTML=list.map(isAsleep?asleepRow:activeRow).join('');return}
   if(q){
     const elsewhere=other.filter(match).length;
-    grid.innerHTML=emptyState(`No ${isAsleep?'asleep':'active'} server matches “${esc(raw)}”`,
-      elsewhere?`${plural(elsewhere,'server')} under ${isAsleep?'Active':'Asleep'} ${elsewhere===1?'does':'do'}.`:'Search looks at the name and the category of your servers. The Library has thousands more.',
-      elsewhere?`<button type="button" class="btn" onclick="setServerTab('${isAsleep?'active':'asleep'}')">Show ${isAsleep?'active':'asleep'}</button>`:`<button type="button" class="btn" onclick="switchView('library')">Open the Library</button>`);
+    grid.innerHTML=emptyState(`No ${isAsleep?'disabled':'enabled'} server matches “${esc(raw)}”`,
+      elsewhere?`${plural(elsewhere,'server')} under ${isAsleep?'Enabled':'Disabled'} ${elsewhere===1?'does':'do'}.`:'Search looks at the name and the category of your servers. The Library has thousands more.',
+      elsewhere?`<button type="button" class="btn" onclick="setServerTab('${isAsleep?'active':'asleep'}')">Show ${isAsleep?'enabled':'disabled'}</button>`:`<button type="button" class="btn" onclick="switchView('library')">Open the Library</button>`);
   }else if(!servers.length){
     grid.innerHTML=emptyState('No server yet','Paste the JSON of a server from its README, or pick one from the Library, where each server is scored before you add it.',
       '<button type="button" class="btn btn-primary" onclick="showAddModal()">Add server</button><button type="button" class="btn" onclick="switchView(\'library\')">Open the Library</button>');
   }else if(isAsleep){
-    grid.innerHTML=emptyState('No server is asleep','Putting a server to sleep stops it and hides its tools from your agents. It keeps its configuration and its connections, so waking it up brings it back as it was. Use the switch of a server under Active.');
+    grid.innerHTML=emptyState('No server is disabled','Disabling a server stops it and hides its tools from your agents. It keeps its configuration and its connections, so waking it up brings it back as it was. Use the switch of a server under Active.');
   }else{
-    grid.innerHTML=emptyState('Every server is asleep','Your agents have no tool to call. Wake a server up to bring its tools back.',
-      '<button type="button" class="btn" onclick="setServerTab(\'asleep\')">Show asleep</button>');
+    grid.innerHTML=emptyState('Every server is disabled','Your agents have no tool to call. Enable a server to bring its tools back.',
+      '<button type="button" class="btn" onclick="setServerTab(\'asleep\')">Show disabled</button>');
   }
 }
 function renderTools(){
@@ -1403,16 +1403,16 @@ function openEdit(name){
   const ib=document.getElementById('edit-info-box');
   const rb=document.getElementById('repair-btn');
   document.getElementById('repair-section').innerHTML='';
-  if(s.status==='cached'){
+  if(!s.disabled&&s.status==='cached'&&!s.error){
     ib.innerHTML=cachedToolsBox(s);
     rb.classList.add('hidden');
   }else{
     ib.innerHTML=s.disabled
-      ?'<div class="panel quiet"><div class="panel-title">Asleep</div><div class="panel-text">This server is stopped. Wake it up to index its tools.</div></div>'
-      :`<div class="panel bad"><div class="panel-title">${IC.alert}Not cached</div><div class="panel-text">${esc(s.error||'McpHub has not read the tools of this server yet.')}</div></div>`;
-    rb.classList.toggle('hidden',!!s.disabled);
-    // Diagnose a failing server straight away. An asleep one is not failing: nothing to repair.
-    if(!s.disabled)setTimeout(()=>repairServer(),200);
+      ?'<div class="panel quiet"><div class="panel-title">Disabled</div><div class="panel-text">Enable this server to index its tools.</div></div>'
+      :s.error?problemEntry(s):'<div class="panel quiet">McpHub has not indexed this server yet.</div>';
+    // Remote services have no local command to diagnose.
+    rb.classList.toggle('hidden',!!s.disabled||!!s.url);
+    if(!s.disabled&&!s.url)setTimeout(()=>{if(editingServerName===name)repairServer()},200);
   }
   loadPermissions(name);
   renderServerGuardrails();
@@ -1422,7 +1422,7 @@ function openEdit(name){
 // for a new one and you approve it in a McpHub window; here you take one back with a click.
 async function loadPermissions(name){
   const box=document.getElementById('perm-section');box.innerHTML='';
-  let p;try{p=await api('GET','/api/servers/'+encodeURIComponent(name)+'/permissions')}catch(e){return}
+  let p;try{p=await api('GET','/api/servers/'+encodeURIComponent(name)+'/permissions')}catch(e){if(editingServerName===name)box.innerHTML=problemPanel('Permissions unavailable',safeDetail(e.message));return}
   if(!p||editingServerName!==name)return;
   if(!p.sandbox){box.innerHTML='<div class="panel quiet"><div class="panel-title">Not isolated</div><div class="panel-text">This server runs without the McpHub sandbox.</div></div>';return}
   const rows=[];
@@ -1457,14 +1457,14 @@ async function repairServer(){
       notify('Server repaired');
       await fetchServers();
       const s=servers.find(x=>x.name===editingServerName);
-      if(s&&s.status==='cached'){
+      if(s&&!s.disabled&&s.status==='cached'&&!s.error){
         document.getElementById('edit-info-box').innerHTML=cachedToolsBox(s);
         rb.classList.add('hidden');
       }
     }else{
       const step=String(data.step||'error');
       let html=`<div class="panel bad"><div class="panel-title">${IC.alert}${esc(step.replace(/_/g,' '))}</div><div class="panel-text">${esc(data.error||'Unknown error')}</div>`;
-      if(data.detail)html+=`<pre class="scroll">${esc(data.detail)}</pre>`;
+      if(data.detail)html+=`${detailBlock(data.detail)}`;
       if(data.suggestion)html+=`<div class="panel-text"><b>Suggestion:</b> ${esc(data.suggestion)}</div>`;
       pendingFix=null;
       if(data.auto_fixable&&data.fix_command){
@@ -1513,8 +1513,8 @@ function deleteCurrentServer(){if(editingServerName&&confirm('Delete '+editingSe
 
 async function toggleServer(name,enabled){
   const res=await fetch('/api/servers/'+encodeURIComponent(name)+'/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({disabled:!enabled})});
-  if(res.ok)notify(name+(enabled?' is awake':' is asleep'));
-  else notify('Could not '+(enabled?'wake up ':'put to sleep ')+name,'danger');
+  if(res.ok)notify(name+(enabled?' is enabled':' is disabled'));
+  else notify('Could not '+(enabled?'enable ':'disable ')+name,'danger');
   await fetchServers();
 }
 
@@ -1542,7 +1542,7 @@ async function regenerateCache(){
 let skillCatalog=null,agentStatus=null,agentsError=null,skillKind='skill',pendingUndo=null,pendingEnforced=null,pendingCodex=null,agentsResult='';
 // Connected tools : l'outil dont le débranchement attend une confirmation, celui en cours de
 // (dé)branchement, la dernière erreur, et la liste des outils non détectés, ouverte ou non.
-let toolPending=null,toolBusy=null,toolProblem='',toolsOpen=false,receivesOpen=false,onDemandOpen=false;
+let toolPending=null,toolBusy=null,toolProblem='',toolsOpen=false,onDemandOpen=false;
 // Skills : tri par nom ou par coût estimé au démarrage, et la liste des signalements, ouverte ou non.
 let skillSort='name',findingsOpen=false;
 const skillOrigins=new Set();
@@ -1573,8 +1573,8 @@ function agentsEnter(kind){
 async function fetchSkills(){
   if(!skillCatalog)document.getElementById('skill-list').innerHTML=skeleton(5);
   try{
-    const [catalog,status]=await Promise.all([agentsCall('/api/skills'),agentsCall('/api/agents/status'),fetchProfiles()]);
-    skillCatalog=catalog;agentStatus=status;agentsError=null;
+    const [catalog,status]=await Promise.all([agentsCall('/api/skills'),agentsCall('/api/agents/status?errors=summary'),fetchProfiles()]);
+    skillCatalog=catalog;agentStatus=status;agentsError=null;agentSummary=status;sourceState('Agent status',true);syncIssues(status);
   }catch(e){agentsError=e.message}
   renderSkills();
 }
@@ -1702,20 +1702,13 @@ function skillRow(x){
   </li>`;
 }
 function agentsPanel(kind,title,text,lines){
-  return `<div class="panel ${kind}" role="${kind==='bad'?'alert':'status'}"><div class="panel-title">${kind==='bad'?IC.alert:kind==='good'?IC.check:''}${esc(title)}</div>${text?`<div class="panel-text">${esc(text)}</div>`:''}${lines&&lines.length?`<pre class="scroll" tabindex="0">${esc(lines.join('\n'))}</pre>`:''}</div>`;
+  return `<div class="panel ${kind}" role="${kind==='bad'?'alert':'status'}"><div class="panel-title">${kind==='bad'?IC.alert:kind==='good'?IC.check:''}${esc(title)}</div>${text?`<div class="panel-text">${esc(text)}</div>`:''}${lines&&lines.length?`<details class="technical"><summary>Technical details</summary><pre translate="no" class="scroll" tabindex="0">${esc(lines.map(safeDetail).join('\n'))}</pre></details>`:''}</div>`;
 }
 function agentsShowResult(html){agentsResult=html;document.getElementById('agents-result').innerHTML=html}
 // Connected tools : les outils branchés, ceux détectés sans l'être, le dossier source, puis les
 // outils connus que la machine n'a pas. Les noms et identifiants viennent de l'API : esc().
 function agentTools(status){return (Array.isArray(status.tools)?status.tools:[]).filter(t=>t&&typeof t.id==='string'&&typeof t.name==='string')}
-function agentToolPill(t){
-  const name=esc(t.name),running=toolBusy===t.id,off=toolBusy?' disabled':'';
-  const button=toolPending===t.id?''
-    :t.wired?`<button type="button" class="btn${running?' busy':''}" aria-label="${running?'Disconnecting':'Disconnect'} ${name}"${off} onclick="toolDisconnectAsk(this)">${running?'Disconnecting':'Disconnect'}</button>`
-    :`<button type="button" class="btn${t.detected?' btn-tint':''}${running?' busy':''}" aria-label="${running?'Connecting':'Connect'} ${name}"${off} onclick="toolConnect(this)">${running?'Connecting':'Connect'}</button>`;
-  const check=t.wired?toolAttention(t):0;
-  return `<span class="svc" data-tool="${esc(t.id)}" data-name="${name}"><i class="dot${t.wired?(check?' fair':''):' off'}" aria-hidden="true"></i>${name}${check?`<span class="tag fair">${count(check)} to check</span>`:''}${button}</span>`;
-}
+
 // Ce que chaque outil branché reçoit, par contenu. McpHub sait ce qu'il a écrit, pas ce que
 // l'outil a chargé : aucun libellé ne dit « vérifié ». Tout le texte vient de l'API : esc().
 const RECEIVE_KIND={rules:'Rules',skills:'Skills',subagents:'Subagents',plugins:'Plugins',enforced:'Enforced settings'};
@@ -1724,36 +1717,26 @@ function toolContents(t){return (Array.isArray(t.contents)?t.contents:[]).filter
 function toolAttention(t){return Number.isInteger(t.needs_attention)?t.needs_attention:toolContents(t).filter(c=>RECEIVE_STATE[c.state][1]==='fair').length}
 function receiveRow(c){
   const [label,cls]=RECEIVE_STATE[c.state];
-  const where=c.location?(c.state==='documented'||c.state==='unconfirmed'?'in ':'')+`<span class="mono">${esc(c.location)}</span>`:'';
+  const where=c.location?(c.state==='documented'||c.state==='unconfirmed'?'in ':'')+`<span class="mono" translate="no">${esc(c.location)}</span>`:'';
   const source=typeof c.source==='string'&&c.source.startsWith('https://')?` <a href="${esc(c.source)}" target="_blank" rel="noopener noreferrer">What its documentation says</a>`:'';
-  return `<dt>${RECEIVE_KIND[c.kind]}</dt><dd><span class="tag${cls?' '+cls:''}">${label}</span>${where}`
+  return `<dt>${RECEIVE_KIND[c.kind]}</dt><dd><span class="tag${cls?' '+cls:''}">${label}</span> ${where}`
     +(c.detail?`<p>${esc(c.detail)}${source}</p>`:source?`<p>${source.trim()}</p>`:'')
     +(c.action?`<p class="todo">${esc(c.action)}</p>`:'')+'</dd>';
 }
-function receivesHtml(status,wired){
-  const listed=wired.filter(t=>toolContents(t).length);
-  if(!listed.length)return '';
-  const check=listed.reduce((n,t)=>n+toolAttention(t),0);
-  return `<details${receivesOpen?' open':''} ontoggle="receivesOpen=this.open"><summary>What each tool receives${check?` <span class="tag fair">${count(check)} to check</span>`:''}</summary>`
-    +`<p>“Written” means McpHub wrote it where the tool's documentation says it reads. McpHub cannot see what a tool actually loaded.${typeof status.session_note==='string'?' '+esc(status.session_note):''}</p>`
-    +`<ul class="receives">${listed.map(t=>`<li><h3>${esc(t.name)}</h3><dl>${toolContents(t).map(receiveRow).join('')}</dl></li>`).join('')}</ul></details>`;
-}
+
 function agentsToolsHtml(status){
   const tools=agentTools(status),wired=tools.filter(t=>t.wired),found=tools.filter(t=>!t.wired&&t.detected),others=tools.filter(t=>!t.wired&&!t.detected);
   if(toolPending&&!wired.some(t=>t.id===toolPending))toolPending=null;
   const asked=wired.find(t=>t.id===toolPending);
-  return `<span class="muted">${wired.length?'Connected tools':'No tool connected yet'}</span>`
-    +wired.map(agentToolPill).join('')
-    +(found.length?'<span class="muted">Found on this machine</span>'+found.map(agentToolPill).join(''):'')
-    +`<span class="by">Folder <span class="mono">${esc(status.agents_dir)}</span></span>`
-    +receivesHtml(status,wired)
+  return agentGroup('Connected',wired)+agentGroup('Detected',found)+agentGroup('Available',others,true)
+    +`<p class="hub-note">Folder <span class="mono" translate="no">${esc(status.agents_dir)}</span></p>`
     +(typeof status.on_demand_note==='string'?`<details${onDemandOpen?' open':''} ontoggle="onDemandOpen=this.open"><summary>Apps without a skills folder (Claude desktop app)</summary><p>${esc(status.on_demand_note)}</p></details>`:'')
-    +(asked?`<div class="confirm" role="alert" data-tool="${esc(asked.id)}" data-name="${esc(asked.name)}"><span>Disconnect <b>${esc(asked.name)}</b>? McpHub removes what it added there: your rules, the links to your skills, the plugins it installed and the enforced settings it wrote. Your agents folder keeps everything, and McpHub leaves alone what it did not write in ${esc(asked.name)}, a link you had made yourself included.</span><button type="button" class="btn" onclick="toolDisconnectCancel(this)">Keep connected</button><button type="button" class="btn btn-danger solid" onclick="toolDisconnect(this)">Disconnect</button></div>`:'')
-    +(others.length?`<details${toolsOpen?' open':''} ontoggle="toolsOpen=this.open"><summary>${plural(others.length,'other tool')} McpHub can connect</summary><p>Not found on this machine. You can connect one anyway: McpHub writes your rules and skills where that tool reads them, ready for the day you install it.</p><div class="connect">${others.map(agentToolPill).join('')}</div></details>`:'')
+    +(asked?`<div class="confirm" role="alert" data-tool="${esc(asked.id)}" data-name="${esc(agentDisplayName(asked))}"><span>Disconnect <b>${esc(agentDisplayName(asked))}</b>? McpHub removes what it added there: your rules, the links to your skills, the plugins it installed and the enforced settings it wrote. Your agents folder keeps everything, and McpHub leaves alone what it did not write in ${esc(agentDisplayName(asked))}, a link you had made yourself included.</span><button type="button" class="btn" onclick="toolDisconnectCancel(this)">Keep connected</button><button type="button" class="btn btn-danger solid" onclick="toolDisconnect(this)">Disconnect</button></div>`:'')
+
     +toolProblem;
 }
 function toolOf(el){const at=el.closest('[data-tool]');return {id:at.dataset.tool,name:at.dataset.name}}
-function toolFocus(id){const button=[...document.querySelectorAll('.agent-tools .svc')].find(el=>el.dataset.tool===id)?.querySelector('.btn');if(button)button.focus()}
+function toolFocus(id){const button=[...document.querySelectorAll('.agent-tools .agent-item')].find(el=>el.dataset.tool===id)?.querySelector('.btn');if(button)button.focus()}
 function toolErrors(d){return (Array.isArray(d.errors)?d.errors:[]).concat(d.sync&&Array.isArray(d.sync.errors)?d.sync.errors:[])}
 function toolDisconnectAsk(el){
   toolPending=toolOf(el).id;toolProblem='';renderSkills();
@@ -1781,8 +1764,8 @@ function toolDisconnect(button){return toolWrite(toolOf(button),false)}
 function agentsNoticesHtml(status){
   let html='';
   if(agentsError)html+=agentsPanel('bad','This list could not be refreshed',agentsError);
-  if(status.manifest_error)html+=agentsPanel('bad','The record of what is connected cannot be read',status.manifest_error);
-  if(Array.isArray(status.sync_errors)&&status.sync_errors.length)html+=agentsPanel('bad','Recent sync errors, from the sync log','The most recent is last. Sync now tries again.',status.sync_errors);
+  if(openItems().some(item=>item.key.startsWith('sync/')))html+='<button type="button" class="link" onclick="showHubPanel(\'alerts\')">Review synchronization issues</button>';
+  html+=describeAlerts();
   return html;
 }
 // Mises à jour automatiques : interrupteur, délai, liste de confiance, et ce que la dernière passe a fait.
@@ -1830,7 +1813,7 @@ function renderSkills(){
     list.innerHTML=emptyState('Nothing is connected yet',
       `Your skills, rules and plugins live in one folder, <code>${dir}</code>, and McpHub connects it to your tools. Connect a tool below: McpHub creates the folder if it is missing, then this page lists everything in it and keeps your tools in sync.`,
       '<button type="button" class="btn" onclick="fetchSkills()">Check again</button>')
-      +`<li class="first-tools"><div class="connect agent-tools" role="group" aria-label="Connected tools">${agentsToolsHtml(s)}</div></li>`;
+      +`<li class="first-tools"><div class="connect agent-tools" role="group" aria-label="Agents">${agentsToolsHtml(s)}</div></li>`;
     return;
   }
   body.classList.remove('hidden');
@@ -1902,7 +1885,8 @@ function agentsAfterWrite(sync){
 function agentsSyncPanel(d){
   const done=Array.isArray(d.done)?d.done:[],errors=Array.isArray(d.errors)?d.errors:[],skipped=Array.isArray(d.skipped)?d.skipped:[];
   if(errors.length)return agentsPanel('bad',`Sync finished with ${plural(errors.length,'error')}`,done.length?plural(done.length,'change')+' made in your tools.':'Nothing else changed.',errors);
-  if(done.length)return agentsPanel('good','Synced',plural(done.length,'change')+' made in your tools.',done.concat(skipped.map(line=>'skipped: '+line)));
+  if(skipped.length)return agentsPanel('quiet','Some items were skipped',plural(skipped.length,'item')+' left unchanged. Review the conflicts before replacing any personal skills.',skipped);
+  if(done.length)return agentsPanel('good','Synced',plural(done.length,'change')+' made in your tools.',done);
   return agentsPanel('quiet','Already in sync','Nothing had changed since the last sync.');
 }
 async function agentsSync(){
@@ -1975,20 +1959,20 @@ function enforcedNoticesHtml(status){
   if(x.error)html+=agentsPanel('bad','The config of Codex cannot be changed','McpHub writes nothing to this file until it is fixed.',[x.error]);
   if(e.available===false)html+=agentsPanel('quiet','Not applied yet','Your agents folder is still at ~/.MemoryPilot/agents. Run McpHub agents move in a terminal: enforced settings are applied from the McpHub folder only.');
   else{
-    if(!c.wired&&enforcedRules(status).length)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: use Connect next to Claude Code, under Connected tools above.');
-    if(!x.wired&&settings.length)html+=agentsPanel('quiet','Codex is not connected','Its settings are kept in the list and written to Codex once it is connected: use Connect next to Codex, under Connected tools above.');
+    if(!c.wired&&enforcedRules(status).length)html+=agentsPanel('quiet','Claude Code is not connected','Rules are kept in the list and written to Claude Code once it is connected: use Connect next to Claude Code, under Detected or Available above.');
+    if(!x.wired&&settings.length)html+=agentsPanel('quiet','Codex is not connected','Its settings are kept in the list and written to Codex once it is connected: use Connect next to Codex, under Detected or Available above.');
   }
   return html;
 }
 function enforcedRow(r,file){
   const [label,cls]=ENFORCED_STATE[r.state]||ENFORCED_STATE.missing;
-  const rule=esc(r.rule),where=`<span class="mono">${esc(file)}</span>`,asking=pendingEnforced===r.rule;
+  const rule=esc(r.rule),where=`<span class="mono" translate="no">${esc(file)}</span>`,asking=pendingEnforced===r.rule;
   const note=r.state==='applied'?`In ${where}. Removing it here removes it there.`
     :r.state==='adopted'?`Was in ${where} before McpHub. It stays there if you remove it here.`
     :r.state==='missing'&&r.detail?esc(r.detail):'';
-  const question=r.state==='adopted'?`Remove <b class="mono">${rule}</b> from this list? It stays in ${where}, where it was before McpHub: Claude Code keeps denying it until you delete that line yourself.`
-    :r.state==='applied'?`Stop denying <b class="mono">${rule}</b>? McpHub removes it from ${where}, and Claude Code offers the tool to agents again.`
-    :`Remove <b class="mono">${rule}</b> from this list?`;
+  const question=r.state==='adopted'?`Remove <b class="mono" translate="no">${rule}</b> from this list? It stays in ${where}, where it was before McpHub: Claude Code keeps denying it until you delete that line yourself.`
+    :r.state==='applied'?`Stop denying <b class="mono" translate="no">${rule}</b>? McpHub removes it from ${where}, and Claude Code offers the tool to agents again.`
+    :`Remove <b class="mono" translate="no">${rule}</b> from this list?`;
   const ask=asking?`<div class="confirm" role="alert"><span>${question}</span><button type="button" class="btn" onclick="enforcedRemoveCancel()">Keep it</button><button type="button" class="btn btn-danger solid" onclick="enforcedRemove(this)">Remove rule</button></div>`:'';
   return `<li class="row" data-rule="${rule}">
     ${mark(r.rule.replace(/^mcp__/,''))}
@@ -2000,7 +1984,7 @@ function enforcedRow(r,file){
     <div class="act">${asking?'':`<button type="button" class="btn btn-danger" aria-label="Remove ${rule}" onclick="enforcedRemoveAsk(this)">Remove</button>`}</div>${ask}
   </li>`;
 }
-function enforcedClientHead(name,file){return `<li class="client"><strong>${esc(name)}</strong><span class="mono">${esc(file)}</span></li>`}
+function enforcedClientHead(name,file){return `<li class="client"><strong>${esc(name)}</strong><span class="mono" translate="no">${esc(file)}</span></li>`}
 function enforcedListHtml(status){
   const rules=enforcedRules(status),c=enforcedClient(status),settings=codexSettings(status),x=codexClient(status);
   if(pendingEnforced&&!rules.some(r=>r.rule===pendingEnforced))pendingEnforced=null;
@@ -2062,8 +2046,8 @@ function codexKey(r){return JSON.stringify(codexBody(r))}
 function codexName(r){return r.form==='tool'?r.tool:r.form==='plugin'?r.plugin:r.server}
 function codexRow(r,file){
   const [label,cls]=CODEX_STATE[r.state]||CODEX_STATE.missing;
-  const key=codexKey(r),asking=pendingCodex===key,where=`<span class="mono">${esc(file)}</span>`;
-  const name=esc(codexName(r)),what=r.form==='tool'?`tool <b class="mono">${name}</b> of server <b class="mono">${esc(r.server)}</b>`:`${r.form==='plugin'?'plugin':'MCP server'} <b class="mono">${name}</b>`;
+  const key=codexKey(r),asking=pendingCodex===key,where=`<span class="mono" translate="no">${esc(file)}</span>`;
+  const name=esc(codexName(r)),what=r.form==='tool'?`tool <b class="mono" translate="no">${name}</b> of server <b class="mono" translate="no">${esc(r.server)}</b>`:`${r.form==='plugin'?'plugin':'MCP server'} <b class="mono" translate="no">${name}</b>`;
   const note=r.state==='applied'?`Disabled in ${where}. Removing it here puts back what that file had.`
     :r.state==='adopted'?`Was disabled in ${where} before McpHub. It stays disabled if you remove it here.`
     :r.state==='missing'&&r.detail?esc(r.detail):'';
@@ -2389,11 +2373,11 @@ function profilesHtml(){
     </dl>
     <p class="note">${esc(v.plugin_note||'')}</p>
     <h3 id="profiles-families">Families</h3>
-    <p class="group-note">Group the skills that belong to one kind of project. A skill may sit in several families; it stays fully listed wherever one of them is active. Kept in <span class="mono">${esc(v.file)}</span>, which you can also edit by hand.</p>
+    <p class="group-note">Group the skills that belong to one kind of project. A skill may sit in several families; it stays fully listed wherever one of them is active. Kept in <span class="mono" translate="no">${esc(v.file)}</span>, which you can also edit by hand.</p>
     <ul class="rows skills">${profilesCoreRow()}${families.map(profilesFamilyRow).join('')}${families.length?'':emptyState('No family yet','Create one below, then add its skills. Until a skill is in a family, it stays fully listed everywhere.')}</ul>
     ${profilesFamilyFormHtml()}
     <h3 id="profiles-projects">Projects</h3>
-    <p class="group-note">The folders of your McpHub projects (<span class="mono">${esc(v.projects_file)}</span>) and the ones you add here. McpHub writes at the root of the git repository of each folder, in <span class="mono">.claude/settings.local.json</span>, and only its own entries.</p>
+    <p class="group-note">The folders of your McpHub projects (<span class="mono" translate="no">${esc(v.projects_file)}</span>) and the ones you add here. McpHub writes at the root of the git repository of each folder, in <span class="mono" translate="no">.claude/settings.local.json</span>, and only its own entries.</p>
     <ul class="rows skills">${projects.map(profilesProjectRow).join('')||emptyState('No project yet','Add the folder of a project below, or declare your projects in McpHub.')}</ul>
     <form class="field${profilesFolder.problem?' missing':''}" id="profiles-folder-form" onsubmit="profilesFolderAdd(event)">
       <label for="profiles-folder">Add a project folder</label>
@@ -2431,11 +2415,11 @@ function agentReviewHtml(v,extra){
   const risky=f=>f.change!=='removed'&&!f.text;
   const toRead=files.filter(risky);
   const CHANGE={added:'added',removed:'removed',modified:'changed'};
-  return `<p class="note">${v.new?'New, from':'From'} ${agentRepo(v.repo)}, ${v.from_commit?`commit <span class="mono">${esc(agentShort(v.from_commit))}</span> to `:'commit '}<span class="mono">${esc(agentShort(v.to_commit))}</span>.</p>
+  return `<p class="note">${v.new?'New, from':'From'} ${agentRepo(v.repo)}, ${v.from_commit?`commit <span class="mono" translate="no">${esc(agentShort(v.from_commit))}</span> to `:'commit '}<span class="mono" translate="no">${esc(agentShort(v.to_commit))}</span>.</p>
     ${extra||''}
-    ${toRead.length?`<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${plural(toRead.length,'file')} to read before you go on</div><div class="panel-text">A script or a binary, which an agent could run: ${toRead.map(f=>`<span class="mono">${esc(f.path)}</span>`).join(', ')}.</div></div>`:''}
+    ${toRead.length?`<div class="panel bad" role="alert"><div class="panel-title">${IC.alert}${plural(toRead.length,'file')} to read before you go on</div><div class="panel-text">A script or a binary, which an agent could run: ${toRead.map(f=>`<span class="mono" translate="no">${esc(f.path)}</span>`).join(', ')}.</div></div>`:''}
     <div class="label">${files.length?plural(files.length,'file')+(v.new?'':' changed'):'No file changed'}</div>
-    <ul class="facts">${files.map(f=>`<li${risky(f)?' class="warn"':''}>${risky(f)?IC.alert:IC.dot}<span><span class="mono">${esc(f.path)}</span> <span class="muted">${esc(CHANGE[f.change]||f.change)}${f.size!=null?', '+agentSize(f.size):''}</span></span></li>`).join('')}</ul>
+    <ul class="facts">${files.map(f=>`<li${risky(f)?' class="warn"':''}>${risky(f)?IC.alert:IC.dot}<span><span class="mono" translate="no">${esc(f.path)}</span> <span class="muted">${esc(CHANGE[f.change]||f.change)}${f.size!=null?', '+agentSize(f.size):''}</span></span></li>`).join('')}</ul>
     ${v.diff==null?'<p class="note">No diff was recorded for this copy. Check for updates again to get one.</p>':v.diff===''?'<p class="note">The files are the same as the copy you have: applying only records where it comes from.</p>':agentDiffBox(v.diff)}
     ${v.diff_truncated?`<p class="note" style="margin-top:8px">The diff is cut at ${agentSize(v.diff_limit_bytes)} of ${agentSize(v.diff_bytes)}. Read the files listed above for the rest.</p>`:''}`;
 }
@@ -2459,7 +2443,7 @@ function agentRender(focus){
     const facts=[
       item.type==='plugin'&&item.version?'Version '+esc(item.version):'',
       item.origin?esc(SKILL_ORIGIN[item.origin]||(String(item.origin).startsWith('plugin:')?'Part of the plugin '+String(item.origin).slice(7):item.origin)):'',
-      source?`From ${agentRepo(source.repo)}, commit <span class="mono">${esc(agentShort(source.commit))}</span>${source.branch?', branch '+esc(source.branch):''}`:'',
+      source?`From ${agentRepo(source.repo)}, commit <span class="mono" translate="no">${esc(agentShort(source.commit))}</span>${source.branch?', branch '+esc(source.branch):''}`:'',
       item.cursor_variant?'Has its own Cursor version':'',
     ].filter(Boolean);
     let html=`${item.description?`<p>${esc(item.description)}</p>`:''}
@@ -2501,7 +2485,7 @@ function agentRender(focus){
     }else{
       body.innerHTML=agentReviewHtml(update);
       actions.innerHTML=v.confirm
-        ?agentConfirmHtml(`Install commit <span class="mono">${esc(agentShort(update.to_commit))}</span> of <b>${esc(v.label)}</b> in your tools? The copy you have now is kept, so you can undo.`,'Not now','Apply update','agentApply')
+        ?agentConfirmHtml(`Install commit <span class="mono" translate="no">${esc(agentShort(update.to_commit))}</span> of <b>${esc(v.label)}</b> in your tools? The copy you have now is kept, so you can undo.`,'Not now','Apply update','agentApply')
         :agentActions(AGENT_CLOSE+'<button type="button" class="btn btn-primary" onclick="agentConfirm(true)">Apply</button>');
     }
   }else if(v.mode==='add'){
@@ -2509,7 +2493,7 @@ function agentRender(focus){
     const off=v.busy?'disabled':'';
     body.innerHTML=`<p class="note">Fetch a skill someone else wrote from its Git repository. You read its files first: nothing is installed until you say so.</p>
       <form id="skill-add-form" onsubmit="event.preventDefault();skillAddFetch()">
-        <div class="field"><label for="skill-add-repo">Repository</label><div class="hint"><span class="mono">owner/repo</span> on GitHub, <span class="mono">owner/repo@skill</span>, or an <span class="mono">https://</span> Git address.</div><input class="inp mono" id="skill-add-repo" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(v.repo)}" ${off}></div>
+        <div class="field"><label for="skill-add-repo">Repository</label><div class="hint"><span class="mono" translate="no">owner/repo</span> on GitHub, <span class="mono" translate="no">owner/repo@skill</span>, or an <span class="mono" translate="no">https://</span> Git address.</div><input class="inp mono" id="skill-add-repo" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(v.repo)}" ${off}></div>
         ${v.choose?`<div class="field"><div class="label" id="skill-add-choose">This repository holds ${plural(v.choose.length,'skill')}. Which one?</div><div class="tries" style="margin-left:0" role="group" aria-labelledby="skill-add-choose">${v.choose.map(name=>`<button type="button" class="try mono" data-skill="${esc(name)}" onclick="skillAddPick(this)" ${off}>${esc(name)}</button>`).join('')}</div></div>`:''}
         <div class="field"><label for="skill-add-skill">Skill name (optional)</label><div class="hint">When the repository holds several skills.</div><input class="inp mono" id="skill-add-skill" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(v.skill)}" ${off}></div>
         <div class="field"><label for="skill-add-branch">Branch (optional)</label><div class="hint">Left empty, the default branch of the repository is followed.</div><input class="inp mono" id="skill-add-branch" autocomplete="off" spellcheck="false" autocapitalize="off" value="${esc(v.branch)}" ${off}></div>
@@ -2645,7 +2629,7 @@ function cacheUsageHtml(){
   if(!rows.length)return intro+'<ul class="rows">'+emptyState('No call recorded yet','Figures appear here after the first tool call that goes through McpHub.')+'</ul>';
   return intro+`<div class="tbl-wrap" role="region" tabindex="0" aria-label="Calls sent to the server and served from the cache, by tool"><table style="min-width:520px">
     <thead><tr><th scope="col">Tool</th><th scope="col" class="r">Sent to the server</th><th scope="col" class="r">Served from the cache</th><th scope="col">In the list</th></tr></thead>
-    <tbody>${rows.map(t=>`<tr><td><span class="mono">${esc(t.name)}</span></td><td class="r">${count(t.sent)}</td><td class="r">${count(t.served)}</td><td>${listed.has(t.name)?'Yes':'<span class="muted">No</span>'}</td></tr>`).join('')}</tbody>
+    <tbody>${rows.map(t=>`<tr><td><span class="mono" translate="no">${esc(t.name)}</span></td><td class="r">${count(t.sent)}</td><td class="r">${count(t.served)}</td><td>${listed.has(t.name)?'Yes':'<span class="muted">No</span>'}</td></tr>`).join('')}</tbody>
     <tfoot><tr><td>All tools</td><td class="r">${count(cacheUsage.sent_to_server)}</td><td class="r">${count(cacheUsage.served_from_cache)}</td><td></td></tr></tfoot>
   </table></div>`;
 }
@@ -2720,7 +2704,7 @@ function renderSettings(){
     <div class="group">
       ${sConfirmation(ask.server_add,'Ask me before an agent adds a server','Adding a server runs a command on this machine. Off: an agent can add one and start it without you seeing it.')}
       ${sConfirmation(ask.server_remove,'Ask me before an agent removes a server','A backup of the configuration is kept each time. Off: an agent can remove any server on its own.')}
-      ${sConfirmation(ask.server_enable,'Ask me before an agent wakes a server up','Waking a server up runs its command again. Off: an agent can restart a server you put to sleep.')}
+      ${sConfirmation(ask.server_enable,'Ask me before an agent enables a server','Enabling a server makes its command available again. When this is off, an agent can enable a server you disabled.')}
       ${sSwitch('permissions.autoClassify','Ask me before destructive tools','A tool that deletes, drops or overwrites, by its name or by its own declaration, waits for your agreement. Off: only your own rules ask.')}
       ${sChoice('permissions.default','Tools no rule covers','What happens to a call that no rule and no automatic check decides.',[['allow','Allow'],['confirm','Ask me'],['deny','Refuse']])}
       ${sChoice('permissions.confirmVia','How you agree','Window: a macOS dialog only a person can click, and a refusal when no screen is available. Window or code: falls back to a code when no screen is available. Code: the agent calls again with a code, which a careless agent can do without asking you.',[['dialog','Window'],['auto','Window or code'],['token','Code']])}
@@ -2811,7 +2795,7 @@ function checkWelcome(){
 // Escape closes the dialog on top, the way its Close button does.
 const DIALOGS={'telemetry-modal':()=>telemetryClose(),'add-modal':hideAddModal,'edit-modal':hideEditModal,'lib-modal':()=>libClose(),'client-add-modal':()=>clientHide('client-add-modal'),'client-servers-modal':()=>clientHide('client-servers-modal'),'key-modal':()=>keyClose(),'device-modal':()=>deviceClose(),'client-oauth-modal':()=>clientOauthClose(),'agent-modal':()=>agentClose(),'welcome-modal':dismissWelcome};
 document.addEventListener('keydown',e=>{
-  if(e.key!=='Escape')return;
+  if(e.key!=='Escape'||document.querySelector('dialog[open]'))return;
   const open=[...document.querySelectorAll('.overlay:not(.hidden)')].pop();
   if(open&&DIALOGS[open.id]){e.preventDefault();DIALOGS[open.id]()}
 });
@@ -2893,7 +2877,7 @@ function statsDay(day){
   return t;
 }
 function statsByServer(days){
-  const by={};
+  const by=Object.create(null);
   for(const day of days)for(const [name,s] of Object.entries((statsData.days[day]||{}).servers||{})){
     const t=by[name]||(by[name]={name,calls:0,errors:0,cacheHits:0,blocked:0,durationMs:0,tokens:0,raw:0,measured:0});
     t.calls+=statsNum(s.calls);t.errors+=statsNum(s.errors);t.cacheHits+=statsNum(s.cacheHits);t.blocked+=statsNum(s.blocked);
@@ -2902,9 +2886,10 @@ function statsByServer(days){
   return Object.values(by);
 }
 // Sous le nom d'un serveur actif : ses appels et leur coût sur 30 jours.
+let serverActivity=new Map(),statsSettingsLoaded=false;
 function statsServerLine(name){
   if(!statsData)return '';
-  const key=name.toLowerCase(),row=statsByServer(statsDays(30)).find(r=>r.name.toLowerCase()===key);
+  const row=serverActivity.get(name.toLowerCase());
   if(!row||!row.calls)return '';
   return `<span class="num" title="Through McpHub, last 30 days">${plural(row.calls,'call')}${statsPrice!==null&&row.tokens?', '+money(row.tokens):''} in 30 days</span>`;
 }
@@ -2942,16 +2927,25 @@ function statsSetChart(c){statsChart=c;renderStats()}
 function statsSetSort(k){statsSort=k;renderStats()}
 async function fetchStats(){
   try{
-    const [r,v]=await Promise.all([fetch('/api/stats'),fetch('/api/settings/view')]);
-    const d=await r.json(),view=await v.json();
+    const [r,v]=await Promise.all([fetch('/api/stats'),currentView==='overview'?null:fetch('/api/settings/view')]);
+    const d=await r.json(),view=v?await v.json():null;
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+    if(!d.days||!Number.isFinite(Date.parse(d.today)))throw new Error('Invalid statistics response');
     statsData=d;statsError=null;
-    statsPriceError=v.ok?null:(view.error||('HTTP '+v.status));
-    const price=v.ok&&view.stats?view.stats.inputPricePerMTok:null;
-    statsPrice=typeof price==='number'?price:null;statsModel=v.ok&&view.stats?view.stats.model:null;
-    if(v.ok&&view.stats)savingsReadSettings(view.stats);
+    serverActivity=new Map(statsByServer(statsDays(30)).map(row=>[row.name.toLowerCase(),row]));
+    if(v){
+      statsSettingsLoaded=v.ok;
+      statsPriceError=v.ok?null:(view.error||('HTTP '+v.status));
+      const price=v.ok&&view.stats?view.stats.inputPricePerMTok:null;
+      statsPrice=typeof price==='number'?price:null;statsModel=v.ok&&view.stats?view.stats.model:null;
+      if(v.ok&&view.stats)savingsReadSettings(view.stats);
+    }
   }catch(e){statsError=e.message}
-  renderStats();renderGrid();
+  if(sessionRefused)return;
+  sourceState('Statistics',!statsError,statsError);
+  if(currentView==='stats')renderStats();
+  if(currentView==='servers')renderGrid();
+  paintHealth();
 }
 function renderStats(){
   const box=document.getElementById('stats-body');
@@ -3216,7 +3210,7 @@ async function fetchSavings(){
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
     if(!v.ok)throw new Error(view.error||('HTTP '+v.status));
     const price=view.stats?view.stats.inputPricePerMTok:null;
-    statsPrice=typeof price==='number'?price:null;statsModel=view.stats?view.stats.model:null;
+      statsPrice=typeof price==='number'?price:null;statsModel=view.stats?view.stats.model:null;
     savingsReadSettings(view.stats||{});
     data=d;
   }catch(e){error=e.message}
@@ -3595,11 +3589,7 @@ async function libInstall(){
 }
 async function libOauth(server){try{const d=await api('POST','/api/oauth/login',{server});notify('Sign-in page opened in '+(d.openedIn||'your browser'))}catch(e){notify(e.message,'danger')}}
 
-fetchServers();
-fetchStats();
-checkWelcome();
-renderGrid();
-libControls();
+
 
 // ─── Client accounts (tenants) ───────────────────────────────
 // Écran en écriture seule pour les secrets : aucune valeur n'est jamais lue ici.
@@ -3629,7 +3619,7 @@ async function fetchRemote(){
     :`<div>Read-only, servers: <b>${esc((d.servers||[]).join(', '))}</b></div>`;
   box.innerHTML=`<div class="panel">
     <div class="panel-title">${on?'<i class="dot" aria-hidden="true"></i>Enabled':'<i class="dot off" aria-hidden="true"></i>Off'}${on?` <span class="muted">(${esc(s.transport)})</span>`:''}</div>
-    <div class="panel-text">${on?`<span class="mono">${esc(url)}</span> <button type="button" class="link" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(url))}).then(()=>notify('Address copied'))">Copy MCP address</button>`:'Turn it on from a terminal: <code>McpHub remote enable --tunnel hub.example.com</code> or <code>McpHub remote enable --relay https://relay.example.com</code>'}</div>
+    <div class="panel-text">${on?`<span class="mono" translate="no">${esc(url)}</span> <button type="button" class="link" onclick="navigator.clipboard.writeText(${esc(JSON.stringify(url))}).then(()=>notify('Address copied'))">Copy MCP address</button>`:'Turn it on from a terminal: <code>McpHub remote enable --tunnel hub.example.com</code> or <code>McpHub remote enable --relay https://relay.example.com</code>'}</div>
     <div class="panel-text">${profile}</div>
   </div>`;
   const clients=d.clients||[];
@@ -3680,8 +3670,8 @@ function clientServerRow(t,ti,s,si){
   const run=s.running?'<span class="state"><i class="dot" aria-hidden="true"></i>running</span>':'<span class="state"><i class="dot off" aria-hidden="true"></i>stopped</span>';
   const m=s.metrics?`<div class="muted num">${count(s.metrics.calls)} calls, ${count(s.metrics.errors)} errors</div>`:'';
   const lastErr=s.metrics&&s.metrics.last_error?`<div class="is-bad clip" title="${esc(s.metrics.last_error)}">${esc(s.metrics.last_error)}</div>`:'';
-  const missingCfg=s.in_config?'':'<div class="is-bad">Not in config.json (or asleep)</div>';
-  const secrets=s.secrets.length?s.secrets.map((k,ki)=>`<div class="secret"><span class="mono" title="${esc(k.var)}">${esc(k.name)}</span>${k.present?'<span class="is-good">present</span>':'<span class="is-bad">missing</span>'}<button type="button" class="link" onclick="clientSecretOpen(${ti},${si},${ki})">${k.present?'Replace':(k.connector?'Connect '+esc(k.connector.label):'Set')}</button>${k.present?`<button type="button" class="link danger" onclick="clientSecretDelete(${ti},${si},${ki})">Delete</button>`:''}</div>`).join(''):'<span class="muted">none</span>';
+  const missingCfg=s.in_config?'':'<div class="is-bad">Not in config.json (or disabled)</div>';
+  const secrets=s.secrets.length?s.secrets.map((k,ki)=>`<div class="secret"><span class="mono" translate="no" title="${esc(k.var)}">${esc(k.name)}</span>${k.present?'<span class="is-good">present</span>':'<span class="is-bad">missing</span>'}<button type="button" class="link" onclick="clientSecretOpen(${ti},${si},${ki})">${k.present?'Replace':(k.connector?'Connect '+esc(k.connector.label):'Set')}</button>${k.present?`<button type="button" class="link danger" onclick="clientSecretDelete(${ti},${si},${ki})">Delete</button>`:''}</div>`).join(''):'<span class="muted">none</span>';
   const o=s.oauth;
   let oauth='<span class="muted">n/a</span>';
   if(o.connected)oauth=`<span class="is-good">connected</span><span class="muted">${fmtExpiry(o.expires_at)}</span><div class="secret"><button type="button" class="link" onclick="clientOauthConnect(${ti},${si})">Reconnect</button><button type="button" class="link danger" onclick="clientOauthLogout(${ti},${si})">Disconnect</button></div>`;
@@ -3961,9 +3951,9 @@ function deviceClose(){clearInterval(devicePoll);devicePoll=null;deviceTarget=nu
 // Liens de connexion d'un serveur actif (OAuth, jetons), suivis d'un lien propre à la ligne.
 function connLine(s,extra){
   const parts=extra?[extra]:[],n=esc(s.name);
-  if(s.oauth&&s.oauth.capable)parts.push(s.oauth.connected
-    ?`<span class="note is-good">Connected</span><button type="button" class="link" data-name="${n}" onclick="hubOauth(this.dataset.name)">Reconnect</button>`
-    :`<button type="button" class="link" data-name="${n}" onclick="hubOauth(this.dataset.name)">Connect</button>`);
+  if(s.oauth&&s.oauth.capable)parts.push(s.oauth.connected&&!s.error
+    ?`<span class="note is-good">Authorized</span><button type="button" class="link" data-name="${n}" onclick="hubOauth(this.dataset.name)">Reconnect</button>`
+    :`<button type="button" class="link" data-name="${n}" onclick="hubOauth(this.dataset.name)">${s.error?'Reconnect':'Connect'}</button>`);
   (s.keys||[]).forEach(k=>{
     const v=esc(k.var),label=k.connector?esc(k.connector.label):v;
     if(!k.present)parts.push(`<button type="button" class="link danger" data-name="${n}" data-var="${v}" onclick="hubKeyOpen(this.dataset.name,this.dataset.var)">${k.connector?'Connect '+label:'Set '+v}</button>`);
@@ -3976,18 +3966,42 @@ function hubKeyOpen(name,v){
   if(k)keyOpen({tenant:null,name:k.var,present:k.present,connector:k.connector});
 }
 async function hubOauth(name){
-  try{const d=await api('POST','/api/oauth/login',{server:name});notify('Sign-in page opened in '+(d.openedIn||'your browser')+': approve, then come back')}
-  catch(e){notify(e.message,'danger');return}
-  const started=Date.now();
+  let login;
+  try{
+    login=await api('POST','/api/oauth/login',{server:name});
+    if(!login.attempt)throw new Error('Cannot track this sign-in. Refresh the dashboard.');
+    const url=new URL(login.url);
+    if(url.protocol!=='https:'&&!(['localhost','127.0.0.1'].includes(url.hostname)&&url.protocol==='http:'))throw new Error('This sign-in address is not supported.');
+    const panel=document.getElementById('hub-panel');
+    document.getElementById('hub-panel-title').textContent='Reconnect '+name;
+    document.getElementById('hub-panel-body').innerHTML='<p>Confirm the account and approve access with the provider. McpHub will check the service after approval.</p><p><a rel="noopener noreferrer" target="_blank" id="provider-link">Open sign-in page</a></p><p class="hub-note" role="status" id="provider-status">Waiting for approval…</p>';
+    document.getElementById('provider-link').href=url.href;
+    if(!panel.open)panel.showModal();
+  }catch(error){notify(safeDetail(error.message),'danger');return}
+  const status=document.getElementById('provider-status'),started=Date.now();
+  function finish(message,failed){
+    if(hubOauthPoll!==timer)return;
+    clearInterval(timer);hubOauthPoll=null;
+    status.textContent=message;
+    if(!status.closest('dialog[open]'))notify(message,failed?'danger':'success');
+    fetchServers();fetchTokenAlerts();
+  }
   clearInterval(hubOauthPoll);
-  hubOauthPoll=setInterval(async()=>{
-    if(Date.now()-started>5*60*1000){clearInterval(hubOauthPoll);return}
+  const timer=setInterval(async()=>{
+    if(sessionRefused||hubOauthPoll!==timer){clearInterval(timer);return}
+    if(Date.now()-started>300000){finish('Sign-in timed out. Try reconnecting again.',true);return}
     try{
-      const d=await api('GET','/api/servers');
-      const s=(d.servers||[]).find(x=>x.name===name);
-      if(s&&s.oauth&&s.oauth.connected){clearInterval(hubOauthPoll);notify(name+' connected');fetchServers()}
-    }catch(e){clearInterval(hubOauthPoll)}
+      const reply=await api('GET','/api/servers');
+      const server=reply.servers.find(item=>item.name===name);
+      if(server?.oauth?.attempt!==login.attempt){finish('This sign-in is no longer active.',true);return}
+      const outcome=server.oauth.outcome;
+      if(outcome==='pending')return;
+      if(outcome==='verified'&&server.oauth.connected&&server.status==='cached'&&!server.error)finish(name+' connected. Tools verified.',false);
+      else if(outcome==='authorized'||outcome==='verified')finish('Authorized. Service availability is not confirmed. Review Servers.',true);
+      else finish('Authorization incomplete. Reconnect to try again.',true);
+    }catch{finish('Unable to verify sign-in. Check the service status.',true)}
   },3000);
+  hubOauthPoll=timer;
 }
 function clientBrowserSelect(t,ti){
   const cur=t.browser?t.browser.app+'|'+t.browser.dir:'';
@@ -4004,14 +4018,11 @@ async function clientBrowserSet(ti,value){
 // ─── Échéances des jetons ───
 let tokenAlerts=[];
 async function fetchTokenAlerts(){
-  try{tokenAlerts=(await api('GET','/api/token-alerts')).alerts||[]}catch(e){tokenAlerts=[]}
-  renderTokenAlerts();
-}
-function renderTokenAlerts(){
-  const box=document.getElementById('token-alerts');
-  if(!tokenAlerts.length){box.innerHTML='';return}
-  const bad=tokenAlerts.some(a=>a.level!=='soon');
-  box.innerHTML=`<div class="panel${bad?' bad':''}" role="status" style="margin:0 0 28px">${tokenAlerts.map((a,i)=>`<div class="alert-row"><span class="level ${a.level==='soon'?'is-fair':'is-bad'}">${a.level==='soon'?'Expires soon':'Action needed'}</span><span class="what">${esc(a.message)}</span><button type="button" class="btn" onclick="tokenAlertRenew(${i})">${a.service==='oauth'?'Reconnect':'Renew'}</button></div>`).join('')}</div>`;
+  try{
+    const reply=await api('GET','/api/token-alerts');
+    if(!Array.isArray(reply.alerts))throw new Error('Invalid credential status');
+    tokenAlerts=reply.alerts;sourceState('Credentials',true);reportTokens();
+  }catch(error){sourceState('Credentials',false,error.message);paintHealth()}
 }
 function tokenAlertRenew(i){
   const a=tokenAlerts[i];if(!a)return;
@@ -4022,8 +4033,8 @@ function tokenAlertRenew(i){
   }
   keyOpen({tenant:a.tenant,name:a.name,present:true,connector:a.connector});
 }
-fetchTokenAlerts();
-setInterval(fetchTokenAlerts,5*60*1000);
+
+
 
 // ─── Guardrails ───
 // Règles de la garde d'aiguillage (routes de config.json) et leur mode. Affaiblir demande Touch ID ou le mot de passe.
@@ -4035,19 +4046,22 @@ async function fetchGuardrails(){
   try{
     const r=await fetch('/api/guardrails');const d=await r.json();
     if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
-    guardrails=d;guardrailsError='';
-  }catch(e){guardrails=null;guardrailsError=e.message}
+    if(typeof d.weakened!=='boolean')throw new Error('Invalid guardrail status');
+    guardrails=d;guardrailsError='';sourceState('Guardrails',true);
+  }catch(e){guardrailsError=e.message;sourceState('Guardrails',false,e.message)}
+  if(sessionRefused)return;
   renderGuardrailBanner();renderGuardrails();renderServerGuardrails();
 }
 function renderGuardrailBanner(){
-  const box=document.getElementById('guardrail-banner'),g=guardrails;
-  if(!g||!g.weakened){box.innerHTML='';return}
+  const g=guardrails;
+  if(guardrailsError){paintHealth();return}
+  if(!g||!g.weakened){updateSource('guard',[]);return}
   const parts=[];
   if(g.routesWeakened)parts.push(`${plural(g.routesWeakened,'guardrail')} below Auto${g.routesOff?` (${count(g.routesOff)} on Allow all)`:''}`);
   if(!g.engine)parts.push('the automatic second pass is off');
   if(g.serversOff)parts.push(`${plural(g.serversOff,'server')} with its guardrails not applied`);
   if(!parts.length)parts.push(`the default mode is ${guardWord(g.mode)}`);
-  box.innerHTML=`<div class="panel fair" role="status"><div class="panel-title">${IC.alert}Guardrails weakened</div><div class="panel-text">${esc(parts.join(', and '))}. Agents can run calls these guardrails would otherwise send to the right server.</div><button type="button" class="btn" onclick="settingsOpenAt('settings-guardrails')">Review guardrails</button></div>`;
+  updateSource('guard',[{id:'weakened',name:'Guardrails weakened',title:'Review weakened guardrails before allowing agent calls.',detail:parts.join(', and '),level:'bad',critical:true,action:'guard',label:'Review'}]);
 }
 function guardChoice(target,label,options,current){
   return `<div class="segmented" role="radiogroup" aria-label="${esc(label)}">${options.map(([v,text])=>`<button type="button" role="radio" data-guard="${esc(target)}" data-value="${v}" aria-checked="${v===current}" onclick="guardrailSave('${esc(target)}','${v}')">${esc(text)}</button>`).join('')}</div>`;
@@ -4059,9 +4073,9 @@ function guardRow(server,r){
       <div class="title">${esc(r.blocks)}${tag}</div>
       <p>Sends the agent to ${esc(r.sendsTo)}.${r.why?' '+esc(r.why):''}</p>
       <details><summary>Details</summary><dl>
-        <dt>Agent tool</dt><dd class="mono">${esc(r.tool)}</dd>
-        <dt>Matches</dt><dd class="mono">${r.match?esc(r.match):'every call'}</dd>
-        <dt>Id</dt><dd class="mono">${esc(r.id)}</dd>
+        <dt>Agent tool</dt><dd class="mono" translate="no">${esc(r.tool)}</dd>
+        <dt>Matches</dt><dd class="mono" translate="no">${r.match?esc(r.match):'every call'}</dd>
+        <dt>Id</dt><dd class="mono" translate="no">${esc(r.id)}</dd>
       </dl><div class="guard-actions"><button type="button" class="btn" onclick="guardOpen('${esc(r.id)}')">Edit</button><button type="button" class="btn btn-danger" onclick="guardDelete('${esc(r.id)}')">Delete</button></div></details>
     </div>${guardChoice(r.id,`Mode of this guardrail: ${r.blocks}`,options,r.mode||'default')}</div>`;
 }
@@ -4072,9 +4086,9 @@ function guardBrought(server,r,applies){
       <div class="title">${esc(r.blocks)}${tag}</div>
       <p>Sends the agent to ${esc(r.sendsTo)}.${r.why?' '+esc(r.why):''}</p>
       <details><summary>Details</summary><dl>
-        <dt>Agent tool</dt><dd class="mono">${esc(r.tool)}</dd>
-        <dt>Matches</dt><dd class="mono">${r.match?esc(r.match):'every call'}</dd>
-        <dt>Id</dt><dd class="mono">${esc(r.id)}</dd>
+        <dt>Agent tool</dt><dd class="mono" translate="no">${esc(r.tool)}</dd>
+        <dt>Matches</dt><dd class="mono" translate="no">${r.match?esc(r.match):'every call'}</dd>
+        <dt>Id</dt><dd class="mono" translate="no">${esc(r.id)}</dd>
       </dl></details>
     </div></div>`;
 }
@@ -4158,7 +4172,7 @@ function guardOpen(id,server){
   const r=id?guardFind(id):null;guardEditing=r?id:null;
   document.getElementById('guard-title').textContent=r?'Edit guardrail':'Add a guardrail';
   const sel=document.getElementById('guard-server');
-  sel.innerHTML=(guardrails.serverNames||[]).map(n=>`<option value="${esc(n.name)}">${esc(n.name)}${n.disabled?' (asleep)':''}</option>`).join('');
+  sel.innerHTML=(guardrails.serverNames||[]).map(n=>`<option value="${esc(n.name)}">${esc(n.name)}${n.disabled?' (disabled)':''}</option>`).join('');
   if(r)sel.value=r.server;else if(server)sel.value=server;
   sel.disabled=!!r||!!server;
   const set=(field,value)=>{document.getElementById(field).value=value||''};
@@ -4196,8 +4210,8 @@ async function guardDelete(id){
   try{await api('DELETE','/api/guardrails/rule',{id});notify('Deleted')}catch(e){notify(e.message,'danger')}
   await fetchGuardrails();
 }
-fetchGuardrails();
-setInterval(fetchGuardrails,60*1000);
+
+
 
 
 // ─── Bibliothèque de services (en sommeil tant qu'ils ne sont pas connectés) ───
@@ -4224,7 +4238,7 @@ async function catalogConnect(name){
     catalogPoll=setInterval(async()=>{
       if(Date.now()-started>5*60*1000){clearInterval(catalogPoll);return}
       try{const r=await api('GET','/api/servers');const s=(r.servers||[]).find(x=>x.name===d.server);
-        if(s&&s.oauth&&s.oauth.connected){clearInterval(catalogPoll);notify(d.label+' connected');fetchServers();fetchCatalog()}}catch(e){clearInterval(catalogPoll)}
+        if(s?.oauth?.connected&&!s.error&&s.status==='cached'){clearInterval(catalogPoll);notify(d.label+' connected');fetchServers();fetchCatalog()}}catch(e){clearInterval(catalogPoll)}
     },3000);
   }
 }
@@ -4236,8 +4250,7 @@ async function catalogFromHash(){
   for(let i=0;i<20&&!servers.find(s=>s.name===m[1]);i++){await new Promise(r=>setTimeout(r,500));await fetchServers()}
   hubKeyOpen(m[1],m[2]);
 }
-fetchCatalog();
-catalogFromHash();
+/*HUB_JS*/
 </script>
 </body>
 </html>

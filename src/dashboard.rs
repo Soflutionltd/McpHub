@@ -2836,7 +2836,7 @@ async fn route(
             200,
             "OK",
             "text/html; charset=utf-8",
-            DASHBOARD_HTML,
+            &DASHBOARD_HTML,
             "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\nCache-Control: no-store\r\n",
         ),
         // Logos des services connus, affichés à côté des noms de serveurs : données publiques,
@@ -3147,7 +3147,27 @@ async fn route(
             Ok(list) => json_ok(list),
             Err(error) => json_err(500, &error),
         },
-        ("GET", "/api/agents/status") => agents_reply(crate::agents_api::status()),
+        ("GET", "/api/agents/status") if query_param(&req.path,"summary").as_deref()==Some("1") => {
+            match mcp_hub::agents::sync::dashboard_summary() {
+                Ok(summary)=>json_ok(summary),
+                Err(message)=>json_err(500,&message),
+            }
+        },
+        ("GET", "/api/agents/status") => {
+            let mut reply = crate::agents_api::status();
+            let summarize = query_param(&req.path,"errors").as_deref()==Some("summary");
+            if let Some(errors) = reply.body["sync_errors"].as_array_mut() {
+                for line in errors {
+                    let message = line.as_str().unwrap_or_default();
+                    *line = if summarize {
+                        json!(mcp_hub::agents::sync::dashboard_error_category(message))
+                    } else {
+                        json!(crate::redaction::redact_text(message))
+                    };
+                }
+            }
+            agents_reply(reply)
+        },
         ("GET", "/api/agents/profiles") => agents_reply(crate::agents_api::profiles()),
         ("GET", "/api/agents/item") => agents_reply(crate::agents_api::item(
             query_param(&req.path, "type"),
@@ -3733,13 +3753,46 @@ async fn handle_connection(
 
 // ─── Embedded HTML ───────────────────────────────────────────
 
-const DASHBOARD_HTML: &str = include_str!("../static/dashboard.html");
+// Keep the dashboard self-contained without parsing the template on every request.
+static DASHBOARD_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    include_str!("../static/dashboard.html")
+        .replace("/*HUB_CSS*/", include_str!("../static/shell.css"))
+        .replace("/*HUB_JS*/", include_str!("../static/shell.js"))
+});
 const BRANDS_JS: &str = include_str!("../static/brands.js");
 const OAUTH_CALLBACK_HTML: &str = include_str!("../static/oauth-callback.html");
 
 #[cfg(test)]
 mod oauth_page_tests {
     use super::*;
+
+    #[test]
+    fn embedded_dashboard_has_all_sections_and_no_asset_placeholders() {
+        for marker in ["/*HUB_JS*/", "/*HUB_CSS*/"] {
+            assert!(!DASHBOARD_HTML.contains(marker));
+        }
+        for view in [
+            "overview",
+            "servers",
+            "library",
+            "tools",
+            "skills",
+            "rules",
+            "subagents",
+            "plugins",
+            "enforced",
+            "clients",
+            "remote",
+            "stats",
+            "logs",
+            "settings",
+        ] {
+            assert!(DASHBOARD_HTML.contains(&format!("data-view=\"{view}\"")));
+        }
+        assert!(DASHBOARD_HTML.contains("function refreshOverview()"));
+        assert!(DASHBOARD_HTML.contains("prefers-reduced-motion"));
+        assert!(DASHBOARD_HTML.contains("id=\"agent-binaries\""));
+    }
 
     #[test]
     fn previous_login_cannot_confirm_a_later_attempt() {
