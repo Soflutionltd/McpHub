@@ -79,6 +79,8 @@ fn opaque(parts: &[&[u8]]) -> Option<String> {
     Some(format!("{:x}", hash.finalize())[..32].to_owned())
 }
 
+static BASE: OnceLock<Instant> = OnceLock::new();
+
 pub fn new(origin: &CallOrigin, tenant: Option<&str>, args: &Value) -> Option<Trace> {
     let identity = origin.session.as_ref()?;
     let path = origin
@@ -112,6 +114,7 @@ pub fn new(origin: &CallOrigin, tenant: Option<&str>, args: &Value) -> Option<Tr
     } else {
         (None, None)
     };
+    BASE.get_or_init(Instant::now);
     Some(Trace {
         session,
         id,
@@ -124,7 +127,6 @@ pub fn new(origin: &CallOrigin, tenant: Option<&str>, args: &Value) -> Option<Tr
 
 pub fn fields() -> Option<Value> {
     let trace = current()?;
-    static BASE: OnceLock<Instant> = OnceLock::new();
     let started_ms = trace
         .started
         .saturating_duration_since(*BASE.get_or_init(|| trace.started))
