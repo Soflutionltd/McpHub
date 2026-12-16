@@ -335,6 +335,7 @@ struct Waiting {
 /// Partie d'un processus local partagée entre les appelants, la tâche lectrice et les
 /// tâches d'écriture.
 struct StdioShared {
+    revoked: Arc<AtomicBool>,
     server_name: String,
     stdin: Mutex<tokio::process::ChildStdin>,
     waiting: std::sync::Mutex<Waiting>,
@@ -399,8 +400,10 @@ impl StdioShared {
                 // Réponse écrite hors de la tâche lectrice : stdin plein ne doit jamais
                 // empêcher de lire stdout.
                 Some(request_id) => {
+                    let inactive = self.revoked.load(Ordering::SeqCst);
                     tokio::spawn(answer_server_request(
                         self.clone(),
+                        inactive,
                         request_id.clone(),
                         server_method.to_string(),
                         parsed.get("params").cloned().unwrap_or_default(),
@@ -430,10 +433,14 @@ impl StdioShared {
                 }
                 None if server_method == GUARDRAILS_NOTIFICATION => {
                     // The server's user changed its guardrails in the server's own settings.
+                    if self.revoked.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let revoked = self.revoked.clone();
                     let server = self.server_name.clone();
                     let params = parsed.get("params").cloned().unwrap_or_default();
                     tokio::task::spawn_blocking(move || {
-                        crate::guardrails::sync_from_notification(&server, &params)
+                        crate::guardrails::sync_from_notification(&server, &params, &revoked)
                     });
                 }
                 None if server_method == "notifications/message" => {
@@ -556,19 +563,22 @@ impl StdioProcess {
         child: Child,
         stdin: tokio::process::ChildStdin,
         stdout: tokio::process::ChildStdout,
-        launch: crate::launcher::LaunchConfig,
-        vault_write: Vec<crate::vault_bridge::NamePattern>,
-        vault_read: Vec<crate::vault_bridge::NamePattern>,
+        config: &ServerConfig,
+        revoked: Arc<AtomicBool>,
     ) -> Self {
         let shared = Arc::new(StdioShared {
+            revoked,
             server_name: server_name.to_string(),
             stdin: Mutex::new(stdin),
             waiting: std::sync::Mutex::new(Waiting::default()),
             next_id: AtomicU64::new(1),
             root: std::sync::Mutex::new(None),
             holds_state: AtomicBool::new(false),
-            launcher: crate::launcher::Launcher::new(launch),
-            vault: crate::vault_bridge::VaultBridge::new(vault_write, vault_read),
+            launcher: crate::launcher::Launcher::new(config.launch.clone()),
+            vault: crate::vault_bridge::VaultBridge::new(
+                config.vault_write.clone(),
+                config.vault_read.clone(),
+            ),
         });
         let pid = child.id();
         tokio::spawn(read_replies(shared.clone(), BufReader::new(stdout), pid));
@@ -833,7 +843,7 @@ fn vault_digest(command: &str) -> Option<String> {
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 struct ServerPool {
-    revoked: AtomicBool,
+    revoked: Arc<AtomicBool>,
     generation: u64,
     vault_hash: Option<String>,
     procs: Vec<Arc<Instance>>,
@@ -948,6 +958,7 @@ impl ServerPool {
     }
 
     async fn kill_now(&self) {
+        self.revoked.store(true, Ordering::SeqCst);
         for handle in &self.handles {
             match handle {
                 KillHandle::Pid(pid) => kill_group(*pid),
@@ -1687,9 +1698,20 @@ impl ChildManager {
         let mut handles = Vec::new();
         let mut first_tools = Vec::new();
 
+        let revoked = Arc::new(AtomicBool::new(true));
+        let mut initial_offer = serde_json::Value::Null;
         for i in 0..pool_size {
-            match start_instance(name, &config, i, pool_size, request_timeout_secs).await {
-                Ok((proc, handle, tools)) => {
+            match start_instance(
+                name,
+                &config,
+                i,
+                pool_size,
+                request_timeout_secs,
+                revoked.clone(),
+            )
+            .await
+            {
+                Ok((proc, handle, tools, offer)) => {
                     if let Some(old) = expected {
                         if !old.accepts_catalog(name, &tools) {
                             proc.kill().await;
@@ -1702,6 +1724,7 @@ impl ChildManager {
                         crate::toolguard::review(pin_key(name), &tools);
                     }
                     if i == 0 {
+                        initial_offer = offer;
                         first_tools = tools;
                     }
                     procs.push(Arc::new(proc));
@@ -1717,7 +1740,7 @@ impl ChildManager {
         }
 
         let pool = Arc::new(ServerPool {
-            revoked: AtomicBool::new(false),
+            revoked: revoked.clone(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             vault_hash,
             procs,
@@ -1761,6 +1784,7 @@ impl ChildManager {
                     true
                 });
             if can_swap {
+                pool.revoked.store(false, Ordering::SeqCst);
                 if let Some(previous) = pools.insert(name.to_owned(), pool.clone()) {
                     previous.revoked.store(true, Ordering::SeqCst);
                     self.bump_epoch();
@@ -1782,6 +1806,11 @@ impl ChildManager {
                 "{name}: stale generation or configuration changed during startup"
             ));
         }
+        let server = name.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let init = serde_json::json!({"capabilities":{"experimental":{(crate::guardrails::OFFER_KEY):initial_offer}}});
+            crate::guardrails::sync_from_init(&server, &init, &revoked)
+        });
         notify_tools_changed(name);
         Ok(pool)
     }
@@ -2068,6 +2097,7 @@ impl ChildManager {
     pub async fn stop_server(&self, name: &str) {
         let removed = self.pools.lock().await.remove(name);
         if let Some(pool) = removed {
+            pool.revoked.store(true, Ordering::SeqCst);
             self.bump_epoch();
             wait_calls(name, &pool).await;
             pool.kill_now().await;
@@ -2277,7 +2307,8 @@ async fn start_instance(
     index: usize,
     pool_size: usize,
     request_timeout_secs: u64,
-) -> Result<(Instance, KillHandle, Vec<ToolDef>), String> {
+    revoked: Arc<AtomicBool>,
+) -> Result<(Instance, KillHandle, Vec<ToolDef>, serde_json::Value), String> {
     let start = Instant::now();
     if pool_size > 1 {
         eprintln!(
@@ -2323,13 +2354,7 @@ async fn start_instance(
         };
         (
             Link::Stdio(Box::new(StdioProcess::start(
-                name,
-                child,
-                stdin,
-                stdout,
-                config.launch.clone(),
-                config.vault_write.clone(),
-                config.vault_read.clone(),
+                name, child, stdin, stdout, config, revoked,
             ))),
             KillHandle::Pid(pid),
         )
@@ -2338,7 +2363,7 @@ async fn start_instance(
     let proc = Instance::new(link);
 
     match initialize(&proc, name, index, request_timeout_secs, config).await {
-        Ok(tools) => {
+        Ok((tools, offer)) => {
             if index == 0 {
                 eprintln!(
                     "[McpHub][INFO] Server '{}' ready: {} tools in {:.0}ms",
@@ -2347,7 +2372,7 @@ async fn start_instance(
                     start.elapsed().as_secs_f64() * 1000.0
                 );
             }
-            Ok((proc, handle, tools))
+            Ok((proc, handle, tools, offer))
         }
         Err(e) => {
             proc.kill().await;
@@ -2424,7 +2449,7 @@ async fn initialize(
     index: usize,
     request_timeout_secs: u64,
     config: &ServerConfig,
-) -> Result<Vec<ToolDef>, String> {
+) -> Result<(Vec<ToolDef>, serde_json::Value), String> {
     let init_result = send_request(
         proc,
         "initialize",
@@ -2466,18 +2491,12 @@ async fn initialize(
         config.serve_skills && declares_skills(&init_result),
         Ordering::SeqCst,
     );
-    // The guardrails the server brings go into config.json, as the server sets them; once per
-    // start, from the first instance.
-    if index == 0 {
-        let server = name.to_string();
-        let init = init_result.clone();
-        tokio::task::spawn_blocking(move || crate::guardrails::sync_from_init(&server, &init));
-    }
-
+    // Stage only the offered rules. Startup failure must never edit the active configuration.
+    let offer = init_result["capabilities"]["experimental"][crate::guardrails::OFFER_KEY].clone();
     proc.notify("notifications/initialized", serde_json::json!({}))
         .await?;
     let tools = list_tools(proc, name, request_timeout_secs).await?;
-    Ok(tools)
+    Ok((tools, offer))
 }
 
 /// Lit `tools/list` (paginé, nextCursor) puis épingle et contrôle les définitions annoncées.
@@ -2589,11 +2608,21 @@ fn explain_sandbox_denial(
 /// jusqu'à son propre délai.
 async fn answer_server_request(
     shared: Arc<StdioShared>,
+    inactive: bool,
     id: serde_json::Value,
     method: String,
     params: serde_json::Value,
 ) {
-    let reply = if method == "ping" {
+    let privileged = matches!(
+        method.as_str(),
+        crate::vault_bridge::VAULT_READ_METHOD
+            | crate::vault_bridge::VAULT_METHOD
+            | crate::launcher::LAUNCH_METHOD
+    );
+    let refused = || serde_json::json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"Inactive server generation"}});
+    let reply = if privileged && (inactive || shared.revoked.load(Ordering::SeqCst)) {
+        refused()
+    } else if method == "ping" {
         serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
     } else if method == "roots/list" {
         let key = base_server(&shared.server_name).to_string();
@@ -2639,6 +2668,11 @@ async fn answer_server_request(
             "id": id,
             "error": { "code": -32601, "message": format!("McpHub ne prend pas en charge {}", method) }
         })
+    };
+    let reply = if privileged && shared.revoked.load(Ordering::SeqCst) {
+        refused()
+    } else {
+        reply
     };
     let mut line = reply.to_string().into_bytes();
     line.push(b'\n');
@@ -2712,7 +2746,7 @@ while IFS= read -r line; do
     *'"name":"launch_other"'*)
       printf '{"jsonrpc":"2.0","id":99996,"method":"com.soflution.mcphub/launch","params":{"app":"notes","args":["--evil"]}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"asked"}]}}\n' "$id" ;;
-    *'-32601'*|*'-32602'*|*'"launched"'*|*'"result":{"roots":'*)
+    *'-32001'*|*'-32601'*|*'-32602'*|*'"launched"'*|*'"result":{"roots":'*)
       echo "$line" >> "$FAKE_DIR/answers" ;;
     *'roots/list_changed'*)
       echo changed >> "$FAKE_DIR/changed" ;;
@@ -3455,6 +3489,41 @@ done
         tokio::time::sleep(Duration::from_millis(20)).await;
         manager.reap_idle().await;
         assert!(manager.pool("etat").await.is_none());
+        manager.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn revoked_generation_rejects_privileged_reverse_requests() {
+        let dir = fake_dir("revoked-reverse");
+        let cfg = fake_config(&dir, &[], 10);
+        let manager = ChildManager::new(HashMap::from([("service".into(), cfg)]), 300_000, 10);
+        manager.start_server("service").await.unwrap();
+        let pool = manager.pool("service").await.unwrap();
+        let Link::Stdio(proc) = &pool.procs[0].link else {
+            panic!("expected stdio")
+        };
+        assert!(!proc.shared.revoked.load(Ordering::SeqCst));
+        pool.revoked.store(true, Ordering::SeqCst);
+        for (i, method) in [
+            crate::vault_bridge::VAULT_READ_METHOD,
+            crate::vault_bridge::VAULT_METHOD,
+            crate::launcher::LAUNCH_METHOD,
+        ]
+        .iter()
+        .enumerate()
+        {
+            proc.shared.dispatch(
+                &serde_json::json!({"jsonrpc":"2.0","id":i+101,"method":method,"params":{}})
+                    .to_string(),
+            );
+        }
+        let answers = wait_lines(&dir.join("answers"), 3).await;
+        assert_eq!(answers.len(), 3);
+        for a in answers {
+            let reply: serde_json::Value = serde_json::from_str(&a).unwrap();
+            assert_eq!(reply["error"]["code"], -32001);
+            assert!(reply.get("result").is_none());
+        }
         manager.stop_all().await;
     }
 

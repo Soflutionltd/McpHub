@@ -848,14 +848,18 @@ fn server_written(offer: &[Map<String, Value>]) -> Vec<Value> {
 
 /// After `server` started: brings config.json in line with the guardrails it offers. Errors
 /// are only logged: a server always starts, whatever it offers.
-pub fn sync_from_init(server: &str, init_result: &Value) {
-    sync_from(server, offer_in(init_result))
+pub fn sync_from_init(server: &str, init_result: &Value, revoked: &std::sync::atomic::AtomicBool) {
+    sync_from(server, offer_in(init_result), revoked)
 }
 
 /// While `server` runs: the guardrails it sends again after its user changed them in the
 /// server's own settings (`notifications/com.soflution.mcphub/guardrails`, the same
 /// `{ "routes": [...] }` as in its `initialize` answer).
-pub fn sync_from_notification(server: &str, params: &Value) {
+pub fn sync_from_notification(
+    server: &str,
+    params: &Value,
+    revoked: &std::sync::atomic::AtomicBool,
+) {
     // Only a full list replaces the previous one: a notification without one changes nothing.
     if !params.get("routes").is_some_and(Value::is_array) {
         eprintln!(
@@ -865,10 +869,14 @@ pub fn sync_from_notification(server: &str, params: &Value) {
         return;
     }
     let init = json!({ "capabilities": { "experimental": { OFFER_KEY: params } } });
-    sync_from(server, offer_in(&init))
+    sync_from(server, offer_in(&init), revoked)
 }
 
-fn sync_from(server: &str, offer: Result<Option<Vec<Map<String, Value>>>, String>) {
+fn sync_from(
+    server: &str,
+    offer: Result<Option<Vec<Map<String, Value>>>, String>,
+    revoked: &std::sync::atomic::AtomicBool,
+) {
     let offer = match offer {
         Ok(offer) => offer.unwrap_or_default(),
         Err(e) => {
@@ -881,6 +889,10 @@ fn sync_from(server: &str, offer: Result<Option<Vec<Map<String, Value>>>, String
     };
     let path = crate::instance::hub_dir().join("config.json");
     let written = crate::config::update_raw_guarded(&path, None, |config| {
+        // Recheck under the configuration lock in case the worker was queued during a swap.
+        if revoked.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok((false, false));
+        }
         let changed = sync_offer(config, server, &offer)?;
         Ok((changed, changed))
     });
