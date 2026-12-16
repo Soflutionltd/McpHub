@@ -13,6 +13,9 @@ use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+mod touch_id;
+
 /// What the window shows. Every field is plain text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowRequest {
@@ -61,6 +64,23 @@ impl WindowAnswer {
         }
     }
 
+    fn from_page(body: &str, requires_code: bool) -> Option<Self> {
+        Self::parse(body).filter(|answer| match answer {
+            Self::Allow => !requires_code,
+            Self::Code(code) => requires_code && !code.is_empty(),
+            Self::Deny => true,
+            Self::Timeout => false,
+        })
+    }
+
+    fn before_deadline(&self, deadline: Instant) -> &Self {
+        if Instant::now() >= deadline {
+            &Self::Timeout
+        } else {
+            self
+        }
+    }
+
     fn line(&self) -> String {
         match self {
             Self::Allow => "allow".into(),
@@ -74,6 +94,8 @@ impl WindowAnswer {
 enum UserEvent {
     Answer(WindowAnswer),
     Height(f64),
+    #[cfg(target_os = "macos")]
+    TouchId(u64, bool),
 }
 
 /// Entry point of `McpHub _confirm_window`: reads the request, shows the window, prints the
@@ -102,7 +124,7 @@ pub fn run_cli() -> i32 {
 
 /// Writes the one answer and ends the process. The deadline thread and the window may both
 /// get here: only the first one writes.
-fn answer_and_exit(answer: &WindowAnswer) -> ! {
+fn answer_and_exit(answer: &WindowAnswer, deadline: Instant) -> ! {
     static ANSWERED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
     let mut answered = ANSWERED.lock().unwrap_or_else(|error| error.into_inner());
     if *answered {
@@ -112,6 +134,7 @@ fn answer_and_exit(answer: &WindowAnswer) -> ! {
         }
     }
     *answered = true;
+    let answer = answer.before_deadline(deadline);
     let mut stdout = std::io::stdout();
     let _ = writeln!(stdout, "{}", answer.line());
     let _ = stdout.flush();
@@ -168,6 +191,7 @@ fn show(request: WindowRequest) -> Result<std::convert::Infallible, String> {
     }
 
     let proxy = event_loop.create_proxy();
+    let requires_code = request.code;
     let webview = wry::WebViewBuilder::new()
         .with_html(page(&request))
         .with_devtools(false)
@@ -179,9 +203,7 @@ fn show(request: WindowRequest) -> Result<std::convert::Infallible, String> {
             let event = if let Some(height) = body.strip_prefix("height:") {
                 height.trim().parse::<f64>().ok().map(UserEvent::Height)
             } else {
-                WindowAnswer::parse(body)
-                    .filter(|answer| *answer != WindowAnswer::Timeout)
-                    .map(UserEvent::Answer)
+                WindowAnswer::from_page(body, requires_code).map(UserEvent::Answer)
             };
             if let Some(event) = event {
                 let _ = proxy.send_event(event);
@@ -197,34 +219,100 @@ fn show(request: WindowRequest) -> Result<std::convert::Infallible, String> {
         while let Some(left) = deadline.checked_duration_since(Instant::now()) {
             std::thread::sleep(left.min(Duration::from_millis(500)));
         }
-        answer_and_exit(&WindowAnswer::Timeout)
+        answer_and_exit(&WindowAnswer::Timeout, deadline)
     });
+    #[cfg(target_os = "macos")]
+    let auth_proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    let mut auth = touch_id::Session::new(requires_code);
     // Shown at once: the page only adjusts the height afterwards.
     window.set_visible(true);
     window.set_focus();
     event_loop.run(move |event, _, control_flow| {
         let _ = &webview;
         *control_flow = ControlFlow::Wait;
-        match event {
+        #[cfg(target_os = "macos")]
+        let biometric = match &event {
+            Event::UserEvent(UserEvent::Height(_)) => Some(touch_id::Input::Layout),
+            Event::WindowEvent {
+                event: WindowEvent::Focused(focused),
+                ..
+            } => Some(touch_id::Input::Focus(*focused)),
+            Event::UserEvent(UserEvent::TouchId(id, success)) => {
+                Some(touch_id::Input::Reply(*id, *success))
+            }
+            _ => None,
+        };
+        #[cfg(target_os = "macos")]
+        if let Some(input) = biometric {
+            let foreground =
+                window.is_focused() && window.is_visible() && Instant::now() < deadline;
+            if auth.handle(input, foreground, |id| {
+                touch_id::TouchId::start(&window, auth_proxy.clone(), id, &request.allow)
+            }) {
+                answer_and_exit(&WindowAnswer::Allow, deadline);
+            }
+        }
+        let answer = match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
-            } => answer_and_exit(&WindowAnswer::Deny),
-            Event::UserEvent(UserEvent::Answer(answer)) => answer_and_exit(&answer),
+            } => WindowAnswer::Deny,
+            Event::UserEvent(UserEvent::Answer(answer)) => answer,
             Event::UserEvent(UserEvent::Height(height)) => {
                 window.set_inner_size(LogicalSize::new(
                     WIDTH,
                     height.clamp(MIN_HEIGHT, MAX_HEIGHT),
                 ));
+                return;
             }
-            _ => {}
-        }
+            _ => return,
+        };
+        #[cfg(target_os = "macos")]
+        auth.cancel();
+        answer_and_exit(&answer, deadline)
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_answers_must_match_the_prompt() {
+        assert_eq!(
+            WindowAnswer::from_page("allow", false),
+            Some(WindowAnswer::Allow)
+        );
+        assert_eq!(WindowAnswer::from_page("allow", true), None);
+        assert_eq!(WindowAnswer::from_page("code: ", true), None);
+        assert_eq!(WindowAnswer::from_page("code:123", false), None);
+        assert_eq!(
+            WindowAnswer::from_page("code:123", true),
+            Some(WindowAnswer::Code("123".into()))
+        );
+        for code in [false, true] {
+            assert_eq!(
+                WindowAnswer::from_page("deny", code),
+                Some(WindowAnswer::Deny)
+            );
+            assert_eq!(WindowAnswer::from_page("timeout", code), None);
+            assert_eq!(WindowAnswer::from_page("touch_id", code), None);
+        }
+    }
+
+    #[test]
+    fn late_approval_cannot_win_a_race_with_the_timer() {
+        let now = Instant::now();
+        assert_eq!(
+            WindowAnswer::Allow.before_deadline(now),
+            &WindowAnswer::Timeout
+        );
+        assert_eq!(
+            WindowAnswer::Allow.before_deadline(now + Duration::from_secs(60)),
+            &WindowAnswer::Allow
+        );
+    }
 
     #[test]
     fn answers_read_back_as_written() {
