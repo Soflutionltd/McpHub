@@ -126,3 +126,22 @@ test('a later login cannot be stopped by a slow response to the first one', asyn
   await pending;
   assert.deepEqual([...timers.keys()],[2]);
 });
+
+test('saving one executable leaves a second draft and its focus alone', async () => {
+  const page = dashboard();
+  const draft = {value: '/draft/second'};
+  const saved = {id: 'first', name: 'First', state: 'found', manual: '/saved/first'};
+  const row = {
+    dataset: {cli: saved.id}, isConnected: true, contains: () => false,
+    querySelector: tag => tag === 'input' ? {value: saved.manual} : {},
+  };
+  row.parentElement = {children: [row, draft]};
+  page.document.activeElement = draft;
+  page.document.getElementById = () => ({set innerHTML(value) { draft.value = value; }});
+  page.agentsSend = async () => ({agents: [saved, {id: 'second', name: 'Second'}]});
+  page.notify = () => {};
+  await page.binaryAction({closest: () => row}, 'save');
+  assert.match(row.outerHTML, /value="\/saved\/first"/);
+  assert.equal(draft.value, '/draft/second');
+  assert.equal(page.document.activeElement, draft);
+});

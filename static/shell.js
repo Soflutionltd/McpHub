@@ -332,7 +332,10 @@ async function loadBinaries(){
 }
 function renderBinaries(agents){
   const box=document.getElementById('binary-list');
-  box.innerHTML=agents.map((row,index)=>`<div data-cli="${esc(row.id)}" class="binary-item">
+  box.innerHTML=agents.map(binaryRow).join('');
+}
+function binaryRow(row,index){
+  return `<div data-cli="${esc(row.id)}" class="binary-item">
     <div class="line-pair"><div><b translate="no">${esc(row.name)}</b> <span class="hub-note">${esc(row.state)}${row.source?' · '+esc(row.source):''}</span></div>
     <button class="btn" type="button" onclick="binaryAction(this,'test')" aria-label="Test ${esc(row.name)}">Test</button></div>
     <div class="mono" translate="no">${esc(row.path||row.reason||'No executable detected')}${row.resolved&&row.resolved!==row.path?'<br>→ '+esc(row.resolved):''}</div>
@@ -341,7 +344,7 @@ function renderBinaries(agents){
       <div class="bin-controls"><input class="inp mono" translate="no" spellcheck="false" autocomplete="off" type="text" id="bin-${index}" value="${esc(row.manual||'')}">
       <button class="btn btn-primary" type="button" onclick="binaryAction(this,'save')">Save</button>
       <button class="btn" type="button" onclick="binaryAction(this,'auto')">Use automatic detection</button></div></details>`}
-    </div>`).join('');
+    </div>`;
 }
 async function binaryAction(button,action){
   const row=button.closest('[data-cli]'),id=row.dataset.cli,output=row.querySelector('output');
@@ -352,8 +355,14 @@ async function binaryAction(button,action){
     const reply=await agentsSend(test?'POST':'PUT','/api/agents/executables'+(test?'/test':''),test?{id}:{id,path});
     if(test){output.textContent=`Version ${reply.version} · ${reply.resolved}`;output.translate=false}
     else{
-      renderBinaries(reply.agents);
-      document.querySelector(`[data-cli="${CSS.escape(id)}"] button`)?.focus();
+      const saved=reply.agents.find(agent=>agent.id===id);
+      if(!saved)throw new Error('Missing executable status.');
+      if(row.isConnected){
+        const index=Array.from(row.parentElement.children).indexOf(row);
+        const focus=row.contains(document.activeElement)||document.activeElement===document.body;
+        row.outerHTML=binaryRow(saved,index);
+        if(focus)document.querySelector(`[data-cli="${CSS.escape(id)}"] button`)?.focus();
+      }
       notify('Executable preference saved.');
     }
   }catch(error){output.textContent=safeDetail(error.message)}
