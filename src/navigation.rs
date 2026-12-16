@@ -1,6 +1,7 @@
 //! Coordination only. The browser remains the authority for tab ownership and visibility.
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,6 +15,7 @@ pub struct Journal(Arc<Mutex<HashMap<(String, String), Entry>>>);
 struct Entry {
     owner: String,
     generation: u64,
+    project: Option<String>,
     origin: Option<String>,
     challenge: bool,
     uncertain: bool,
@@ -22,12 +24,14 @@ struct Entry {
     focus: &'static str,
     last: Instant,
     busy: bool,
+    delivered: Arc<AtomicBool>,
 }
 impl Entry {
     fn new(owner: String, generation: u64) -> Self {
         Self {
             owner,
             generation,
+            project: crate::call_trace::current().map(|t| t.session),
             origin: None,
             challenge: false,
             uncertain: false,
@@ -36,6 +40,7 @@ impl Entry {
             focus: "none",
             last: Instant::now(),
             busy: false,
+            delivered: Arc::new(AtomicBool::new(true)),
         }
     }
 }
@@ -45,6 +50,11 @@ pub struct Ticket {
     owner: String,
     tab: Option<String>,
     generation: u64,
+    project: Option<String>,
+    implicit: bool,
+    ephemeral: bool,
+    has_actions: bool,
+    delivered: Arc<AtomicBool>,
     done: bool,
 }
 fn tab_id(v: &Value) -> Option<&str> {
@@ -89,8 +99,48 @@ impl Journal {
         generation: u64,
     ) -> Result<Ticket, &'static str> {
         let tab = tab_id(&args["tab"]).map(str::to_owned);
+        let ephemeral = tool == "fl_open" && args["close"] == true;
+        let has_actions = args["actions"].as_array().is_some_and(|v| !v.is_empty());
+        let implicit = tool == "fl_open" && tab.is_none() && (!ephemeral || has_actions);
+        let delivered = Arc::new(AtomicBool::new(true));
+        let mut store = self.lock();
+        // fl_open can reuse any owned tab. Reserve the scope until its actual tab is known.
+        let reservation_key = (scope.clone(), String::new());
+        if let Some(pending) = store.get(&reservation_key) {
+            if pending.busy && (implicit || tab.is_some()) {
+                return Err("Wait for the current browser navigation to finish.");
+            }
+            if !pending.busy
+                && (pending.uncertain || !pending.delivered.load(Ordering::Acquire))
+                && write(tool)
+            {
+                return Err(VERIFY);
+            }
+        }
+        let project = crate::call_trace::current().map(|t| t.session);
+        if implicit {
+            if store.len() >= 4096 {
+                return Err("Navigation tracking is full.");
+            }
+            for (_, entry) in store.iter().filter(|((key, _), _)| key == &scope) {
+                if entry.challenge {
+                    return Err(WAIT);
+                }
+                if entry.busy
+                    || !entry.delivered.load(Ordering::Acquire)
+                    || entry.uncertain
+                    || entry.generation != generation
+                    || entry.project != project
+                {
+                    return Err(VERIFY);
+                }
+            }
+            let mut reservation = Entry::new(owner.clone(), generation);
+            reservation.busy = true;
+            reservation.delivered = delivered.clone();
+            store.insert((scope.clone(), String::new()), reservation);
+        }
         if let Some(tab) = &tab {
-            let mut store = self.lock();
             let key = (scope.clone(), tab.clone());
             if !store.contains_key(&key) && store.len() >= 4096 {
                 return Err("Navigation tracking is full. Close an unused tab before continuing.");
@@ -101,15 +151,17 @@ impl Journal {
             if entry.busy {
                 return Err("Another operation is still running in this tab. Wait for its result. Nothing was sent.");
             }
+            entry.uncertain |= !entry.delivered.load(Ordering::Acquire);
             if write(tool) {
                 if entry.challenge {
                     return Err(WAIT);
                 }
-                if entry.uncertain || entry.generation != generation {
+                if entry.uncertain || entry.generation != generation || entry.project != project {
                     return Err(VERIFY);
                 }
             }
             entry.busy = true;
+            entry.delivered = delivered.clone();
         }
         Ok(Ticket {
             journal: self.clone(),
@@ -117,12 +169,46 @@ impl Journal {
             owner,
             tab,
             generation,
+            project,
+            implicit,
+            ephemeral,
+            has_actions,
+            delivered,
             done: false,
         })
     }
 }
+// This guard belongs to the requester, while Ticket belongs to the detached supervisor.
+pub struct Receipt(Arc<AtomicBool>);
+impl Receipt {
+    pub fn delivered(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
 impl Ticket {
+    pub fn receipt(&self) -> Option<Receipt> {
+        if self.tab.is_none() && !self.implicit {
+            return None;
+        }
+        self.delivered.store(false, Ordering::Release);
+        Some(Receipt(self.delivered.clone()))
+    }
     pub fn finish(mut self, tool: &str, outcome: &mut Result<Value, String>) {
+        let failed = outcome.as_ref().map_or(true, |v| v["isError"] == true);
+        if self.ephemeral {
+            // A disposable context is closed by the browser even when it saw a challenge.
+            if self.implicit && !failed {
+                if let Some(entry) = self
+                    .journal
+                    .lock()
+                    .get_mut(&(self.scope.clone(), String::new()))
+                {
+                    entry.busy = false;
+                }
+                self.done = true;
+            }
+            return;
+        }
         let signal = outcome
             .as_ref()
             .ok()
@@ -137,10 +223,16 @@ impl Ticket {
             return;
         };
         let signal = signal.filter(|m| tab_id(&m["tab"]) == Some(&tab));
-        let failed = outcome.as_ref().map_or(true, |v| v["isError"] == true);
+
         let mut store = self.journal.lock();
         self.done = true;
+        if self.implicit && store.remove(&(self.scope.clone(), String::new())).is_none() {
+            return;
+        }
         let key = (self.scope.clone(), tab);
+        if self.tab.is_none() && store.get(&key).is_some_and(|entry| entry.busy) {
+            return;
+        }
         if !failed && matches!(tool, "fl_release" | "fl_close") {
             store.remove(&key);
             return;
@@ -151,6 +243,10 @@ impl Ticket {
         let entry = store
             .entry(key)
             .or_insert_with(|| Entry::new(self.owner.clone(), self.generation));
+        if self.tab.is_none() {
+            entry.delivered = self.delivered.clone();
+            entry.project.clone_from(&self.project);
+        }
         entry.busy = false;
         entry.last = Instant::now();
         if failed && write(tool) {
@@ -188,6 +284,7 @@ impl Ticket {
                         && process.is_some()
                         && tool == "fl_snapshot" =>
                 {
+                    entry.project = self.project.clone();
                     entry.challenge = false;
                     entry.uncertain = moved || restarted;
                     entry.generation = self.generation;
@@ -207,10 +304,16 @@ impl Ticket {
             && entry.origin.is_none()
             && !entry.challenge
         {
+            entry.project = self.project.clone();
             // A legacy server can only acknowledge an ordinary re-read, never clear a known human gate.
             entry.uncertain = false;
             entry.generation = self.generation;
         }
+        let cleared = tool == "fl_snapshot"
+            && !failed
+            && !entry.challenge
+            && !entry.uncertain
+            && entry.generation == self.generation;
         if entry.challenge || entry.uncertain || entry.generation != self.generation {
             if let Ok(value) = outcome {
                 let note = if entry.challenge { WAIT } else { VERIFY };
@@ -219,12 +322,30 @@ impl Ticket {
                 }
             }
         }
+        if cleared {
+            if let Some(pending) = store.get_mut(&(self.scope.clone(), String::new())) {
+                pending.uncertain = false;
+                pending.project.clone_from(&self.project);
+                pending.generation = self.generation;
+                pending.delivered = self.delivered.clone();
+            }
+        }
     }
 }
 impl Drop for Ticket {
     fn drop(&mut self) {
         if self.done {
             return;
+        }
+        if self.implicit {
+            let mut store = self.journal.lock();
+            let key = (self.scope.clone(), String::new());
+            if !self.has_actions {
+                store.remove(&key);
+            } else if let Some(entry) = store.get_mut(&key) {
+                entry.busy = false;
+                entry.uncertain = true;
+            }
         }
         if let Some(tab) = &self.tab {
             if let Some(entry) = self
@@ -257,6 +378,54 @@ mod tests {
         )
     }
     #[test]
+    fn lost_snapshot_and_anonymous_write_require_a_delivered_read() {
+        let j = Journal::default();
+        let open = |args: &Value| j.start("a".into(), "a".into(), "fl_open", args, 1);
+        open(&json!({"close":true}))
+            .unwrap()
+            .finish("fl_open", &mut signal("captcha", 'a'));
+        assert!(j.lock().is_empty());
+        let ticket = open(&json!({"actions":[{}],"snapshot":false})).unwrap();
+        drop(ticket.receipt());
+        ticket.finish("fl_open", &mut Ok(json!({})));
+        assert_eq!(open(&json!({})).err(), Some(VERIFY));
+        let snapshot = start(&j, "a", "fl_snapshot", 1).unwrap();
+        drop(snapshot.receipt());
+        snapshot.finish("fl_snapshot", &mut signal("clear", 'a'));
+        assert_eq!(start(&j, "a", "fl_act", 1).err(), Some(VERIFY));
+        let again = start(&j, "a", "fl_snapshot", 1).unwrap();
+        let mut receipt = again.receipt().unwrap();
+        again.finish("fl_snapshot", &mut signal("clear", 'a'));
+        assert_eq!(start(&j, "a", "fl_act", 1).err(), Some(VERIFY));
+        receipt.delivered();
+        assert!(open(&json!({})).is_ok());
+    }
+    #[test]
+    fn caller_dropped_before_late_success_still_needs_verification() {
+        let j = Journal::default();
+        let ticket = start(&j, "a", "fl_act", 1).unwrap();
+        let receipt = ticket.receipt().unwrap();
+        drop(receipt);
+        ticket.finish("fl_act", &mut signal("clear", 'a'));
+        assert_eq!(start(&j, "a", "fl_act", 1).err(), Some(VERIFY));
+        assert!(j
+            .start("a".into(), "a".into(), "fl_open", &json!({}), 1)
+            .is_err());
+        start(&j, "a", "fl_snapshot", 1)
+            .unwrap()
+            .finish("fl_snapshot", &mut signal("clear", 'a'));
+        let opening = j
+            .start("a".into(), "a".into(), "fl_open", &json!({}), 1)
+            .unwrap();
+        assert!(start(&j, "a", "fl_act", 1).is_err());
+        drop(opening);
+        let active = start(&j, "a", "fl_act", 1).unwrap();
+        assert!(j
+            .start("a".into(), "a".into(), "fl_open", &json!({}), 1)
+            .is_err());
+        drop(active);
+    }
+    #[test]
     fn human_gate_is_scoped_and_only_a_fresh_snapshot_can_clear_it() {
         let j = Journal::default();
         let mut reply = signal("captcha", 'a');
@@ -264,6 +433,14 @@ mod tests {
             .unwrap()
             .finish("fl_open", &mut reply);
         assert!(reply.unwrap().to_string().contains("focus: requested"));
+        start(&j, "a", "fl_snapshot", 1)
+            .unwrap()
+            .finish("fl_snapshot", &mut signal("unknown", 'a'));
+        assert_eq!(
+            j.start("a".into(), "a".into(), "fl_open", &json!({}), 1)
+                .err(),
+            Some(WAIT)
+        );
         assert_eq!(start(&j, "a", "fl_act", 1).err(), Some(WAIT));
         start(&j, "b", "fl_act", 1)
             .unwrap()

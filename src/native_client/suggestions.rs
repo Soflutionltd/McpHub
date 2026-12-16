@@ -30,7 +30,7 @@ pub fn unsafe_batch(calls: &[Value]) -> Option<&'static str> {
         else {
             continue;
         };
-        if server.eq_ignore_ascii_case("rocketwright") {
+        if super::projects::server_key(&server) == "rocketwright" {
             if let Some(tab) = call["arguments"]["tab"].as_str() {
                 if !tabs.insert(tab) {
                     return Some("One operation per tab in a parallel batch. Group known safe steps in one fl_act and use its final snapshot. Stop before a decision or submission. No calls were sent.");
@@ -44,7 +44,7 @@ pub fn unsafe_batch(calls: &[Value]) -> Option<&'static str> {
 #[test]
 fn navigation_preflight_checks_every_call_before_dispatch() {
     let mut calls = [
-        json!({"id":"a","tool":"rocketwright.fl_act","arguments":{"tab":"t1"}}),
+        json!({"id":"a","tool":"rocket-wright.fl_act","arguments":{"tab":"t1"}}),
         json!({"id":"b","server":"Rocketwright","tool":"fl_snapshot","arguments":{"tab":"t1"}}),
     ];
     assert!(unsafe_batch(&calls).is_some());

@@ -1949,7 +1949,7 @@ impl ChildManager {
             params["_meta"] = meta;
         }
         if !remote
-            && base_server(server_name).eq_ignore_ascii_case("rocketwright")
+            && pin_key(server_name).eq_ignore_ascii_case("rocketwright")
             && call_session().is_some()
         {
             params["_meta"][crate::navigation::META] = serde_json::json!(1);

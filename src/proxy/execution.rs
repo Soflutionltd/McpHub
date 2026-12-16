@@ -54,13 +54,13 @@ impl ProxyServer {
         let name = tool.clone();
         let manager = self.child_manager.clone();
         let tracked = if server.eq_ignore_ascii_case("rocketwright") {
-            if let (Some(t), Some(owner)) =
-                (crate::call_trace::current(), crate::child::call_session())
-            {
+            if let Some(owner) = crate::child::call_session() {
+                // Ownership follows the browser conversation even if the project changes.
+                let scope = serde_json::json!([base.tenant, owner.id]).to_string();
                 let generation = manager.generation(&key).await;
                 match self
                     .navigation
-                    .start(t.session, owner.id, &tool, &arguments, generation)
+                    .start(scope, owner.id, &tool, &arguments, generation)
                 {
                     Ok(ticket) => Some(ticket),
                     Err(reason) => {
@@ -79,6 +79,9 @@ impl ProxyServer {
         } else {
             None
         };
+        let mut receipt = tracked
+            .as_ref()
+            .and_then(crate::navigation::Ticket::receipt);
         // Register synchronously and hand ownership directly to execute's
         // detached task. Dropping the first request cannot cancel the exchange.
         let reader = self
@@ -141,6 +144,11 @@ impl ProxyServer {
         })
         .await;
 
+        if matches!(&delivery, Delivery::Ready(_)) {
+            if let Some(receipt) = receipt.as_mut() {
+                receipt.delivered();
+            }
+        }
         match delivery {
             Delivery::Ready(joined) => ToolReply::Complete(joined_result(joined, &server, &tool)),
             Delivery::Deferred(pending) => {
