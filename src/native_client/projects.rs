@@ -537,6 +537,75 @@ impl ProjectsState {
         allowed && self.owner_allows(server, working_dir, process_cwd)
     }
 
+    // A fleet may register new services without enumerating their names. Resolve the real
+    // directory again so symlinks and more specific, nested projects keep their boundaries.
+    fn check_fleet_registration(
+        &self,
+        project: &str,
+        args: &Value,
+        registry: &Path,
+    ) -> Result<(), String> {
+        let field = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty() && value.trim() == *value)
+                .ok_or_else(|| format!("Cloudflare registration requires {key}."))
+        };
+        let name = field("name")?;
+        let target = field("cf_project_name")?;
+        let directory = |raw: &str| {
+            let path = Path::new(raw);
+            if path.is_absolute() && path.is_dir() {
+                return path.canonicalize().map_err(|e| e.to_string());
+            }
+            Err("Cloudflare registration requires an existing absolute directory.".to_string())
+        };
+        let cwd = directory(field("cwd")?)?;
+        let real = cwd.to_str().ok_or("Expected a UTF-8 project directory.")?;
+        if self
+            .resolve_project(None, Some(real), "")?
+            .map(|(key, _)| key)
+            != Some(project)
+        {
+            return Err(format!(
+                "Cloudflare registration outside project {project} refused."
+            ));
+        }
+        let bytes = match std::fs::read(registry) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("Cannot check Cloudflare registry: {e}")),
+        };
+        let registry: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let entries = registry
+            .get("projects")
+            .and_then(Value::as_object)
+            .ok_or("Invalid Cloudflare project registry.")?;
+        for (key, entry) in entries {
+            let destination = entry.get("cf_project_name").and_then(Value::as_str);
+            if !key.eq_ignore_ascii_case(name)
+                && !destination.is_some_and(|value| value.eq_ignore_ascii_case(target))
+            {
+                continue;
+            }
+            if key != name
+                || destination != Some(target)
+                || entry.get("tenant").is_some_and(|v| !v.is_null())
+                || entry
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .and_then(|raw| directory(raw).ok())
+                    .as_ref()
+                    != Some(&cwd)
+                || entry.get("type") != args.get("type")
+                || args.get("account_id") != entry.get("account_id")
+            {
+                return Err("Cloudflare registration conflicts with an existing project.".into());
+            }
+        }
+        Ok(())
+    }
+
     pub fn enforce_project_policy(
         &self,
         project: Option<(&str, &ProjectConfig)>,
@@ -554,6 +623,16 @@ impl ProjectsState {
             return Err(format!(
                 "Server \"{server}\" is not allowed for project \"{project_name}\"."
             ));
+        }
+        // The daemon passes null only to recheck access to an existing job by digest.
+        if !args.is_null()
+            && workspace_registration(&cfg.raw)
+            && server_key(server) == "cforchestrator"
+            && server_key(tool) == "addproject"
+        {
+            let registry = crate::tenant::cf_orchestrator_path()
+                .ok_or("Cannot locate Cloudflare project registry.")?;
+            self.check_fleet_registration(project_name, args, &registry)?;
         }
         if let Some(server_pins) = cfg.pins_by_server.get(&server_key(server)) {
             let tool_k = server_key(tool);
@@ -846,6 +925,12 @@ fn string_array(value: Option<&Value>) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn workspace_registration(entry: &Value) -> bool {
+    entry.get("cloudflareRegistration").and_then(Value::as_str) == Some("workspace")
+        && entry.get("tenant").is_none_or(Value::is_null)
+        && entry.pointer("/aliases/cloudflareProject").is_none()
+}
+
 fn build_project_pins(
     projects_path: &Path,
     project_name: &str,
@@ -941,6 +1026,10 @@ fn build_project_pins(
 
     let aliases = entry.get("aliases").and_then(Value::as_object);
     for spec in ALIAS_PINS {
+        if spec.alias == "cloudflareProject" && workspace_registration(entry) {
+            // Explicit pinnedArgs were installed above and still apply.
+            continue;
+        }
         let val = aliases.and_then(|a| a.get(spec.alias)).cloned();
         let is_truthy = val.as_ref().is_some_and(|v| match v {
             Value::Null => false,
@@ -1366,6 +1455,115 @@ mod tests {
             state.missing_pinned_args(resolved, "cf-orchestrator", "add_project", &Map::new());
         assert!(missing.is_empty());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn fleet_registration_checks_workspace_and_existing_destinations() {
+        let root = std::env::temp_dir().join(format!("mcphub-fleet-{}", std::process::id()));
+        let workspace = root.join("fleet");
+        let nested = workspace.join("other");
+        std::fs::create_dir_all(&nested).unwrap();
+        let projects = root.join("projects.json");
+        std::fs::write(
+            &projects,
+            json!({"projects":{
+                "fleet":{"cloudflareRegistration":"workspace", "workspaces":[workspace],
+                    "allowedServers":["cf-orchestrator"]},
+                "other":{"workspaces":[nested], "allowedServers":["cf-orchestrator"]}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let mut state =
+            ProjectsState::new(projects, root.join("config.json"), root.join("tenants"));
+        state.refresh().unwrap();
+        let fleet = state.resolve_project(None, workspace.to_str(), "").unwrap();
+        let other = state.resolve_project(None, nested.to_str(), "").unwrap();
+        let registry = root.join("registry.json");
+        let args =
+            json!({"name":"alpha","cf_project_name":"alpha-web","type":"workers","cwd":workspace});
+        let check = |params: &Value| state.check_fleet_registration("fleet", params, &registry);
+        let write_registry = |entry| {
+            std::fs::write(&registry, json!({"projects":{"alpha":entry}}).to_string()).unwrap()
+        };
+        write_registry(args.clone());
+        assert!(check(&args).is_ok());
+        assert!(state
+            .enforce_project_policy(
+                fleet,
+                "cf-orchestrator",
+                "add_project",
+                &Value::Null,
+                workspace.to_str(),
+                ""
+            )
+            .is_ok());
+        let mut fresh = args.clone();
+        fresh["name"] = json!("future");
+        fresh["cf_project_name"] = json!("future-pages");
+        assert!(check(&fresh).is_ok());
+        for (key, value) in [
+            ("name", json!("alpha")),
+            ("cf_project_name", json!("alpha-web")),
+            ("cwd", json!(nested)),
+            ("cwd", json!(root)),
+            ("cwd", json!(".")),
+        ] {
+            let mut conflict = fresh.clone();
+            conflict[key] = value;
+            assert!(check(&conflict).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let link = workspace.join("link");
+            std::os::unix::fs::symlink(&root, &link).unwrap();
+            let mut escaped = fresh.clone();
+            escaped["cwd"] = json!(link);
+            assert!(check(&escaped).is_err());
+        }
+        let mut scoped = args.clone();
+        scoped["account_id"] = json!("existing");
+        write_registry(scoped.clone());
+        assert!(check(&args).is_err());
+        assert!(check(&scoped).is_ok());
+        let mut client = args.clone();
+        client["tenant"] = json!("isolated");
+        write_registry(client);
+        assert!(check(&args).is_err());
+        std::fs::write(&registry, "invalid").unwrap();
+        assert!(check(&fresh).is_err());
+        let policy = state
+            .run_policy_for(fleet, workspace.to_str(), "", true)
+            .unwrap();
+        assert!(policy.pointer("/refused_args/cf-orchestrator").is_none());
+        assert!(policy.pointer("/pinned_args/cf-orchestrator").is_none());
+        assert!(state
+            .enforce_project_policy(
+                other,
+                "cf-orchestrator",
+                "add_project",
+                &fresh,
+                nested.to_str(),
+                ""
+            )
+            .is_err());
+        assert!(state
+            .enforce_project_policy(
+                fleet,
+                "CF_Orchestrator",
+                "add-project",
+                &json!({}),
+                workspace.to_str(),
+                ""
+            )
+            .is_err());
+        assert!(!workspace_registration(
+            &json!({"cloudflareRegistration":"workspace","tenant":"isolated"})
+        ));
+        assert!(!workspace_registration(
+            &json!({"cloudflareRegistration":"workspace","aliases":{"cloudflareProject":"one"}})
+        ));
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
