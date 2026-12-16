@@ -2965,6 +2965,11 @@ fn relancer_le_demenagement_ne_refait_que_le_recablage() {
     // dans la souche (le Finder y laisse un .DS_Store) ne la fait pas prendre pour un dossier
     // à déménager.
     home.write(".MemoryPilot/agents/.DS_Store", "finder");
+    // Use a distinct second even on very fast machines.
+    home.write(
+        ".McpHub/agents-state/state/agent-health.json",
+        r#"{"last_success":1,"last_attempt":1}"#,
+    );
     let done = snapshot(&home);
     let calls = claude_calls(&home).len();
     let out = home.stdout(&["agents", "move"]);

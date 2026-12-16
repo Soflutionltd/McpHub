@@ -3365,7 +3365,9 @@ pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
         for line in &outcome.errors {
             sync_log(&format!("sync error: move: {}", line));
         }
-        let synced = sync_now();
+        // Moving an existing installation rewires its files. It is not a
+        // new scheduled delivery and must leave the sync timestamps intact.
+        let synced = sync_pass(&mut None);
         outcome.catalog_updated = synced.catalog_updated;
         outcome.done.extend(synced.done);
         outcome.skipped.extend(synced.skipped);
