@@ -2965,6 +2965,11 @@ fn relancer_le_demenagement_ne_refait_que_le_recablage() {
     // dans la souche (le Finder y laisse un .DS_Store) ne la fait pas prendre pour un dossier
     // à déménager.
     home.write(".MemoryPilot/agents/.DS_Store", "finder");
+    // Use a distinct second even on very fast machines.
+    home.write(
+        ".McpHub/agents-state/state/agent-health.json",
+        r#"{"last_success":1,"last_attempt":1}"#,
+    );
     let done = snapshot(&home);
     let calls = claude_calls(&home).len();
     let out = home.stdout(&["agents", "move"]);
@@ -4498,4 +4503,31 @@ fn le_cout_d_un_dossier_vide_ne_compte_rien() {
     assert!(text.contains("Rules: no rules/AGENTS.md"), "{}", text);
     assert!(text.contains("Findings: none"), "{}", text);
     assert!(!home.p("agents").exists(), "la lecture ne crée rien");
+}
+
+#[test]
+fn sync_discovers_versioned_cli_without_shell_startup() {
+    let home = Home::new("nvm-cli");
+    home.mkdirs(&[".claude", ".nvm/versions/node/v27.1.4/bin"]);
+    home.run(&["agents", "setup", "--tools", "claude"]);
+    home.write(
+        ".McpHub/agents/plugins/kit/.claude-plugin/plugin.json",
+        r#"{"name":"kit"}"#,
+    );
+    fake_claude(&home);
+    std::fs::rename(
+        home.p("bin/claude"),
+        home.p(".nvm/versions/node/v27.1.4/bin/claude"),
+    )
+    .unwrap();
+    home.write(".zshrc", "touch \"$HOME/profile-executed\"");
+    home.run(&["agents", "sync"]);
+    assert!(!home.p("profile-executed").exists());
+    assert_eq!(
+        claude_calls(&home).last().unwrap(),
+        "plugin install kit@memorypilot --scope user"
+    );
+    let health: serde_json::Value =
+        serde_json::from_str(&home.read(".McpHub/agents-state/state/agent-health.json")).unwrap();
+    assert!(health["last_success"].is_number());
 }

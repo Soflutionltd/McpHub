@@ -325,6 +325,7 @@ struct Manifest {
 
 #[derive(Default)]
 struct Report {
+    skipped_owners: std::collections::BTreeMap<usize, String>,
     done: Vec<String>,
     skipped: Vec<String>,
     errors: Vec<String>,
@@ -2448,8 +2449,13 @@ impl Ctx<'_> {
         }
         for want in wanted {
             let previous = old.iter().find(|e| same_slot(e, &want));
+            let before = self.report.skipped.len();
+            let owner = want.tool().to_owned();
             if let Some(entry) = self.ensure(want, previous) {
                 kept.push(entry);
+            }
+            for index in before..self.report.skipped.len() {
+                self.report.skipped_owners.insert(index, owner.clone());
             }
         }
         if old.iter().any(|e| matches!(e, Entry::ClaudePlugin { .. })) {
@@ -2992,7 +2998,240 @@ pub fn sync_agents() {
 
 /// La synchronisation de `sync_agents`, avec ce qu'elle a fait : mêmes écritures, mêmes
 /// lignes au journal.
+fn health_path() -> Option<PathBuf> {
+    layout::path(layout::Area::State, "agent-health.json")
+}
+
+pub fn sync_health() -> Value {
+    let Some(path) = health_path() else {
+        return Value::Null;
+    };
+    match std::fs::read(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Value::Null,
+        Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({"unavailable":true})),
+        Err(_) => json!({"unavailable":true}),
+    }
+}
+
+// Report only what the synchronizer can prove. Never persist process output,
+// credentials or paths from another agent's untrusted error messages.
+fn next_health(
+    previous: &Value,
+    report: &SyncOutcome,
+    now: u64,
+    changed: bool,
+    connected: &[String],
+    owners: &std::collections::BTreeMap<usize, String>,
+) -> Value {
+    let mut conflicts = report
+        .skipped
+        .iter()
+        .filter_map(|line| line.strip_suffix(" (name already taken)"))
+        .filter_map(|path| Path::new(path).file_name()?.to_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    conflicts.sort();
+    conflicts.dedup();
+    let mut blocked = report.skipped.len();
+    if !changed {
+        if let Some(paths) = previous["conflicts"].as_array() {
+            conflicts = paths
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+        }
+        blocked = previous["skipped"].as_u64().unwrap_or_default() as usize;
+    }
+    let errors = report
+        .errors
+        .iter()
+        .map(|message| {
+            if message.contains("claude command not found") {
+                "Claude Code executable not found"
+            } else if message.starts_with("claude ") {
+                "Claude Code plugin synchronization failed"
+            } else if message.starts_with("catalog:") {
+                "Agent catalog update failed"
+            } else {
+                "Synchronization failed"
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut state = json!({"last_attempt":now,"last_success":previous["last_success"],"conflicts":conflicts,
+        "errors":errors,"skipped":blocked,"agents":{}});
+    if report.errors.is_empty() && blocked == 0 {
+        state["last_success"] = json!(now);
+    }
+    for id in connected {
+        // Use the writer's logical owner even with a custom agent directory.
+        let reads_claude = id == "claude" || (id == "cursor" && !shared_skills_needed(connected));
+        let local = report
+            .skipped
+            .iter()
+            .enumerate()
+            .filter(
+                |(index, line)| match owners.get(index).map(String::as_str) {
+                    Some(SHARED_SKILLS) => !reads_claude,
+                    Some("claude") if line.contains("/skills/") => reads_claude,
+                    Some(owner) => owner == id,
+                    None => line.contains(&format!(".{id}/")),
+                },
+            )
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>();
+        let mut names = local
+            .iter()
+            .filter_map(|line| line.strip_suffix(" (name already taken)"))
+            .filter_map(|path| Path::new(path).file_name()?.to_str())
+            .collect::<Vec<_>>();
+        names.sort_unstable();
+        names.dedup();
+        let names = if changed {
+            json!(names)
+        } else {
+            previous["agents"][id]["conflicts"].clone()
+        };
+        let specific = report.errors.iter().all(|line| line.starts_with("claude "));
+        let failed = !report.errors.is_empty() && (id == "claude" || !specific);
+        let mut skipped = local.len();
+        if !changed && blocked > 0 {
+            skipped = previous["agents"][id]["skipped"]
+                .as_u64()
+                .unwrap_or_default() as usize;
+        }
+        let success = !failed && skipped == 0;
+        state["agents"][id] = json!({
+            "last_success":if success{json!(now)}else{previous["agents"][id]["last_success"].clone()},
+            "conflicts":names, "skipped":skipped, "state":if failed{"error"}else if skipped>0{"conflict"}else{"synced"}
+        });
+    }
+    state
+}
+
+#[derive(Default)]
+struct DeliveryCheck {
+    changed: bool,
+    connected: Vec<String>,
+    owners: std::collections::BTreeMap<usize, String>,
+}
+
 pub fn sync_now() -> SyncOutcome {
+    let mut checked = DeliveryCheck::default();
+    let mut outcome = sync_pass(&mut checked);
+    if outcome.set_up {
+        let DeliveryCheck {
+            changed,
+            connected,
+            owners,
+        } = checked;
+        // A no-op is not a new successful delivery. Preserve the previous
+        // timestamp and the zero-write contract, including after a move.
+        let previous = sync_health();
+        let recovered = previous["errors"].as_array().is_some_and(|errors| {
+            !errors.is_empty()
+                && errors
+                    .iter()
+                    .all(|message| message == "Agent catalog update failed")
+        });
+        if !changed && !outcome.catalog_updated && outcome.errors.is_empty() && !recovered {
+            return outcome;
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let state = next_health(&previous, &outcome, now, changed, &connected, &owners);
+        let Some(path) = health_path() else {
+            outcome
+                .errors
+                .push("Missing synchronization state directory".into());
+            return outcome;
+        };
+        if let Err(error) = write_if_changed(&path, &state.to_string()) {
+            sync_log("sync error: could not record synchronization state");
+            outcome
+                .errors
+                .push(format!("Cannot record synchronization state: {error}"));
+        }
+    }
+    outcome
+}
+
+#[cfg(test)]
+mod health_tests {
+    use super::*;
+    #[test]
+    fn shared_names_are_only_reported_to_agents_that_read_the_shared_folder() {
+        let connected = vec!["claude".into(), "codex".into()];
+        let report = SyncOutcome {
+            skipped: vec![
+                "~/.agents/skills/a (name already taken)".into(),
+                "~/custom/skills/b (name already taken)".into(),
+            ],
+            ..Default::default()
+        };
+        let owners =
+            std::collections::BTreeMap::from([(0, SHARED_SKILLS.into()), (1, "claude".into())]);
+        let health = next_health(&Value::Null, &report, 12, true, &connected, &owners);
+        assert_eq!(health["agents"]["claude"]["conflicts"], json!(["b"]));
+        assert_eq!(health["agents"]["codex"]["conflicts"], json!(["a"]));
+        assert_eq!(health["agents"]["claude"]["skipped"], 1);
+    }
+
+    #[test]
+    fn failed_and_skipped_work_is_not_reported_as_success() {
+        let connected = vec!["claude".to_owned(), "codex".to_owned()];
+        let mut report = SyncOutcome::default();
+        let ok = next_health(
+            &Value::Null,
+            &report,
+            10,
+            true,
+            &connected,
+            &Default::default(),
+        );
+        report
+            .errors
+            .push("claude command not found (sample)".into());
+        report
+            .skipped
+            .push("~/.claude/skills/personal (name already taken)".into());
+        let failed = next_health(&ok, &report, 15, true, &connected, &Default::default());
+        assert_eq!(failed["last_success"], 10);
+        assert_eq!(failed["agents"]["claude"]["state"], "error");
+        assert_eq!(failed["agents"]["codex"]["last_success"], 15);
+        assert!(!failed.to_string().contains("sample"));
+        report.errors.clear();
+        let conflict = next_health(&failed, &report, 20, true, &connected, &Default::default());
+        assert_eq!(conflict["conflicts"], json!(["personal"]));
+        report.skipped.clear();
+        let unchanged = next_health(
+            &conflict,
+            &report,
+            25,
+            false,
+            &connected,
+            &Default::default(),
+        );
+        assert_eq!(unchanged["agents"]["claude"]["state"], "conflict");
+        assert_eq!(unchanged["last_success"], 10);
+        let repaired = next_health(
+            &unchanged,
+            &report,
+            30,
+            true,
+            &connected,
+            &Default::default(),
+        );
+        assert_eq!(repaired["last_success"], 30);
+        assert_eq!(repaired["agents"]["claude"]["state"], "synced");
+    }
+}
+
+fn sync_pass(checked: &mut DeliveryCheck) -> SyncOutcome {
     let mut outcome = SyncOutcome::default();
     let Some(paths) = Paths::from_env() else {
         outcome.errors.push("Cannot find home directory".into());
@@ -3019,6 +3258,7 @@ pub fn sync_now() -> SyncOutcome {
         }
     }
     let inputs = inputs_fingerprint(&paths, &manifest.tools);
+    checked.connected = manifest.tools.clone();
     if inputs == manifest.inputs
         && !enforced_drift(&paths, &manifest.tools)
         && !wiring_drift(&manifest.entries)
@@ -3030,6 +3270,7 @@ pub fn sync_now() -> SyncOutcome {
         dry_run: false,
         report: Report::default(),
     };
+    checked.changed = true;
     let entries = ctx.reconcile(&manifest.entries, &manifest.tools);
     // Après une erreur (une commande `claude plugin` en échec, un fichier verrouillé),
     // une empreinte vide fait réessayer la session suivante.
@@ -3061,6 +3302,7 @@ pub fn sync_now() -> SyncOutcome {
     for line in &ctx.report.errors {
         sync_log(&format!("sync error: {}", line));
     }
+    checked.owners = ctx.report.skipped_owners;
     outcome.done = ctx.report.done;
     outcome.skipped = ctx.report.skipped;
     outcome.errors.extend(ctx.report.errors);
@@ -3305,7 +3547,9 @@ pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
         for line in &outcome.errors {
             sync_log(&format!("sync error: move: {}", line));
         }
-        let synced = sync_now();
+        // Moving an existing installation rewires its files. It is not a
+        // new scheduled delivery and must leave the sync timestamps intact.
+        let synced = sync_pass(&mut DeliveryCheck::default());
         outcome.catalog_updated = synced.catalog_updated;
         outcome.done.extend(synced.done);
         outcome.skipped.extend(synced.skipped);
@@ -3966,6 +4210,38 @@ pub fn client_reads_skills_on_disk(client: &str) -> bool {
         .and_then(|paths| load_manifest(&paths).ok().flatten())
         .is_some_and(|manifest| manifest.tools.iter().any(|wired| wired == tool));
     wired && coverage::skills(tool, false).state != State::Unsupported
+}
+
+pub fn dashboard_error_category(line: &str) -> &'static str {
+    if line.contains("claude command not found") {
+        "Claude Code executable not found"
+    } else {
+        "Previous synchronization error"
+    }
+}
+
+/// Read only manifest and installation metadata for the landing page. In
+/// particular, do not traverse third-party content or calculate agent costs here.
+pub fn dashboard_summary() -> Result<Value, String> {
+    let paths = Paths::from_env().ok_or("Cannot find home directory")?;
+    let manifest = load_manifest(&paths).map_err(|_| "Cannot read the agent manifest")?;
+    let wired = manifest
+        .as_ref()
+        .map(|record| record.tools.as_slice())
+        .unwrap_or_default();
+    let health = sync_health();
+    let historic = if health.is_null() {
+        recent_errors(20)
+            .into_iter()
+            .map(|line| dashboard_error_category(&line))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let tools=TOOLS.iter().map(|(id,name)|json!({
+        "id":id,"name":name,"wired":wired.iter().any(|key|key==id),"detected":detected(&paths,id)
+    })).collect::<Vec<_>>();
+    Ok(json!({"tools":tools,"sync_health":health,"sync_errors":historic}))
 }
 
 /// Tous les outils connus : branchés (lus dans le manifeste) ou non, détectés ou non, avec

@@ -497,6 +497,7 @@ pub fn status() -> Result<Value, String> {
         "last_report": report,
         "third_party": third_party(&agents, &auto_update::settings()),
         "sync_errors": sync::recent_errors(SYNC_ERRORS_SHOWN),
+        "sync_health": sync::sync_health(),
         "enforced": enforced_value()?,
         "cost": cost::value(&agents, dirs::home_dir().as_deref()),
         "external_subagents": dirs::home_dir()

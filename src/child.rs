@@ -1233,11 +1233,13 @@ const STOP_DRAIN_MAX: Duration = Duration::from_secs(15);
 /// Erreur de démarrage qui ne disparaît pas en réessayant : authentification refusée ou à
 /// refaire, programme introuvable ou non exécutable. Tout le reste (connexion coupée, délai
 /// dépassé, serveur occupé) peut passer au second essai et reste réessayé.
-pub fn is_permanent_start_error(error: &str) -> bool {
+pub fn requires_intervention(error: &str) -> bool {
     let e = error.to_lowercase();
     // « jeton refuse (503 ...) » ou (429) est un incident du serveur d'autorisation, passager :
     // seuls les refus du jeton lui-même (400, 401, invalid_grant) sont définitifs.
-    const AUTH: [&str; 9] = [
+    const AUTH: [&str; 11] = [
+        "refuse l'authentification",
+        "site_grant_or_subscription_required",
         "authentification refusee (401)",
         "(deja refuse :",
         "jeton refuse (400",
@@ -1249,6 +1251,11 @@ pub fn is_permanent_start_error(error: &str) -> bool {
         "api key is missing",
     ];
     AUTH.iter().any(|needle| e.contains(needle))
+}
+
+pub fn is_permanent_start_error(error: &str) -> bool {
+    let e = error.to_lowercase();
+    requires_intervention(error)
         // Avec la parenthèse : « os error 2 » est aussi le début de 23, 24 (trop de fichiers
         // ouverts) et 28 (disque plein), qui passent d'eux-mêmes.
         || (e.contains("failed to spawn")
@@ -1609,7 +1616,12 @@ impl ChildManager {
             return Ok(pool);
         }
         if let Some((at, error)) = last_failure.as_ref() {
-            if at.elapsed() < START_FAILURE_MEMORY {
+            let cooldown = if requires_intervention(error) {
+                Duration::from_secs(300)
+            } else {
+                START_FAILURE_MEMORY
+            };
+            if at.elapsed() < cooldown {
                 return Err(error.clone());
             }
         }
@@ -2088,6 +2100,11 @@ impl ChildManager {
             .iter()
             .map(|(name, pool)| (name.clone(), pool.process_groups().collect()))
             .collect()
+    }
+
+    pub async fn clear_start_failure(&self, name: &str) {
+        let gate = self.start_gate(name).await;
+        gate.lock().await.take();
     }
 
     pub async fn is_running(&self, name: &str) -> bool {
@@ -3023,7 +3040,9 @@ done
     #[test]
     fn erreurs_definitives_reconnues() {
         for e in [
-            "aqara : authentification refusee (401). Verifier le jeton dans headers.",
+            "example : authentification refusee (401). Verifier le jeton dans headers.",
+            "example (OAuth) refuse l'authentification : renouveler",
+            "HTTP 403 SITE_GRANT_OR_SUBSCRIPTION_REQUIRED",
             r#"jeton refuse (400 Bad Request) : {"error":"invalid_grant","error_description":"refresh token expired"}"#,
             "docix : connexion requise. Lancer : McpHub oauth login docix",
             "jeton refuse (deja refuse : unauthorized_client) : connexion a refaire, McpHub oauth login pay",

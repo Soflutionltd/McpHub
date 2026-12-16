@@ -81,7 +81,7 @@ impl ChildManager {
     }
 
     pub async fn update_configs(&self, mut next: HashMap<String, ServerConfig>) {
-        let changed = {
+        let (changed, expired) = {
             let mut current = self.configs.lock().await;
             // Keep a project instance only when the base configuration still exists.
             for key in current.keys().filter(|n| is_root_instance(n)) {
@@ -91,7 +91,9 @@ impl ChildManager {
             }
             let pools = self.pools.lock().await;
             let mut changes = Vec::new();
+            let mut expired = Vec::new();
             for (name, old) in current.iter().filter(|(k, v)| next.get(*k) != Some(*v)) {
+                expired.push(name.clone());
                 if let Some(pool) = pools.get(name) {
                     if !next.get(name).is_some_and(|new| still_authorized(old, new)) {
                         pool.revoked.store(true, Ordering::SeqCst);
@@ -100,8 +102,12 @@ impl ChildManager {
                 }
             }
             *current = next;
-            changes
+            (changes, expired)
         };
+        // A new credential or a replacement configuration can immediately recover a failed start.
+        for name in expired {
+            self.clear_start_failure(&name).await;
+        }
         if !changed.is_empty() {
             self.bump_epoch();
         }
