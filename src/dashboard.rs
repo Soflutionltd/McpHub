@@ -1043,7 +1043,11 @@ fn from_dashboard_page(req: &HttpRequest) -> bool {
 
 /// Qualité des appels (onglet Statistiques, Mesures) depuis `since` (`YYYY-MM-DD`, inclus),
 /// ou depuis le début du journal d'audit.
-async fn handle_get_quality(proxy: Option<Arc<ProxyServer>>, since: Option<String>, conversation: Option<String>) -> Vec<u8> {
+async fn handle_get_quality(
+    proxy: Option<Arc<ProxyServer>>,
+    since: Option<String>,
+    conversation: Option<String>,
+) -> Vec<u8> {
     if let Some(day) = &since {
         if !crate::stats::is_day(day) {
             return json_err(400, "since must be a day written YYYY-MM-DD");
