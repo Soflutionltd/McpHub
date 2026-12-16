@@ -763,6 +763,11 @@ impl ProxyServer {
         self.child_manager.process_groups().await
     }
 
+    pub async fn recheck_authorized_server(&self, server: &str) -> bool {
+        self.child_manager.clear_start_failure(server).await;
+        self.index_now(server).await.is_ok()
+    }
+
     /// Instance de tenant en cours d'exécution (tableau de bord).
     pub async fn instance_running(&self, instance: &str) -> bool {
         self.child_manager.is_running(instance).await
@@ -3208,15 +3213,13 @@ impl ProxyServer {
                 tokio::spawn(async move {
                     match started.done.await {
                         Ok(()) => {
-                            if let Err(e) = index_server(&manager, &engine, &srv).await {
-                                eprintln!(
-                                    "[McpHub][CATALOG] {} connecte, outils pas encore lus : {}",
-                                    srv, e
-                                );
+                            manager.clear_start_failure(&srv).await;
+                            if index_server(&manager, &engine, &srv).await.is_err() {
+                                eprintln!("[McpHub][CATALOG] {}: authorized, indexing failed", srv);
                             }
                         }
-                        Err(e) => {
-                            eprintln!("[McpHub][CATALOG] {} : connexion non terminee : {}", srv, e)
+                        Err(_) => {
+                            eprintln!("[McpHub][CATALOG] {}: sign-in incomplete", srv)
                         }
                     }
                 });

@@ -481,7 +481,36 @@ fn requested_profile(full_path: &str) -> Result<Option<String>, Vec<u8>> {
 
 // ─── API Handlers ────────────────────────────────────────────
 
-fn handle_get_servers() -> Vec<u8> {
+#[derive(Default)]
+struct LoginAttempts {
+    next: u64,
+    states: std::collections::HashMap<String, (u64, &'static str)>,
+}
+
+impl LoginAttempts {
+    fn begin(&mut self, server: &str) -> u64 {
+        self.next += 1;
+        self.states.insert(server.into(), (self.next, "pending"));
+        self.next
+    }
+    fn finish(&mut self, server: &str, id: u64, outcome: &'static str) {
+        if let Some((current, state)) = self.states.get_mut(server) {
+            if *current == id {
+                *state = outcome;
+            }
+        }
+    }
+}
+
+fn login_attempts() -> std::sync::MutexGuard<'static, LoginAttempts> {
+    static ATTEMPTS: std::sync::LazyLock<std::sync::Mutex<LoginAttempts>> =
+        std::sync::LazyLock::new(Default::default);
+    ATTEMPTS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+async fn handle_get_servers(proxy: Option<Arc<ProxyServer>>) -> Vec<u8> {
     let config = match read_config() {
         Ok(c) => c,
         Err(resp) => return resp,
@@ -513,8 +542,14 @@ fn handle_get_servers() -> Vec<u8> {
             .map(String::as_str)
             .unwrap_or("");
 
+        let running = match &proxy {
+            Some(hub) => Some(hub.instance_running(name).await),
+            None => None,
+        };
+        let attempt = login_attempts().states.get(name).copied();
         result.push(json!({
             "name": name,
+            "running": running,
             "command": srv.get("command").and_then(|v| v.as_str()).unwrap_or(""),
             "args": srv.get("args").unwrap_or(&json!([])),
             "env": srv.get("env").unwrap_or(&json!({})),
@@ -524,10 +559,12 @@ fn handle_get_servers() -> Vec<u8> {
             "url": srv.get("url").and_then(|v| v.as_str()).unwrap_or(""),
             "toolNames": tools,
             "status": if cached.is_some() { "cached" } else if !error_msg.is_empty() { "error" } else { "uncached" },
-            "error": error_msg,
+            "error": crate::redaction::redact_text(error_msg),
             "oauth": {
+                "attempt": attempt.map(|pair|pair.0),
+                "outcome": attempt.map(|pair|pair.1),
                 "capable": is_oauth_server(srv),
-                "connected": stored.contains(&crate::oauth::vault_name(name)),
+                "connected": stored.contains(&crate::oauth::vault_name(name)) && !crate::child::requires_intervention(error_msg),
             },
             "keys": crate::tenant::referenced_vars(srv)
                 .into_iter()
@@ -549,6 +586,8 @@ fn handle_get_servers() -> Vec<u8> {
 
     json_ok(json!({
         "servers": result,
+        "version": env!("CARGO_PKG_VERSION"),
+        "daemon": proxy.is_some(),
         "settings": config.get("settings").unwrap_or(&json!({})),
         "totalTools": total_tools,
         "cacheExists": cache.is_some(),
@@ -2852,15 +2891,20 @@ async fn route(
                         // agent peut l'ouvrir dans un autre navigateur ou un onglet précis.
                         Some(url) => match crate::oauth::start_login(&server, &url, None).await {
                             Ok(started) => {
+                                let attempt = login_attempts().begin(&server);
                                 let body = serde_json::json!({
                                     "ok": true,
+                                    "attempt": attempt,
                                     "url": started.auth_url,
                                     "openedIn": started.opened_in,
                                 });
                                 tokio::spawn(async move {
-                                    if let Err(e) = started.done.await {
-                                        eprintln!("[McpHub][OAUTH] {} : echec de connexion : {}", server, e);
-                                    }
+                                    let outcome = if started.done.await.is_err() {
+                                        "failed"
+                                    } else if let Some(hub) = proxy {
+                                        if hub.recheck_authorized_server(&server).await { "verified" } else { "authorized" }
+                                    } else { "authorized" };
+                                    login_attempts().finish(&server, attempt, outcome);
                                 });
                                 http_response(202, "Accepted", "application/json", &body.to_string())
                             }
@@ -3077,7 +3121,7 @@ async fn route(
             Ok(removed) => json_ok(json!({"ok": true, "removed": removed})),
             Err(e) => json_err(400, &e),
         },
-        ("GET", "/api/servers") => handle_get_servers(),
+        ("GET", "/api/servers") => handle_get_servers(proxy).await,
         ("POST", "/api/servers") => handle_add_server(&req.body),
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
@@ -3696,6 +3740,17 @@ const OAUTH_CALLBACK_HTML: &str = include_str!("../static/oauth-callback.html");
 #[cfg(test)]
 mod oauth_page_tests {
     use super::*;
+
+    #[test]
+    fn previous_login_cannot_confirm_a_later_attempt() {
+        let mut attempts = LoginAttempts::default();
+        let first = attempts.begin("example");
+        let next = attempts.begin("example");
+        attempts.finish("example", first, "verified");
+        assert_eq!(attempts.states["example"], (next, "pending"));
+        attempts.finish("example", next, "failed");
+        assert_eq!(attempts.states["example"], (next, "failed"));
+    }
 
     #[test]
     fn french_only_when_first_language_is_french() {

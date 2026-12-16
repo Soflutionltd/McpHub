@@ -29,6 +29,62 @@ struct Sandbox {
     sync_every: Option<u64>,
 }
 
+#[test]
+fn executable_routes_require_a_page_and_only_run_a_known_version_command() {
+    let mut sandbox = Sandbox::new("executables");
+    let file = "home/.nvm/versions/node/v22.5.0/bin/claude";
+    sandbox.executable(
+        file,
+        r#"#!/bin/sh
+test "$#" = 1 && test "$1" = "--version" || exit 1
+echo '1.2.3 (Test only)'
+"#,
+    );
+    sandbox.serve();
+    let route = "/api/agents/executables";
+    let check = "/api/agents/executables/test";
+    assert_eq!(sandbox.get(route).0, 403);
+    let (status, list) = sandbox.request("GET", route, Some(&sandbox.session), None);
+    assert_eq!(status, 200, "{}", list);
+    assert!(list["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["id"] == "claude"));
+    let trusted = sandbox.p(file);
+    let (status, saved) = sandbox.page("PUT", route, json!({"id":"claude","path":trusted}));
+    assert_eq!(status, 200, "{}", saved);
+    let (status, reply) = sandbox.page("POST", check, json!({"id":"claude"}));
+    assert_eq!(status, 200, "{}", reply);
+    assert_eq!(reply["version"], "1.2.3");
+    assert_eq!(reply["resolved"], json!(trusted));
+    assert!(!reply.to_string().contains("Test only"));
+    assert_ne!(
+        sandbox
+            .page("PUT", route, json!({"id":"claude","path":"/bin/sh"}))
+            .0,
+        200
+    );
+    assert_ne!(sandbox.page("POST", check, json!({"id":"unknown"})).0, 200);
+    assert_ne!(
+        sandbox
+            .request("POST", check, Some(TOKEN), Some(&json!({"id":"claude"})))
+            .0,
+        200
+    );
+    let (status, auto) = sandbox.page("PUT", route, json!({"id":"claude","path":""}));
+    assert_eq!(status, 200, "{}", auto);
+    assert!(auto["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == "claude" && row["manual"].is_null()));
+    let (status, info) = sandbox.get("/api/servers");
+    assert_eq!(status, 200);
+    assert_eq!(info["daemon"], true);
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+}
+
 impl Sandbox {
     fn new(tag: &str) -> Sandbox {
         let nanos = SystemTime::now()

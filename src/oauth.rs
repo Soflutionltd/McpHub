@@ -991,7 +991,7 @@ fn open_login_page(server: &str, auth_url: &str, browser: Option<&LoginBrowser>)
         eprintln!("[McpHub][OAUTH] {} : navigateur non ouvert : {}", server, e);
     }
     #[cfg(not(target_os = "macos"))]
-    eprintln!("[McpHub][OAUTH] Ouvrir : {}", auth_url);
+    let _ = auth_url; // Returned to the authenticated caller, never sent to stderr.
 }
 
 /// Connexion lancée : l'adresse de la page (pour l'ouvrir ailleurs si besoin) et l'attente du
