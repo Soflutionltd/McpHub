@@ -148,8 +148,77 @@ struct FailureGroup {
     example: String,
 }
 
+// Only accept fixed counters from traces. No arguments or diagnostics are exported here.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Sample {
+    session: String,
+    call_id: String,
+    parent_id: Option<String>,
+    elapsed_ms: u64,
+    started_ms: u64,
+    phases: BTreeMap<String, u64>,
+}
+pub fn valid_trace(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+#[derive(Default)]
+struct Conversation {
+    calls: BTreeMap<String, (Sample, bool, bool)>,
+}
+impl Conversation {
+    fn summary(&self, id: &str) -> Value {
+        let mut groups = BTreeMap::<&str, bool>::new();
+        let mut spans = Vec::new();
+        let mut samples = Vec::new();
+        let mut children = 0;
+        let mut phases = BTreeMap::<&str, u64>::new();
+        let parents = self
+            .calls
+            .values()
+            .filter_map(|(t, _, _)| t.parent_id.as_deref())
+            .collect::<std::collections::BTreeSet<_>>();
+        for (sample, ok, corrected) in self.calls.values() {
+            let group = sample.parent_id.as_deref().unwrap_or(&sample.call_id);
+            *groups.entry(group).or_insert(true) &= *ok && !*corrected;
+            children += usize::from(sample.parent_id.is_some());
+            if parents.contains(sample.call_id.as_str()) {
+                continue;
+            }
+            let elapsed = sample.elapsed_ms.min(86_400_000);
+            samples.push(elapsed);
+            spans.push((sample.started_ms, sample.started_ms.saturating_add(elapsed)));
+            for key in [
+                "queue_ms",
+                "policy_ms",
+                "startup_ms",
+                "exchange_ms",
+                "human_ms",
+                "prepare_ms",
+            ] {
+                *phases.entry(key).or_default() += sample
+                    .phases
+                    .get(key)
+                    .copied()
+                    .unwrap_or_default()
+                    .min(elapsed);
+            }
+        }
+        spans.sort_unstable();
+        let (mut end, mut covered) = (0, 0u64);
+        for (from, to) in spans {
+            covered = covered.saturating_add(to.saturating_sub(end.max(from)));
+            end = end.max(to);
+        }
+        json!({"id":id,"requests":groups.len(),"firstTry":groups.values().filter(|ok|**ok).count(),
+        "children":children,"durations":durations(samples),"coveredMs":covered,"phases":phases})
+    }
+}
+
 #[derive(Deserialize)]
 struct Line {
+    #[serde(default)]
+    trace: Option<Sample>,
     ts: String,
     #[serde(default)]
     server: String,
@@ -186,6 +255,7 @@ struct ToolCount {
 /// What the audit log holds from `since` (a `YYYY-MM-DD` day, included) on.
 #[derive(Default)]
 struct Audit {
+    conversations: BTreeMap<String, Conversation>,
     days: BTreeMap<String, Day>,
     tools: BTreeMap<String, ToolCount>,
     /// Keyed by server, kind and cause: the same cause can come back as two kinds (a failure
@@ -210,7 +280,7 @@ fn read_audit(hub_dir: &Path, since: Option<&str>) -> Audit {
     audit
 }
 
-fn add_line(audit: &mut Audit, line: Line, since: Option<&str>) {
+fn add_line(audit: &mut Audit, mut line: Line, since: Option<&str>) {
     let Some(day) = line.ts.get(..10).filter(|day| crate::stats::is_day(day)) else {
         return;
     };
@@ -222,6 +292,43 @@ fn add_line(audit: &mut Audit, line: Line, since: Option<&str>) {
     }
     if since.is_some_and(|since| day < since) {
         return;
+    }
+    if matches!(
+        line.status.as_str(),
+        "ok" | "cache_hit"
+            | "blocked"
+            | "tool_error"
+            | "unknown_outcome"
+            | "error"
+            | "not_executed"
+    ) {
+        if let Some(trace) = line.trace.take().filter(|t| {
+            valid_trace(&t.session)
+                && valid_trace(&t.call_id)
+                && t.parent_id.as_deref().is_none_or(valid_trace)
+        }) {
+            let corrected = line
+                .renamed_arguments
+                .as_ref()
+                .is_some_and(|v| !v.is_empty())
+                || line
+                    .coerced_arguments
+                    .as_ref()
+                    .is_some_and(|v| !v.is_empty());
+            audit
+                .conversations
+                .entry(trace.session.clone())
+                .or_default()
+                .calls
+                .insert(
+                    trace.call_id.clone(),
+                    (
+                        trace,
+                        matches!(line.status.as_str(), "ok" | "cache_hit"),
+                        corrected,
+                    ),
+                );
+        }
     }
     // A call sent to the tool, whatever came back, or refused before it. A cache hit and a
     // call waiting for confirmation are not attempts of the agent.
@@ -343,6 +450,14 @@ fn searches_by_day(hub_dir: &Path, since: Option<&str>) -> BTreeMap<String, (u64
     days
 }
 
+pub fn conversation_report(dir: &Path, since: Option<&str>, id: &str) -> Value {
+    read_audit(dir, since)
+        .conversations
+        .get(id)
+        .map(|c| c.summary(id))
+        .unwrap_or(Value::Null)
+}
+
 /// The Measures report from `since` (a `YYYY-MM-DD` day, included; `None` = all the audit log
 /// holds): totals, one row per day, and the tools that drew the most mistakes.
 pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
@@ -404,6 +519,7 @@ pub fn report(hub_dir: &Path, since: Option<&str>) -> Value {
     json!({
         "since": since,
         "auditSince": audit.first_day,
+        "conversations":audit.conversations.iter().map(|(id,c)|c.summary(id)).collect::<Vec<_>>(),
         "failures": failures_report(&audit.failures),
         "totals": {
             "attempts": attempts,
@@ -496,6 +612,41 @@ mod tests {
         for (text, expected) in cases {
             assert_eq!(mistake_of(text), expected, "{}", text);
         }
+    }
+
+    #[test]
+    fn conversation_filter_combines_rotated_logs_without_repeating_parallel_or_script_time() {
+        let dir = std::env::temp_dir().join(format!("mcphub-trace-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = "a".repeat(32);
+        let sample = |id: &str, parent: Option<&str>, elapsed: u64, status: &str| {
+            json!({
+          "server":"docs","tool":"get_status","status":status,"ts":"2026-12-02T00:00:00Z",
+          "error":"private text","trace":{"session":session,"call_id":id.repeat(32),"parent_id":parent.map(|s|s.repeat(32)),
+            "elapsed_ms":elapsed,"phases":{"exchange_ms":elapsed,"secret":5}}
+        }).to_string()
+        };
+        std::fs::write(
+            dir.join("audit.jsonl"),
+            [
+                sample("b", None, 99, "ok"),
+                sample("d", Some("b"), 7, "tool_error"),
+                sample("d", Some("b"), 3, "deferred"),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("audit.1.jsonl"), sample("c", Some("b"), 5, "ok")).unwrap();
+        let report = conversation_report(&dir, None, &session);
+        assert_eq!(report["requests"], 1);
+        assert_eq!(report["children"], 2);
+        assert_eq!(report["firstTry"], 0);
+        assert_eq!(report["coveredMs"], 7);
+        assert_eq!(report["durations"]["p95Ms"], 7);
+        assert_eq!(report["phases"]["exchange_ms"], 12);
+        assert!(!report.to_string().contains("secret") && !report.to_string().contains("private"));
+        assert!(conversation_report(&dir, None, &"f".repeat(32)).is_null());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

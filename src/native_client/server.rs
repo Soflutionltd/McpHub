@@ -199,6 +199,7 @@ pub struct ClientContext {
 }
 
 struct ChildCallParams<'a> {
+    batch: Option<(u64, usize)>,
     server: &'a str,
     tool: &'a str,
     args: Map<String, Value>,
@@ -904,6 +905,7 @@ impl NativeClientServer {
 
         let (raw_result, raw_metrics) = match self
             .call_child_with_suggestions(ChildCallParams {
+                batch: None,
                 server: &child_server,
                 tool: &tool,
                 args: inner_args,
@@ -969,7 +971,8 @@ impl NativeClientServer {
         let batch_timeout = self.ctx.pending.batch_call_before();
 
         let mut futs = Vec::with_capacity(calls.len());
-        for call_val in calls {
+        let batch = getrandom::u64().ok();
+        for (index, call_val) in calls.into_iter().enumerate() {
             let server_clone = self.clone();
             let pname = project_name.clone();
             let pcfg = project_config.clone();
@@ -1087,6 +1090,7 @@ impl NativeClientServer {
 
                     let (raw_result, raw_metrics) = match server_for_task
                         .call_child_with_suggestions(ChildCallParams {
+                            batch: batch.map(|id| (id, index)),
                             server: &child_server,
                             tool: &child_tool,
                             args: child_args,
@@ -1573,6 +1577,7 @@ impl NativeClientServer {
         params: ChildCallParams<'_>,
     ) -> Result<(Value, Option<ResultMetrics>), (String, String)> {
         let ChildCallParams {
+            batch,
             server,
             tool,
             args,
@@ -1586,6 +1591,11 @@ impl NativeClientServer {
             return Err((err, "error".to_string()));
         }
         let mut call_args = self.hub_context(working_dir);
+        if let (Some((batch, index)), Some(context)) = (batch, call_args.get_mut("_mcphub_context"))
+        {
+            context["batch"] = json!(batch);
+            context["step"] = json!(index);
+        }
         let pinned = {
             let guard = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
             guard.pinned_argument_keys(project_config, server)

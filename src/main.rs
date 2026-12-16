@@ -3,6 +3,7 @@ mod agents_api;
 mod audit;
 mod benchmark;
 mod cache;
+mod call_trace;
 mod catalog;
 pub mod child;
 mod client;

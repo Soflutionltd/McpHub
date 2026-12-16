@@ -1814,6 +1814,7 @@ impl ChildManager {
         let resolved = self.tool_server(server_name).await?;
         let server_name = resolved.as_str();
 
+        let queued = std::time::Instant::now();
         let _permits = if let Some(queues) = &self.admission {
             let caller = call_session();
             let waiting = queues.acquire(
@@ -1828,7 +1829,10 @@ impl ChildManager {
         } else {
             None
         };
+        crate::call_trace::elapsed(crate::call_trace::Phase::Queue, queued);
+        let startup = std::time::Instant::now();
         let pool = self.ensure_pool(server_name).await?;
+        crate::call_trace::elapsed(crate::call_trace::Phase::Startup, startup);
         // Le processus servi (instance de dossier ou de tenant) a pu démarrer à l'instant et
         // annoncer une autre définition que celle contrôlée par le proxy : re-contrôle avant
         // l'envoi, toujours.
@@ -1857,6 +1861,12 @@ impl ChildManager {
             pool.note_session(session);
         }
 
+        let waiting = tool_name == "fl_show"
+            && params
+                .pointer("/arguments/wait")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|s| s > 0.0);
+        let exchange = std::time::Instant::now();
         let outcome = match self.exchange(&pool, "tools/call", params.clone()).await {
             Ok(result) => Ok(result),
             Err(CallError::Dead(e)) => {
@@ -1889,6 +1899,14 @@ impl ChildManager {
                 Err(self.describe_tool_error(server_name, tool_name, e))
             }
         };
+        crate::call_trace::elapsed(
+            if waiting {
+                crate::call_trace::Phase::Human
+            } else {
+                crate::call_trace::Phase::Exchange
+            },
+            exchange,
+        );
         match sandbox.as_ref().filter(|_| crate::sandbox::active()) {
             Some(spec) => explain_sandbox_denial(spec, base_server(server_name), outcome),
             None => outcome,

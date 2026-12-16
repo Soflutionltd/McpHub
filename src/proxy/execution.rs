@@ -65,6 +65,8 @@ impl ProxyServer {
                 reader.run(manager.call_tool(&key, &name, arguments)).await
             }),
         );
+        let trace = crate::call_trace::current();
+        let call = crate::call_trace::scope(trace.clone(), call);
         let key = process_key.to_owned();
         let fence = mutating.then(|| WriteFence::begin(self.response_cache.clone(), key.clone()));
         let audit = self.audit.clone();
@@ -73,11 +75,15 @@ impl ProxyServer {
         let usage = self.usage_writer.clone();
         let mut final_entry = base.clone();
         let delivery = execute(call, fence, timeout, move |joined, elapsed| async move {
+            let preparing = Instant::now();
             let outcome = joined_result(joined, &final_entry.server, &final_entry.tool);
             let elapsed = elapsed.as_millis() as u64;
             final_entry.status = audit_status(&outcome);
             final_entry.duration_ms = Some(elapsed);
             final_entry.error = audit_error(&outcome);
+            if crate::audit::sensitive(&final_entry) && final_entry.error.is_some() {
+                final_entry.error = Some(final_entry.status.to_owned());
+            }
             {
                 let mut metrics = metrics.lock().await;
                 if waiting {
@@ -97,7 +103,11 @@ impl ProxyServer {
                 }
             }
             let settings = config.lock().await.audit.clone();
-            audit.record(&settings, final_entry);
+            crate::call_trace::scope(trace, async {
+                crate::call_trace::elapsed(crate::call_trace::Phase::Prepare, preparing);
+                audit.record(&settings, final_entry);
+            })
+            .await;
             outcome
         })
         .await;

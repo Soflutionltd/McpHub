@@ -2592,7 +2592,11 @@ impl ProxyServer {
             .and_then(|ctx| ctx.tenant_id().map(String::from));
         let origin = CallOrigin::from_args(&args);
         let root = session_root(&origin);
-        let run = CALL_TENANT.scope(tenant, Box::pin(self.handle_run_in(id, args)));
+        let trace = crate::call_trace::new(&origin, tenant.as_deref(), &args);
+        let run = CALL_TENANT.scope(
+            tenant,
+            crate::call_trace::scope(trace, Box::pin(self.handle_run_in(id, args))),
+        );
         let run = crate::child::CALL_SESSION.scope(origin.session, run);
         crate::child::CALL_ROOT.scope(root, run).await
     }
@@ -2752,6 +2756,7 @@ impl ProxyServer {
                         }
                         let call_args = serde_json::json!({
                             "_mcphub_context": context,
+                            "_script_step": calls.saturating_sub(1),
                             "server": call_server,
                             "tool": msg.get("tool").cloned().unwrap_or_default(),
                             "arguments": msg.get("args").cloned().unwrap_or(serde_json::json!({})),
@@ -2905,7 +2910,7 @@ impl ProxyServer {
             policy: "codemode".into(),
             status: if outcome.is_ok() { "ok" } else { "error" },
             duration_ms: Some(elapsed),
-            arguments: Some(serde_json::json!({ "code": code, "calls": calls })),
+            arguments: Some(serde_json::json!({ "calls": calls })),
             error: outcome.as_ref().err().cloned(),
             tenant: None,
             agent: None,
@@ -4010,7 +4015,11 @@ impl ProxyServer {
             }
         };
         let tenant = ctx.tenant_id().map(String::from);
-        let call = CALL_TENANT.scope(tenant, Box::pin(self.handle_execute_in(id, args, ctx)));
+        let trace = crate::call_trace::new(&origin, tenant.as_deref(), &args);
+        let call = CALL_TENANT.scope(
+            tenant,
+            crate::call_trace::scope(trace, Box::pin(self.handle_execute_in(id, args, ctx))),
+        );
         // Le dossier et la conversation suivent l'appel jusqu'au serveur ; un appel qui ne les donne
         // pas (code mode) garde ceux du `mcphub_run` qui l'a lancé.
         let root = session_root(&origin).or_else(crate::child::call_root);
@@ -4379,6 +4388,7 @@ impl ProxyServer {
         // gestionnaire de processus utilisera réellement (pas de contournement par la casse,
         // les tirets ou les underscores).
         let server = canonical;
+        let policy_started = Instant::now();
         let AuthorizedTool {
             decision: gate_decision,
             policy: gate_policy,
@@ -4398,6 +4408,7 @@ impl ProxyServer {
             Ok(authorized) => authorized,
             Err(response) => return *response,
         };
+        crate::call_trace::elapsed(crate::call_trace::Phase::Policy, policy_started);
         let audit_base = AuditEntry {
             server: server.clone(),
             tool: tool.clone(),

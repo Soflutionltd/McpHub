@@ -205,6 +205,39 @@ fn tool_failures_are_never_replayed_or_cached_in_direct_and_script_calls() {
 }
 
 #[test]
+fn script_scope_survives_detached_calls_and_omits_private_source() {
+    let mut hub = Hub::start("trace", json!({}));
+    let response=hub.request("tools/call",json!({"name":"mcphub_run","arguments":{
+   "_mcphub_context":{"session":"private-session","cwd":hub.root},
+   "code":"// private-script-marker\ntry { await mcp.call('docs','get_status',{scenario:'cut'}); } catch { return 7; }"
+ }}));
+    assert_ne!(response["result"]["isError"], true, "{response}");
+    let path = hub.root.join("hub").join("audit.jsonl");
+    for _ in 0..100 {
+        let content = std::fs::read_to_string(&path).unwrap_or_default();
+        assert!(!content.contains("private-session") && !content.contains("private-script-marker"));
+        let rows: Vec<Value> = content
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        if let (Some(parent), Some(child)) = (
+            rows.iter().find(|r| r["tool"] == "mcphub_run"),
+            rows.iter().find(|r| r["tool"] == "get_status"),
+        ) {
+            assert_eq!(child["status"], "tool_error");
+            assert_eq!(parent["status"], "ok");
+            assert!(parent["trace"]["session"].is_string());
+            assert_eq!(child["trace"]["session"], parent["trace"]["session"]);
+            assert_eq!(child["trace"]["parent_id"], parent["trace"]["call_id"]);
+            assert_eq!(child["trace"]["step"], 0);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("missing scoped audit rows");
+}
+
+#[test]
 fn seul_l_outil_designe_est_servi_par_le_cache() {
     let mut hub = Hub::start("liste", json!({ "tools": ["docs__get_page"] }));
 
