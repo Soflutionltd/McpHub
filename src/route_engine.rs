@@ -45,6 +45,8 @@ const NOTES_FILE: &str = "route-notes.json";
 pub enum Advice {
     /// Refuse the call with this reason.
     Refuse(String),
+    /// Put the call to the user, with this reason (a rule set to Ask).
+    Ask(String),
     /// Let the call through with this note for the agent.
     Note(String),
 }

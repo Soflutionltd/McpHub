@@ -143,6 +143,17 @@ pub async fn ask_human_with(
     crate::confirm_dialog::ask_with(message, timeout_secs, labels).await
 }
 
+/// Owner check of the operating system (Touch ID, else the session password), with the
+/// servers able to drive the computer paused meanwhile, like a confirmation window.
+pub async fn verify_owner(reason: String, timeout_secs: u64) -> crate::owner_check::OwnerAnswer {
+    let _open = DialogOpen::enter();
+    tokio::task::spawn_blocking(move || {
+        crate::owner_check::verify_blocking(&reason, std::time::Duration::from_secs(timeout_secs))
+    })
+    .await
+    .unwrap_or_else(|e| crate::owner_check::OwnerAnswer::Refused(format!("internal error: {}", e)))
+}
+
 /// Appel venu de l'accès distant (Gemini, claude.ai…) : pas de dossier de session, pas de
 /// tenant, pas de code mode ni d'outil qui consomme les comptes du propriétaire.
 pub fn is_remote_call() -> bool {
@@ -1826,7 +1837,7 @@ impl ProxyServer {
         let mut tools = serde_json::json!([
             {
                 "name": "mcphub_search",
-                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default: a one-line signature per tool (`?` = optional); expand=true gives the full inputSchema. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke).",
+                "description": "Search MCP tools across all connected servers using BM25. Call FIRST to find the right tool, then use `mcphub_call`. Compact by default: a one-line signature per tool (`?` = optional); expand=true gives the full inputSchema. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke). A McpHub route guard blocks a call with no allowed path? server=mcphub tool=guardrails_list, then guardrail_set {target: <rule id>|server:<name>|trust:<name>|all|engine, mode: auto|ask|off|default}: a weaker mode waits for the owner's Touch ID or password.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -3587,7 +3598,8 @@ impl ProxyServer {
         let mutating = crate::server_admin::is_write_tool(tool)
             || (crate::server_permissions::is_permission_tool(tool) && tool != "permissions_list")
             || crate::registry::is_install_tool(tool)
-            || crate::catalog::is_catalog_write_tool(tool);
+            || crate::catalog::is_catalog_write_tool(tool)
+            || tool == "guardrail_set";
         if let Some(reason) =
             crate::toolguard::hub_block_reason(tool, mutating, current_profile().as_deref())
         {
@@ -3618,6 +3630,9 @@ impl ProxyServer {
         }
         if crate::server_permissions::is_permission_tool(tool) {
             return self.handle_permission_tool(id, tool, arguments).await;
+        }
+        if crate::guardrails::is_guardrail_tool(tool) {
+            return self.handle_guardrail_tool(id, tool, arguments).await;
         }
         if crate::catalog::is_catalog_tool(tool) {
             return self.handle_catalog_tool(id, tool, arguments).await;
@@ -3782,6 +3797,166 @@ impl ProxyServer {
         JsonRpcResponse::success(id, text_result(payload, is_error))
     }
 
+    /// Guardrails of the route guard (`guardrails.rs`). Listing asks nothing; a change that
+    /// makes a guardrail stronger is applied at once; one that makes any weaker applies only
+    /// after the owner check of the operating system, and is refused where there is none.
+    async fn handle_guardrail_tool(
+        &self,
+        id: Option<serde_json::Value>,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> JsonRpcResponse {
+        let started = std::time::Instant::now();
+        let config_path = crate::config::dedicated_config_path();
+        let mut decision = "allow";
+        let outcome: Result<serde_json::Value, String> = if tool == "guardrails_list" {
+            crate::config::read_raw(&config_path).and_then(|config| {
+                let mut view =
+                    crate::guardrails::view(&config.unwrap_or_else(|| serde_json::json!({})))?;
+                view["ownerCheck"] = serde_json::json!(crate::owner_check::available().is_ok());
+                Ok(view)
+            })
+        } else {
+            match self.guardrail_set(&arguments, &config_path).await {
+                Ok((value, owner_checked)) => {
+                    if owner_checked {
+                        decision = "confirmed_owner";
+                    }
+                    Ok(value)
+                }
+                Err(e) => {
+                    decision = "deny";
+                    Err(e)
+                }
+            }
+        };
+        self.record_audit(AuditEntry {
+            server: "mcphub".into(),
+            tool: match (tool, crate::guardrails::parse_change(&arguments)) {
+                ("guardrail_set", Ok(change)) => crate::guardrails::audit_action(&change),
+                _ => format!("guardrails/{}", tool),
+            },
+            mode: "admin",
+            decision,
+            policy: "mcphub:guardrails".into(),
+            status: if outcome.is_ok() { "ok" } else { "error" },
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            arguments: Some(crate::audit::safe_arguments(&arguments)),
+            error: outcome.as_ref().err().cloned(),
+            ..Default::default()
+        })
+        .await;
+        let (payload, is_error) = match outcome {
+            Ok(v) => (v, false),
+            Err(e) => (serde_json::json!({ "error": e }), true),
+        };
+        JsonRpcResponse::success(
+            id,
+            serde_json::json!({
+                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }],
+                "isError": is_error,
+            }),
+        )
+    }
+
+    /// `server_disable` / `server_remove` of a server whose guardrails run: the owner confirms,
+    /// or the call is refused. `Ok` when nothing would be weakened.
+    async fn owner_check_for_server(
+        &self,
+        tool: &str,
+        arguments: &serde_json::Value,
+    ) -> Result<(), String> {
+        let Some(name) = arguments.get("name").and_then(|v| v.as_str()) else {
+            return Ok(());
+        };
+        let before = crate::config::read_raw(&crate::config::dedicated_config_path())?
+            .unwrap_or_else(|| serde_json::json!({}));
+        let mut after = before.clone();
+        let key = if after.get("servers").is_some() {
+            "servers"
+        } else {
+            "mcpServers"
+        };
+        if let Some(servers) = after.get_mut(key).and_then(|v| v.as_object_mut()) {
+            if tool == "server_remove" {
+                servers.remove(name);
+            } else if let Some(entry) = servers.get_mut(name) {
+                entry["disabled"] = serde_json::json!(true);
+            }
+        }
+        let weakened = crate::guardrails::weakened_between(&before, &after)?;
+        if weakened.is_empty() {
+            return Ok(());
+        }
+        if let Err(why) = crate::owner_check::available() {
+            return Err(format!(
+                "Refused: {} {} would stop McpHub guardrails, which needs the owner of this machine to confirm (Touch ID or the session password), and no owner check is available here ({}). Ask the user to do it in the McpHub dashboard.",
+                tool, name, why
+            ));
+        }
+        match verify_owner(crate::guardrails::owner_reason(&weakened, true), 120).await {
+            crate::owner_check::OwnerAnswer::Verified => Ok(()),
+            crate::owner_check::OwnerAnswer::Refused(why)
+            | crate::owner_check::OwnerAnswer::Unavailable(why) => Err(format!(
+                "Refused: the owner did not confirm ({}). Nothing changed. Do not ask again unless the user tells you to.",
+                why
+            )),
+        }
+    }
+
+    /// `guardrail_set`: (result, whether the owner check ran).
+    async fn guardrail_set(
+        &self,
+        arguments: &serde_json::Value,
+        config_path: &std::path::Path,
+    ) -> Result<(serde_json::Value, bool), String> {
+        let change = crate::guardrails::parse_change(arguments)?;
+        let (config, revision) = crate::config::read_raw_with_revision(config_path)?;
+        let mut preview = config.unwrap_or_else(|| serde_json::json!({}));
+        let applied = crate::guardrails::apply(&mut preview, &change)?;
+        if !applied.changed {
+            return Ok((serde_json::json!({ "ok": true, "unchanged": true }), false));
+        }
+        let owner_checked = !applied.weakened.is_empty();
+        if owner_checked {
+            if let Err(why) = crate::owner_check::available() {
+                return Err(format!(
+                    "Refused: weakening a guardrail needs the owner of this machine to confirm (Touch ID or the session password), and no owner check is available here ({}). Ask the user to change it in the McpHub dashboard, in the settings of the server the guardrail belongs to.",
+                    why
+                ));
+            }
+            let reason = crate::guardrails::owner_reason(&applied.weakened, true);
+            match verify_owner(reason, 120).await {
+                crate::owner_check::OwnerAnswer::Verified => {}
+                crate::owner_check::OwnerAnswer::Refused(why)
+                | crate::owner_check::OwnerAnswer::Unavailable(why) => {
+                    return Err(format!(
+                        "Refused: the owner did not confirm ({}). Nothing changed. Do not ask again unless the user tells you to.",
+                        why
+                    ))
+                }
+            }
+        }
+        // Written only if config.json is still the one the owner confirmed a change of.
+        let path = config_path.to_path_buf();
+        let written = tokio::task::spawn_blocking(move || {
+            crate::config::update_raw_guarded(&path, Some(&revision), |config| {
+                let applied = crate::guardrails::apply(config, &change)?;
+                Ok((applied, true))
+            })
+        })
+        .await
+        .map_err(|e| format!("internal error: {}", e))??;
+        Ok((
+            serde_json::json!({
+                "ok": true,
+                "weakened": written.value.weakened,
+                "next": "The route guard reads the new mode at the next call: nothing to restart.",
+            }),
+            owner_checked,
+        ))
+    }
+
     /// Permissions d'un serveur isolé (`server_permissions`). Une demande d'accord passe
     /// toujours par la fenêtre macOS, quels que soient les réglages : jamais de jeton, jamais
     /// de règle qui l'autoriserait d'office. Retirer ou lister ne demande rien.
@@ -3930,6 +4105,25 @@ impl ProxyServer {
         arguments: serde_json::Value,
         confirmation_token: Option<&str>,
     ) -> JsonRpcResponse {
+        // Disabling or removing a server stops its guardrails: the owner check, as for
+        // weakening them with guardrail_set.
+        if matches!(tool, "server_disable" | "server_remove") {
+            if let Err(reason) = self.owner_check_for_server(tool, &arguments).await {
+                self.record_audit(AuditEntry {
+                    server: "mcphub".into(),
+                    tool: format!("admin/{}", tool),
+                    mode: "admin",
+                    decision: "deny",
+                    status: "blocked",
+                    policy: "mcphub:guardrails".into(),
+                    arguments: Some(crate::audit::safe_arguments(&arguments)),
+                    error: Some(reason.clone()),
+                    ..Default::default()
+                })
+                .await;
+                return JsonRpcResponse::error(id, -32001, reason);
+            }
+        }
         let default = match crate::server_admin::default_confirmation(tool) {
             Some(reason) => crate::permissions::Decision {
                 action: Action::Confirm,
@@ -4267,6 +4461,7 @@ impl ProxyServer {
                 if tool == crate::credentialed_read::TOOL
                     || crate::server_admin::is_admin_tool(&tool)
                     || crate::server_permissions::is_permission_tool(&tool)
+                    || crate::guardrails::is_guardrail_tool(&tool)
                     || crate::catalog::is_catalog_tool(&tool)
                 {
                     let reason = format!(
@@ -7657,6 +7852,7 @@ done
             idle_timeout: None,
             launch: Default::default(),
             vault_write: Vec::new(),
+            vault_read: Vec::new(),
             serve_skills: false,
             permission_request: None,
         };
@@ -8661,11 +8857,10 @@ done
             .expect("resultats")
             .iter()
             .filter_map(|entry| {
-                Some(format!(
-                    "{}/{}",
-                    entry["server"].as_str()?,
-                    entry["tool"].as_str()?
-                ))
+                let (server, tool) = (entry["server"].as_str()?, entry["tool"].as_str()?);
+                // A skill of this machine is read with mcphub/skill_read: not one of the test's tools.
+                (!(server == "mcphub" && tool == "skill_read"))
+                    .then(|| format!("{}/{}", server, tool))
             })
             .collect()
     }

@@ -243,3 +243,127 @@ fn le_hook_repond_bien_sous_50_ms() {
     );
     assert!(median < Duration::from_millis(50), "median {:?}", median);
 }
+
+/// Décision du hook pour une ligne Bash : "deny", "ask", ou "" quand l'appel passe.
+fn decision(home: &Home, command: &str) -> String {
+    let (code, out, err) = home.bash(command);
+    assert_eq!(code, 0, "{}", err);
+    if out.trim().is_empty() {
+        return String::new();
+    }
+    let output: Value = serde_json::from_str(out.trim()).expect("JSON du hook");
+    output["hookSpecificOutput"]["permissionDecision"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn with_modes(global: Option<&str>, rule: Option<&str>) -> Value {
+    let mut config = json!({ "mcpServers": {
+        "phonesimulator": { "command": "x", "routes": [
+            { "tool": "Bash", "match": "^xcrun\\s+simctl\\b", "use": "screenshot" }
+        ]},
+        "cf-orchestrator": { "command": "x", "routes": [
+            { "tool": "Bash", "match": "wrangler\\s+deploy", "use": "deploy" }
+        ]}
+    }});
+    if let Some(mode) = rule {
+        config["mcpServers"]["phonesimulator"]["routes"][0]["mode"] = json!(mode);
+    }
+    if let Some(mode) = global {
+        config["settings"] = json!({ "routeGuard": { "mode": mode } });
+    }
+    config
+}
+
+#[test]
+fn sans_mode_ecrit_le_comportement_reste_auto() {
+    let home = Home::new("mode-defaut", &with_modes(None, None));
+    assert_eq!(
+        decision(&home, "xcrun simctl io booted screenshot x.png"),
+        "deny"
+    );
+    assert_eq!(decision(&home, "wrangler deploy"), "deny");
+    // Le refus donne l'identifiant du garde-fou et dit que seul l'utilisateur peut l'abaisser.
+    let (_, out, _) = home.bash("xcrun simctl pbpaste booted");
+    assert!(
+        out.contains("only they can lower this guardrail"),
+        "{}",
+        out
+    );
+}
+
+#[test]
+fn mode_ask_passe_la_main_a_l_utilisateur() {
+    let home = Home::new("mode-ask", &with_modes(None, Some("ask")));
+    let (code, out, _) = home.bash("xcrun simctl pbpaste booted");
+    assert_eq!(code, 0);
+    let output: Value = serde_json::from_str(out.trim()).unwrap();
+    assert_eq!(output["hookSpecificOutput"]["permissionDecision"], "ask");
+    let reason = output["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap();
+    assert!(reason.starts_with("[McpHub guardrail]"), "{}", reason);
+    assert!(reason.contains("phonesimulator"), "{}", reason);
+    // L'autre règle garde son mode (Auto par défaut).
+    assert_eq!(decision(&home, "wrangler deploy"), "deny");
+}
+
+#[test]
+fn mode_off_laisse_passer() {
+    let home = Home::new("mode-off", &with_modes(None, Some("off")));
+    assert_eq!(decision(&home, "xcrun simctl pbpaste booted"), "");
+    assert_eq!(decision(&home, "wrangler deploy"), "deny");
+}
+
+#[test]
+fn le_mode_global_s_applique_sauf_a_une_regle_qui_a_le_sien() {
+    let home = Home::new("mode-global", &with_modes(Some("off"), Some("auto")));
+    assert_eq!(decision(&home, "xcrun simctl pbpaste booted"), "deny");
+    assert_eq!(decision(&home, "wrangler deploy"), "");
+    let home = Home::new("mode-global-ask", &with_modes(Some("ask"), None));
+    assert_eq!(decision(&home, "xcrun simctl pbpaste booted"), "ask");
+    assert_eq!(decision(&home, "wrangler deploy"), "ask");
+}
+
+#[test]
+fn la_regle_la_plus_stricte_l_emporte() {
+    // Deux règles nomment la même ligne : l'une coupée, l'autre en Auto.
+    let mut config = with_modes(None, Some("off"));
+    config["mcpServers"]["cf-orchestrator"]["routes"][0]["match"] = json!("xcrun");
+    let home = Home::new("mode-plus-strict", &config);
+    assert_eq!(decision(&home, "xcrun simctl pbpaste booted"), "deny");
+}
+
+#[test]
+fn mode_invalide_jamais_bloquant_et_signale() {
+    let home = Home::new("mode-invalide", &with_modes(None, Some("maybe")));
+    let (code, out, err) = home.bash("xcrun simctl pbpaste booted");
+    assert_eq!((code, out.as_str()), (0, ""));
+    assert!(err.contains("routes[0].mode"), "{}", err);
+    let home = Home::new("mode-global-invalide", &with_modes(Some("maybe"), None));
+    let (code, out, err) = home.bash("wrangler deploy");
+    assert_eq!((code, out.as_str()), (0, ""));
+    assert!(err.contains("settings.routeGuard.mode"), "{}", err);
+}
+
+#[test]
+fn le_statut_montre_le_mode_de_chaque_regle() {
+    let mut config = with_modes(Some("ask"), Some("off"));
+    config["settings"]["routeGuard"]["engine"] = json!(false);
+    let home = Home::new("mode-statut", &config);
+    let settings = home.root.join("settings.json");
+    let out = home
+        .command(&["hook", "status", "--settings"])
+        .arg(&settings)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("Guardrails: ask by default, automatic second pass off"),
+        "{}",
+        text
+    );
+    assert!(text.contains("[off] phonesimulator <- Bash"), "{}", text);
+    assert!(text.contains("[ask] cf-orchestrator <- Bash"), "{}", text);
+}

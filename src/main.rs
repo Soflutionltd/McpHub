@@ -10,6 +10,8 @@ mod client;
 mod codemode;
 mod config;
 mod confirm_dialog;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod confirm_window;
 mod connectors;
 mod crawl;
 mod credentialed_read;
@@ -17,6 +19,7 @@ mod dashboard;
 mod doctor;
 mod export;
 mod git_credential;
+mod guardrails;
 mod health;
 mod http_guard;
 mod install;
@@ -27,6 +30,7 @@ mod metrics;
 mod native_client;
 mod navigation;
 mod oauth;
+mod owner_check;
 mod permission_request;
 mod permissions;
 mod proxy;
@@ -384,6 +388,12 @@ fn main() {
     // `sandbox-exec`, so it must start before `instance::init()` or telemetry hooks touch HOME.
     if args.get(1).map(String::as_str) == Some("_codemode") {
         std::process::exit(codemode::run_worker_cli());
+    }
+    // Internal confirmation window, opened by the daemon in a child process (a window needs
+    // the main thread). It reads its request on stdin and touches nothing else.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if args.get(1).map(String::as_str) == Some("_confirm_window") {
+        std::process::exit(confirm_window::run_cli());
     }
     if let Err(error) = instance::init() {
         eprintln!("[McpHub] {}", error);

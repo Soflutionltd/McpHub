@@ -1310,6 +1310,8 @@ const PROMPT_BATCH: usize = 6;
 const PROMPT_TIMEOUT_SECS: u64 = 600;
 const PROMPT_LABELS: crate::confirm_dialog::DialogLabels = crate::confirm_dialog::DialogLabels {
     title: "McpHub : nouvel outil bloque",
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    heading: "Approuver ce nouvel outil ?",
     deny: "Laisser bloque",
     allow: "Approuver",
 };
