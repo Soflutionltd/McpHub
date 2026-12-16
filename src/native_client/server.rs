@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use futures_util::future::Either;
 use rmcp::model::{
     CallToolRequestParams, CallToolResult, DiscoverResult, ErrorCode, ErrorData,
     GetSkillRequestParams, GetSkillResult, Implementation, InitializeRequestParams,
@@ -28,7 +29,6 @@ use rmcp::service::{
 use rmcp::transport::Transport;
 use rmcp::ServerHandler;
 use serde_json::{json, Map, Value};
-use futures_util::future::Either;
 use tokio::sync::broadcast;
 
 use crate::native_client::memory::{
@@ -36,8 +36,8 @@ use crate::native_client::memory::{
     HookConversation, MemoryConfigResult, MemorySource,
 };
 use crate::native_client::pending::PendingCallStore;
-use crate::native_client::relaunch::{self, RelaunchState};
 use crate::native_client::projects::{inside_workspace, server_key, ProjectConfig, ProjectsState};
+use crate::native_client::relaunch::{self, RelaunchState};
 use crate::native_client::routing::{
     append_routing_to_call_description, build_routing_table, routing_text_limit_for, RoutingServer,
     ROUTING_TEXT_LIMIT, ROUTING_TOOL_NAME,
@@ -106,9 +106,16 @@ impl<T> ProtocolGateTransport<T> {
 
     /// Tracks the conversation for [`crate::native_client::relaunch`] and replays a handover.
     #[cfg(unix)]
-    pub fn with_relaunch(mut self, state: Arc<RelaunchState>, handover: &relaunch::Handover) -> Self {
+    pub fn with_relaunch(
+        mut self,
+        state: Arc<RelaunchState>,
+        handover: &relaunch::Handover,
+    ) -> Self {
         self.replay = handover.replay();
-        self.swallow_answer = handover.initialize.as_ref().and(handover.initialize_id.clone());
+        self.swallow_answer = handover
+            .initialize
+            .as_ref()
+            .and(handover.initialize_id.clone());
         self.relaunch = Some(state);
         self
     }
@@ -1938,7 +1945,10 @@ impl ServerHandler for NativeClientServer {
                 .ctx
                 .pending
                 .answer_in_time(tool_name, async move {
-                    match server_inner.dispatch_tool(&name_inner, args, conversation.as_ref()).await {
+                    match server_inner
+                        .dispatch_tool(&name_inner, args, conversation.as_ref())
+                        .await
+                    {
                         Ok(res) => serde_json::to_value(&res).unwrap_or(Value::Null),
                         Err(err) => error_value(&err.message, "error"),
                     }
@@ -2232,6 +2242,16 @@ fn local_batch_entry(id: String, result: &Value) -> Value {
 }
 
 fn call_status(result: &Value) -> String {
+    // Metadata can refine a failure, never turn an explicit tool error into success.
+    if result.get("isError") == Some(&Value::Bool(true)) {
+        let status = result
+            .pointer("/_meta/mcphub/status")
+            .or_else(|| result.pointer("/_mcphub/status"))
+            .and_then(Value::as_str);
+        if matches!(status, None | Some("" | "ok" | "success" | "cache_hit")) {
+            return "tool_error".into();
+        }
+    }
     if let Some(s) = result
         .get("_meta")
         .and_then(|m| m.get("mcphub"))
@@ -2399,19 +2419,36 @@ mod tests {
     fn hook_identity_is_explicit_and_scoped_to_the_current_call() {
         let mut meta = rmcp::model::MetaObject::new();
         meta.insert(CLIENT_INFO_META_KEY.into(), json!({"name": "claude-code"}));
-        meta.insert("com.soflution.mcphub/session".into(), json!({"id": "window-one"}));
+        meta.insert(
+            "com.soflution.mcphub/session".into(),
+            json!({"id": "window-one"}),
+        );
         meta.insert("session_id".into(), json!("window-one"));
-        meta.insert("arguments".into(), json!({CONVERSATION_META_KEY: "window-one"}));
+        meta.insert(
+            "arguments".into(),
+            json!({CONVERSATION_META_KEY: "window-one"}),
+        );
         assert!(hook_conversation(&meta).is_none());
-        for invalid in [json!(""), json!(" "), json!(["one", "two"]), json!("x".repeat(129))] {
+        for invalid in [
+            json!(""),
+            json!(" "),
+            json!(["one", "two"]),
+            json!("x".repeat(129)),
+        ] {
             meta.insert(CONVERSATION_META_KEY.into(), invalid);
             assert!(hook_conversation(&meta).is_none());
         }
         meta.insert(CONVERSATION_META_KEY.into(), json!("window-one"));
         assert!(hook_conversation(&meta).is_some());
         meta.remove(CLIENT_INFO_META_KEY);
-        assert!(hook_conversation(&meta).is_none(), "no cached caller identity");
-        meta.insert(CLIENT_INFO_META_KEY.into(), json!({"name": "cursor-vscode"}));
+        assert!(
+            hook_conversation(&meta).is_none(),
+            "no cached caller identity"
+        );
+        meta.insert(
+            CLIENT_INFO_META_KEY.into(),
+            json!({"name": "cursor-vscode"}),
+        );
         assert!(hook_conversation(&meta).is_none());
     }
 
@@ -2483,12 +2520,33 @@ mod tests {
         })
     }
 
+    #[test]
+    fn batch_never_turns_a_failed_child_into_success() {
+        for failure in ["click blocked", "extraction refused", "connection lost"] {
+            let reply = json!({"isError":true,"_meta":{"mcphub":{"status":"ok"}},"content":[{"type":"text","text":failure}]});
+            let entry = local_batch_entry("action".into(), &reply);
+            assert_eq!(entry["status"], "tool_error");
+            assert_eq!(entry["ok"], false);
+            assert_eq!(entry["error"], failure);
+        }
+        assert_eq!(
+            call_status(&json!({"content":[{"type":"text","text":"#0 FAILED"}]})),
+            "ok"
+        );
+        assert_eq!(
+            call_status(&json!({"isError":true,"_mcphub":{"status":"unknown_outcome"}})),
+            "unknown_outcome"
+        );
+    }
+
     #[tokio::test]
     async fn batch_answers_read_result_and_search_result_locally() {
         let ctx = test_context(false);
         let full = format!("{}needle here{}", "a".repeat(100), "b".repeat(100));
         let handle = ctx.results.store(full, "brandcheck".to_string());
-        let rows = ctx.results.store(r#"[{"n":1},{"n":2}]"#.into(), "fake".into());
+        let rows = ctx
+            .results
+            .store(r#"[{"n":1},{"n":2}]"#.into(), "fake".into());
         let server = NativeClientServer::new(ctx);
         let args = json!({
             "calls": [

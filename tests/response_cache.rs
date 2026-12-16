@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 
 /// Trois outils de lecture (par le nom ou par `readOnlyHint`) : chaque appel renvoie le numéro
 /// suivant, tenu dans un fichier.
-const FAKE_SERVER: &str = r#"#!/bin/sh
+const FAKE_SERVER: &str = r##"#!/bin/sh
 while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
   case "$line" in
@@ -22,12 +22,20 @@ while IFS= read -r line; do
     *'"method":"tools/call"'*)
       count=$(($(cat "$COUNT_FILE" 2>/dev/null || echo 0) + 1))
       echo "$count" > "$COUNT_FILE"
+      case "$line" in
+        *'"scenario":"blocked"'*|*'"scenario":"refused"'*|*'"scenario":"cut"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"#1 FAILED: check the effect before resuming"}]}}\n' "$id"
+          continue ;;
+        *'"scenario":"literal"'*)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"page says FAILED"}]}}\n' "$id"
+          continue ;;
+      esac
       printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"call %s"}]}}\n' "$id" "$count" ;;
     *'"method":"ping"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
   esac
 done
-"#;
+"##;
 
 struct Hub {
     child: Child,
@@ -143,6 +151,56 @@ impl Drop for Hub {
         let _ = self.child.kill();
         let _ = self.child.wait();
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[test]
+fn tool_failures_are_never_replayed_or_cached_in_direct_and_script_calls() {
+    let mut hub = Hub::start("effects", json!({ "tools": ["docs__get_page"] }));
+    let mut expected = 0;
+    for scenario in ["blocked", "refused", "cut", "literal"] {
+        let failed = scenario != "literal";
+        for _ in 0..2 {
+            let response = hub.request(
+                "tools/call",
+                json!({"name":"mcphub_call", "arguments":{
+                    "server":"docs", "tool":"get_page","arguments":{"scenario":scenario}
+                }}),
+            );
+            assert_eq!(response["result"]["isError"] == true, failed, "{response}");
+            assert!(response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("FAILED"));
+            if failed || response["result"]["_cache"]["hit"] != true {
+                expected += 1;
+            }
+            assert_eq!(
+                std::fs::read_to_string(hub.root.join("count"))
+                    .unwrap()
+                    .trim(),
+                expected.to_string()
+            );
+        }
+        let code = format!("try {{await mcp.call('docs','get_status',{{scenario:'{scenario}'}});return 'completed';}}catch(e){{return 'caught';}}");
+        let response = hub.request(
+            "tools/call",
+            json!({"name":"mcphub_run","arguments":{"code":code}}),
+        );
+        assert!(
+            response["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains(if failed { "caught" } else { "completed" }),
+            "{response}"
+        );
+        expected += 1;
+        assert_eq!(
+            std::fs::read_to_string(hub.root.join("count"))
+                .unwrap()
+                .trim(),
+            expected.to_string()
+        );
     }
 }
 
