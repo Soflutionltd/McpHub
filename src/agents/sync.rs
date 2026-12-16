@@ -911,9 +911,14 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
         // pas de second lien dans ~/.agents/skills. Gardé quand un autre outil lit
         // ~/.agents/skills : il ne doit pas perdre le skill.
         out.retain(|e| match e {
-            Entry::Link { tool, path, .. } if tool == SHARED_SKILLS => path
-                .file_name()
-                .is_none_or(|name| std::fs::symlink_metadata(cursor_skills.join(name)).is_err()),
+            Entry::Link { tool, path, .. } if tool == SHARED_SKILLS => {
+                path.file_name().is_none_or(|name| {
+                    let slot = cursor_skills.join(name);
+                    // Reconciliation removes the previous adapter in this same pass.
+                    std::fs::symlink_metadata(&slot).is_err()
+                        || points_into(&slot, &paths.plugins().join(plugin_servers::DELIVERED_DIR))
+                })
+            }
             _ => true,
         });
     }
@@ -927,8 +932,52 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
                 name: plugin.name.clone(),
             });
         }
-        // Cursor : avec Claude Code, il importe le plugin de Claude Code ; sans lui, il reçoit
-        // la variante `cursor/` du plugin dans son propre format.
+        // Cursor Agent can run without the IDE's Claude plugin importer. Deliver
+        // only Hub adapters, never the originals or an extra MCP registration.
+        let relayed = plugin_servers::relayed(&plugin.dir, hub.as_ref());
+        let delivered = paths
+            .plugins()
+            .join(plugin_servers::DELIVERED_DIR)
+            .join(plugin.dir.file_name().unwrap_or_default());
+        if has("cursor") && relayed {
+            let links = paths.home.join(".cursor/skills");
+            if std::fs::symlink_metadata(&links).is_err() || cursor_skills_dir(paths).is_some() {
+                let sources = plugin.cursor_dir.iter().chain(std::iter::once(&plugin.dir));
+                for source in sources {
+                    for dir in list_plugin_skills(source) {
+                        let Some(name) = dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .filter(|n| super::relay::valid_id(n))
+                        else {
+                            continue;
+                        };
+                        let path = links.join(name);
+                        if skills
+                            .iter()
+                            .any(|(known, _)| known.eq_ignore_ascii_case(name))
+                            || out.iter().any(|e| e.path() == path)
+                        {
+                            continue;
+                        }
+                        let target = if source == &plugin.dir {
+                            delivered.join("skills").join(name)
+                        } else {
+                            delivered
+                                .join(plugins::CURSOR_DIR)
+                                .join("skills")
+                                .join(name)
+                        };
+                        out.push(Entry::Link {
+                            tool: "cursor".into(),
+                            path,
+                            target,
+                            adopted: false,
+                        });
+                    }
+                }
+            }
+        }
         if let Some(cursor_dir) = plugin
             .cursor_dir
             .as_ref()
@@ -937,21 +986,15 @@ fn desired(paths: &Paths, tools: &[String]) -> Vec<Entry> {
             out.push(Entry::Link {
                 tool: "cursor".into(),
                 path: paths.home.join(".cursor/plugins/local").join(&plugin.name),
-                target: if plugin_servers::relayed(&plugin.dir, hub.as_ref()) {
-                    paths
-                        .plugins()
-                        .join(plugin_servers::DELIVERED_DIR)
-                        .join(plugin.dir.file_name().unwrap_or_default())
-                        .join(plugins::CURSOR_DIR)
+                target: if relayed {
+                    delivered.join(plugins::CURSOR_DIR)
                 } else {
                     cursor_dir.clone()
                 },
                 adopted: false,
             });
         }
-        if !plugin_servers::relayed(&plugin.dir, hub.as_ref())
-            && plugin_skills_shared(tools, plugin.cursor_dir.is_some(), legacy)
-        {
+        if !relayed && plugin_skills_shared(tools, plugin.cursor_dir.is_some(), legacy) {
             for dir in list_plugin_skills(&plugin.dir) {
                 let name = dir.file_name().unwrap_or_default().to_os_string();
                 out.push(Entry::Link {

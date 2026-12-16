@@ -2749,6 +2749,67 @@ fn catalogue_relay_forwards_only_enabled_events_and_keeps_originals() {
 }
 
 #[test]
+fn cursor_replaces_an_existing_adapter_with_a_new_personal_skill_in_one_pass() {
+    let sb = Sandbox::new("cursor-personal-priority");
+    sb.write_agents(
+        "plugins/kit/.claude-plugin/plugin.json",
+        r#"{"name":"kit","version":"1.0.0"}"#,
+    );
+    sb.write_agents("plugins/kit/skills/audit/SKILL.md", "Plugin body");
+    let setup = || {
+        let (code, out, err) = sb.cli(&["setup", "--tools", "cursor"]);
+        assert_eq!(code, 0, "{out} {err}");
+    };
+    setup();
+    assert!(sb
+        .read("home/.cursor/skills/audit/SKILL.md")
+        .contains("kit:audit"));
+    sb.write_agents("skills/audit/SKILL.md", "Personal");
+    setup();
+    assert!(!sb.p("home/.cursor/skills/audit").is_symlink());
+    assert_eq!(sb.read("home/.agents/skills/audit/SKILL.md"), "Personal");
+}
+
+#[test]
+fn cursor_gets_hub_instructions_alongside_claude_without_overwriting_local_skills() {
+    let sb = Sandbox::new("cursor-instructions");
+    sb.fake_claude();
+    let manifest = r#"{"name":"kit","version":"1.0.0"}"#;
+    sb.write_agents("plugins/kit/.claude-plugin/plugin.json", manifest);
+    sb.write_agents("plugins/kit/cursor/.cursor-plugin/plugin.json", manifest);
+    for name in ["review", "audit", "custom", "personal", "external"] {
+        sb.write_agents(
+            &format!("plugins/kit/skills/{name}/SKILL.md"),
+            "Original body",
+        );
+    }
+    sb.write_agents("plugins/kit/cursor/skills/audit/SKILL.md", "Cursor body");
+    sb.write("home/.cursor/skills/custom/SKILL.md", "Local body");
+    sb.write_agents("skills/personal/SKILL.md", "Personal");
+    sb.write_agents("vendor/external/SKILL.md", "External");
+    for _ in 0..2 {
+        let (code, out, err) = sb.cli(&["setup", "--tools", "claude,cursor"]);
+        assert_eq!(code, 0, "{out} {err}");
+        let stub = sb.read("home/.cursor/skills/review/SKILL.md");
+        assert!(
+            stub.contains("mcphub_plugin_read")
+                && stub.contains("kit:review")
+                && !stub.contains("Original body")
+        );
+        assert_eq!(sb.read("home/.cursor/skills/custom/SKILL.md"), "Local body");
+        assert!(!sb.p("home/.cursor/plugins/local/kit").is_symlink());
+        assert!(sb
+            .read("home/.cursor/skills/audit/SKILL.md")
+            .contains("kit:cursor:audit"));
+        for name in ["personal", "external"] {
+            assert!(!sb.p(&format!("home/.cursor/skills/{name}")).is_symlink());
+        }
+        assert_eq!(sb.read("home/.claude/skills/personal/SKILL.md"), "Personal");
+        assert_eq!(sb.read("home/.claude/skills/external/SKILL.md"), "External");
+    }
+}
+
+#[test]
 fn catalogue_migrates_managed_cursor_link_and_keeps_relay_without_server_adoption() {
     let sb = Sandbox::new("cursor-migration");
     let manifest = r#"{"name":"kit","version":"1.0.0"}"#;
