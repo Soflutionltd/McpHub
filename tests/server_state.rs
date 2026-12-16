@@ -338,6 +338,20 @@ fn a_server_that_works_again_is_no_longer_reported_in_error() {
     assert_eq!(server["error"], "");
     assert_eq!(server["toolNames"], json!(["ping_me"]));
 
+    let route = "/api/servers/flaky/reload";
+    assert_eq!(daemon.http("GET", route, "").0, 405);
+    assert_eq!(
+        daemon.http("POST", "/api/servers/missing/reload", "{}").0,
+        409
+    );
+    let (status, result) = daemon.http("POST", route, "{}");
+    assert_eq!(status, 200, "{result}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&result).unwrap()["state"],
+        "reloaded"
+    );
+    assert_eq!(daemon.call("flaky", "ping_me"), "pong");
+
     drop(daemon);
     let _ = std::fs::remove_file(&ready);
     let _ = std::fs::remove_dir_all(&script_dir);
@@ -515,6 +529,66 @@ fn login_expired_lists_only_dead_connections_and_tries_a_refresh_first() {
 
 /// An audit line names the application the McpHub client declared with the call; a call that
 /// declares none is logged without a name.
+#[test]
+fn rejected_server_cannot_remove_the_installed_guardrail() {
+    let rule = json!({"tool":"Bash","match":"^sample-command$","use":"ping_me","why":"Use the sample tool.","from":"server","mode":"off"});
+    let bad=FLAKY_SERVER.replace("*'\"method\":\"tools/list\"'*)", r#"*'"method":"tools/list"'*)
+      echo '{"jsonrpc":"2.0","method":"notifications/com.soflution.mcphub/guardrails","params":{"routes":[]}}'
+      echo started >> "$READY"
+      sleep 0.1
+      exit 1"#);
+    let fx = Fixture::new("rejected-offer", json!({}));
+    let script = fx.root.join("rejected.sh");
+    let ready = fx.root.join("ready");
+    std::fs::write(&ready, "").unwrap();
+    std::fs::write(&script, bad).unwrap();
+    let config = fx.hub.join("config.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    state["servers"]["sample"] = json!({"command":"/bin/sh","args":[script],"env":{"READY":ready,"PATH":"/usr/bin:/bin"},"sandbox":false,"routes":[rule.clone()]});
+    std::fs::write(&config, state.to_string()).unwrap();
+    let mut hub = fx.start();
+    assert!(hub.call("sample", "ping_me").is_err());
+    assert!(std::fs::read_to_string(ready).unwrap().contains("started"));
+    let after: Value = serde_json::from_slice(&std::fs::read(config).unwrap()).unwrap();
+    assert_eq!(after["servers"]["sample"]["routes"], json!([rule]));
+}
+
+#[test]
+fn human_wait_blocks_only_the_matching_conversation_before_dispatch() {
+    let dir = std::env::temp_dir().join(format!("server-state-nav-script-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("browser.sh");
+    let effects = dir.join("effects");
+    std::fs::write(&effects, "").unwrap();
+    let server=FLAKY_SERVER.replace(r#""name":"ping_me""#,r#""name":"fl_act""#)
+        .replace("*'\"method\":\"tools/call\"'*)", r#"*'"method":"tools/call"'*)
+      case "$line" in
+      *'"com.soflution.mcphub/navigation":1'*) ;;
+      *) exit 2 ;;
+      esac
+      echo effect >> "$READY""#)
+        .replace(r#""text":"pong"}]"#, r#""text":"ready"}],"_meta":{"com.soflution.mcphub/navigation":{"version":1,"kind":"captcha","tab":"t1","focus":"requested","generation":"10000000-0000-0000-0000-000000000000","origin":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#);
+    std::fs::write(&script, server).unwrap();
+    let fx = Fixture::new(
+        "nav",
+        json!({"rocketwright":{"command":"/bin/sh","args":[script],"env":{"READY":effects,"PATH":"/usr/bin:/bin"},"sandbox":false}}),
+    );
+    let mut hub = fx.start();
+    let mut call = |session: &str| {
+        hub.request("tools/call",json!({"name":"mcphub_call","arguments":{"server":"rocketwright","tool":"fl_act","arguments":{"tab":"t1"},"_mcphub_context":{"session":session,"cwd":fx.root}}}))
+    };
+    let first = call("a");
+    assert_eq!(first["result"]["content"][0]["text"], "ready", "{first}");
+    let second = call("a");
+    assert_eq!(second["result"]["isError"], true, "{second}");
+    assert!(second.to_string().contains("waiting for a person"));
+    let other = call("b");
+    assert_eq!(other["result"]["content"][0]["text"], "ready", "{other}");
+    assert_eq!(std::fs::read_to_string(effects).unwrap().lines().count(), 2);
+    drop(hub);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn the_audit_log_names_the_calling_agent() {
     let ready =

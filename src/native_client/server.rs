@@ -63,7 +63,7 @@ const RUN_USAGE_KEY: &str = "mcphub_run";
 const SKILLS_FIRST_READ_WAIT: Duration = Duration::from_secs(10);
 const CLIENT_INFO_META_KEY: &str = "io.modelcontextprotocol/clientInfo";
 const CONVERSATION_META_KEY: &str = "com.soflution.mcphub/conversationId";
-const HUB_INSTRUCTIONS: &str = "On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back.";
+const HUB_INSTRUCTIONS: &str = "On mcphub_call and on each call of mcphub_batch, pass fields (keys to keep in each row) and max_rows whenever you expect a list (rows, logs, issues, invoices): the result comes back several times smaller. When a task needs three or more tool calls and you do not have to read a result to decide the next call (loops, filters, lookups feeding each other), send one mcphub_run script instead of separate calls: one round trip, and only its return value comes back. Batch independent reads with distinct ids. For known form steps on one Rocketwright tab, use one fl_act with fill, a safe action and a wait for the expected state. Use its final snapshot. Refresh stale refs with fl_snapshot. Stop before human decisions, external effects or uncertain results. Verify effects by reading, never replay a submission.";
 const SECURITY_NOTICE: &str = "McpHub has blocked these tools. Tell the user now, in one or two sentences: which server and tool, and why. Do not approve them yourself; the user decides after review.";
 
 /// Optional host contract on tools/call: only send the current thread's
@@ -216,6 +216,7 @@ pub struct ClientContext {
 }
 
 struct ChildCallParams<'a> {
+    batch: Option<(u64, usize)>,
     server: &'a str,
     tool: &'a str,
     args: Map<String, Value>,
@@ -961,6 +962,7 @@ impl NativeClientServer {
 
         let (raw_result, raw_metrics) = match self
             .call_child_with_suggestions(ChildCallParams {
+                batch: None,
                 server: &child_server,
                 tool: &tool,
                 args: inner_args,
@@ -1018,6 +1020,9 @@ impl NativeClientServer {
         };
 
         {
+            if let Some(reason) = super::suggestions::unsafe_batch(&calls) {
+                return error_value(reason, "error");
+            }
             let mut u = self.ctx.usage.lock().unwrap_or_else(|e| e.into_inner());
             u.record_batch(calls.len() as u64);
         }
@@ -1026,7 +1031,8 @@ impl NativeClientServer {
         let batch_timeout = self.ctx.pending.batch_call_before();
 
         let mut futs = Vec::with_capacity(calls.len());
-        for call_val in calls {
+        let batch = getrandom::u64().ok();
+        for (index, call_val) in calls.into_iter().enumerate() {
             let server_clone = self.clone();
             let pname = project_name.clone();
             let pcfg = project_config.clone();
@@ -1144,6 +1150,7 @@ impl NativeClientServer {
 
                     let (raw_result, raw_metrics) = match server_for_task
                         .call_child_with_suggestions(ChildCallParams {
+                            batch: batch.map(|id| (id, index)),
                             server: &child_server,
                             tool: &child_tool,
                             args: child_args,
@@ -1630,6 +1637,7 @@ impl NativeClientServer {
         params: ChildCallParams<'_>,
     ) -> Result<(Value, Option<ResultMetrics>), (String, String)> {
         let ChildCallParams {
+            batch,
             server,
             tool,
             args,
@@ -1643,6 +1651,11 @@ impl NativeClientServer {
             return Err((err, "error".to_string()));
         }
         let mut call_args = self.hub_context(working_dir);
+        if let (Some((batch, index)), Some(context)) = (batch, call_args.get_mut("_mcphub_context"))
+        {
+            context["batch"] = json!(batch);
+            context["step"] = json!(index);
+        }
         let pinned = {
             let guard = self.ctx.projects.lock().unwrap_or_else(|e| e.into_inner());
             guard.pinned_argument_keys(project_config, server)
@@ -2329,6 +2342,16 @@ fn local_batch_entry(id: String, result: &Value) -> Value {
 }
 
 fn call_status(result: &Value) -> String {
+    // Metadata can refine a failure, never turn an explicit tool error into success.
+    if result.get("isError") == Some(&Value::Bool(true)) {
+        let status = result
+            .pointer("/_meta/mcphub/status")
+            .or_else(|| result.pointer("/_mcphub/status"))
+            .and_then(Value::as_str);
+        if matches!(status, None | Some("" | "ok" | "success" | "cache_hit")) {
+            return "tool_error".into();
+        }
+    }
     if let Some(s) = result
         .get("_meta")
         .and_then(|m| m.get("mcphub"))
@@ -2611,6 +2634,25 @@ mod tests {
             base_tools,
             hub_catalog,
         })
+    }
+
+    #[test]
+    fn batch_never_turns_a_failed_child_into_success() {
+        for failure in ["click blocked", "extraction refused", "connection lost"] {
+            let reply = json!({"isError":true,"_meta":{"mcphub":{"status":"ok"}},"content":[{"type":"text","text":failure}]});
+            let entry = local_batch_entry("action".into(), &reply);
+            assert_eq!(entry["status"], "tool_error");
+            assert_eq!(entry["ok"], false);
+            assert_eq!(entry["error"], failure);
+        }
+        assert_eq!(
+            call_status(&json!({"content":[{"type":"text","text":"#0 FAILED"}]})),
+            "ok"
+        );
+        assert_eq!(
+            call_status(&json!({"isError":true,"_mcphub":{"status":"unknown_outcome"}})),
+            "unknown_outcome"
+        );
     }
 
     #[tokio::test]

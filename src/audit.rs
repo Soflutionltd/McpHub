@@ -21,6 +21,7 @@ const MAX_ERROR_CHARS: usize = 500;
 pub struct AuditConfig {
     pub enabled: bool,
     pub log_arguments: bool,
+    pub conversations: bool,
     pub max_size_bytes: u64,
     pub keep_files: usize,
 }
@@ -30,6 +31,7 @@ impl Default for AuditConfig {
         Self {
             enabled: true,
             log_arguments: true,
+            conversations: true,
             max_size_bytes: 10 * 1024 * 1024,
             keep_files: 5,
         }
@@ -44,6 +46,9 @@ impl AuditConfig {
         }
         if let Some(b) = value.get("logArguments").and_then(|v| v.as_bool()) {
             cfg.log_arguments = b;
+        }
+        if let Some(enabled) = value.get("conversations").and_then(Value::as_bool) {
+            cfg.conversations = enabled;
         }
         if let Some(mb) = value.get("maxSizeMb").and_then(|v| v.as_u64()) {
             cfg.max_size_bytes = mb.clamp(1, 1024) * 1024 * 1024;
@@ -126,6 +131,16 @@ impl AuditLogger {
     }
 }
 
+pub fn sensitive(entry: &AuditEntry) -> bool {
+    entry.server.eq_ignore_ascii_case("localvault")
+        || entry.server.eq_ignore_ascii_case("rocketwright")
+        || entry.tool.starts_with("fl_")
+        || matches!(
+            entry.tool.as_str(),
+            "credentialed_read" | "mcphub_run" | "get_field" | "get_item" | "get_totp"
+        )
+}
+
 pub fn format_entry(cfg: &AuditConfig, e: &AuditEntry) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -150,6 +165,22 @@ pub fn format_entry(cfg: &AuditConfig, e: &AuditEntry) -> String {
     }
     if let Some(c) = &e.remote_client {
         obj["remote_client"] = json!(c);
+    }
+    if cfg.conversations {
+        if let Some(trace) = crate::call_trace::fields() {
+            obj["trace"] = trace;
+        }
+    }
+    if sensitive(e) {
+        if e.renamed_arguments.as_ref().is_some_and(|v| !v.is_empty())
+            || e.coerced_arguments.as_ref().is_some_and(|v| !v.is_empty())
+        {
+            obj["corrected"] = json!(true);
+        }
+        if e.error.is_some() {
+            obj["error"] = json!(e.status);
+        }
+        return obj.to_string();
     }
     if cfg.log_arguments {
         if let Some(args) = &e.arguments {
@@ -452,6 +483,40 @@ mod tests {
         let big = json!({ "text": "x".repeat(10_000) });
         let safe = safe_arguments(&big);
         assert_eq!(safe["_truncated"], true);
+    }
+
+    #[tokio::test]
+    async fn private_calls_do_not_log_content_even_when_argument_logging_is_enabled() {
+        let args =
+            json!({"_mcphub_context":{"cwd":std::env::temp_dir(),"session":"private-session"}});
+        let origin = crate::tenant::CallOrigin::from_args(&args);
+        let trace = crate::call_trace::new(&origin, None, &args);
+        crate::call_trace::scope(trace, async {
+            for (server, tool) in [
+                ("rocketwright", "fl_act"),
+                ("localvault", "get_field"),
+                ("mcphub", "mcphub_run"),
+                ("mcphub", "credentialed_read"),
+            ] {
+                let entry = AuditEntry {
+                    server: server.into(),
+                    tool: tool.into(),
+                    arguments: Some(json!({"value":"private-marker"})),
+                    renamed_arguments: Some(vec!["private-name".into()]),
+                    error: Some("private-marker".into()),
+                    ..Default::default()
+                };
+                let line = format_entry(&AuditConfig::default(), &entry);
+                assert!(
+                    line.contains("call_id")
+                        && line.contains("\"corrected\":true")
+                        && !line.contains("private-")
+                );
+                let disabled = AuditConfig::from_json(&json!({"conversations":false}));
+                assert!(!format_entry(&disabled, &entry).contains("call_id"));
+            }
+        })
+        .await;
     }
 
     #[test]

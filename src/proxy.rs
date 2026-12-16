@@ -93,7 +93,7 @@ impl Drop for DialogOpen {
 
 /// Serveur capable de piloter l'ordinateur : reconnu à son nom, ou déclaré dans sa config
 /// (`"controlsComputer": true`, liste `declared`).
-fn controls_computer(server: &str, declared: &HashSet<String>) -> bool {
+pub(crate) fn controls_computer(server: &str, declared: &HashSet<String>) -> bool {
     let s = server.to_ascii_lowercase();
     declared.contains(server)
         || [
@@ -445,6 +445,7 @@ fn short_cooldown_reason(text: &str) -> String {
 }
 
 pub struct ProxyServer {
+    navigation: crate::navigation::Journal,
     projects: Arc<project_gate::ProjectGate>,
     config: Arc<Mutex<ProxyConfig>>,
     child_manager: Arc<ChildManager>,
@@ -517,8 +518,10 @@ impl ProxyServer {
             config.idle_timeout_ms,
             config.request_timeout_secs,
         ));
+        child_manager.set_exclusive(config.controls_computer.clone());
 
         Self {
+            navigation: Default::default(),
             projects: Arc::new(project_gate::ProjectGate::local()),
             config: Arc::new(Mutex::new(config)),
             child_manager,
@@ -2228,12 +2231,43 @@ impl ProxyServer {
             all_server_names.retain(|name| group.server(name) && allows(name));
             include_skills = allows("mcphub");
         }
-        let skill_tools = if offset == 0 && category.is_none() {
+        let mut skill_tools = if offset == 0 && category.is_none() {
             self.skill_search_entries(query, &ctx, explicit_server_filter.as_deref())
                 .await
         } else {
             Vec::new()
         };
+        if offset == 0
+            && category.is_none()
+            && !is_remote_call()
+            && matches!(ctx, Context::Hub)
+            && explicit_server_filter
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("mcphub"))
+            && ["b2brouter", "credentialed_read", "directory.lookup"]
+                .iter()
+                .any(|key| query.to_ascii_lowercase().contains(key))
+            && session_root(&origin)
+                .as_deref()
+                .and_then(crate::credentialed_read::binding)
+                .is_some()
+            && self
+                .config
+                .lock()
+                .await
+                .permissions
+                .decide("mcphub", crate::credentialed_read::TOOL)
+                .action
+                == Action::Allow
+            && crate::toolguard::hub_block_reason(
+                crate::credentialed_read::TOOL,
+                false,
+                current_profile().as_deref(),
+            )
+            .is_none()
+        {
+            skill_tools.push(crate::credentialed_read::discovery());
+        }
         // Les skills que la demande nomme ou décrit, pour l'application qui ne les a pas sur
         // son disque : rangés plus bas parmi les outils, par score.
         let caller = origin
@@ -2838,7 +2872,11 @@ impl ProxyServer {
             .and_then(|ctx| ctx.tenant_id().map(String::from));
         let origin = CallOrigin::from_args(&args);
         let root = session_root(&origin);
-        let run = CALL_TENANT.scope(tenant, Box::pin(self.handle_run_in(id, args)));
+        let trace = crate::call_trace::new(&origin, tenant.as_deref(), &args);
+        let run = CALL_TENANT.scope(
+            tenant,
+            crate::call_trace::scope(trace, Box::pin(self.handle_run_in(id, args))),
+        );
         let run = crate::child::CALL_SESSION.scope(origin.session, run);
         crate::child::CALL_ROOT.scope(root, run).await
     }
@@ -2998,6 +3036,7 @@ impl ProxyServer {
                         }
                         let call_args = serde_json::json!({
                             "_mcphub_context": context,
+                            "_script_step": calls.saturating_sub(1),
                             "server": call_server,
                             "tool": msg.get("tool").cloned().unwrap_or_default(),
                             "arguments": msg.get("args").cloned().unwrap_or(serde_json::json!({})),
@@ -3151,7 +3190,7 @@ impl ProxyServer {
             policy: "codemode".into(),
             status: if outcome.is_ok() { "ok" } else { "error" },
             duration_ms: Some(elapsed),
-            arguments: Some(serde_json::json!({ "code": code, "calls": calls })),
+            arguments: Some(serde_json::json!({ "calls": calls })),
             error: outcome.as_ref().err().cloned(),
             tenant: None,
             agent: None,
@@ -3655,7 +3694,130 @@ impl ProxyServer {
     /// Le client McpHub d'une conversation s'est déconnecté pour de bon : les serveurs locaux
     /// qu'elle a appelés l'apprennent.
     pub async fn conversation_closed(&self, session: &crate::child::CallSession) {
+        self.navigation.close(&session.id);
         self.child_manager.session_closed(session).await;
+    }
+
+    async fn directory_read(
+        &self,
+        id: Option<serde_json::Value>,
+        args: serde_json::Value,
+        token: Option<&str>,
+    ) -> JsonRpcResponse {
+        use crate::credentialed_read as directory;
+        let started = Instant::now();
+        let tool = directory::TOOL;
+        let run = async {
+            if is_remote_call()
+                || CODE_RUN.try_with(|_| ()).is_ok()
+                || crate::child::call_session().is_none()
+            {
+                return Err(directory::DENIED);
+            }
+            let root = crate::child::call_root().ok_or(directory::DENIED)?;
+            let aliases = directory::targets(&args)?;
+            let binding = directory::binding(&root).ok_or(directory::DENIED)?;
+            let digest = self
+                .projects
+                .check("mcphub", tool, &args, Some(&root))
+                .map_err(|_| directory::DENIED)?
+                .ok_or(directory::DENIED)?;
+            if self
+                .config
+                .lock()
+                .await
+                .permissions
+                .decide("mcphub", tool)
+                .action
+                != Action::Allow
+            {
+                return Err(directory::DENIED);
+            }
+            let item = serde_json::json!({"item_id":binding.item_id});
+            let route = Route::Hub("localvault".to_owned());
+            self.child_manager
+                .check_vault_pin(&binding.executable_sha256)
+                .await
+                .map_err(|_| directory::UNAVAILABLE)?;
+            let guard = self
+                .policy_gate(&id, "discover", &route, "get_item", &item, token)
+                .await
+                .map_err(|_| directory::DENIED)?;
+            if guard.project_digest != Some(digest) {
+                return Err(directory::DENIED);
+            }
+            let reply = self
+                .child_manager
+                .private_vault_read(&binding.executable_sha256, item)
+                .await
+                .map_err(|_| directory::UNAVAILABLE)?;
+            let secret = directory::header(reply, &binding)?;
+            self.child_manager
+                .check_vault_pin(&binding.executable_sha256)
+                .await
+                .map_err(|_| directory::UNAVAILABLE)?;
+            if self
+                .config
+                .lock()
+                .await
+                .permissions
+                .decide("localvault", "get_item")
+                .action
+                == Action::Deny
+                || crate::toolguard::quarantined("localvault", "get_item").is_some()
+            {
+                return Err(directory::DENIED);
+            }
+            if directory::binding(&root).as_ref() != Some(&binding)
+                || self.projects.check("mcphub", tool, &args, Some(&root)).ok()
+                    != Some(Some(digest))
+                || self
+                    .config
+                    .lock()
+                    .await
+                    .permissions
+                    .decide("mcphub", tool)
+                    .action
+                    != Action::Allow
+            {
+                return Err(directory::DENIED);
+            }
+            directory::directory(&binding, &aliases, secret).await
+        }
+        .await;
+        let (payload, status) = match run {
+            Ok(data) => {
+                let failed = data["targets"].as_array().is_none_or(|rows| {
+                    rows.iter().any(|r| {
+                        !matches!(r["status"].as_str(), Some("found" | "absent" | "pending"))
+                    })
+                });
+                (data, if failed { "tool_error" } else { "ok" })
+            }
+            Err(why) => (
+                serde_json::json!({"error":why}),
+                if why == directory::DENIED {
+                    "blocked"
+                } else {
+                    "tool_error"
+                },
+            ),
+        };
+        self.record_audit(AuditEntry {
+            server: "mcphub".into(),
+            tool: tool.into(),
+            mode: "discover",
+            policy: "directory.staging".into(),
+            decision: if status == "blocked" { "deny" } else { "allow" },
+            status,
+            duration_ms: Some(started.elapsed().as_millis() as u64),
+            ..Default::default()
+        })
+        .await;
+        JsonRpcResponse::success(
+            id,
+            serde_json::json!({"content":[{"type":"text","text":payload.to_string()}],"isError":status!="ok"}),
+        )
     }
 
     /// Outils internes de McpHub (`mcphub_call` avec `server: "mcphub"`) : bibliothèque du
@@ -3693,6 +3855,9 @@ impl ProxyServer {
                 -32001,
                 format!("Bloque par McpHub : mcphub/{} : {}", tool, reason),
             );
+        }
+        if tool == crate::credentialed_read::TOOL {
+            return self.directory_read(id, arguments, confirmation_token).await;
         }
         if crate::server_admin::is_admin_tool(tool) {
             return self
@@ -4317,6 +4482,19 @@ impl ProxyServer {
         )
     }
 
+    pub async fn reload_running_server(&self, name: &str) -> Result<serde_json::Value, String> {
+        if !self.config.lock().await.servers.contains_key(name)
+            || crate::child::is_root_instance(name)
+            || crate::tenant::is_instance_name(name)
+        {
+            return Err("Unknown or unavailable server".into());
+        }
+        let count = self.child_manager.restart_server(name).await?;
+        Ok(
+            serde_json::json!({"state":if count.is_some(){"reloaded"}else{"pending"},"tools":count,"reason":self.child_manager.kept_alive_reason(name).await}),
+        )
+    }
+
     /// Relit la config tout de suite (au lieu d'attendre le surveillant, absent en mode stdio).
     pub async fn reload_config_now(&self) {
         apply_config_change(
@@ -4464,7 +4642,11 @@ impl ProxyServer {
         };
         let tenant = ctx.tenant_id().map(String::from);
         let thread = crate::feedback::thread(&args);
-        let call = CALL_TENANT.scope(tenant, Box::pin(self.handle_execute_in(id, args, ctx)));
+        let trace = crate::call_trace::new(&origin, tenant.as_deref(), &args);
+        let call = CALL_TENANT.scope(
+            tenant,
+            crate::call_trace::scope(trace, Box::pin(self.handle_execute_in(id, args, ctx))),
+        );
         // Le dossier et la conversation suivent l'appel jusqu'au serveur ; un appel qui ne les donne
         // pas (code mode) garde ceux du `mcphub_run` qui l'a lancé.
         let root = session_root(&origin).or_else(crate::child::call_root);
@@ -4511,12 +4693,35 @@ impl ProxyServer {
                 .await;
         }
         if server.eq_ignore_ascii_case("mcphub") {
+            if tool == crate::credentialed_read::TOOL {
+                let origin = CallOrigin::from_args(&args);
+                let root = crate::child::call_root();
+                if !crate::credentialed_read::same_workspace(origin.cwd.as_deref(), root.as_deref())
+                {
+                    self.record_audit(AuditEntry {
+                        server,
+                        tool,
+                        mode: "discover",
+                        policy: "directory.workspace".into(),
+                        decision: "deny",
+                        status: "blocked",
+                        ..Default::default()
+                    })
+                    .await;
+                    return JsonRpcResponse::error(
+                        id,
+                        -32001,
+                        crate::credentialed_read::DENIED.to_owned(),
+                    );
+                }
+            }
             // Outils internes (bibliothèque, installation dans la config McpHub) : pas depuis le
             // dossier d'un tenant, sauf "mcphub" dans ses sharedServers.
             if let Context::Tenant(t) = &ctx {
                 // Lister aussi : la liste nomme les serveurs et les comptes clients qui les utilisent.
                 // Catalogue et diagnostic aussi : ils décrivent les serveurs et jetons de McpHub.
-                if crate::server_admin::is_admin_tool(&tool)
+                if tool == crate::credentialed_read::TOOL
+                    || crate::server_admin::is_admin_tool(&tool)
                     || crate::server_permissions::is_permission_tool(&tool)
                     || crate::guardrails::is_guardrail_tool(&tool)
                     || crate::catalog::is_catalog_tool(&tool)
@@ -4835,6 +5040,7 @@ impl ProxyServer {
         // gestionnaire de processus utilisera réellement (pas de contournement par la casse,
         // les tirets ou les underscores).
         let server = canonical;
+        let policy_started = Instant::now();
         let AuthorizedTool {
             decision: gate_decision,
             policy: gate_policy,
@@ -4854,6 +5060,7 @@ impl ProxyServer {
             Ok(authorized) => authorized,
             Err(response) => return *response,
         };
+        crate::call_trace::elapsed(crate::call_trace::Phase::Policy, policy_started);
         let audit_base = AuditEntry {
             server: server.clone(),
             tool: tool.clone(),
@@ -4885,7 +5092,13 @@ impl ProxyServer {
             let settings = &config.response_cache;
             self.response_cache.set_ttl_secs(settings.ttl_secs);
             (
-                settings.cache_ttl(&server, &tool, read_only_hint),
+                if server.eq_ignore_ascii_case("rocketwright")
+                    || server.eq_ignore_ascii_case("localvault")
+                {
+                    None
+                } else {
+                    settings.cache_ttl(&server, &tool, read_only_hint)
+                },
                 settings.shares_stateless_reads(&server, &tool),
                 !settings.is_read(&server, &tool, read_only_hint),
                 config.media_profile.as_str(),
@@ -7060,6 +7273,7 @@ async fn apply_config_change(
     let search_intents = crate::routing::search_intents(&new_config.routing);
     let keep_preloaded_warm = new_config.keep_preloaded_warm;
     let new_preload = new_config.preload.clone();
+    child_manager.set_exclusive(new_config.controls_computer.clone());
     {
         let mut cfg = config_store.lock().await;
         *cfg = new_config;
@@ -8862,6 +9076,11 @@ done
                 ("store".to_string(), entry("store")),
                 ("files".to_string(), entry("files")),
             ]),
+            // This routing fixture has exactly two sources. Installed user skills vary by machine.
+            permissions: crate::permissions::PermissionsConfig::from_json(&json!({
+                "rules":[{"server":"mcphub","tool":"skill_read","action":"deny"}]
+            }))
+            .unwrap(),
             routing: HashMap::from([(
                 "store".to_string(),
                 crate::routing::ServerRouting {

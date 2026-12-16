@@ -1043,15 +1043,24 @@ fn from_dashboard_page(req: &HttpRequest) -> bool {
 
 /// Qualité des appels (onglet Statistiques, Mesures) depuis `since` (`YYYY-MM-DD`, inclus),
 /// ou depuis le début du journal d'audit.
-async fn handle_get_quality(proxy: Option<Arc<ProxyServer>>, since: Option<String>) -> Vec<u8> {
+async fn handle_get_quality(proxy: Option<Arc<ProxyServer>>, since: Option<String>, conversation: Option<String>) -> Vec<u8> {
     if let Some(day) = &since {
         if !crate::stats::is_day(day) {
             return json_err(400, "since must be a day written YYYY-MM-DD");
         }
     }
     let hub_dir = crate::instance::hub_dir();
-    match tokio::task::spawn_blocking(move || crate::quality::report(&hub_dir, since.as_deref()))
-        .await
+    if conversation
+        .as_deref()
+        .is_some_and(|id| !crate::quality::valid_trace(id))
+    {
+        return json_err(400, "Invalid conversation identifier");
+    }
+    match tokio::task::spawn_blocking(move || match conversation {
+        Some(id) => crate::quality::conversation_report(&hub_dir, since.as_deref(), &id),
+        None => crate::quality::report(&hub_dir, since.as_deref()),
+    })
+    .await
     {
         Ok(mut report) => {
             if let Some(p) = proxy {
@@ -3317,7 +3326,7 @@ async fn route(
             }
         },
         ("GET", "/api/savings") => handle_get_savings(query_param(&req.path, "since")).await,
-        ("GET", "/api/quality") => handle_get_quality(proxy,query_param(&req.path, "since")).await,
+        ("GET", "/api/quality") => handle_get_quality(proxy,query_param(&req.path, "since"),query_param(&req.path, "conversation")).await,
         ("GET", "/api/settings/view") => handle_settings_view(),
         ("GET", "/api/guardrails") => handle_guardrails_view().await,
         ("GET", "/api/telemetry/preview") => handle_telemetry_preview().await,
@@ -3400,7 +3409,15 @@ async fn route(
                 };
             }
             if let Some(rest) = path.strip_prefix("/api/servers/") {
-                if let Some(name) = rest.strip_suffix("/permissions") {
+                if let Some(name) = rest.strip_suffix("/reload"){
+                    match (&req.method[..],&proxy) {
+                        ("POST",Some(hub))=>match hub.reload_running_server(&urldecode(name)).await{
+                            Ok(status)=>json_ok(status),Err(_)=>json_err(409,"Server reload refused or unavailable")
+                        },
+                        ("POST",None)=>json_err(503,"Hub is unavailable"),
+                        _=>json_err(405,"Method not allowed")
+                    }
+                } else if let Some(name) = rest.strip_suffix("/permissions") {
                     let decoded = urldecode(name);
                     match &req.method[..] {
                         "GET" => handle_server_permissions(&decoded).await,

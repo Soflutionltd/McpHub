@@ -87,7 +87,7 @@ impl HealthMonitor {
         );
         tokio::time::sleep(backoff).await;
 
-        match self.manager.restart_server(name).await {
+        match self.manager.recover_server(name).await {
             Ok(tool_count) => {
                 eprintln!(
                     "[McpHub][HEALTH] Server '{}' restarted OK ({} tools)",

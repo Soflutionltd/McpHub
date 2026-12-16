@@ -72,6 +72,35 @@ impl ProxyServer {
         let key = process_key.to_owned();
         let name = tool.clone();
         let manager = self.child_manager.clone();
+        let tracked = if server.eq_ignore_ascii_case("rocketwright") {
+            if let Some(owner) = crate::child::call_session() {
+                // Ownership follows the browser conversation even if the project changes.
+                let scope = serde_json::json!([base.tenant, owner.id]).to_string();
+                let generation = manager.generation(&key).await;
+                match self
+                    .navigation
+                    .start(scope, owner.id, &tool, &arguments, generation)
+                {
+                    Ok(ticket) => Some(ticket),
+                    Err(reason) => {
+                        base.status = "blocked";
+                        base.decision = "deny";
+                        base.policy = "navigation".into();
+                        self.record_audit(base).await;
+                        return ToolReply::Complete(Ok(
+                            serde_json::json!({"isError":true,"content":[{"type":"text","text":reason}],"_meta":{"mcphub":{"status":"blocked"}}}),
+                        ));
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut receipt = tracked
+            .as_ref()
+            .and_then(crate::navigation::Ticket::receipt);
         // Register synchronously and hand ownership directly to execute's
         // detached task. Dropping the first request cannot cancel the exchange.
         let reader = self
@@ -84,6 +113,8 @@ impl ProxyServer {
                 reader.run(manager.call_tool(&key, &name, arguments)).await
             }),
         );
+        let trace = crate::call_trace::current();
+        let call = crate::call_trace::scope(trace.clone(), call);
         let key = process_key.to_owned();
         let fence = mutating.then(|| WriteFence::begin(self.response_cache.clone(), key.clone()));
         let audit = self.audit.clone();
@@ -92,11 +123,18 @@ impl ProxyServer {
         let usage = self.usage_writer.clone();
         let mut final_entry = base.clone();
         let delivery = execute(call, fence, timeout, move |joined, elapsed| async move {
-            let outcome = joined_result(joined, &final_entry.server, &final_entry.tool);
+            let preparing = Instant::now();
+            let mut outcome = joined_result(joined, &final_entry.server, &final_entry.tool);
+            if let Some(ticket) = tracked {
+                ticket.finish(&final_entry.tool, &mut outcome);
+            }
             let elapsed = elapsed.as_millis() as u64;
             final_entry.status = audit_status(&outcome);
             final_entry.duration_ms = Some(elapsed);
             final_entry.error = audit_error(&outcome);
+            if crate::audit::sensitive(&final_entry) && final_entry.error.is_some() {
+                final_entry.error = Some(final_entry.status.to_owned());
+            }
             {
                 let mut metrics = metrics.lock().await;
                 if let Some(c) = choice.filter(|_| !waiting) {
@@ -119,11 +157,20 @@ impl ProxyServer {
                 }
             }
             let settings = config.lock().await.audit.clone();
-            audit.record(&settings, final_entry);
+            crate::call_trace::scope(trace, async {
+                crate::call_trace::elapsed(crate::call_trace::Phase::Prepare, preparing);
+                audit.record(&settings, final_entry);
+            })
+            .await;
             outcome
         })
         .await;
 
+        if matches!(&delivery, Delivery::Ready(_)) {
+            if let Some(receipt) = receipt.as_mut() {
+                receipt.delivered();
+            }
+        }
         match delivery {
             Delivery::Ready(joined) => ToolReply::Complete(joined_result(joined, &server, &tool)),
             Delivery::Deferred(pending) => {

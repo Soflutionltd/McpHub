@@ -3439,7 +3439,12 @@ function renderMeasures(){
   notes.push('Fixed by McpHub: calls that went through because McpHub renamed an argument with only one possible meaning (read-only tools) or read a number, a boolean or a single value in the type the tool declares.');
   notes.push('Searches and their tokens are counted from the first search made with this version of the McpHub client; tokens are estimated the way Usage counts them.');
   if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
-  box.innerHTML=tiles+contextMeasures(d)+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+  const conversations=(d.conversations||[]).sort((a,b)=>b.requests-a.requests);
+  const scope=conversations.length?`<details style="margin-top:16px"><summary>Conversations (${count(conversations.length)})</summary>
+    <p class="note">Only calls with a session and a workspace are attributed. Overlapping calls count once in covered time. Tool timings exclude script wrappers. Success without fixes requires every call in a request to succeed or hit the cache without argument changes.</p>
+    <div class="tbl-wrap"><table><thead><tr>${['Conversation','Requests','Success without fixes','Subcalls','Samples','Median','P95','Covered time','Human wait'].map(label=>'<th scope="col">'+label+'</th>').join('')}</tr></thead>
+    <tbody>${conversations.map(c=>`<tr><td title="${esc(c.id)}"><code>${esc(c.id.slice(0,12))}</code></td><td>${count(c.requests)}</td><td>${pct(c.firstTry,c.requests)}</td><td>${count(c.children)}</td><td>${count(c.durations.count)}</td><td>${ms(c.durations.medianMs)}</td><td>${ms(c.durations.p95Ms)}</td><td>${ms(c.coveredMs)}</td><td>${ms(c.phases.human_ms||0)}</td></tr>`).join('')}</tbody></table></div></details>`:'';
+  box.innerHTML=tiles+contextMeasures(d)+scope+chart+'<h2>Tools with the most mistakes</h2>'+tools+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
 
 // ─── Statistics: Failures (same report and period as Measures) ───
