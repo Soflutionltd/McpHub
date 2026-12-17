@@ -40,6 +40,7 @@ pub struct ServerHit {
 struct DocEntry {
     tool_idx: usize,
     lower_name: String,
+    title: Vec<String>,
     tf: HashMap<String, f64>,
     length: f64,
 }
@@ -211,6 +212,29 @@ impl SearchEngine {
                 *tf.entry(term.clone()).or_default() += 1.0;
             }
 
+            let title = concepts(&discovery_tokens(&tool.original_name));
+            let mut searchable = if has_combining_marks(&text) {
+                concepts(&discovery_tokens(&text))
+            } else {
+                concepts(&terms)
+            };
+            // A browser tab describes the context of an operation, not a new tool name.
+            if searchable.iter().any(|w| w == "tab" || w == "onglet")
+                && searchable
+                    .iter()
+                    .any(|w| matches!(w.as_str(), "screenshot" | "dom" | "url" | "html"))
+            {
+                searchable.push("browser".into());
+            }
+            // Index alternate spellings separately so even document frequency
+            // and coverage in the strict routing index remain unchanged.
+            for word in searchable {
+                // Most words already have a literal entry. Store only new
+                // concepts, never a second copy of the complete vocabulary.
+                if !tf.contains_key(&word) {
+                    *tf.entry(format!("~{word}")).or_default() += 1.0;
+                }
+            }
             // Document frequency
             for term in tf.keys() {
                 *df.entry(term.clone()).or_default() += 1;
@@ -221,6 +245,7 @@ impl SearchEngine {
 
             self.docs.push(DocEntry {
                 tool_idx: idx,
+                title,
                 lower_name: tool.original_name.to_lowercase(),
                 tf,
                 length,
@@ -232,7 +257,13 @@ impl SearchEngine {
         self.avg_doc_length = if n > 0.0 { total_length / n } else { 0.0 };
 
         for (term, freq) in &df {
-            let f = *freq as f64;
+            // A document contributes either a literal or its alias, never both.
+            let literals = term
+                .strip_prefix('~')
+                .and_then(|word| df.get(word))
+                .copied()
+                .unwrap_or(0);
+            let f = (*freq + literals) as f64;
             let idf = ((n - f + 0.5) / (f + 0.5) + 1.0).ln();
             self.idf.insert(term.clone(), idf);
         }
@@ -281,7 +312,20 @@ impl SearchEngine {
         allowed_servers: Option<&HashSet<String>>,
         usage_boost: &HashMap<String, u64>,
     ) -> Vec<(f64, &IndexedTool)> {
-        self.ranked(query, allowed_servers, usage_boost)
+        self.ranked(query, allowed_servers, usage_boost, true)
+            .into_iter()
+            .map(|(score, idx)| (score, &self.tools[idx]))
+            .collect()
+    }
+
+    /// Operational alternatives use the literal scoring rules of the router.
+    pub fn literal_alternatives(
+        &self,
+        query: &str,
+        allowed_servers: &HashSet<String>,
+        usage_boost: &HashMap<String, u64>,
+    ) -> Vec<(f64, &IndexedTool)> {
+        self.ranked(query, Some(allowed_servers), usage_boost, false)
             .into_iter()
             .map(|(score, idx)| (score, &self.tools[idx]))
             .collect()
@@ -294,12 +338,31 @@ impl SearchEngine {
         query: &str,
         allowed_servers: Option<&HashSet<String>>,
         usage_boost: &HashMap<String, u64>,
+        discovery: bool,
     ) -> Vec<(f64, usize)> {
         if self.docs.is_empty() {
             return Vec::new();
         }
 
-        let query_terms = tokenize(query);
+        let words = if discovery {
+            discovery_query(query)
+        } else {
+            tokenize(query)
+        };
+        let query_terms: Vec<_> = words
+            .iter()
+            .map(|term| {
+                let alternative = discovery
+                    .then(|| format!("~{term}"))
+                    .filter(|key| self.idf.contains_key(key));
+                let weight = self
+                    .idf
+                    .get(alternative.as_ref().unwrap_or(term))
+                    .copied()
+                    .unwrap_or(0.0);
+                (term, alternative, weight)
+            })
+            .collect();
         if query_terms.is_empty() {
             return self
                 .tools
@@ -329,23 +392,35 @@ impl SearchEngine {
 
             let mut score = 0.0_f64;
 
-            for qt in &query_terms {
-                let idf = match self.idf.get(qt) {
-                    Some(v) => *v,
-                    None => continue,
+            let mut matched = 0;
+            for (term, alternative, idf) in &query_terms {
+                let Some(&term_freq) = doc
+                    .tf
+                    .get(*term)
+                    .or_else(|| alternative.as_ref().and_then(|key| doc.tf.get(key)))
+                else {
+                    continue;
                 };
-
-                let term_freq = match doc.tf.get(qt) {
-                    Some(v) => *v,
-                    None => continue,
-                };
-
+                matched += 1;
                 let numerator = term_freq * (K1 + 1.0);
                 let denominator =
                     term_freq + K1 * (1.0 - B + B * (doc.length / self.avg_doc_length));
                 score += idf * (numerator / denominator);
             }
 
+            if discovery && score > 0.0 {
+                let overlap = words.iter().filter(|term| doc.title.contains(term)).count();
+                let full = matched == query_terms.len();
+                if full && words.len() > 1 {
+                    score += 6.0;
+                }
+                if overlap > 0 && self.tools[doc.tool_idx].server_name.is_empty() {
+                    score += 4.0 * overlap as f64 / words.len() as f64;
+                    if overlap == doc.title.len() && (doc.title.len() > 1 || words.len() <= 2) {
+                        score += 8.0;
+                    }
+                }
+            }
             if doc.lower_name == query_lower {
                 score += 10.0;
             } else if doc.lower_name.contains(&query_lower) {
@@ -443,12 +518,12 @@ impl SearchEngine {
         }
         let plain = HashMap::new();
         let relevance: HashMap<usize, f64> = self
-            .ranked(query, allowed_servers, &plain)
+            .ranked(query, allowed_servers, &plain, false)
             .into_iter()
             .map(|(score, idx)| (idx, score))
             .collect();
         let mut seen = HashSet::new();
-        self.ranked(query, allowed_servers, successful_calls)
+        self.ranked(query, allowed_servers, successful_calls, false)
             .into_iter()
             .filter(|(_, idx)| seen.insert(self.tools[*idx].server_name.clone()))
             .map(|(_, idx)| {
@@ -538,7 +613,7 @@ pub fn rank_documents(
     query: &str,
     limit: usize,
 ) -> Vec<(f64, usize)> {
-    let query_terms: HashSet<String> = tokenize(query).into_iter().collect();
+    let query_terms = discovery_query(query);
     if query_terms.is_empty() || documents.is_empty() {
         return Vec::new();
     }
@@ -557,15 +632,18 @@ pub fn rank_documents(
             .collect(),
     );
     let mut ranked: Vec<(f64, usize)> = engine
-        .ranked(query, None, &HashMap::new())
+        .ranked(query, None, &HashMap::new(), true)
         .into_iter()
         .filter(|(_, idx)| {
-            let name_terms = tokenize(&documents[*idx].0);
+            let name_terms = &engine.docs[*idx].title;
             let named =
                 !name_terms.is_empty() && name_terms.iter().all(|term| query_terms.contains(term));
             let carried = query_terms
                 .iter()
-                .filter(|term| engine.docs[*idx].tf.contains_key(*term))
+                .filter(|term| {
+                    engine.docs[*idx].tf.contains_key(*term)
+                        || engine.docs[*idx].tf.contains_key(&format!("~{term}"))
+                })
                 .count();
             named || carried * 2 >= query_terms.len()
         })
@@ -582,6 +660,113 @@ pub struct CatalogEntry {
 }
 
 // ─── Tokenizer ───────────────────────────────────────────────
+
+// The same vocabulary is embedded in the dashboard. Only discovery uses it.
+// Route enforcement, identity checks and direct calls keep literal identifiers.
+pub const VOCABULARY: &str = include_str!("discovery.txt");
+
+fn concepts(tokens: &[String]) -> Vec<String> {
+    static TERMS: std::sync::LazyLock<HashMap<&str, &str>> = std::sync::LazyLock::new(|| {
+        let mut terms = HashMap::new();
+        for line in VOCABULARY.lines() {
+            if let Some(head) = line.split_whitespace().next() {
+                for word in line.split_whitespace() {
+                    terms.insert(word, head);
+                }
+            }
+        }
+        terms
+    });
+    let mut words = Vec::with_capacity(tokens.len());
+    for token in tokens {
+        let folded;
+        let normalized = if token.is_ascii() {
+            token.as_str()
+        } else {
+            folded = token
+                .replace(['é', 'è', 'ê', 'ë'], "e")
+                .replace(['â', 'à', 'ä'], "a")
+                .replace(['î', 'ï'], "i")
+                .replace(['ô', 'ö'], "o")
+                .replace(['ù', 'û', 'ü'], "u")
+                .replace('ç', "c");
+            folded.as_str()
+        };
+        let word = TERMS.get(normalized).copied().unwrap_or(normalized);
+        if matches!(
+            word,
+            "le" | "la"
+                | "les"
+                | "des"
+                | "du"
+                | "de"
+                | "dans"
+                | "pour"
+                | "un"
+                | "une"
+                | "avec"
+                | "sur"
+                | "au"
+                | "aux"
+                | "et"
+                | "en"
+                | "par"
+                | "mon"
+                | "mes"
+                | "ma"
+                | "ce"
+                | "ces"
+                | "que"
+                | "qui"
+        ) {
+            continue;
+        }
+        let pair = match (words.last().map(String::as_str), word) {
+            (Some("capture" | "screen"), "screen" | "capture")
+                if words.last().is_some_and(|last| last != word) =>
+            {
+                Some("screenshot")
+            }
+            (Some("open"), "ai") => Some("openai"),
+            (Some("garde"), "fou" | "fous") => Some("guardrail"),
+            _ => None,
+        };
+        if let Some(merged) = pair {
+            words.pop();
+            words.push(merged.to_owned());
+        } else {
+            words.push(word.to_owned());
+        }
+    }
+    words
+}
+
+fn combining_mark(ch: char) -> bool {
+    ('\u{300}'..='\u{36f}').contains(&ch)
+}
+fn has_combining_marks(text: &str) -> bool {
+    !text.is_ascii() && text.contains(combining_mark)
+}
+
+// Decomposed French accents must not become word boundaries on macOS.
+fn discovery_tokens(text: &str) -> Vec<String> {
+    if has_combining_marks(text) {
+        tokenize(&text.replace(combining_mark, ""))
+    } else {
+        tokenize(text)
+    }
+}
+
+fn discovery_query(query: &str) -> Vec<String> {
+    let literal = discovery_tokens(query);
+    let mut words = concepts(&literal);
+    if words.is_empty() {
+        return literal;
+    }
+    words.sort_unstable();
+    words.dedup();
+    words
+}
 
 fn tokenize(text: &str) -> Vec<String> {
     // Split camelCase: "readFile" -> "read File"
@@ -787,6 +972,67 @@ mod tests {
             },
             untrusted_output: false,
         }
+    }
+
+    #[test]
+    fn multilingual_discovery_preserves_scope_and_literal_routing() {
+        let mut engine = SearchEngine::new();
+        engine.build_index(vec![
+            tool_on("mobile", "screenshot", "Screenshot of a device"),
+            tool_on("web", "save_screenshot", "Screenshot of a tab"),
+            tool_on("files", "open_file", "Open local files"),
+        ]);
+        for query in [
+            "capture d'écran du navigateur",
+            "capture ecran navigateur",
+            "browser screenshot",
+        ] {
+            assert_eq!(engine.search(query, 1)[0].server_name, "web");
+            let allowed = HashSet::from(["mobile".to_owned()]);
+            let results = engine.search_filtered(query, 5, Some(&allowed));
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].server_name, "mobile");
+        }
+        assert!(engine
+            .server_hits("navigateur", None, &HashMap::new())
+            .is_empty());
+        let enabled = HashSet::from(["web".to_owned()]);
+        assert!(engine
+            .literal_alternatives("navigateur", &enabled, &HashMap::new())
+            .is_empty());
+        assert_eq!(engine.search("open_file", 1)[0].server_name, "files");
+    }
+
+    #[test]
+    fn discovery_across_languages_uses_titles_and_descriptions() {
+        let items: Vec<_> = [
+            ("studio", "Refondre une interface"),
+            ("translation", "Check internationalization"),
+            ("deploy-service", "Deploy a website"),
+            ("safety", "Audit des dépendances"),
+            ("research-notes", "Research reports"),
+        ]
+        .into_iter()
+        .map(|(name, desc)| (name.to_owned(), desc.to_owned()))
+        .collect();
+        for (index, queries) in [
+            ["redesign an interface", "refonte interface"],
+            ["vérifier les traductions", "check translations"],
+            ["déploiement site", "deploy a website"],
+            ["audit dependances", "dependency audit"],
+            ["recherche rapports", "research reports"],
+        ]
+        .iter()
+        .enumerate()
+        {
+            for query in queries {
+                assert_eq!(rank_documents(&items, query, 1)[0].1, index, "{query}");
+            }
+        }
+        assert_eq!(rank_documents(&items, "de\u{301}ployer site", 1)[0].1, 2);
+        let decomposed = [("projet".to_owned(), "De\u{301}ployer".to_owned())];
+        assert_eq!(rank_documents(&decomposed, "deploy", 1)[0].1, 0);
+        assert!(rank_documents(&items, "nonexistent", 1).is_empty());
     }
 
     #[test]

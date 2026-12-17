@@ -653,7 +653,7 @@ impl ProxyServer {
         // Strip the failing server's own prefix from the tool name so BM25 doesn't bias toward it.
         let clean_tool = tool.replace(['_', '-'], " ").replace(failing_server, " ");
         let query = format!("{} {} {}", clean_tool, intent, tool_desc);
-        let ranked = engine.search_scored(&query, Some(&allowed_servers), &usage);
+        let ranked = engine.literal_alternatives(&query, &allowed_servers, &usage);
         for (score, candidate) in ranked {
             if score <= 0.0 {
                 break;

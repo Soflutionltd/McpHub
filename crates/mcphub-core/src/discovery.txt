@@ -1,0 +1,61 @@
+design designs concevoir conception
+redesign refonte refondre refontes redesigning
+interface interfaces ui
+screen screens ecran ecrans
+screenshot screenshots screengrab
+browser browsers navigateur navigateurs
+control controls controlling piloter pilotage controler
+deploy deployment deployments deploys deploying deploiement deploiements deployer deploie
+website site sites websites
+translation translations translate translating traduire traduction traductions localisation localization internationalisation internationalization i18n l10n
+check checks checking verify validate verifier verification valider
+docs doc documentation documentations
+research researching recherche recherches
+deep approfondi approfondie approfondies approfondis
+search rechercher chercher searches searching trouver find
+file files fichiers fichier
+directory directories folder folders dossier dossiers repertoire repertoires
+read reads reading lire lecture
+write writes ecrire ecriture
+create creates creer creation
+edit edits modifier modification
+remove supprimer suppression delete deletes
+query queries requete requetes interroger
+execute executes executing executer execution
+database databases bdd
+library libraries bibliotheque bibliotheques
+dependency dependencies dependances dependance
+audit audits auditer
+security securite
+permission permissions autorisations autorisation
+error errors erreur erreurs
+report reports rapport rapports
+stats statistics statistiques
+log logs journaux journal
+server servers serveur serveurs
+tool tools outil outils
+rule rules regle regles
+guardrail guardrails
+plugin plugins extension extensions
+skill skills competence competences
+data donnees donnee
+automation automatisation automatiser automate
+development developpement developper develop
+artificial artificielle
+ai ia
+image images
+video videos
+test tests tester
+build builds compiler compilation
+code coder coding
+install installer installation
+analyze analyse analyser analytics
+email emails courriel courriels
+send envoyer envoi
+calendar calendrier agenda
+payment payments paiement paiements
+invoice invoices facture factures
+backup sauvegarde sauvegarder
+sync synchroniser synchronisation
+config configuration configurer
+settings parametres reglages
