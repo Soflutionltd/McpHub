@@ -153,6 +153,15 @@ impl SseDaemonTransport {
             req = req.bearer_auth(token);
         }
 
+        if auth_token.is_some()
+            && reqwest::Url::parse(base_url)
+                .is_ok_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "[::1]")))
+        {
+            req = req.header(
+                crate::budget::HEADER,
+                serde_json::json!(crate::budget::launch_bindings(Some(session_id))).to_string(),
+            );
+        }
         let response = tokio::time::timeout(connect_timeout, req.send())
             .await
             .map_err(|_| SseError::Connect(format!("timeout connecting to {sse_url}")))?
@@ -875,6 +884,7 @@ impl DaemonBridge {
             &self.target.binary_path,
             &self.target.hub_dir,
             &self.target.instance_env,
+            &self.target.session_id,
         )?;
         let service = client_config
             .serve(transport)
@@ -915,9 +925,13 @@ fn spawn_stdio_fallback(
     binary_path: &Path,
     hub_dir: &Path,
     instance_env: &[(String, String)],
+    session_id: &str,
 ) -> Result<TokioChildProcess, String> {
     let mut command = tokio::process::Command::new(binary_path);
     command.arg("stdio");
+    if std::env::var_os("MCPHUB_BUDGET_CONVERSATION").is_none() {
+        command.env("MCPHUB_BUDGET_CONVERSATION", session_id);
+    }
     command.env("MCPHUB_HOME", hub_dir);
     for (k, v) in instance_env {
         command.env(k, v);

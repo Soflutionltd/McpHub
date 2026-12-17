@@ -17,6 +17,7 @@ pub const DENY: &str = "[non transmis] Budget: ";
 
 #[derive(Default, Clone)]
 pub struct Caller {
+    pub bindings: Bindings,
     pub remote: Option<String>,
     pub tenant: Option<String>,
 }
@@ -87,16 +88,52 @@ fn nonce() -> Check<String> {
 }
 
 // Only the launcher may bind identities. MCP arguments and clientInfo are not credentials.
+pub type Bindings = BTreeMap<String, String>;
+tokio::task_local! {pub static CONNECTED:Bindings;}
+pub const HEADER: &str = "x-mcphub-budget-bindings";
+pub fn launch_bindings(session: Option<&str>) -> Bindings {
+    let mut keys = Bindings::new();
+    for axis in ["APPLICATION", "PROJECT", "AGENT", "CONVERSATION"] {
+        let explicit = std::env::var(format!("MCPHUB_BUDGET_{axis}"))
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let value = explicit.or_else(|| match axis {
+            "PROJECT" => std::env::current_dir()
+                .ok()
+                .and_then(|path| path.to_str().map(str::to_owned)),
+            "AGENT" => std::env::var("MCPHUB_PROFILE").ok(),
+            "CONVERSATION" => session.map(str::to_owned),
+            _ => None,
+        });
+        if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+            keys.insert(axis.into(), digest(&value));
+        }
+    }
+    keys
+}
+pub fn parse_bindings(raw: Option<&String>) -> Bindings {
+    raw.and_then(|s| serde_json::from_str::<Bindings>(s).ok())
+        .filter(|bindings| {
+            bindings.len() <= 4
+                && bindings
+                    .values()
+                    .all(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .unwrap_or_default()
+}
+pub fn connection() -> Bindings {
+    CONNECTED.try_with(Clone::clone).unwrap_or_default()
+}
 fn binding(key: &str, caller: &Caller) -> Check<String> {
     if caller.remote.is_some() {
         return Err("No verified local identity for remote caller");
     }
-    std::env::var(format!("MCPHUB_BUDGET_{key}"))
-        .ok()
-        .filter(|v| !v.trim().is_empty())
+    caller
+        .bindings
+        .get(key)
+        .cloned()
         .ok_or("Missing trusted budget identity")
 }
-
 struct Charge {
     bucket: String,
     unit: String,
@@ -106,6 +143,37 @@ struct Charge {
     warning: Option<i64>,
 }
 impl Rule {
+    fn bucket(&self, caller: &Caller, now: OffsetDateTime) -> Check<String> {
+        let target = self.target.as_deref();
+        let scope = match self.scope {
+            Scope::Global => "global",
+            Scope::Connector => "connector",
+            Scope::Application => "APPLICATION",
+            Scope::Agent => "AGENT",
+            Scope::Project => "PROJECT",
+            Scope::Conversation => "CONVERSATION",
+        };
+        let date = now.to_offset(
+            UtcOffset::from_whole_seconds(self.offset_minutes * 60).map_err(|_| INVALID)?,
+        );
+        let period = match self.period {
+            Period::Lifetime => "all".into(),
+            Period::Day => date.date().to_string(),
+            Period::Month => format!("{}-{:02}", date.year(), u8::from(date.month())),
+            Period::Conversation => json!([
+                caller.tenant,
+                binding("APPLICATION", caller)?,
+                binding("PROJECT", caller)?,
+                binding("AGENT", caller)?,
+                binding("CONVERSATION", caller)?
+            ])
+            .to_string(),
+        };
+        let bucket = digest(&json!([self.id, scope, target, self.unit, period]).to_string());
+
+        Ok(bucket)
+    }
+
     fn quote(
         &self,
         server: &str,
@@ -137,27 +205,11 @@ impl Rule {
             Scope::Conversation => "CONVERSATION",
         };
         if !matches!(self.scope, Scope::Connector | Scope::Global)
-            && binding(scope, caller)? != target.ok_or(INVALID)?
+            && binding(scope, caller)? != digest(target.ok_or(INVALID)?)
         {
             return Ok(None);
         }
-        let date = now.to_offset(
-            UtcOffset::from_whole_seconds(self.offset_minutes * 60).map_err(|_| INVALID)?,
-        );
-        let period = match self.period {
-            Period::Lifetime => "all".into(),
-            Period::Day => date.date().to_string(),
-            Period::Month => format!("{}-{:02}", date.year(), u8::from(date.month())),
-            Period::Conversation => json!([
-                caller.tenant,
-                binding("APPLICATION", caller)?,
-                binding("PROJECT", caller)?,
-                binding("AGENT", caller)?,
-                binding("CONVERSATION", caller)?
-            ])
-            .to_string(),
-        };
-        let bucket = digest(&json!([self.id, scope, target, self.unit, period]).to_string());
+        let bucket = self.bucket(caller, now)?;
         let (estimate, hold) = if self.unit == "calls" {
             if !self.prices.is_empty() {
                 return Err(INVALID);
@@ -216,15 +268,29 @@ impl Rule {
 }
 
 fn open(path: &Path) -> Check<Connection> {
+    let schema_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("schema-lock"))
+        .map_err(|_| DATABASE)?;
+    schema_lock.lock().map_err(|_| DATABASE)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .append(true)
-            .create(true)
+        // A separate open/close of an existing SQLite file can release POSIX locks
+        // belonging to another connection in this process. Only create a new file.
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
             .mode(0o600)
             .open(path)
-            .map_err(|_| DATABASE)?;
+        {
+            Ok(file) => drop(file),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(DATABASE),
+        }
     }
     let db = Connection::open(path).map_err(|_| DATABASE)?;
     db.busy_timeout(Duration::from_secs(8))
@@ -272,6 +338,8 @@ fn prepare(
     args: &Value,
     caller: &Caller,
 ) -> Check<Option<Ticket>> {
+    let _guard = policy_lock(home, false)?;
+    verify_ledger(home)?;
     let policy: Policy =
         serde_json::from_slice(&std::fs::read(home.join("budgets.json")).map_err(|_| INVALID)?)
             .map_err(|_| INVALID)?;
@@ -291,8 +359,21 @@ fn prepare(
     }
     let account = digest(&json!([caller.tenant, caller.remote, server]).to_string());
     let (ticket, warn) = claim(home.join("budgets.sqlite3"), nonce()?, &account, &costs)?;
+    drop(_guard);
     if warn {
-        crate::health::send_notification("McpHub", "Budget warning threshold reached.")
+        let french = ["LC_ALL", "LC_MESSAGES", "LANG"]
+            .into_iter()
+            .filter_map(|key| std::env::var(key).ok())
+            .find(|value| !value.is_empty())
+            .is_some_and(|locale| locale.starts_with("fr"));
+        crate::health::send_notification(
+            "McpHub",
+            if french {
+                "Seuil d’alerte du budget atteint."
+            } else {
+                "Budget warning threshold reached."
+            },
+        )
     }
     Ok(Some(ticket))
 }
@@ -301,7 +382,10 @@ pub async fn reserve(server: &str, params: &Value) -> Result<Option<Ticket>, Str
     if matches!(home.join("budgets.json").try_exists(), Ok(false)) {
         return Ok(None);
     }
-    let caller = CALLER.try_with(Clone::clone).unwrap_or_default();
+    let caller = CALLER.try_with(Clone::clone).unwrap_or_else(|_| Caller {
+        bindings: connection(),
+        ..Default::default()
+    });
     let server = crate::child::pin_key(server).to_owned();
     let params = params.clone();
     tokio::task::spawn_blocking(move || {
@@ -320,6 +404,9 @@ pub async fn reserve(server: &str, params: &Value) -> Result<Option<Ticket>, Str
 
 impl Ticket {
     fn finish(self, status: &str) -> Check<()> {
+        if !self.path.is_file() {
+            return Err(DATABASE);
+        }
         open(&self.path)?
             .execute(
                 "UPDATE charges SET status=? WHERE op=? AND status='pending'",
@@ -372,6 +459,7 @@ fn reconcile(
 }
 
 pub fn cli(args: &[String]) -> Check<()> {
+    verify_ledger(&crate::instance::hub_dir())?;
     let mut db = open(&crate::instance::hub_dir().join("budgets.sqlite3"))?;
     match args {
         [] => {
@@ -420,6 +508,186 @@ pub fn cli(args: &[String]) -> Check<()> {
     }
 }
 
+fn verify_ledger(home: &Path) -> Check<()> {
+    let db = home.join("budgets.sqlite3");
+    let mark = home.join("budgets.initialized");
+    if mark.try_exists().map_err(|_| DATABASE)? {
+        if std::fs::metadata(db).map_err(|_| DATABASE)?.len() == 0 {
+            return Err(DATABASE);
+        }
+    } else {
+        drop(open(&db)?);
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(mark)
+            .map_err(|_| DATABASE)?
+            .sync_all()
+            .map_err(|_| DATABASE)?;
+    }
+    Ok(())
+}
+fn policy_lock(home: &Path, exclusive: bool) -> Check<std::fs::File> {
+    let file = std::fs::File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(home.join("budgets.lock"))
+        .map_err(|_| DATABASE)?;
+    if exclusive {
+        file.lock()
+    } else {
+        file.lock_shared()
+    }
+    .map_err(|_| DATABASE)?;
+    Ok(file)
+}
+
+pub fn dashboard(update: Option<Value>) -> Check<Value> {
+    dashboard_at(&crate::instance::hub_dir(), update)
+}
+fn dashboard_at(home: &Path, update: Option<Value>) -> Check<Value> {
+    let path = home.join("budgets.json");
+    if update.is_none() && !path.try_exists().map_err(|_| INVALID)? {
+        return Ok(json!({"rules":[],"revision":""}));
+    }
+    let _lock = policy_lock(home, update.is_some())?;
+    let (mut value, revision) = match std::fs::read(&path) {
+        Ok(bytes) => (
+            serde_json::from_slice::<Value>(&bytes).map_err(|_| INVALID)?,
+            digest(&String::from_utf8_lossy(&bytes)),
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (json!({"rules":[]}), String::new()),
+        Err(_) => return Err(INVALID),
+    };
+    let saving = update.is_some();
+    if let Some(update) = update {
+        if update["revision"] != revision {
+            return Err("Stale budget revision");
+        }
+        let rules = value["rules"].as_array_mut().ok_or(INVALID)?;
+        let mut next = update["rule"].clone();
+        if let Some(id) = next.get("id").and_then(Value::as_str) {
+            let existing = rules.iter_mut().find(|r| r["id"] == id).ok_or(INVALID)?;
+            for field in ["scope", "target", "unit", "period", "offset_minutes"] {
+                if existing[field] != next[field] {
+                    return Err(INVALID);
+                }
+            }
+            *existing = next;
+        } else {
+            if !next.is_object() {
+                return Err(INVALID);
+            }
+            next["id"] = json!(nonce()?);
+            rules.push(next);
+        }
+    }
+    let policy: Policy = serde_json::from_value(value.clone()).map_err(|_| INVALID)?;
+    verify_ledger(home)?;
+    let db = open(&home.join("budgets.sqlite3"))?;
+    let mut report = Vec::new();
+    let mut ids = BTreeSet::new();
+    let now = OffsetDateTime::now_utc();
+    for (index, rule) in policy.rules.iter().enumerate() {
+        if !ids.insert(&rule.id) {
+            return Err(INVALID);
+        }
+        let server = rule.target.as_deref().unwrap_or_default();
+        let mut caller = Caller {
+            bindings: launch_bindings(None),
+            ..Default::default()
+        };
+        let axis = match rule.scope {
+            Scope::Application => "APPLICATION",
+            Scope::Project => "PROJECT",
+            Scope::Agent => "AGENT",
+            Scope::Conversation => "CONVERSATION",
+            _ => "",
+        };
+        if !axis.is_empty() {
+            caller.bindings.insert(axis.to_owned(), digest(server));
+        }
+        let contextual = matches!(rule.period, Period::Conversation);
+        if contextual {
+            // The owner page has no caller conversation. Validate prices without
+            // inventing a balance for that particular connection.
+            for axis in ["APPLICATION", "PROJECT", "AGENT", "CONVERSATION"] {
+                caller.bindings.entry(axis.into()).or_default();
+            }
+        }
+        if saving {
+            if rule.unit != "calls" && rule.prices.is_empty() {
+                return Err(INVALID);
+            }
+            if rule.unit == "calls" {
+                rule.quote(server, "", &Value::Null, &caller, now)?;
+            }
+            for (provider, tools) in &rule.prices {
+                if provider.trim().is_empty() || tools.is_empty() {
+                    return Err(INVALID);
+                }
+                for (tool, price) in tools {
+                    let mut args = json!({});
+                    if let Some(var) = &price.variable {
+                        args[&var.quantity] = json!(0)
+                    }
+                    if tool.trim().is_empty()
+                        || rule.quote(provider, tool, &args, &caller, now)?.is_none()
+                    {
+                        return Err(INVALID);
+                    }
+                }
+            }
+        }
+        if contextual {
+            report.push(json!({"rule":value["rules"][index],"totals":null}));
+            continue;
+        }
+        let bucket = rule.bucket(&caller, now)?;
+        let totals:Value=db.query_row("SELECT
+            COALESCE(SUM(COALESCE(billed,held)),0),
+            COALESCE(SUM(billed),0),
+            COALESCE(SUM(CASE WHEN status='estimated' THEN estimate ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN status='pending' THEN held ELSE 0 END),0),
+            COALESCE(SUM(CASE WHEN status='unknown' THEN held ELSE 0 END),0)
+            FROM charges WHERE bucket=? AND status!='released'",[bucket],|row|Ok(json!({
+                "used":row.get::<_,i64>(0)?,"confirmed":row.get::<_,i64>(1)?,"estimated":row.get::<_,i64>(2)?,"pending":row.get::<_,i64>(3)?,"unknown":row.get::<_,i64>(4)?
+            }))).map_err(|_|DATABASE)?;
+        report.push(json!({"rule":value["rules"][index],"totals":totals}));
+    }
+    let revision = if saving {
+        crate::config::write_raw_atomic(&path, &value).map_err(|_| "Budget policy write failed")?;
+        digest(&String::from_utf8_lossy(
+            &std::fs::read(&path).map_err(|_| INVALID)?,
+        ))
+    } else {
+        revision
+    };
+    Ok(json!({"revision":revision,"rules":report}))
+}
+
+#[test]
+fn editor_preserves_previous_spend_and_rejects_stale_saves() {
+    let dir = std::env::temp_dir().join(nonce().unwrap());
+    std::fs::create_dir(&dir).unwrap();
+    let first =
+        json!({"revision":"","rule":{"scope":"global","unit":"calls","limit":5,"period":"day"}});
+    let snapshot = dashboard_at(&dir, Some(first.clone())).unwrap();
+    assert!(dashboard_at(&dir, Some(first)).is_err());
+    let ticket = prepare(&dir, "demo", "run", &json!({}), &Caller::default())
+        .unwrap()
+        .unwrap();
+    ticket.finish("estimated").unwrap();
+    let mut edit = json!({"revision":snapshot["revision"],"rule":snapshot["rules"][0]["rule"]});
+    edit["rule"]["limit"] = json!(1);
+    let status = dashboard_at(&dir, Some(edit)).unwrap();
+    assert_eq!(status["rules"][0]["totals"]["used"], 1);
+    assert!(prepare(&dir, "demo", "run", &json!({}), &Caller::default()).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -462,6 +730,42 @@ mod tests {
                 });
             }
         });
+    }
+    #[test]
+    fn missing_ledger_never_reopens_a_budget() {
+        let dir = directory();
+        verify_ledger(&dir).unwrap();
+        std::fs::rename(dir.join("budgets.sqlite3"), dir.join("moved")).unwrap();
+        assert_eq!(verify_ledger(&dir), Err(DATABASE));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn policies_use_connection_identity_instead_of_arguments() {
+        let now = OffsetDateTime::now_utc();
+        for axis in ["application", "project", "agent", "conversation"] {
+            let rule: Rule = serde_json::from_value(
+                json!({"scope":axis,"target":"example","unit":"calls","limit":1,"id":axis}),
+            )
+            .unwrap();
+            let mut caller = Caller::default();
+            let args =
+                json!({"_mcphub_context":{"client":"example","session":"example","cwd":"example"}});
+            assert!(rule.quote("demo", "run", &args, &caller, now).is_err());
+            caller
+                .bindings
+                .insert(axis.to_uppercase(), digest("unrelated"));
+            assert!(rule
+                .quote("demo", "run", &args, &caller, now)
+                .unwrap()
+                .is_none());
+            caller
+                .bindings
+                .insert(axis.to_uppercase(), digest("example"));
+            assert!(rule
+                .quote("demo", "run", &args, &caller, now)
+                .unwrap()
+                .is_some());
+        }
     }
     #[test]
     fn race_across_processes() {

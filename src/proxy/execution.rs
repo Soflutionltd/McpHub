@@ -108,6 +108,7 @@ impl ProxyServer {
             .join(if mutating { None } else { shared_read });
         let waiting = matches!(reader, Reader::Waiting(_));
         let caller = crate::budget::Caller {
+            bindings: crate::budget::connection(),
             tenant: base.tenant.clone(),
             remote: base.remote_client.clone(),
         };

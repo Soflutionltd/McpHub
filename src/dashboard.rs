@@ -3361,6 +3361,16 @@ async fn route(
         ("GET", "/api/catalogue") if from_dashboard_page(req) => tokio::task::spawn_blocking(handle_catalogue).await.unwrap_or_else(|_|json_err(500,"Catalogue unavailable")),
         ("GET", "/api/servers") => handle_get_servers(proxy).await,
         ("POST", "/api/servers") => handle_add_server(req),
+        ("GET"|"PUT","/api/budgets") if from_dashboard_page(req)=>{
+            let update=if req.method=="PUT"{
+                match serde_json::from_str::<Value>(&req.body){Ok(update)=>Some(update),Err(_)=>return json_err(400,"Invalid JSON")}
+            }else{None};
+            match tokio::task::spawn_blocking(move||crate::budget::dashboard(update)).await{
+                Ok(Ok(view))=>json_ok(view),
+                Ok(Err(message))=>json_err(400,message),
+                Err(_)=>json_err(500,"Budget ledger unavailable")
+            }
+        }
         ("GET", "/api/settings") => handle_get_settings(),
         ("GET", "/api/metrics") => handle_get_metrics(proxy, sse).await,
         ("GET", "/api/stats") => handle_get_stats().await,
@@ -3873,7 +3883,13 @@ async fn handle_connection(
                 .session
             });
             sse_mgr
-                .handle_connect(stream, profile, conversation, proxy.clone())
+                .handle_connect(
+                    stream,
+                    crate::budget::parse_bindings(req.headers.get(crate::budget::HEADER)),
+                    profile,
+                    conversation,
+                    proxy.clone(),
+                )
                 .await;
             return; // Connection handled, don't close
         } else {
@@ -4015,6 +4031,8 @@ static DASHBOARD_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(||
             "/*THEMES*/[]",
             &serde_json::to_string(crate::categories::THEMES).expect("static themes"),
         )
+        .replace("/*BUDGET_JS*/", include_str!("../static/budgets.js"))
+        .replace("/*BUDGET_CSS*/", include_str!("../static/budgets.css"))
         .replace("/*HUB_CSS*/", include_str!("../static/shell.css"))
         .replace("/*HUB_JS*/", include_str!("../static/shell.js"))
         .replace("/*FOLDERS_CSS*/", include_str!("../static/folders.css"))

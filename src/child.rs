@@ -1632,9 +1632,9 @@ impl ChildManager {
         {
             return Err(VaultUnavailable);
         }
-        self.exchange(
+        self.budgeted_exchange(
+            "localvault",
             &pool,
-            "tools/call",
             serde_json::json!({"name":"get_item","arguments":args}),
         )
         .await

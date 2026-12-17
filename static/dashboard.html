@@ -563,6 +563,7 @@
 @media(max-width:680px){.catalog-tabs{gap:1px}.catalog-tabs button{font-size:clamp(11px,3.2vw,13px);padding:10px 4px}.catalog-row{gap:8px;flex-wrap:wrap}.catalog-row>div{min-width:100%}.catalog-row .switch{margin-left:auto}.catalog-tools{display:block}.catalog-tools input{width:100%}}
 @media(prefers-reduced-motion:reduce){.catalog-row .switch i,.catalog-row .switch i:after{transition:none}}
 /*HUB_CSS*/
+/*BUDGET_CSS*/
 /*FOLDERS_CSS*/
 </style>
 </head>
@@ -908,8 +909,9 @@
   <!-- Settings -->
   <section id="view-settings" class="hidden">
     <h1>Settings</h1>
-    <p class="lede">Every setting McpHub reads from config.json. A change is saved as soon as you make it.</p>
+    <p class="lede">Manage budgets, appearance and permissions for McpHub.</p>
     <nav id="advanced-views" class="toolbar"></nav>
+    <section id="budget-panel"></section>
     <details id="catalog-settings" class="group-block"><summary id="catalog-exceptions"></summary><div id="catalog-scope"></div></details>
   <section class="preferences">
     <h2>Appearance</h2>
@@ -1369,7 +1371,7 @@ function catalogInit(){
       button.setAttribute('aria-label',label);
     }
     document.querySelector('#view-settings h1').textContent='Paramètres';
-    document.querySelector('#view-settings .lede').textContent='Les paramètres de McpHub sont enregistrés immédiatement dans config.json.';
+    document.querySelector('#view-settings .lede').textContent='Gère les budgets, l’apparence et les autorisations de McpHub.';
   }
   catalogEl('tabs').setAttribute('aria-label',labelForLocale('Rubriques','Sections'));
   catalogEl('tabs').innerHTML=Object.entries(catalogueLabels).map(([id,title])=>`<button type="button" data-kind="${id}" onclick="catalogChoose(this.dataset.kind)">${title}</button>`).join('');
@@ -2933,6 +2935,7 @@ let settingsView=null,settingsFocus=null;
 // Ouvre les réglages sur un titre donné, une fois qu'ils sont affichés.
 function settingsOpenAt(id){settingsFocus=id;switchView('settings')}
 async function fetchSettings(){
+  budgetView.load();
   const box=document.getElementById('settings-body');
   if(!settingsView)box.innerHTML='<ul class="rows">'+skeleton(5)+'</ul>';
   try{
@@ -4618,6 +4621,7 @@ async function catalogFromHash(){
   hubKeyOpen(m[1],m[2]);
 }
 /*DISCOVERY_JS*/
+/*BUDGET_JS*/
 /*FOLDERS_JS*/
 /*HUB_JS*/
 </script>

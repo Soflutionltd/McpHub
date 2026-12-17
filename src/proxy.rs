@@ -1589,6 +1589,11 @@ impl ProxyServer {
     }
 
     pub async fn stdio_loop(&self) {
+        crate::budget::CONNECTED
+            .scope(crate::budget::launch_bindings(None), self.serve_stdio())
+            .await
+    }
+    async fn serve_stdio(&self) {
         let stdin = io::stdin();
         let mut stdout = io::stdout();
         let reader = BufReader::new(stdin);

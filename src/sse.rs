@@ -19,6 +19,7 @@ use crate::proxy::ProxyServer;
 
 /// A single SSE client session.
 struct SseSession {
+    bindings: crate::budget::Bindings,
     tx: mpsc::Sender<String>,
     last_activity: Instant,
     /// Profil client choisi à la connexion (GET /sse?profile=...).
@@ -66,6 +67,7 @@ impl SseManager {
     pub async fn handle_connect(
         &self,
         mut stream: TcpStream,
+        bindings: crate::budget::Bindings,
         profile: Option<String>,
         conversation: Option<crate::child::CallSession>,
         proxy: Option<Arc<ProxyServer>>,
@@ -107,6 +109,7 @@ impl SseManager {
             sessions.insert(
                 session_id.clone(),
                 SseSession {
+                    bindings,
                     tx,
                     last_activity: Instant::now(),
                     profile,
@@ -205,7 +208,7 @@ impl SseManager {
 
         // Session vérifiée AVANT d'exécuter : un 404 garantit au client que rien n'a tourné
         // (il peut alors renvoyer la requête sans risque de double exécution).
-        let (profile, tx) = {
+        let (profile, tx, bindings) = {
             let sessions = self.sessions.lock().await;
             match sessions.get(session_id) {
                 Some(s) => {
@@ -215,14 +218,16 @@ impl SseManager {
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
                             .insert(conversation.id.clone(), conversation);
                     }
-                    (s.profile.clone(), s.tx.clone())
+                    (s.profile.clone(), s.tx.clone(), s.bindings.clone())
                 }
                 None => {
                     return http_response(404, "Not Found", "{\"error\":\"Session not found\"}")
                 }
             }
         };
-        let response = proxy.handle_request_in_profile(request, profile).await;
+        let response = crate::budget::CONNECTED
+            .scope(bindings, proxy.handle_request_in_profile(request, profile))
+            .await;
 
         // Send response through SSE stream
         if let Some(resp) = response {
@@ -437,6 +442,7 @@ mod tests {
             let (tx, rx) = mpsc::channel::<String>(8);
             let conversations = Conversations::default();
             let session = SseSession {
+                bindings: Default::default(),
                 tx,
                 last_activity: Instant::now(),
                 profile: None,
@@ -487,6 +493,7 @@ mod tests {
         let sessions = Arc::new(Mutex::new(HashMap::from([(
             "session-1".to_string(),
             SseSession {
+                bindings: Default::default(),
                 tx,
                 last_activity: Instant::now()
                     - std::time::Duration::from_secs(SESSION_TIMEOUT_SECS + 10),
