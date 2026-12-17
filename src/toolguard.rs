@@ -1312,6 +1312,8 @@ const PROMPT_LABELS: crate::confirm_dialog::DialogLabels = crate::confirm_dialog
     title: "McpHub : nouvel outil bloque",
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     heading: "Approuver ce nouvel outil ?",
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    french: true,
     deny: "Laisser bloque",
     allow: "Approuver",
 };

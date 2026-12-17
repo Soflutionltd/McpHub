@@ -19,6 +19,8 @@ mod touch_id;
 /// What the window shows. Every field is plain text.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WindowRequest {
+    #[serde(default)]
+    pub french: bool,
     pub heading: String,
     pub summary: String,
     pub details: String,
@@ -40,7 +42,15 @@ pub fn page(request: &WindowRequest) -> String {
     let json = serde_json::to_string(request)
         .unwrap_or_else(|_| "{}".into())
         .replace('<', "\\u003c");
-    PAGE.replace("__REQUEST__", &json)
+    let (language, details, timer) = if request.french {
+        ("fr", "Détails", "Refus automatique dans ")
+    } else {
+        ("en", "Details", "Automatic denial in ")
+    };
+    PAGE.replace("__LANG__", language)
+        .replace("__DETAILS__", details)
+        .replace("__TIMER__", timer)
+        .replace("__REQUEST__", &json)
 }
 
 /// The answer line written on stdout, also used by the daemon to read it back.
@@ -150,6 +160,7 @@ pub fn run_form() -> i32 {
     let html = include_str!("form.html")
         .replace("__FORM__", &question.to_string().replace('<', "\\u003c"));
     let request = WindowRequest {
+        french: false,
         heading: String::new(),
         details: String::new(),
         summary: String::new(),
@@ -352,8 +363,31 @@ mod tests {
     }
 
     #[test]
+    fn confirmation_page_matches_the_requested_language() {
+        for (french, lang, details, timer) in [
+            (false, "en", "Details", "Automatic denial in "),
+            (true, "fr", "Détails", "Refus automatique dans "),
+        ] {
+            let html = page(&WindowRequest {
+                french,
+                heading: String::new(),
+                summary: String::new(),
+                details: String::new(),
+                deny: String::new(),
+                allow: String::new(),
+                code: false,
+                timeout_secs: 60,
+            });
+            assert!(html.contains(&format!("<html lang=\"{lang}\">")));
+            assert!(html.contains(&format!("<summary>{details}</summary>")));
+            assert!(html.contains(timer));
+        }
+    }
+
+    #[test]
     fn nothing_from_a_request_can_close_the_script() {
         let html = page(&WindowRequest {
+            french: true,
             heading: "</script><script>alert(1)</script>".into(),
             summary: "<b>x</b>".into(),
             details: String::new(),

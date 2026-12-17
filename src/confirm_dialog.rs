@@ -105,6 +105,8 @@ pub struct DialogLabels {
     /// Titre affiché dans la fenêtre McpHub quand le message n'en apporte pas.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub heading: &'static str,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub french: bool,
     pub deny: &'static str,
     pub allow: &'static str,
 }
@@ -113,6 +115,8 @@ pub const CONFIRM_LABELS: DialogLabels = DialogLabels {
     title: "McpHub : confirmation",
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     heading: "Autoriser cette action ?",
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    french: true,
     deny: "Refuser",
     allow: "Autoriser",
 };
@@ -184,6 +188,7 @@ pub fn ask_blocking(message: &str, timeout_secs: u64, labels: DialogLabels) -> D
 const CODE_LABELS: DialogLabels = DialogLabels {
     title: "McpHub : connexion depuis Internet",
     heading: "Connexion depuis Internet",
+    french: true,
     deny: "Refuser",
     allow: "Autoriser",
 };
@@ -231,6 +236,7 @@ fn window_request(
         heading,
         summary,
         details,
+        french: labels.french,
         deny: labels.deny.to_string(),
         allow: labels.allow.to_string(),
         code,

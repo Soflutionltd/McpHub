@@ -1,6 +1,6 @@
 //! Local, user-confirmed handoff for a single verified sign-in template.
 use super::{Context, ProxyServer, CODE_RUN};
-use crate::confirm_dialog::DialogAnswer;
+use crate::confirm_dialog::{DialogAnswer, DialogLabels, CONFIRM_LABELS};
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +10,51 @@ tokio::task_local! {
 const DENIED: &str = "Courly sign-in not approved. Nothing was transferred.";
 const MISSING: &str = "No matching recent OpenRouter sign-in for that Courly account.";
 const SENDER: &str = "notifications@openrouter.ai";
+
+fn prefers_french() -> bool {
+    #[cfg(target_os = "macos")]
+    let locale = objc2_foundation::NSLocale::preferredLanguages()
+        .firstObject()
+        .map(|language| language.to_string());
+    #[cfg(not(target_os = "macos"))]
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty());
+    locale
+        .as_deref()
+        .and_then(|value| value.split(['-', '_', '.']).next())
+        .is_some_and(|language| language.eq_ignore_ascii_case("fr"))
+}
+
+fn login_prompt(account: &str, tab: &str, submit: bool, french: bool) -> (String, DialogLabels) {
+    let details = format!("Courly · {account}\nChrome Soflution · https://openrouter.ai · {tab}");
+    if !french {
+        let action = if submit {
+            "Fill in and submit"
+        } else {
+            "Fill in"
+        };
+        return (
+            format!("{action} the OpenRouter sign-in code?\n{details}\nOnly allow this if you just requested this sign-in."),
+            DialogLabels {
+                title: "McpHub confirmation",
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                heading: "Allow this action?",
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                french: false,
+                deny: "Deny",
+                allow: "Allow",
+            },
+        );
+    }
+    let action = if submit {
+        "Remplir et valider"
+    } else {
+        "Remplir"
+    };
+    (format!("{action} le code de connexion OpenRouter ?\n{details}\nUniquement si vous venez de demander cette connexion."), CONFIRM_LABELS)
+}
 
 fn approved_request(args: &Value) -> Option<(&str, &str, u64)> {
     let account = args["courlyAccount"].as_str()?;
@@ -101,13 +146,9 @@ impl ProxyServer {
                 return Err(DENIED);
             }
         }
-        let action = if args["submit"] == false {
-            "Remplir"
-        } else {
-            "Remplir et valider"
-        };
-        let prompt = format!("{action} le code de connexion OpenRouter ?\nCourly · {account}\nChrome Soflution · https://openrouter.ai · {tab}\nUniquement si vous venez de demander cette connexion.");
-        if super::ask_human(prompt, 60).await != DialogAnswer::Allow {
+        let (prompt, labels) =
+            login_prompt(account, tab, args["submit"] != false, prefers_french());
+        if super::ask_human_with(prompt, 60, labels).await != DialogAnswer::Allow {
             return Err(DENIED);
         }
         let accounts = self.courly_read("list_accounts", json!({})).await?;
@@ -141,6 +182,25 @@ impl ProxyServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn consent_names_the_exact_operation_in_both_languages() {
+        for french in [false, true] {
+            for submit in [false, true] {
+                let (message, labels) = login_prompt("member@example.test", "t12", submit, french);
+                assert!(message.contains("member@example.test"));
+                assert!(message.contains("https://openrouter.ai · t12"));
+                assert_eq!(
+                    message.contains(if french { "et valider" } else { "and submit" }),
+                    submit
+                );
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                assert_eq!(labels.french, french);
+                assert_eq!(labels.allow, if french { "Autoriser" } else { "Allow" });
+                assert_eq!(labels.deny, if french { "Refuser" } else { "Deny" });
+            }
+        }
+    }
+
     #[test]
     fn only_a_recent_exact_login_for_the_selected_account() {
         let row = json!({"account_id":"a","from_address":SENDER,"date":100000,"message_count":1,"has_attachments":false,"subject":"012345 is your verification code"});

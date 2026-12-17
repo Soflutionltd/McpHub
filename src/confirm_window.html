@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="fr">
+<html lang="__LANG__">
 <head>
 <meta charset="utf-8">
 <meta name="color-scheme" content="light dark">
@@ -94,7 +94,7 @@
     <button class="allow" id="allow" type="button"></button>
   </div>
   <details id="details-box">
-    <summary>Détails</summary>
+    <summary>__DETAILS__</summary>
     <pre id="details"></pre>
   </details>
   <p class="timer" id="timer"></p>
@@ -149,7 +149,7 @@
     const left = Math.max(0, Math.round((deadline - Date.now()) / 1000));
     const minutes = Math.floor(left / 60);
     const seconds = String(left % 60).padStart(2, "0");
-    byId("timer").textContent = "Refus automatique dans " + (minutes ? minutes + " min " + seconds : left + " s");
+    byId("timer").textContent = "__TIMER__" + (minutes ? minutes + " min " + seconds : left + " s");
   };
   tick();
   setInterval(tick, 1000);
