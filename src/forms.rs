@@ -47,7 +47,7 @@ pub struct Session {
     policy: Arc<Value>,
     peer: Option<Peer>,
     rounds: Arc<AtomicUsize>,
-    confidential: Arc<std::sync::Mutex<Vec<String>>>,
+    confidential: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 impl Session {
     pub fn capture(server: &str, tool: &str, owner: bool) -> Option<Self> {
@@ -125,15 +125,11 @@ impl Session {
             Value::Array(values) => values.iter().for_each(|item| self.protect(item)),
             Value::Null => {}
             other => {
-                let text = other
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| other.to_string());
-                if !text.is_empty() {
+                if other.as_str() != Some("") {
                     self.confidential
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push(text)
+                        .push(other.clone())
                 }
             }
         }
@@ -143,13 +139,46 @@ impl Session {
             .confidential
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if protected.is_empty() {
-            return false;
-        }
-        let output = value.to_string();
-        protected
+        !protected.is_empty() && reflects_answer(value, &protected, true)
+    }
+}
+fn reflects_answer(value: &Value, protected: &[Value], root: bool) -> bool {
+    match value {
+        Value::Object(map) => map.iter().any(|(key, item)| {
+            !(root && key == "isError" && item.is_boolean())
+                && reflects_answer(item, protected, false)
+        }),
+        Value::Array(values) => values
             .iter()
-            .any(|text| output.contains(text) || output.contains(&json!(text).to_string()))
+            .any(|item| reflects_answer(item, protected, false)),
+        Value::String(text) => protected.iter().any(|answer| {
+            if let Some(content) = answer.as_str() {
+                return text.contains(content);
+            }
+            let token = answer.to_string();
+            text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '.' | '-' | '_'))
+                .any(|part| part == token)
+        }),
+        _ => protected.contains(value),
+    }
+}
+#[test]
+fn response_metadata_is_not_a_form_echo() {
+    let answers = [json!(false), json!(5), json!("private meeting")];
+    let completed =
+        json!({"isError":false,"content":[{"type":"text","text":"scheduled 15 events"}]});
+    assert!(!reflects_answer(&completed, &answers, true));
+    for leaked in [
+        json!({"reminder":false}),
+        json!({"length":5}),
+        json!("scheduled private meeting"),
+        json!("reminder=false"),
+    ] {
+        assert!(reflects_answer(
+            &json!({"isError":false,"structuredContent":leaked}),
+            &answers,
+            true
+        ));
     }
 }
 pub fn decline() -> Value {

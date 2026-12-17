@@ -9,6 +9,8 @@ import tempfile
 FORM = {"message": "Meeting title", "requestedSchema": {"type": "object",
         "properties": {"title": {"type": "string"}}, "required": ["title"]}}
 MARKER = "Synthetic meeting title"
+REMINDER = {"message": "Meeting reminder", "requestedSchema": {"type": "object",
+            "properties": {"reminder": {"type": "boolean"}}, "required": ["reminder"]}}
 UNSAFE = {"message": "Code PIN", "requestedSchema": {"type": "object",
           "properties": {"pin": {"type": "integer"}}, "required": ["pin"]}}
 
@@ -45,11 +47,15 @@ def server():
                 pending = key
                 mode = params["arguments"]["mode"]
                 send({"id": "request", "method": "elicitation/create",
-                      "params": UNSAFE if mode == "unsafe" else FORM})
+                      "params": {"unsafe": UNSAFE, "reminder": REMINDER}.get(mode, FORM)})
                 continue
         elif key == "request":
             key = pending
             action = request["result"]["action"]
+            if mode == "reminder" and action == "accept":
+                assert request["result"]["content"]["reminder"] is False
+                send({"id": key, "result": {"isError": False, "content": [{"type": "text", "text": "scheduled"}]}})
+                continue
             if action == "accept":
                 assert request["result"]["content"]["title"] == MARKER
             if mode == "echo" and action == "accept":
@@ -73,9 +79,9 @@ def check(executable, interactive):
                             "args": ["-B", str(Path(__file__).resolve()), "fixture"]}}
         (hub / "config.json").write_text(json.dumps(config))
         (hub / "forms.json").write_text(json.dumps({"calendar": {"read_meeting": {
-            "forms": [FORM, UNSAFE], "includedContinuation": True}}}))
+            "forms": [FORM, UNSAFE, REMINDER], "includedContinuation": True}}}))
         (hub / "budgets.json").write_text(json.dumps({"rules": [
-            {"id": "guard", "scope": "global", "unit": "calls", "limit": 4}]}))
+            {"id": "guard", "scope": "global", "unit": "calls", "limit": 5}]}))
         return env
 
     with tempfile.TemporaryDirectory() as test, socket.socket() as sock:
@@ -91,7 +97,7 @@ def check(executable, interactive):
             client.rpc("initialize", {**bench["INIT"], "capabilities":
                        {"elicitation": {"form": {}}} if interactive else {}})
             write({"method": "notifications/initialized"})
-            for key, mode in enumerate(["legacy", "input" if interactive else "legacy", "unsafe", "echo", "blocked"], 2):
+            for key, mode in enumerate(["legacy", "input" if interactive else "legacy", "unsafe", "echo", "reminder", "blocked"], 2):
                 write({"id": key, "method": "tools/call", "params": {"name": "mcphub_call",
                        "arguments": {"server": "calendar", "tool": "read_meeting", "arguments": {"mode": mode}}}})
                 msg = client.receive()
@@ -101,12 +107,13 @@ def check(executable, interactive):
                 if interactive and mode != "unsafe":
                     assert msg.get("method") == "elicitation/create", str(msg)[:350]
                     assert "calendar" in msg["params"]["message"]
-                    write({"id": msg["id"], "result": {"action": "accept", "content": {"title": MARKER}}})
+                    content = {"reminder": False} if mode == "reminder" else {"title": MARKER}
+                    write({"id": msg["id"], "result": {"action": "accept", "content": content}})
                     msg = client.receive()
                 expected = "decline"
                 if interactive:
                     expected = {"input": "continued", "legacy": "accept", "unsafe": "decline",
-                                "echo": "Private form result withheld"}[mode]
+                                "echo": "Private form result withheld", "reminder": "scheduled"}[mode]
                 assert msg["id"] == key and expected in str(msg), str(msg)[:350]
                 assert MARKER not in str(msg) and "opaque-state" not in str(msg)
         finally:
