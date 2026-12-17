@@ -5933,6 +5933,9 @@ fn audit_error(res: &Result<serde_json::Value, String>) -> Option<String> {
 
 /// État réel d'un appel en échec : rien n'a été exécuté, effet inconnu, ou erreur rendue.
 fn failure_status(e: &str) -> &'static str {
+    if e.starts_with(crate::budget::DENY) {
+        return "blocked";
+    }
     if crate::child::is_unknown_outcome(e) {
         "unknown_outcome"
     } else if crate::child::is_not_sent(e) {

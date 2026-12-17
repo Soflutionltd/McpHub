@@ -47,6 +47,8 @@ yaml_serde = "0.10.7"
 notify = "9.0.0"
 # Embedded QuickJS-NG engine for `mcphub_run` (isolated child process, zero Node.js dependency).
 rquickjs = { version = "0.15.0", default-features = false, features = ["futures"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+time = { version = "0.3.55", features = ["parsing", "formatting", "macros"] }
 
 # Notifications natives de Windows et Linux ; macOS passe par osascript (health.rs).
 [target.'cfg(not(target_os = "macos"))'.dependencies]

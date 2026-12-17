@@ -2,6 +2,7 @@ mod add;
 mod agents_api;
 mod audit;
 mod benchmark;
+mod budget;
 mod cache;
 mod call_trace;
 mod catalog;
@@ -414,6 +415,13 @@ fn main() {
     // Especially important for `hook` (runs before every Claude Code tool call) and
     // `git-credential` (runs on every git remote operation).
     match args.get(1).map(String::as_str) {
+        Some("budget") => {
+            if let Err(message) = budget::cli(&args[2..]) {
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+            return;
+        }
         Some("help") | Some("--help") | Some("-h") => {
             print_help();
             return;

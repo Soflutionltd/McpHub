@@ -2006,7 +2006,10 @@ impl ChildManager {
                 .and_then(|v| v.as_f64())
                 .is_some_and(|s| s > 0.0);
         let exchange = std::time::Instant::now();
-        let outcome = match self.exchange(&pool, "tools/call", params.clone()).await {
+        let outcome = match self
+            .budgeted_exchange(server_name, &pool, params.clone())
+            .await
+        {
             Ok(result) => Ok(result),
             Err(CallError::Dead(e)) => {
                 eprintln!(
@@ -2026,7 +2029,7 @@ impl ChildManager {
                 if let Some(session) = &session {
                     pool.note_session(session);
                 }
-                self.exchange(&pool, "tools/call", params)
+                self.budgeted_exchange(server_name, &pool, params)
                     .await
                     .map_err(|e| self.describe_tool_error(server_name, tool_name, e))
             }
@@ -2050,6 +2053,28 @@ impl ChildManager {
             Some(spec) => explain_sandbox_denial(spec, base_server(server_name), outcome),
             None => outcome,
         }
+    }
+
+    async fn budgeted_exchange(
+        &self,
+        server: &str,
+        pool: &ServerPool,
+        params: serde_json::Value,
+    ) -> Reply {
+        let ticket = crate::budget::reserve(server, &params)
+            .await
+            .map_err(CallError::Server)?;
+        let outcome = self.exchange(pool, "tools/call", params).await;
+        if let Some(ticket) = ticket {
+            ticket
+                .settle(match &outcome {
+                    Ok(_) => "estimated",
+                    Err(CallError::Dead(_) | CallError::Busy(_)) => "released",
+                    Err(_) => "unknown",
+                })
+                .await;
+        }
+        outcome
     }
 
     fn describe_tool_error(&self, server: &str, tool: &str, e: CallError) -> String {
