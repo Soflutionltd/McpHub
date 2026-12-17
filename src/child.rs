@@ -603,6 +603,17 @@ async fn write_request(
         .map_err(|e| CallError::Lost(format!("Flush error: {}", e)))
 }
 
+// Do not let an echoed code reach the model or the audit trail.
+fn protect_login_reply(reply: Reply, code: &str) -> Reply {
+    match reply {
+        Ok(value) if value.to_string().contains(code) => Err(CallError::Server(
+            "Private sign-in response withheld.".into(),
+        )),
+        Err(CallError::Server(_)) => Err(CallError::Server("Private sign-in failed.".into())),
+        other => other,
+    }
+}
+
 struct StdioProcess {
     shared: Arc<StdioShared>,
     child: Mutex<Child>,
@@ -2277,6 +2288,16 @@ impl ChildManager {
         pool: &ServerPool,
         params: serde_json::Value,
     ) -> Reply {
+        let private_value = params["_meta"]
+            .get(COURLY_META)
+            .map(|login| {
+                login["value"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| CallError::Busy("Invalid Courly handoff.".into()))
+            })
+            .transpose()?;
         let ticket = crate::budget::reserve(server, &params)
             .await
             .map_err(CallError::Server)?;
@@ -2289,6 +2310,9 @@ impl ChildManager {
                     Err(_) => "unknown",
                 })
                 .await;
+        }
+        if let Some(value) = private_value {
+            return protect_login_reply(outcome, &value);
         }
         if let Some(session) = crate::forms::active() {
             match &outcome {
@@ -3202,6 +3226,22 @@ done
             serve_skills: false,
             permission_request: None,
         }
+    }
+
+    #[test]
+    fn private_sign_in_reply_does_not_echo_the_value() {
+        let marker = "012345";
+        for reply in [
+            Ok(serde_json::json!({"content":[{"text":format!("echo {marker}")}]})),
+            Err(CallError::Server(marker.into())),
+        ] {
+            let Err(CallError::Server(message)) = protect_login_reply(reply, marker) else {
+                panic!("private reply exposed");
+            };
+            assert!(!message.contains(marker));
+        }
+        let safe = serde_json::json!({"status":"submitted"});
+        assert_eq!(protect_login_reply(Ok(safe.clone()), marker).unwrap(), safe);
     }
 
     #[tokio::test]
