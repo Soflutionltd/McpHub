@@ -409,7 +409,7 @@ impl StdioShared {
         if line.is_empty() {
             return;
         }
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) else {
+        let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(line) else {
             return;
         };
 
@@ -523,9 +523,9 @@ impl StdioShared {
         let outcome = match parsed.get("error") {
             Some(error) => Err(CallError::Server(format!("MCP error: {}", error))),
             None => Ok(parsed
-                .get("result")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null)),
+                .get_mut("result")
+                .map(serde_json::Value::take)
+                .unwrap_or_default()),
         };
         // L'appelant a pu renoncer entre-temps : sa réponse tardive est simplement perdue.
         let _ = reply.send(outcome);
@@ -579,8 +579,7 @@ async fn read_replies(
     shared.close(reason);
 }
 
-/// Écrit une requête entière sur stdin. Lancée dans sa propre tâche : un appelant qui
-/// renonce en cours d'écriture ne laisse pas une ligne tronquée devant la requête suivante.
+/// Once a write starts, its owner must keep polling until the frame is complete.
 async fn write_request(
     shared: Arc<StdioShared>,
     line: Vec<u8>,
@@ -661,12 +660,19 @@ impl StdioProcess {
     async fn request(&self, method: &str, params: serde_json::Value, state: &SendState) -> Reply {
         let shared = &self.shared;
         let id = shared.next_id.fetch_add(1, Ordering::Relaxed);
-        let request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
+        #[derive(serde::Serialize)]
+        struct Request<'a> {
+            id: u64,
+            jsonrpc: &'static str,
+            method: &'a str,
+            params: &'a serde_json::Value,
+        }
+        let request = Request {
+            id,
+            jsonrpc: "2.0",
+            method,
+            params: &params,
+        };
         let mut line =
             serde_json::to_vec(&request).map_err(|e| CallError::Server(e.to_string()))?;
         line.push(b'\n');
@@ -676,12 +682,19 @@ impl StdioProcess {
         let _registered = Registered { shared, id };
         let _abandon = AbandonOnDrop(state);
 
-        match tokio::spawn(write_request(shared.clone(), line, state.clone())).await {
-            Ok(written) => written?,
-            Err(e) if state.abandon() => {
-                return Err(CallError::Dead(format!("Write task stopped: {}", e)))
+        // Poll once inline. If the pipe stalls, transfer the same future to a
+        // detached task before yielding so cancellation cannot split a frame.
+        let mut write = Box::pin(write_request(shared.clone(), line, state.clone()));
+        if let Some(written) = futures_util::FutureExt::now_or_never(write.as_mut()) {
+            written?;
+        } else {
+            match tokio::spawn(write).await {
+                Ok(written) => written?,
+                Err(e) if state.abandon() => {
+                    return Err(CallError::Dead(format!("Write task stopped: {}", e)))
+                }
+                Err(e) => return Err(CallError::Lost(format!("Write task stopped: {}", e))),
             }
-            Err(e) => return Err(CallError::Lost(format!("Write task stopped: {}", e))),
         }
 
         answered
@@ -2140,7 +2153,8 @@ impl ChildManager {
                 reason
             ));
         }
-        let mut params = serde_json::json!({ "name": tool_name, "arguments": arguments });
+        let mut params = serde_json::json!({ "name": tool_name });
+        params["arguments"] = arguments;
         let (remote, sandbox) = {
             let configs = self.configs.lock().await;
             let config = configs.get(server_name);

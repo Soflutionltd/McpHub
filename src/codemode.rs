@@ -143,32 +143,35 @@ pub async fn read_line_limited<R: tokio::io::AsyncBufRead + Unpin>(
     r: &mut R,
     max: usize,
 ) -> Result<Option<String>, String> {
-    use tokio::io::AsyncBufReadExt;
-    let mut out: Vec<u8> = Vec::new();
-    loop {
-        let buf = r.fill_buf().await.map_err(|e| e.to_string())?;
-        if buf.is_empty() {
-            return Ok(if out.is_empty() {
-                None
-            } else {
-                Some(String::from_utf8_lossy(&out).to_string())
-            });
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    // Keep the cap even for an unterminated stream. Tokio scans buffered
+    // chunks for the delimiter and leaves any following frames untouched.
+    let mut bytes = Vec::new();
+    let count = (&mut *r)
+        .take(max as u64)
+        .read_until(b'\n', &mut bytes)
+        .await
+        .map_err(|error| error.to_string())?;
+    if bytes.last() == Some(&b'\n') {
+        bytes.pop();
+    } else if count == max {
+        match r
+            .fill_buf()
+            .await
+            .map_err(|error| error.to_string())?
+            .first()
+        {
+            Some(b'\n') => r.consume(1),
+            Some(_) => return Err(LINE_TOO_LONG.into()),
+            None if count == 0 => return Ok(None),
+            None => {}
         }
-        if let Some(pos) = buf.iter().position(|b| *b == b'\n') {
-            if out.len() + pos > max {
-                return Err(LINE_TOO_LONG.into());
-            }
-            out.extend_from_slice(&buf[..pos]);
-            r.consume(pos + 1);
-            return Ok(Some(String::from_utf8_lossy(&out).to_string()));
-        }
-        let n = buf.len();
-        if out.len() + n > max {
-            return Err(LINE_TOO_LONG.into());
-        }
-        out.extend_from_slice(buf);
-        r.consume(n);
+    } else if count == 0 {
+        return Ok(None);
     }
+    Ok(Some(String::from_utf8(bytes).unwrap_or_else(|error| {
+        String::from_utf8_lossy(error.as_bytes()).into_owned()
+    })))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1247,6 +1250,29 @@ mod tests {
         ));
         assert_eq!(c.timeout_secs, 300);
         assert_eq!(c.max_calls, 5);
+    }
+
+    #[tokio::test]
+    async fn frame_limit_preserves_delimiters_and_following_frames() {
+        for capacity in [1, 2, 8, 1024] {
+            let input = &b"\nabc\n\xff\nend"[..];
+            let mut reader = tokio::io::BufReader::with_capacity(capacity, input);
+            for (limit, expected) in [(0, ""), (3, "abc"), (2, "�"), (3, "end")] {
+                assert_eq!(
+                    read_line_limited(&mut reader, limit)
+                        .await
+                        .unwrap()
+                        .as_deref(),
+                    Some(expected)
+                );
+            }
+            assert_eq!(read_line_limited(&mut reader, 0).await.unwrap(), None);
+            let mut oversized = tokio::io::BufReader::with_capacity(capacity, &b"abcd\n"[..]);
+            assert_eq!(
+                read_line_limited(&mut oversized, 3).await.unwrap_err(),
+                LINE_TOO_LONG
+            );
+        }
     }
 
     #[tokio::test]
