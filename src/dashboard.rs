@@ -3671,6 +3671,11 @@ async fn start_http(
         }
     };
 
+    // A native client reads its local credential before opening SSE. Initialize
+    // a new instance before advertising readiness, even with no dashboard visit.
+    if sse.is_some() && matches!(config_dir().join("auth-token").try_exists(), Ok(false)) {
+        let _ = get_auth_token();
+    }
     if proxy.is_some() {
         eprintln!("[McpHub][HTTP] Server ready on http://{}", addr);
         eprintln!("[McpHub][SSE]  Cursor endpoint: http://{}/sse", addr);
