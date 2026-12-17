@@ -840,6 +840,37 @@ fn vault_digest(command: &str) -> Option<String> {
     Some(format!("{:x}", digest.finalize()))
 }
 
+// Authorize a signed update once, then pin that exact build throughout the request.
+#[cfg(target_os = "macos")]
+fn signed_vault_digest(command: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::symlink_metadata(command).ok()?;
+    // SAFETY: geteuid has no preconditions or arguments.
+    if !metadata.is_file()
+        || metadata.uid() != unsafe { libc::geteuid() }
+        || metadata.mode() & 0o022 != 0
+    {
+        return None;
+    }
+    let before = vault_digest(command)?;
+    let requirement = r#"=identifier "vault-mcp" and anchor apple generic and certificate leaf[subject.OU] = "TB8CC687M3""#;
+    let verified = std::process::Command::new("/usr/bin/codesign")
+        .args(["--verify", "--strict", "-R", requirement])
+        .arg(command)
+        .env_clear()
+        .output()
+        .ok()?;
+    if !verified.status.success() || vault_digest(command)? != before {
+        return None;
+    }
+    Some(before)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn signed_vault_digest(_: &str) -> Option<String> {
+    None
+}
+
 static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 struct ServerPool {
@@ -1537,15 +1568,25 @@ impl ChildManager {
 
     // Bind this private read to a local stdio process, never an HTTP endpoint, alias or
     // tenant override. Reject stale generations and bypass caches, jobs and response logging.
+    pub async fn signed_vault_pin(&self) -> Result<String, VaultUnavailable> {
+        let command = self.vault_command().await?;
+        tokio::task::spawn_blocking(move || signed_vault_digest(&command))
+            .await
+            .map_err(|_| VaultUnavailable)?
+            .ok_or(VaultUnavailable)
+    }
+
+    async fn vault_command(&self) -> Result<String, VaultUnavailable> {
+        let configs = self.configs.lock().await;
+        let config = configs.get("localvault").ok_or(VaultUnavailable)?;
+        if !trusted_vault_shape(config) {
+            return Err(VaultUnavailable);
+        }
+        Ok(config.command.clone())
+    }
+
     pub async fn check_vault_pin(&self, expected: &str) -> Result<(), VaultUnavailable> {
-        let command = {
-            let configs = self.configs.lock().await;
-            let config = configs.get("localvault").ok_or(VaultUnavailable)?;
-            if !trusted_vault_shape(config) {
-                return Err(VaultUnavailable);
-            }
-            config.command.clone()
-        };
+        let command = self.vault_command().await?;
         let actual = tokio::task::spawn_blocking(move || vault_digest(&command))
             .await
             .map_err(|_| VaultUnavailable)?;
@@ -2711,6 +2752,14 @@ async fn answer_server_request(
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn unrelated_executables_never_qualify_as_localvault() {
+        let executable = std::env::current_exe().unwrap();
+        assert!(signed_vault_digest(executable.to_str().unwrap()).is_none());
+        assert!(signed_vault_digest("/bin/sh").is_none());
+        assert!(signed_vault_digest("/missing/vault-mcp").is_none());
+    }
 
     /// Faux serveur MCP en sh : chaque démarrage ajoute son pid à `pids`, l'outil `mutate`
     /// écrit dans `mutations` puis ferme sans répondre, `slow` répond après 2 s en bloquant

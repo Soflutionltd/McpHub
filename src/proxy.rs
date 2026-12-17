@@ -3500,8 +3500,16 @@ impl ProxyServer {
             }
             let item = serde_json::json!({"item_id":binding.item_id});
             let route = Route::Hub("localvault".to_owned());
+            let request_pin = if binding.macos_signed_localvault {
+                self.child_manager
+                    .signed_vault_pin()
+                    .await
+                    .map_err(|_| directory::UNAVAILABLE)?
+            } else {
+                binding.executable_sha256.clone()
+            };
             self.child_manager
-                .check_vault_pin(&binding.executable_sha256)
+                .check_vault_pin(&request_pin)
                 .await
                 .map_err(|_| directory::UNAVAILABLE)?;
             let guard = self
@@ -3513,12 +3521,12 @@ impl ProxyServer {
             }
             let reply = self
                 .child_manager
-                .private_vault_read(&binding.executable_sha256, item)
+                .private_vault_read(&request_pin, item)
                 .await
                 .map_err(|_| directory::UNAVAILABLE)?;
             let secret = directory::header(reply, &binding)?;
             self.child_manager
-                .check_vault_pin(&binding.executable_sha256)
+                .check_vault_pin(&request_pin)
                 .await
                 .map_err(|_| directory::UNAVAILABLE)?;
             if self

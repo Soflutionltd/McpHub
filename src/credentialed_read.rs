@@ -23,11 +23,27 @@ pub struct Binding {
     account_id: String,
     vault_id: String,
     pub item_id: String,
+    #[serde(default)]
     pub executable_sha256: String,
+    #[serde(default)]
+    pub macos_signed_localvault: bool,
     issuer_fixture: String,
     recipient_fixture: String,
     environment: String,
 }
+impl Binding {
+    fn valid_executable_policy(&self) -> bool {
+        if self.macos_signed_localvault {
+            return cfg!(target_os = "macos") && self.executable_sha256.is_empty();
+        }
+        self.executable_sha256.len() == 64
+            && self
+                .executable_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit())
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -110,11 +126,7 @@ fn load(dir: &Path, project: &Path) -> Option<Binding> {
         || !uuid(&binding.item_id)
         || !uuid(&binding.vault_id)
         || (binding.account_id != "primary" && !uuid(&binding.account_id))
-        || binding.executable_sha256.len() != 64
-        || !binding
-            .executable_sha256
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit())
+        || !binding.valid_executable_policy()
         || scheme(&binding.issuer_fixture).is_none()
         || scheme(&binding.recipient_fixture).is_none()
         || binding.issuer_fixture == binding.recipient_fixture
@@ -361,6 +373,7 @@ mod tests {
             vault_id: "2".repeat(36),
             item_id: "3".repeat(36),
             executable_sha256: "a".repeat(64),
+            macos_signed_localvault: false,
             environment: "staging".into(),
             issuer_fixture: "123456789".into(),
             recipient_fixture: "12345678900001".into(),
@@ -541,6 +554,16 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         assert!(load(&dir, &project).is_some());
         assert!(load(&dir, &dir).is_none());
+        let mut policy = config;
+        policy["macos_signed_localvault"] = json!(true);
+        std::fs::write(&path, policy.to_string()).unwrap();
+        assert!(load(&dir, &project).is_none());
+        policy.as_object_mut().unwrap().remove("executable_sha256");
+        std::fs::write(&path, policy.to_string()).unwrap();
+        assert_eq!(load(&dir, &project).is_some(), cfg!(target_os = "macos"));
+        policy["macos_signed_localvault"] = json!(false);
+        std::fs::write(&path, policy.to_string()).unwrap();
+        assert!(load(&dir, &project).is_none());
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

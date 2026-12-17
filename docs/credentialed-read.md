@@ -4,12 +4,13 @@ Disabled by default. This is a local, read-only qualification pilot. It never su
 
 ## Provisioning
 
-An owner must create a regular, user-owned file named `credentialed-read.json` in the hub's private configuration directory, outside the project. Use mode 0600. The object accepts exactly these string keys.
+An owner must create a regular, user-owned file named `credentialed-read.json` in the hub's private configuration directory, outside the project. Use mode 0600. Use these fields. Choose exactly one executable policy.
 
 * `project` is the canonical absolute path of the authorized workspace.
 * `environment` must be `staging`.
 * `account_id`, `vault_id` and `item_id` identify the verified LocalVault owner, vault and dedicated API item. The primary account uses `primary`. The item must have exactly the staging API origin, with no OTP or custom fields.
 * `executable_sha256` pins the trusted local vault executable. Verify the new executable separately before rotating this pin.
+* Alternatively, on macOS only, omit `executable_sha256` and set `macos_signed_localvault` to the boolean `true`. Only an owner-controlled regular file signed by Apple-trusted Soflution team TB8CC687M3 with identifier `vault-mcp` is accepted. Each request compares the executable file digest recorded when the connector pool started with the current file digest, and checks the file again after the read. This does not attest the running process memory. Reload the LocalVault server after upgrading its binary if an older process is still running. Neither policy grants access to additional vaults, items, hosts or operations.
 * `issuer_fixture` and `recipient_fixture` are distinct authorized test identifiers. Preserve all leading zeros. Nine digits use 0002 and fourteen use 0009.
 
 The binding grants no permissions. The local project policy, client profile, tool approvals and LocalVault access must independently permit the read. A locked vault or mismatched identity stops the operation. Interactive vault confirmation challenges are refused without forwarding a private item-specific token or prompt to the caller. This pilot requires an independently permitted direct read. Remove the binding to disable future reads. Allow up to 15 seconds for an in-flight lookup to finish after DNS resolution.
