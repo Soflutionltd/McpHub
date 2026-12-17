@@ -76,10 +76,10 @@ static DIALOG_OPEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUs
 /// Une fenêtre de confirmation ouverte. Le compteur est décrémenté quand la garde disparaît,
 /// y compris si l'appel est abandonné en route (délai de `mcphub_run` dépassé) : sinon les
 /// serveurs qui pilotent l'ordinateur resteraient en pause pour toujours.
-struct DialogOpen;
+pub(crate) struct DialogOpen;
 
 impl DialogOpen {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         DIALOG_OPEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         DialogOpen
     }
@@ -1600,7 +1600,16 @@ impl ProxyServer {
         let mut lines = reader.lines();
         let debug = std::env::var("MCPHUB_STDIO_DEBUG").ok().as_deref() == Some("1");
 
-        while let Ok(Some(line)) = lines.next_line().await {
+        let mut backlog = std::collections::VecDeque::new();
+        let mut interactive = false;
+        loop {
+            let line = if let Some(line) = backlog.pop_front() {
+                line
+            } else if let Ok(Some(line)) = lines.next_line().await {
+                line
+            } else {
+                break;
+            };
             let line = line.trim().to_string();
             if line.is_empty() {
                 continue;
@@ -1610,7 +1619,7 @@ impl ProxyServer {
                 Ok(r) => r,
                 Err(e) => {
                     if debug {
-                        eprintln!("[McpHub][STDIO] parse error: {} | line: {}", e, line);
+                        eprintln!("[McpHub][STDIO] Invalid message at column {}", e.column());
                     }
                     continue;
                 }
@@ -1625,7 +1634,32 @@ impl ProxyServer {
 
             let method_for_log = request.method.clone();
             let id_for_log = request.id.clone();
-            let response = self.handle_request(request).await;
+            if request.method == "initialize" {
+                interactive = request
+                    .params
+                    .pointer("/capabilities/elicitation")
+                    .is_some_and(|capability| {
+                        capability.as_object().is_some_and(|map| {
+                            map.is_empty()
+                                || map.get("form").is_some_and(serde_json::Value::is_object)
+                        })
+                    });
+            }
+            let response = if interactive && request.method == "tools/call" && request.id.is_some()
+            {
+                let parent = request.id.clone().unwrap_or_default();
+                let (peer, mut questions) = tokio::sync::mpsc::channel(1);
+                let task = crate::forms::PEER.scope(peer, self.handle_request(request));
+                tokio::pin!(task);
+                loop {
+                    tokio::select! {
+                        response=&mut task=>break response,
+                        Some(question)=questions.recv()=>crate::forms::relay(question,&mut lines,&mut stdout,&mut backlog,&parent).await,
+                    }
+                }
+            } else {
+                self.handle_request(request).await
+            };
 
             if let Some(resp) = response {
                 let mut msg = serde_json::to_string(&resp).unwrap();
@@ -5105,7 +5139,8 @@ impl ProxyServer {
             let settings = &config.response_cache;
             self.response_cache.set_ttl_secs(settings.ttl_secs);
             (
-                if server.eq_ignore_ascii_case("rocketwright")
+                if crate::forms::enrolled(&server, &tool)
+                    || server.eq_ignore_ascii_case("rocketwright")
                     || server.eq_ignore_ascii_case("localvault")
                 {
                     None

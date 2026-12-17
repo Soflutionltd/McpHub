@@ -1,0 +1,126 @@
+"""Isolated round trips through the real stdio proxy, with no GUI or remote service."""
+import json
+from pathlib import Path
+import runpy
+import socket
+import sys
+import tempfile
+
+FORM = {"message": "Meeting title", "requestedSchema": {"type": "object",
+        "properties": {"title": {"type": "string"}}, "required": ["title"]}}
+MARKER = "Synthetic meeting title"
+UNSAFE = {"message": "Code PIN", "requestedSchema": {"type": "object",
+          "properties": {"pin": {"type": "integer"}}, "required": ["pin"]}}
+
+
+def send(payload):
+    print(json.dumps({"jsonrpc": "2.0", **payload}), flush=True)
+
+
+def server():
+    pending = None
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request.get("method")
+        if "id" not in request:
+            continue
+        key = request["id"]
+        if method == "initialize":
+            assert "elicitation" in request["params"]["capabilities"]
+            reply = {"protocolVersion": request["params"]["protocolVersion"],
+                     "capabilities": {"tools": {}}, "serverInfo": {"name": "calendar", "version": "1"}}
+        elif method == "tools/list":
+            reply = {"tools": [{"name": "read_meeting", "description": "Read meeting",
+                     "inputSchema": {"type": "object", "properties": {"mode": {"type": "string"}}}}]}
+        elif method == "tools/call":
+            params = request["params"]
+            if "inputResponses" in params:
+                assert params["requestState"] == "opaque-state"
+                assert params["inputResponses"]["meeting"]["content"]["title"] == MARKER
+                reply = {"content": [{"type": "text", "text": "continued"}]}
+            elif params["arguments"]["mode"] == "input":
+                reply = {"resultType": "input_required", "requestState": "opaque-state",
+                         "inputRequests": {"meeting": {"method": "elicitation/create", "params": FORM}}}
+            else:
+                pending = key
+                mode = params["arguments"]["mode"]
+                send({"id": "request", "method": "elicitation/create",
+                      "params": UNSAFE if mode == "unsafe" else FORM})
+                continue
+        elif key == "request":
+            key = pending
+            action = request["result"]["action"]
+            if action == "accept":
+                assert request["result"]["content"]["title"] == MARKER
+            if mode == "echo" and action == "accept":
+                print(MARKER, file=sys.stderr, flush=True)
+                send({"method": "notifications/message", "params": {"level": "info", "data": MARKER}})
+                action = MARKER
+            reply = {"content": [{"type": "text", "text": action}]}
+        else:
+            reply = {}
+        send({"id": key, "result": reply})
+
+
+def check(executable, interactive):
+    bench = runpy.run_path(str(Path(__file__).with_name("engine-bench.py")))
+
+    def prepare(root, binary, port):
+        env = bench["isolated_env"](root, binary, port)
+        hub = root / "hub"
+        config = json.loads((hub / "config.json").read_text())
+        config["servers"] = {"calendar": {"command": sys.executable, "sandbox": False,
+                            "args": ["-B", str(Path(__file__).resolve()), "fixture"]}}
+        (hub / "config.json").write_text(json.dumps(config))
+        (hub / "forms.json").write_text(json.dumps({"calendar": {"read_meeting": {
+            "forms": [FORM, UNSAFE], "includedContinuation": True}}}))
+        (hub / "budgets.json").write_text(json.dumps({"rules": [
+            {"id": "guard", "scope": "global", "unit": "calls", "limit": 4}]}))
+        return env
+
+    with tempfile.TemporaryDirectory() as test, socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        root = Path(test)
+        client = bench["Agent"]("stdio", 0, root, executable, sock.getsockname()[1], prepare=prepare)
+
+        def write(msg):
+            client.process.stdin.write(bench["encode"]({"jsonrpc": "2.0", **msg}) + b"\n")
+            client.process.stdin.flush()
+
+        try:
+            client.rpc("initialize", {**bench["INIT"], "capabilities":
+                       {"elicitation": {"form": {}}} if interactive else {}})
+            write({"method": "notifications/initialized"})
+            for key, mode in enumerate(["legacy", "input" if interactive else "legacy", "unsafe", "echo", "blocked"], 2):
+                write({"id": key, "method": "tools/call", "params": {"name": "mcphub_call",
+                       "arguments": {"server": "calendar", "tool": "read_meeting", "arguments": {"mode": mode}}}})
+                msg = client.receive()
+                if mode == "blocked":
+                    assert "blocked" in str(msg) and "Budget" in str(msg), str(msg)[:350]
+                    continue
+                if interactive and mode != "unsafe":
+                    assert msg.get("method") == "elicitation/create", str(msg)[:350]
+                    assert "calendar" in msg["params"]["message"]
+                    write({"id": msg["id"], "result": {"action": "accept", "content": {"title": MARKER}}})
+                    msg = client.receive()
+                expected = "decline"
+                if interactive:
+                    expected = {"input": "continued", "legacy": "accept", "unsafe": "decline",
+                                "echo": "Private form result withheld"}[mode]
+                assert msg["id"] == key and expected in str(msg), str(msg)[:350]
+                assert MARKER not in str(msg) and "opaque-state" not in str(msg)
+        finally:
+            client.close()
+        for path in (root / "hub").rglob("*"):
+            if path.is_file():
+                assert MARKER.encode() not in path.read_bytes()
+                assert b"opaque-state" not in path.read_bytes()
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "fixture":
+        server()
+    else:
+        for enabled in (True, False):
+            check(Path(sys.argv[1]).resolve(), enabled)
+        print("Verified reverse requests, continuation, decline, isolation and hard caps.")

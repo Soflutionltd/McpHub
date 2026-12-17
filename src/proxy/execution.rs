@@ -42,12 +42,19 @@ impl ProxyServer {
             } => (defer_after, untrusted, true, project_digest),
             Presentation::Passthrough => (0, false, false, None),
         };
-        let timeout = (defer_after != 0).then(|| Duration::from_secs(defer_after));
+
         // Task locals must be captured before spawning, including for callers
         // that time out or disconnect while an operation is still running.
         base.agent = call_agent();
         base.remote_client = remote_client_label();
         base.tenant = CALL_TENANT.try_with(|t| t.clone()).ok().flatten();
+        let session = crate::forms::Session::capture(
+            process_key,
+            &base.tool,
+            base.tenant.is_none() && base.remote_client.is_none(),
+        );
+        let interactive = session.is_some();
+        let timeout = (defer_after != 0 && !interactive).then(|| Duration::from_secs(defer_after));
         let choice = if boost {
             if let Some(scope) = crate::feedback::scope(
                 crate::child::call_session().as_ref(),
@@ -103,9 +110,11 @@ impl ProxyServer {
             .and_then(crate::navigation::Ticket::receipt);
         // Register synchronously and hand ownership directly to execute's
         // detached task. Dropping the first request cannot cancel the exchange.
-        let reader = self
-            .shared_reads
-            .join(if mutating { None } else { shared_read });
+        let reader = self.shared_reads.join(if mutating || interactive {
+            None
+        } else {
+            shared_read
+        });
         let waiting = matches!(reader, Reader::Waiting(_));
         let caller = crate::budget::Caller {
             bindings: crate::budget::connection(),
@@ -117,8 +126,11 @@ impl ProxyServer {
             crate::child::CALL_SESSION.scope(crate::child::call_session(), async move {
                 reader
                     .run(
-                        crate::budget::CALLER
-                            .scope(caller, manager.call_tool(&key, &name, arguments)),
+                        crate::budget::CALLER.scope(
+                            caller,
+                            crate::forms::SESSION
+                                .scope(session, manager.call_tool(&key, &name, arguments)),
+                        ),
                     )
                     .await
             }),
@@ -142,7 +154,8 @@ impl ProxyServer {
             final_entry.status = audit_status(&outcome);
             final_entry.duration_ms = Some(elapsed);
             final_entry.error = audit_error(&outcome);
-            if crate::audit::sensitive(&final_entry) && final_entry.error.is_some() {
+            if (interactive || crate::audit::sensitive(&final_entry)) && final_entry.error.is_some()
+            {
                 final_entry.error = Some(final_entry.status.to_owned());
             }
             {

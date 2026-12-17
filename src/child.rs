@@ -327,6 +327,7 @@ impl Drop for AbandonOnDrop<'_> {
 
 #[derive(Default)]
 struct Waiting {
+    form: Option<(u64, crate::forms::Session)>,
     replies: HashMap<u64, oneshot::Sender<Reply>>,
     /// Raison de l'arrêt de la lecture (processus mort, stdout fermé) : plus rien n'arrivera.
     closed: Option<String>,
@@ -335,6 +336,7 @@ struct Waiting {
 /// Partie d'un processus local partagée entre les appelants, la tâche lectrice et les
 /// tâches d'écriture.
 struct StdioShared {
+    form_capable: bool,
     revoked: Arc<AtomicBool>,
     server_name: String,
     stdin: Mutex<tokio::process::ChildStdin>,
@@ -363,12 +365,28 @@ impl StdioShared {
         if let Some(reason) = &waiting.closed {
             return Err(CallError::Dead(reason.clone()));
         }
+        waiting.form = if self.form_capable && waiting.replies.is_empty() {
+            crate::forms::active().map(|session| (id, session))
+        } else {
+            None
+        };
         waiting.replies.insert(id, reply);
         Ok(())
     }
 
+    fn form_current(&self, id: u64) -> bool {
+        let waiting = self.waiting();
+        !self.revoked.load(Ordering::SeqCst)
+            && waiting.replies.len() == 1
+            && waiting.replies.contains_key(&id)
+            && waiting.form.as_ref().is_some_and(|(owner, _)| *owner == id)
+    }
     fn forget(&self, id: u64) {
-        self.waiting().replies.remove(&id);
+        let mut waiting = self.waiting();
+        if waiting.form.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            waiting.form = None;
+        }
+        waiting.replies.remove(&id);
     }
 
     /// Fin de la lecture : tous les appels en attente sont libérés. Ceux déjà écrits y
@@ -401,6 +419,34 @@ impl StdioShared {
                 // empêcher de lire stdout.
                 Some(request_id) => {
                     let inactive = self.revoked.load(Ordering::SeqCst);
+                    if server_method == "elicitation/create" {
+                        let owner = self.waiting().form.clone();
+                        let shared = self.clone();
+                        let request_id = request_id.clone();
+                        let params = parsed.get("params").cloned().unwrap_or_default();
+                        tokio::spawn(async move {
+                            let mut answer = crate::forms::decline();
+                            if let Some((id, session)) = &owner {
+                                if !inactive
+                                    && shared.form_current(*id)
+                                    && session.current(pin_key(&shared.server_name))
+                                {
+                                    answer = session.ask(&params).await;
+                                }
+                            }
+                            let mut stdin = shared.stdin.lock().await;
+                            if !owner.as_ref().is_some_and(|(id, session)| {
+                                shared.form_current(*id)
+                                    && session.current(pin_key(&shared.server_name))
+                            }) {
+                                answer = crate::forms::decline();
+                            }
+                            let reply = serde_json::json!({"jsonrpc":"2.0","id":request_id,"result":answer});
+                            let _ = stdin.write_all(format!("{reply}\n").as_bytes()).await;
+                            let _ = stdin.flush().await;
+                        });
+                        return;
+                    }
                     tokio::spawn(answer_server_request(
                         self.clone(),
                         inactive,
@@ -446,6 +492,9 @@ impl StdioShared {
                     });
                 }
                 None if server_method == "notifications/message" => {
+                    if self.form_capable {
+                        return;
+                    }
                     if let Some(params) = parsed.get("params") {
                         if let (Some(level), Some(data)) = (
                             params.get("level").and_then(|v| v.as_str()),
@@ -569,6 +618,7 @@ impl StdioProcess {
         revoked: Arc<AtomicBool>,
     ) -> Self {
         let shared = Arc::new(StdioShared {
+            form_capable: crate::forms::enabled(server_name),
             revoked,
             server_name: server_name.to_string(),
             stdin: Mutex::new(stdin),
@@ -754,6 +804,63 @@ impl Instance {
         }
     }
 
+    async fn interactive_request(
+        &self,
+        method: &str,
+        params: serde_json::Value,
+        state: &SendState,
+        revoked: &AtomicBool,
+    ) -> Reply {
+        let session = crate::forms::active().filter(|_| method == "tools/call");
+        let Some(session) = session else {
+            let reply = self.request(method, params, state).await?;
+            return if reply["resultType"] == "input_required" {
+                Err(CallError::Server("No eligible responder".into()))
+            } else {
+                Ok(reply)
+            };
+        };
+        let mut reply = self.request(method, params.clone(), state).await?;
+        for _ in 0..4 {
+            if reply["resultType"] != "input_required" {
+                return Ok(reply);
+            }
+            let refuse = || CallError::Server("Form continuation refused".into());
+            if matches!(&self.link,Link::Stdio(proc) if !proc.shared.form_capable)
+                || !session.continuation()
+                || revoked.load(Ordering::SeqCst)
+            {
+                return Err(refuse());
+            }
+            let questions = reply["inputRequests"]
+                .as_object()
+                .filter(|q| q.len() == 1)
+                .ok_or_else(refuse)?;
+            let (key, question) = questions.iter().next().ok_or_else(refuse)?;
+            if question["method"] != "elicitation/create" || key.len() > 128 {
+                return Err(refuse());
+            }
+            let answer = session.ask(&question["params"]).await;
+            if revoked.load(Ordering::SeqCst) || answer["action"] != "accept" {
+                return Err(refuse());
+            }
+            let mut next = params.clone();
+            next["inputResponses"] = serde_json::json!({(key):answer});
+            if let Some(token) = reply.get("requestState") {
+                session.protect(token);
+                next["requestState"] = token.clone();
+            }
+            // The first leg was sent. Never restart a failed continuation as a fresh call.
+            reply = self
+                .request(method, next, &SendState::new())
+                .await
+                .map_err(|_| CallError::Lost("Form continuation interrupted".into()))?;
+        }
+        if reply["resultType"] == "input_required" {
+            return Err(CallError::Server("Too many form steps".into()));
+        }
+        Ok(reply)
+    }
     async fn notify(&self, method: &str, params: serde_json::Value) -> Result<(), String> {
         match &self.link {
             Link::Http(remote) => remote.notify(method, params).await,
@@ -1146,6 +1253,9 @@ pub fn local_command(name: &str, config: &ServerConfig) -> Result<Command, Strin
 /// Sortie d'erreur d'un serveur enfant : ~/Library/Logs/McpHub/<serveur>.stderr.log (remise à zéro
 /// au-delà de 1 Mo). Auparavant jetée, ce qui rendait les pannes de démarrage illisibles.
 fn child_stderr(name: &str) -> Stdio {
+    if crate::forms::enabled(name) {
+        return Stdio::null();
+    }
     if cfg!(test) {
         return Stdio::null();
     }
@@ -1906,7 +2016,7 @@ impl ChildManager {
         let state = SendState::new();
         let outcome = tokio::time::timeout(
             Duration::from_secs(secs),
-            instance.request(method, params, &state),
+            instance.interactive_request(method, params, &state, &pool.revoked),
         )
         .await;
         pool.touch();
@@ -2126,6 +2236,17 @@ impl ChildManager {
                     Err(_) => "unknown",
                 })
                 .await;
+        }
+        if let Some(session) = crate::forms::active() {
+            match &outcome {
+                Ok(value) if session.reflects(value) => {
+                    return Err(CallError::Server("Private form result withheld".into()))
+                }
+                Err(CallError::Server(_)) => {
+                    return Err(CallError::Server("Interactive request failed".into()))
+                }
+                _ => {}
+            }
         }
         outcome
     }
@@ -2545,12 +2666,16 @@ async fn initialize(
     request_timeout_secs: u64,
     config: &ServerConfig,
 ) -> Result<(Vec<ToolDef>, serde_json::Value), String> {
+    let mut capabilities = client_capabilities(config);
+    if crate::forms::enabled(name) {
+        capabilities["elicitation"] = serde_json::json!({"form":{}});
+    }
     let init_result = send_request(
         proc,
         "initialize",
         serde_json::json!({
             "protocolVersion": crate::protocol::LATEST_PROTOCOL_VERSION,
-            "capabilities": client_capabilities(config),
+            "capabilities": capabilities,
             "clientInfo": { "name": "McpHub", "version": env!("CARGO_PKG_VERSION") }
         }),
         request_timeout_secs,

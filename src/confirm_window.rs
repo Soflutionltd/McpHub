@@ -113,7 +113,7 @@ pub fn run_cli() -> i32 {
             return 2;
         }
     };
-    match show(request) {
+    match show(request, None) {
         Ok(never) => match never {},
         Err(error) => {
             eprintln!("[McpHub][CONFIRM] window unavailable: {}", error);
@@ -141,7 +141,30 @@ fn answer_and_exit(answer: &WindowAnswer, deadline: Instant) -> ! {
     std::process::exit(0)
 }
 
-fn show(request: WindowRequest) -> Result<std::convert::Infallible, String> {
+pub fn run_form() -> i32 {
+    let Ok(question) =
+        serde_json::from_reader::<_, serde_json::Value>(std::io::stdin().take(65536))
+    else {
+        return 2;
+    };
+    let html = include_str!("form.html")
+        .replace("__FORM__", &question.to_string().replace('<', "\\u003c"));
+    let request = WindowRequest {
+        heading: String::new(),
+        details: String::new(),
+        summary: String::new(),
+        deny: String::new(),
+        allow: String::new(),
+        code: true,
+        timeout_secs: 90,
+    };
+    match show(request, Some(html)) {
+        Ok(never) => match never {},
+        Err(_) => 2,
+    }
+}
+
+fn show(request: WindowRequest, form: Option<String>) -> Result<std::convert::Infallible, String> {
     use tao::dpi::{LogicalPosition, LogicalSize};
     use tao::event::{Event, WindowEvent};
     use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -193,7 +216,7 @@ fn show(request: WindowRequest) -> Result<std::convert::Infallible, String> {
     let proxy = event_loop.create_proxy();
     let requires_code = request.code;
     let webview = wry::WebViewBuilder::new()
-        .with_html(page(&request))
+        .with_html(form.unwrap_or_else(|| page(&request)))
         .with_devtools(false)
         // The page never leaves itself: no link, no redirect, no new window.
         .with_navigation_handler(|url| url == "about:blank" || url.starts_with("data:"))

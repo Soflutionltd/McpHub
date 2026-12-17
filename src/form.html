@@ -1,0 +1,51 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline';style-src 'unsafe-inline';form-action 'none';base-uri 'none'">
+<style>
+:root{color-scheme:light dark;font:14px -apple-system,system-ui,sans-serif}
+body{margin:0;padding:24px;overflow-wrap:anywhere;box-sizing:border-box;max-height:670px;overflow:auto}
+header{color:#4879d7;font-weight:600}h1{font-size:20px;letter-spacing:-.4px;margin:10px 0}
+p,small{color:light-dark(#505c70,#bdc8dc);line-height:1.45}label{display:block;font-weight:550;margin-top:14px}
+input,select,button{box-sizing:border-box;font:inherit;border:1px solid #8794ab77;border-radius:8px;padding:8px 10px;background:Canvas;color:CanvasText}
+input,select{width:100%;margin:5px 0;font-weight:400}input:focus,select:focus{outline:2px solid #3869fa}
+footer{display:flex;gap:8px;justify-content:flex-end;position:sticky;bottom:-24px;padding:18px 0;background:Canvas}
+button:last-child{background:#215cda;color:white;border:1px solid #215cda}button:first-child{margin-right:auto}button{cursor:pointer}
+</style>
+<header></header><h1></h1><p></p><form autocomplete="off"><section></section><p role="note"></p><footer><button type="button"></button><button type="button"></button><button type="submit"></button></footer></form>
+<script>
+const promptData=__FORM__, french=navigator.language.toLowerCase().startsWith('fr'), tr=(en,fr)=>french?fr:en;
+document.documentElement.lang=tr('en','fr');
+const [source,...title]=promptData.message.split('\n'), schema=promptData.requestedSchema;
+const show=(selector,text)=>document.querySelector(selector).textContent=text;
+show('header',source);show('h1',title.join('\n'));
+show('p',tr('Only this connector will receive your answers for this request.','Seul ce connecteur recevra tes réponses pour cette demande.'));
+show('[role=note]',tr('Never enter a password, code or secret. Answering does not authorize an action.','Ne saisis aucun mot de passe, code ou secret. Répondre ne donne aucune autorisation.'));
+const post=value=>window.ipc.postMessage('code:'+JSON.stringify(value));
+const buttons=document.querySelectorAll('button');
+buttons[0].textContent=tr('Decline','Refuser');buttons[0].onclick=()=>post({action:'decline'});
+buttons[1].textContent=tr('Cancel','Annuler');buttons[1].onclick=()=>post({action:'cancel'});
+buttons[2].textContent=tr('Respond','Répondre');
+const fields=[];
+for(const [key,field] of Object.entries(schema.properties)){
+ const label=document.createElement('label'),multi=field.type==='array', flag=field.type==='boolean', numeric=['number','integer'].includes(field.type);
+ const choices=field.items||field,options=flag?[{const:'true',title:tr('Yes','Oui')},{const:'false',title:tr('No','Non')}]:choices.oneOf||choices.anyOf||choices.enum?.map((v,i)=>({const:v,title:choices.enumNames?.[i]||v}));
+ const control=document.createElement(options?'select':'input');control.required=schema.required?.includes(key)||false;
+ label.textContent=(field.title||key)+(control.required?' *':'');label.append(control);
+ if(options){
+    control.multiple=multi;
+    if(!multi)control.add(new Option(tr('Choose','Choisir'),''));
+    for(const entry of options)control.add(new Option(entry.title,entry.const));
+ }else{
+    control.type=numeric?'number':({date:'date','date-time':'datetime-local',email:'email',uri:'url'}[field.format]||'text');
+    if(numeric){control.step=field.type==='integer'?'1':'any';if(field.minimum!=null)control.min=field.minimum;if(field.maximum!=null)control.max=field.maximum}
+    else if(!field.format){control.maxLength=field.maxLength??4096;control.minLength=field.minLength??0}
+ }
+ if(field.default!=null&&field.format!=='date-time'){
+    if(multi){for(const opt of control.options)opt.selected=field.default.includes(opt.value)}
+    else control.value=String(field.default);
+ }
+ if(field.description){const note=document.createElement('small');note.textContent=field.description;label.append(note)}
+ document.querySelector('section').append(label);
+ fields.push([key,()=>multi?Array.from(control.selectedOptions,o=>o.value):control.value===''?undefined:numeric?control.valueAsNumber:flag?control.value==='true':field.format==='date-time'?new Date(control.value).toISOString():control.value]);
+}
+document.querySelector('form').onsubmit=event=>{event.preventDefault();post({action:'accept',content:Object.fromEntries(fields.map(([k,get])=>[k,get()]).filter(([,v])=>v!==undefined))})};
+window.ipc.postMessage('height:'+document.body.scrollHeight);
+</script></html>

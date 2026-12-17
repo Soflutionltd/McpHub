@@ -21,6 +21,7 @@ mod dashboard;
 mod doctor;
 mod export;
 mod feedback;
+mod forms;
 mod git_credential;
 mod guardrails;
 mod health;
@@ -394,6 +395,10 @@ fn main() {
     }
     // Internal confirmation window, opened by the daemon in a child process (a window needs
     // the main thread). It reads its request on stdin and touches nothing else.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    if args.get(1).map(String::as_str) == Some("_form") {
+        std::process::exit(confirm_window::run_form());
+    }
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     if args.get(1).map(String::as_str) == Some("_confirm_window") {
         std::process::exit(confirm_window::run_cli());
