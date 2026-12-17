@@ -16,7 +16,7 @@
   },
   "homepage": "https://soflutionltd.github.io/McpHub/",
   "support": "https://github.com/Soflutionltd/McpHub/issues",
-  "license": "MIT",
+  "license": "LicenseRef-Soflution-1.1 AND MIT",
   "keywords": [
     "hub",
     "proxy",

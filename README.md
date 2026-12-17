@@ -13,7 +13,7 @@
 
 [**Claude Desktop**](https://github.com/Soflutionltd/McpHub/releases/latest/download/mcphub.mcpb) &nbsp; · &nbsp; [**macOS**](https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-macos-universal.tar.gz) &nbsp; · &nbsp; [**Windows x64**](https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-windows-amd64.zip) &nbsp; · &nbsp; [**Linux x64**](https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-linux-amd64.tar.gz) &nbsp; · &nbsp; [**Linux ARM64**](https://github.com/Soflutionltd/McpHub/releases/latest/download/McpHub-linux-arm64.tar.gz)
 
-[Setup guide](#-install) &nbsp; · &nbsp; [Dashboard](#-dashboard) &nbsp; · &nbsp; [Benchmarks](#token-savings) &nbsp; · &nbsp; [Release notes](https://github.com/Soflutionltd/McpHub/releases/latest) &nbsp; · &nbsp; [MIT license](LICENSE)
+[Setup guide](#-install) &nbsp; · &nbsp; [Dashboard](#-dashboard) &nbsp; · &nbsp; [Benchmarks](#token-savings) &nbsp; · &nbsp; [Release notes](https://github.com/Soflutionltd/McpHub/releases/latest) &nbsp; · &nbsp; [License](LICENSE)
 
 </div>
 
@@ -1424,3 +1424,7 @@ Which MCP server should work better with McpHub? [Tell us about your setup](http
 [Soflution on GitHub](https://github.com/Soflutionltd) &nbsp; · &nbsp; [@Soflutionltd on X](https://x.com/Soflutionltd) &nbsp; · &nbsp; [Website](https://soflution.com/) &nbsp; · &nbsp; [Back to downloads](#downloads)
 
 </div>
+
+## License and contributions
+
+New Soflution work is [source-available](LICENSE). You may read it, learn from it, run it and propose changes here. Reusing the covered code in another project or redistributing it requires permission. The [previous terms](LICENSE-MIT.txt) remain in effect for earlier material. Third-party rights are unchanged.
