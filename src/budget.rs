@@ -388,13 +388,15 @@ pub async fn reserve(server: &str, params: &Value) -> Result<Option<Ticket>, Str
         ..Default::default()
     });
     let server = crate::child::pin_key(server).to_owned();
-    let params = params.clone();
+    // Billing never needs the private handoff in transport metadata.
+    let tool = params["name"].as_str().map(str::to_owned);
+    let arguments = params["arguments"].clone();
     tokio::task::spawn_blocking(move || {
         prepare(
             &home,
             &server,
-            params["name"].as_str().ok_or(INVALID)?,
-            &params["arguments"],
+            tool.as_deref().ok_or(INVALID)?,
+            &arguments,
             &caller,
         )
     })
