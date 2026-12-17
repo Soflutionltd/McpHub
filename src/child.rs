@@ -2120,6 +2120,17 @@ impl ChildManager {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        self.call_tool_with_login(server_name, tool_name, arguments, None)
+            .await
+    }
+
+    pub(crate) async fn call_tool_with_login(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        login: Option<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
         let resolved = self.tool_server(server_name).await?;
         let server_name = resolved.as_str();
 
@@ -2171,6 +2182,22 @@ impl ChildManager {
             && call_session().is_some()
         {
             params["_meta"][crate::navigation::META] = serde_json::json!(1);
+        }
+        if let Some(login) = login {
+            if remote
+                || pin_key(server_name) != "rocketwright"
+                || tool_name != "fl_mail_code"
+                || call_session().is_none()
+                || !self
+                    .configs
+                    .lock()
+                    .await
+                    .get(server_name)
+                    .is_some_and(|c| c.url.is_none())
+            {
+                return Err("Courly requires the local Rocketwright process.".into());
+            }
+            params["_meta"]["com.soflution.mcphub/courly-login"] = login;
         }
         let session = call_session().filter(|_| !remote);
         if let Some(session) = &session {

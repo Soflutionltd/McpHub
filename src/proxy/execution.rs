@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 pub(super) enum Presentation {
     Discover {
         form_policy: Option<Value>,
+        login: Option<Value>,
         untrusted: bool,
         defer_after: u64,
         project_digest: Option<[u8; 32]>,
@@ -35,19 +36,29 @@ impl ProxyServer {
         presentation: Presentation,
     ) -> ToolReply {
         let started = Instant::now();
-        let (defer_after, untrusted, boost, project_digest, form_policy) = match presentation {
+        let (defer_after, untrusted, boost, project_digest, form_policy, login) = match presentation
+        {
             Presentation::Discover {
                 defer_after,
                 untrusted,
                 project_digest,
                 form_policy,
-            } => (defer_after, untrusted, true, project_digest, form_policy),
+                login,
+            } => (
+                defer_after,
+                untrusted,
+                true,
+                project_digest,
+                form_policy,
+                login,
+            ),
             Presentation::Passthrough => (
                 0,
                 false,
                 false,
                 None,
                 crate::forms::templates(process_key, &base.tool),
+                None,
             ),
         };
 
@@ -134,13 +145,13 @@ impl ProxyServer {
             crate::child::call_root(),
             crate::child::CALL_SESSION.scope(crate::child::call_session(), async move {
                 reader
-                    .run(
-                        crate::budget::CALLER.scope(
-                            caller,
-                            crate::forms::SESSION
-                                .scope(session, manager.call_tool(&key, &name, arguments)),
+                    .run(crate::budget::CALLER.scope(
+                        caller,
+                        crate::forms::SESSION.scope(
+                            session,
+                            manager.call_tool_with_login(&key, &name, arguments, login),
                         ),
-                    )
+                    ))
                     .await
             }),
         );

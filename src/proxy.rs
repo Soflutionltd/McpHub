@@ -20,6 +20,7 @@ use crate::search::{IndexedTool, SearchEngine};
 use crate::tenant::{CallOrigin, Context, Route};
 use crate::untrusted;
 
+mod courly_login;
 mod execution;
 mod project_gate;
 
@@ -5168,7 +5169,16 @@ impl ProxyServer {
         };
         // Use the same enrollment snapshot for cache admission and dispatch.
         // Sessions still revalidate against disk when handling a question.
-        let form_policy = crate::forms::templates(&server, &tool);
+        let courly_handoff = server == "rocketwright"
+            && tool == "fl_mail_code"
+            && arguments.get("courlyAccount").is_some();
+        let private_login = courly_handoff || courly_login::PRIVATE_READ.try_with(|_| ()).is_ok();
+        // Keep both sides of the approved sign-in out of interactive forms.
+        let form_policy = if private_login {
+            None
+        } else {
+            crate::forms::templates(&server, &tool)
+        };
         let (cache_ttl, opted_in, mutating, media_profile, defer_after) = {
             let config = self.config.lock().await;
             let settings = &config.response_cache;
@@ -5187,6 +5197,12 @@ impl ProxyServer {
                 config.media_profile.as_str(),
                 config.defer_after_secs,
             )
+        };
+        // The user-approved mailbox response must never be cached, coalesced or retained as a deferred result.
+        let (cache_ttl, defer_after) = if private_login {
+            (None, 0)
+        } else {
+            (cache_ttl, defer_after)
         };
         let scoped_args = cache_ttl.map(|_| {
             let mut scoped = shared_reads::scoped_args(&audit_base, &arguments, media_profile);
@@ -5308,6 +5324,16 @@ impl ProxyServer {
         let shared_read = scoped_args.as_ref().filter(|_| shareable).map(|scoped| {
             shared_reads::ReadKey::new(&process_key, &tool, scoped, epoch, cache_generation)
         });
+        // The confirmation belongs to this single local call. Never put it in
+        // tool arguments, a cache key, or the audit record.
+        let login = if courly_handoff {
+            match self.approve_courly_login(&arguments, &ctx).await {
+                Ok(login) => Some(login),
+                Err(message) => return JsonRpcResponse::error(id, -32001, message.into()),
+            }
+        } else {
+            None
+        };
         let delivery = self
             .execute_authorized(
                 &process_key,
@@ -5317,6 +5343,7 @@ impl ProxyServer {
                 shared_read,
                 Presentation::Discover {
                     form_policy,
+                    login,
                     untrusted: tool_untrusted,
                     defer_after,
                     project_digest,
