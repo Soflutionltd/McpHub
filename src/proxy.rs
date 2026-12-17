@@ -7135,9 +7135,11 @@ fn apply_refreshed_tools(
     name: &str,
     tools: Vec<ToolDef>,
 ) -> bool {
-    // Une instance de dossier met à jour le catalogue de son serveur ; les instances de tenant ne
-    // sont pas au catalogue partagé.
+    // Per-project and tenant instances never publish private definitions globally.
     let base = crate::child::base_server(name);
+    if name != base || crate::tenant::split_instance(base).is_some() {
+        return false;
+    }
     if let Some(entry) = cache.servers.get_mut(base) {
         // Un serveur qui démarre s'annonce toujours : le catalogue n'est réécrit que si ses outils
         // ont réellement changé.
@@ -7828,6 +7830,11 @@ mod tests {
         assert!(!apply_refreshed_tools(&mut cache, "autre", vec![tool("x")]));
         assert!(!cache.servers.contains_key("autre"));
         // Mêmes outils : rien à réécrire.
+        assert!(!apply_refreshed_tools(
+            &mut cache,
+            "ok#project",
+            vec![tool("private")]
+        ));
         assert!(!apply_refreshed_tools(&mut cache, "ok", vec![tool("a")]));
     }
 
