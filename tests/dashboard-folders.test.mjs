@@ -92,3 +92,24 @@ test('the public skill directory only embeds metadata with safe repository paths
     assert.equal(source.skills.length,new Set(source.skills).size);
   }
 });
+
+test('early alerts render in both languages and escape tool names',()=>{
+  const dashboard=read('static/dashboard.html');
+  const extract=(name,next)=>dashboard.slice(dashboard.indexOf('function '+name+'('),dashboard.indexOf('function '+next+'('));
+  for(const french of [true,false]){
+    const context={
+      labelForLocale:(fr,en)=>french?fr:en,
+      count:String,esc:value=>value.replaceAll('<','&lt;').replaceAll('>','&gt;'),
+    };
+    const {contextMeasures,callWarnings}=runInNewContext(
+      extract('contextMeasures','renderMeasures')+extract('callWarnings','renderFailures')+'\n({contextMeasures,callWarnings})',context);
+    const monitor=[{expanded:false,n:4,medianUs:12,tokens:12,empty:4,alerts:['emptyStreak']}];
+    const html=contextMeasures({monitor});
+    assert.ok(html.includes(french?'4 recherches consécutives':'4 consecutive searches'));
+    assert.equal(callWarnings([]),'');
+    const transport=callWarnings([{server:'demo',tool:'<read>'}]);
+    assert.ok(transport.includes(french?'3 erreurs d’appel':'3 consecutive call errors'));
+    assert.ok(transport.includes('demo / &lt;read&gt;'));
+    assert.ok(!transport.includes('<read>'));
+  }
+});

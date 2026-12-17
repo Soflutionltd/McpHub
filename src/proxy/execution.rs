@@ -137,6 +137,13 @@ impl ProxyServer {
             }
             {
                 let mut metrics = metrics.lock().await;
+                if !waiting && final_entry.remote_client.is_none() && final_entry.tenant.is_none() {
+                    metrics.feedback.observe_call(
+                        &final_entry.server,
+                        &final_entry.tool,
+                        final_entry.status,
+                    );
+                }
                 if let Some(c) = choice.filter(|_| !waiting) {
                     metrics.feedback.finish(c, final_entry.error.is_none());
                 }

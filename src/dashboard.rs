@@ -1107,7 +1107,9 @@ async fn handle_get_quality(
     {
         Ok(mut report) => {
             if let Some(p) = proxy {
-                report["monitor"] = p.metrics.lock().await.feedback.report();
+                let metrics = p.metrics.lock().await;
+                report["monitor"] = metrics.feedback.report();
+                report["callAlerts"] = metrics.feedback.call_alerts();
             }
             json_ok(report)
         }

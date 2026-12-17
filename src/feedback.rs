@@ -44,6 +44,8 @@ pub struct Choice(u64, u64, u64);
 pub struct Feedback {
     offers: VecDeque<Offer>,
     outcomes: VecDeque<(Instant, Choice, bool)>,
+    // At most the last three call errors per local tool, with no error text.
+    recent_errors: VecDeque<(String, String, VecDeque<Instant>)>,
     samples: [VecDeque<(u64, u64, bool)>; 2],
 }
 const WINDOW: usize = 32;
@@ -92,6 +94,44 @@ impl Feedback {
         }
         scores
     }
+    pub fn observe_call(&mut self, server: &str, tool: &str, status: &str) {
+        if !matches!(status, "error" | "ok" | "tool_error") {
+            return;
+        }
+        let previous = self
+            .recent_errors
+            .iter()
+            .position(|(s, t, _)| s == server && t == tool)
+            .and_then(|i| self.recent_errors.remove(i));
+        // A tool-level refusal still proves the server could respond.
+        if status != "error" {
+            return;
+        }
+        let mut entry = previous.unwrap_or_else(|| (server.into(), tool.into(), VecDeque::new()));
+        if entry.2.len() == 3 {
+            entry.2.pop_front();
+        }
+        entry.2.push_back(Instant::now());
+        if self.recent_errors.len() >= 128 {
+            self.recent_errors.pop_front();
+        }
+        self.recent_errors.push_back(entry);
+    }
+
+    pub fn call_alerts(&self) -> Value {
+        let now = Instant::now();
+        Value::Array(
+            self.recent_errors
+                .iter()
+                .rev()
+                .filter(|(_, _, times)| {
+                    times.len() == 3 && now.duration_since(times[0]) < Duration::from_secs(600)
+                })
+                .map(|(server, tool, _)| json!({"server":server,"tool":tool}))
+                .collect(),
+        )
+    }
+
     pub fn sample(&mut self, expanded: bool, us: u64, bytes: usize, empty: bool) {
         let q = &mut self.samples[expanded as usize];
         if q.len() >= 2 * WINDOW {
@@ -131,6 +171,9 @@ impl Feedback {
                 if e >= pe + 5 {
                     alerts.push("empty")
                 }
+            }
+            if q.len() >= 4 && q.iter().rev().take(4).all(|s| s.2) && !alerts.contains(&"empty") {
+                alerts.push("emptyStreak");
             }
             rows.push(json!({
                 "expanded":i==1,"n":q.len(),"medianUs":us,"tokens":t,
@@ -172,6 +215,53 @@ mod tests {
         assert_ne!(scoped("/a", Some(1)), scoped("/b", Some(1)));
         assert_ne!(scoped("/a", None), scoped("/a", Some(1)));
     }
+    #[test]
+    fn call_alert_requires_three_recent_errors_for_one_tool() {
+        let mut feedback = Feedback::default();
+        for status in [
+            "error",
+            "blocked",
+            "deferred",
+            "error",
+            "not_executed",
+            "unknown_outcome",
+        ] {
+            feedback.observe_call("one", "read", status);
+        }
+        feedback.observe_call("two", "read", "error");
+        feedback.observe_call("one", "write", "error");
+        assert_eq!(feedback.call_alerts(), json!([]));
+        feedback.observe_call("one", "read", "error");
+        assert_eq!(
+            feedback.call_alerts(),
+            json!([{"server":"one","tool":"read"}])
+        );
+        feedback.recent_errors.back_mut().unwrap().2[0] -= Duration::from_secs(601);
+        assert_eq!(feedback.call_alerts(), json!([]));
+        for reply in ["ok", "tool_error"] {
+            for _ in 0..3 {
+                feedback.observe_call("one", "read", "error");
+            }
+            assert_eq!(feedback.call_alerts().as_array().unwrap().len(), 1);
+            feedback.observe_call("one", "read", reply);
+            assert_eq!(feedback.call_alerts(), json!([]));
+        }
+    }
+
+    #[test]
+    fn early_warning_clears_on_first_match_and_never_joins_modes() {
+        let mut feedback = Feedback::default();
+        for _ in 0..3 {
+            feedback.sample(false, 10, 4, true);
+        }
+        feedback.sample(true, 10, 4, true);
+        assert_eq!(feedback.report()[0]["alerts"], json!([]));
+        feedback.sample(false, 10, 4, true);
+        assert_eq!(feedback.report()[0]["alerts"], json!(["emptyStreak"]));
+        feedback.sample(false, 10, 4, false);
+        assert_eq!(feedback.report()[0]["alerts"], json!([]));
+    }
+
     #[test]
     fn separate_windows() {
         let mut f = Feedback::default();

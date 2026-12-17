@@ -3427,11 +3427,11 @@ function contextMeasures(d){
   const fields=['instructions','skillRead','rules','skills','guards','skillSkipped','memorySkipped'];
   const headers=[l('Client','Client'),l('Instructions envoyées','Instructions sent'),l('Skills servis','Skills served'),l('Règles reçues','Rules received'),l('Skills reçus','Skills received'),l('Garde-fous reçus','Guardrails received'),l('Rappels de skills évités','Skill notices skipped'),l('Rappels mémoire évités','Memory notices skipped')];
   const table=rows.length?`<div class="tbl-wrap"><table><thead><tr>${headers.map(h=>`<th>${h}</th>`).join('')}</tr></thead><tbody>${rows.map(([app,v])=>`<tr><td>${esc(app)}</td>${fields.map(f=>`<td>${v[f]?count(v[f]):'—'}</td>`).join('')}</tr>`).join('')}</tbody></table></div>`:l('Aucun signal sur cette période.','No signals for this period.');
-  const labels={latency:l('latence','latency'),tokens:l('jetons','tokens'),empty:l('recherches sans résultat','empty searches')};
+  const labels={latency:l('latence','latency'),tokens:l('jetons','tokens'),empty:l('recherches sans résultat','empty searches'),emptyStreak:l('4 recherches consécutives sans résultat','4 consecutive searches without results')};
   const cards=(d.monitor||[]).map(x=>{
     const mode=x.expanded?l('Détaillé','Expanded'):l('Compact','Compact');
     const warn=x.alerts.map(a=>labels[a]).filter(Boolean).join(', ');
-    const status=x.n<64?l('Collecte en cours','Collecting data')+' '+x.n+'/64':warn?l('Hausse détectée','Increase detected')+' · '+warn:l('Aucune alerte','No alerts');
+    const status=warn?l('Alerte','Alert')+' · '+warn:x.n<64?l('Collecte en cours','Collecting data')+' '+x.n+'/64':l('Aucune alerte','No alerts');
     const values=x.n?` · ${(x.medianUs/1000).toLocaleString(l('fr','en'),{minimumFractionDigits:2,maximumFractionDigits:2})} ms · ≈ ${count(x.tokens)} ${labels.tokens} · ${x.empty}/${Math.min(x.n,32)} ${labels.empty}`:'';
     return `<p><strong>${mode}</strong>${values} · <span class="${warn?'is-bad':'muted'}">${status}</span></p>`;
   }).join('');
@@ -3488,6 +3488,12 @@ function renderMeasures(){
 }
 
 // ─── Statistics: Failures (same report and period as Measures) ───
+function callWarnings(alerts){
+  if(!alerts?.length)return '';
+  const label=labelForLocale('Au moins 3 erreurs d’appel consécutives en 10 minutes','At least 3 consecutive call errors in 10 minutes');
+  const tools=alerts.map(item=>esc(item.server)+' / '+esc(item.tool)).join(', ');
+  return `<p class="is-bad" role="status"><strong>${label}</strong> · ${tools}</p>`;
+}
 function renderFailures(){
   const box=document.getElementById('failures-body');
   if(measuresError){box.innerHTML=problemPanel('Failures unavailable',measuresError);return}
@@ -3523,7 +3529,7 @@ function renderFailures(){
   notes.push('A cause is the error message with its numbers and ids masked, so the same failure on different calls counts once. Messages are kept by the audit log without secrets and cut at 500 characters; they never leave this Mac.');
   notes.push('Failures logged before McpHub kept the tool\'s error message (28 November 2026) are grouped as "(no message logged)".');
   if(d.auditSince)notes.push(`Calls come from the audit log, which goes back to ${esc(d.auditSince)}.`);
-  box.innerHTML=tiles+chart+(servers?'<h2>Servers</h2>'+servers:'')+'<h2>Causes</h2>'+groups+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
+  box.innerHTML=callWarnings(d.callAlerts)+tiles+chart+(servers?'<h2>Servers</h2>'+servers:'')+'<h2>Causes</h2>'+groups+notes.map(n=>`<p class="note" style="margin-top:8px">${n}</p>`).join('');
 }
 
 // ─── Statistics: Savings ───
