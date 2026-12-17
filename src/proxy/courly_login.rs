@@ -1,6 +1,6 @@
 //! Local, user-confirmed handoff for a single verified sign-in template.
 use super::{Context, ProxyServer, CODE_RUN};
-use crate::confirm_dialog::{ask, DialogAnswer};
+use crate::confirm_dialog::DialogAnswer;
 use serde_json::{json, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -107,7 +107,7 @@ impl ProxyServer {
             "Remplir et valider"
         };
         let prompt = format!("{action} le code de connexion OpenRouter ?\nCourly · {account}\nChrome Soflution · https://openrouter.ai · {tab}\nUniquement si vous venez de demander cette connexion.");
-        if ask(prompt, 60).await != DialogAnswer::Allow {
+        if super::ask_human(prompt, 60).await != DialogAnswer::Allow {
             return Err(DENIED);
         }
         let accounts = self.courly_read("list_accounts", json!({})).await?;
