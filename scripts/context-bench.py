@@ -122,7 +122,7 @@ def measure(binary, agent, i, j, q):
 
 
 def measure_categories():
-    queries = ["design", "code", "web", "business", "agents", "system"]
+    queries = ["design", "code", "web", "business", "agents", "system", "security", "sécurité", "automation", "données"]
     times = {b: [] for b in binaries}
     membership = {}
     changed_order = set()
@@ -169,13 +169,19 @@ def measure_categories():
             print(b.name, "category words", len(measured), round(statistics.median(measured), 4))
         a = agents[binaries[-1]]
         groups = search(a, "category:*")["categories"]
-        assert [x["id"] for x in groups] == ["code", "design", "web", "business", "system", "agents"]
+        assert [x["id"] for x in groups] == ["design", "code", "system", "business", "web", "security", "agents"]
         seen = set()
         for item in groups:
             key = item["id"]
             q = "category:" + key
             group = search(a, q)
             assert group["category"] == key
+            aliases = {"system": "données", "web": "automation", "business": "marketing",
+                       "agents": "ia", "code": "développement", "security": "sécurité"}
+            if key in aliases:
+                translated = search(a, "category:" + aliases[key])
+                assert translated["category"] == key
+                assert translated["results"] == group["results"]
             servers = set(group["available_servers"])
             assert all(x["server"] in servers | {"mcphub"} for x in group["results"])
             result = a.rpc("tools/call", {"name": "mcphub_call", "arguments": {

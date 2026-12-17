@@ -33,14 +33,16 @@ function toggleRail(){
 function route(view,initial=false){
   if(!VIEWS.includes(view))return;
   railState(false);
-  const title=document.querySelector('#rail [data-view="'+view+'"]')?.title||hubLabels[view];
+  const title=view==='folders'?folderBrowser.title():document.querySelector('[data-view="'+view+'"]')?.title||hubLabels[view];
+  const destination=view==='folders'?folderBrowser.path():view;
+  folderBrowser.backButton(view);
   document.getElementById('crumb').textContent=title;
   document.title=title+' · McpHub';
   document.getElementById('hub-panel').close();
   document.querySelectorAll('#rail [data-view]').forEach(button=>{
-    if(button.dataset.view===view)button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');
+    if(button.dataset.view===view&&(view!=='folders'||button.dataset.kind===folderBrowser.kind()))button.setAttribute('aria-current','page');else button.removeAttribute('aria-current');
   });
-  if(!initial&&location.hash!=='#'+view)history.pushState(null,'','#'+view);
+  if(!initial&&location.hash!=='#'+destination)history.pushState(null,'','#'+destination);
   if(!initial){
     window.scrollTo(0,0);
     const section=document.getElementById('view-'+sectionOf(view));
@@ -53,6 +55,7 @@ function route(view,initial=false){
 }
 function restoreView(){
   const requested=location.hash.slice(1);
+  if(requested.startsWith('folders/'))return folderBrowser.restore(requested);
   switchView(VIEWS.includes(requested)?requested:requested.startsWith('connect:')?'servers':'overview',true);
 }
 function bindShell(){
@@ -87,6 +90,7 @@ function bindShell(){
   });
   document.querySelectorAll('.overlay').forEach(area=>overlays.observe(area,{attributes:true,attributeFilter:['class']}));
   document.getElementById('hub-panel').addEventListener('click',event=>{if(event.target===event.currentTarget&&event.clientX<event.currentTarget.getBoundingClientRect().left)event.currentTarget.close()});
+  folderBrowser.init();
   restoreView();
 }
 function stamp(seconds){
@@ -219,10 +223,11 @@ function paintHealth(){
   const button=document.getElementById('hub-status');
   if(!button||sessionRefused)return;
   const [tone,label]=daemonState(),items=openItems();
-  button.dataset.level=tone;button.textContent=label;
+  const statusLabels={Unreachable:'Injoignable',Checking:'Vérification','Daemon offline':'Service hors ligne',Degraded:'À vérifier',Running:'En service'};
+  button.dataset.level=tone;button.textContent=frenchUI?statusLabels[label]:label;
   const counter=document.getElementById('alert-count');
   counter.hidden=!items.length;counter.textContent=items.length;
-  document.getElementById('alerts-trigger').setAttribute('aria-label',`Notifications, ${items.length} open`);
+  document.getElementById('alerts-trigger').setAttribute('aria-label',labelForLocale('Notifications en attente, '+items.length,'Notifications, '+items.length+' open'));
   const critical=items.filter(entry=>entry.critical);
   const notice=document.getElementById('critical-summary');
   if(notice)notice.innerHTML=critical.length?`<button class="critical" type="button" onclick="showHubPanel('alerts')">${esc(critical[0].name)} · ${plural(critical.length,'critical alert')} · Review</button>`:'';
@@ -268,10 +273,10 @@ async function refreshOverview(){
   connecting=true;
   if(!serversLoaded)paintOverview();
   const button=document.getElementById('refresh-hub');button.disabled=true;
-  const jobs=[fetchServers(),fetchStats(),fetchGuardrails(),fetchTokenAlerts(),
+  const jobs=[fetchServers(),fetchStats(),fetchGuardrails(),fetchTokenAlerts(),folderBrowser.inventory(),
     api('GET','/api/agents/status?summary=1').then(status=>{agentSummary=status;sourceState('Agent status',true);syncIssues(status)}).catch(error=>{sourceState('Agent status',false,error.message)}),
     api('GET','/api/resources').then(snapshot=>{resourceSnapshot=snapshot;resourceFailure='';sourceState('Resources',true)}).catch(error=>{resourceSnapshot=null;resourceFailure=error.message;sourceState('Resources',false,error.message)})];
-  try{await Promise.allSettled(jobs)}finally{connecting=false;button.disabled=false;paintHealth()}
+  try{await Promise.allSettled(jobs)}finally{connecting=false;button.disabled=false;folderBrowser.counts();paintHealth()}
 }
 
 function overviewContent(project,days,incidents){

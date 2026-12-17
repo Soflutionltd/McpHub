@@ -930,7 +930,28 @@ fn stale_category_edit_is_rejected_and_sync_preserves_assignments() {
         after["skillCategories"],
         json!({"demo:one":"design","other:one":"web"})
     );
-    assert_eq!(after["categories"].as_array().unwrap().len(), 5);
+    let ids = |config: &Value| {
+        config["categories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|group| group["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids(&now),
+        json!(["design", "code", "system", "business", "web", "security", "agents"])
+            .as_array()
+            .unwrap()
+            .clone()
+    );
+    assert_eq!(
+        ids(&after),
+        ids(&now)
+            .into_iter()
+            .filter(|id| id != "code")
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

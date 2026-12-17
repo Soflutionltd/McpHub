@@ -526,7 +526,11 @@ mod tests {
         let mut groups = crate::categories::defaults();
         assert_eq!(view(&c).unwrap()["categories"], groups);
         assert_eq!(original, c);
-        groups[0]["name"] = json!("Development");
+        let mut duplicate = groups.clone();
+        duplicate[0]["name"] = json!("Development");
+        assert!(apply(&mut c, &json!({"categories":duplicate}), true).is_err());
+        assert_eq!(original, c);
+        groups[0]["name"] = json!("Creative");
         groups.as_array_mut().unwrap().reverse();
         apply(&mut c,&json!({"categories":groups,"skillCategories":{"one:a":"design","two:a":"code"},"ruleCategories":{"AGENTS.md":"agents"}}),true).unwrap();
         assert_eq!(view(&c).unwrap()["categories"], groups);

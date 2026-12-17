@@ -2129,11 +2129,7 @@ impl ProxyServer {
         };
         // A category word may break a tie, never remove an otherwise relevant hit.
         let preferred = if category.is_none() && !is_remote_call() && matches!(ctx, Context::Hub) {
-            let hint = query.split_ascii_whitespace().find_map(|word| {
-                ["design", "business", "code", "web", "agents", "system"]
-                    .into_iter()
-                    .find(|id| id.eq_ignore_ascii_case(word))
-            });
+            let hint = query.split_whitespace().find_map(crate::categories::theme);
             if let Some(key) = hint {
                 crate::dashboard::warm_categories().and_then(|index| {
                     let id = index.resolve(None, None, Some(key))?.to_owned();

@@ -11,11 +11,69 @@ pub const KEYS: [&str; 6] = [
     "guardrailCategories",
     "categoryTransfers",
 ];
+// IDs are stable because project assignments and saved filters refer to them.
+type Theme = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [&'static str],
+);
+pub const THEMES: &[Theme] = &[
+    ("design", "Design", "Design", &[]),
+    ("code", "Development", "Développement", &["developpement"]),
+    (
+        "system",
+        "Data",
+        "Données",
+        &["donnees", "fichiers et système"],
+    ),
+    ("business", "Marketing", "Marketing", &[]),
+    (
+        "web",
+        "Automation",
+        "Automatisation",
+        &["navigateur et web"],
+    ),
+    ("security", "Security", "Sécurité", &["securite"]),
+    (
+        "agents",
+        "Artificial intelligence",
+        "Intelligence artificielle",
+        &["ia", "ai", "agents et ia"],
+    ),
+];
+
 pub fn defaults() -> Value {
+    Value::Array(
+        THEMES
+            .iter()
+            .map(|(id, name, _, _)| json!({"id":id,"name":name}))
+            .collect(),
+    )
+}
+
+pub fn theme(word: &str) -> Option<&'static str> {
+    use std::{collections::HashMap, sync::LazyLock};
+    static LOOKUP: LazyLock<HashMap<String, &str>> = LazyLock::new(|| {
+        let mut keys = HashMap::new();
+        for &(id, en, fr, aliases) in THEMES {
+            for label in [id, en, fr].into_iter().chain(aliases.iter().copied()) {
+                keys.insert(label.to_lowercase(), id);
+            }
+        }
+        keys
+    });
+    LOOKUP.get(&word.to_lowercase()).copied()
+}
+
+fn previous_defaults() -> Value {
     json!([{"id":"code","name":"Code"},{"id":"design","name":"Design"},{"id":"web","name":"Navigateur et web"},{"id":"business","name":"Business"},{"id":"system","name":"Fichiers et système"},{"id":"agents","name":"Agents et IA"}])
 }
 pub fn groups(settings: &Value) -> Value {
-    settings.get("categories").cloned().unwrap_or_else(defaults)
+    match settings.get("categories") {
+        Some(saved) if saved != &previous_defaults() => saved.clone(),
+        _ => defaults(),
+    }
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -67,9 +125,10 @@ pub fn validate(settings: &Value) -> Result<(), String> {
 fn family(name: &str) -> Option<&'static str> {
     match name.to_ascii_lowercase().as_str() {
         "context7" | "svelte" | "github" | "sentry" | "dart" | "flutter-agent-lens"
-        | "xcodebuildmcp" | "codevault" | "depsonar" | "supabase" | "cloudflare-api"
-        | "cloudflare-docs" | "cf-orchestrator" | "app-store-connect" | "maestro" | "rea"
-        | "phonesimulator" => Some("code"),
+        | "xcodebuildmcp" | "codevault" | "depsonar" | "cloudflare-api" | "cloudflare-docs"
+        | "cf-orchestrator" | "app-store-connect" | "maestro" | "rea" | "phonesimulator" => {
+            Some("code")
+        }
         "uiarc" | "mobbin" | "hyperframes" | "glintmotion" | "appllama" | "sitelens" | "video" => {
             Some("design")
         }
@@ -77,13 +136,13 @@ fn family(name: &str) -> Option<&'static str> {
         | "chrome-research" | "brandcheck" => Some("web"),
         "docix" | "stripe" | "revenuecat" | "lavillart" | "sociomator" | "tiktok-ads" | "x"
         | "courly" | "resend" | "ms365" | "producthunt" | "lightframe-recette" => Some("business"),
-        "kilnshell" | "alto-pdf" | "aqara" | "localvault" => Some("system"),
+        "supabase" | "data" | "alto-pdf" | "amplitude" | "amplitude-eu" => Some("system"),
+        "localvault" | "garde-fous" | "legal" => Some("security"),
+        "kilnshell" | "aqara" => Some("web"),
         "memorypilot" | "huggingface" | "rename-chat" | "match-settings-to-the-task" => {
             Some("agents")
         }
-        "amplitude"
-        | "amplitude-eu"
-        | "apollo"
+        "apollo"
         | "clay"
         | "close"
         | "crunchbase"
@@ -107,13 +166,14 @@ fn family(name: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-const TERMS:[(&str,&str);6]=[
- ("agents","agents agent hook hooks garde-fous automatismes statusline create-skill loop pets esprit-critique english-first regles-detaillees memory llm prompt"),
- ("system","files filesystem file disk pdf docx xlsx pptx google-workspace installation-mac computer-use box egnyte microsoft-365 gogcli"),
- ("web","browser navigateur chrome built-in-browser deep-research veille concurrentielle crawl scrape search similarweb"),
- ("design","design gsap impeccable charte hyperframes video vidéo image images figma recraft stitch animation motion"),
- ("business","business docix facture factures blog morning lightframe sales legal customer-support data email calendar crm invoice payment salesforce slack notion hubspot asana intercom calendly zoom bigquery docusign"),
- ("code","code coding i18n dart kotlin deploy deployment déploiement saas stores flutter review git github mcp xcode xcodemcp api typescript rust svelte build test database linear atlassian")];
+const TERMS:[(&str,&str);7]=[
+ ("security","security sécurité securite protection privacy vie-privée secrets protected garde-fous guardrails auth oauth credentials permissions legal vault compliance rgpd"),
+ ("agents","agents agent ia ai artificial intelligence openai anthropic statusline create-skill loop pets esprit-critique english-first regles-detaillees memory llm prompt"),
+ ("system","data données donnees analytics sql bigquery database postgres fichiers files filesystem file disk pdf docx xlsx pptx google-workspace installation-mac computer-use box egnyte microsoft-365 gogcli"),
+ ("web","automate automatisation automation hook hooks workflow schedule cron browser navigateur chrome built-in-browser deep-research veille concurrentielle crawl scrape search similarweb"),
+ ("design","design interface typography gsap impeccable charte hyperframes video vidéo image images figma recraft stitch animation motion"),
+ ("business","marketing ads business docix facture factures blog morning lightframe sales customer-support email calendar crm invoice payment salesforce slack notion hubspot asana intercom calendly zoom docusign"),
+ ("code","code coding i18n dart kotlin deploy deployment déploiement saas stores flutter review git github mcp xcode xcodemcp api typescript rust svelte build test linear atlassian")];
 fn guess(text: &str) -> Option<&'static str> {
     let lower = text.to_lowercase();
     let mut best = None;
@@ -163,7 +223,11 @@ pub fn suggestion(name: &str, info: &str) -> Option<&'static str> {
     {
         return id;
     }
-    let id = guess(name).or_else(|| guess(info));
+    let id = name
+        .split_once(':')
+        .and_then(|(owner, _)| family(owner).or_else(|| guess(owner)))
+        .or_else(|| guess(name))
+        .or_else(|| guess(info));
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if cache.len() >= 1024 {
         cache.clear()
@@ -219,12 +283,14 @@ impl Index {
             .map(|(id, _)| id.as_str())
     }
     pub fn lookup(&self, key: &str) -> Option<&str> {
-        self.id(key).or_else(|| {
-            self.labels
-                .iter()
-                .find(|(_, name)| name == key)
-                .map(|(id, _)| id.as_str())
-        })
+        self.id(key)
+            .or_else(|| {
+                self.labels
+                    .iter()
+                    .find(|(_, name)| name.to_lowercase() == key.to_lowercase())
+                    .map(|(id, _)| id.as_str())
+            })
+            .or_else(|| theme(key).and_then(|id| self.id(id)))
     }
     pub fn resolve(
         &self,
@@ -346,6 +412,30 @@ mod tests {
             assert!(suggestion(name, "").is_some());
         }
     }
+    #[test]
+    fn bilingual_themes_preserve_assignments_and_custom_groups() {
+        let saved = json!({"categories": previous_defaults(), "skillCategories":{"prefs":"web"}});
+        assert_eq!(groups(&saved), defaults());
+        let index = Index::new(&saved);
+        for (en, fr) in [
+            ("Development", "développement"),
+            ("Automation", "automatisation"),
+            ("Data", "données"),
+            ("Security", "sécurité"),
+            ("AI", "ia"),
+        ] {
+            assert!(index.lookup(en).is_some());
+            assert_eq!(index.lookup(en), index.lookup(fr));
+        }
+        assert_eq!(index.skill("prefs", Some("design"), None), Some("web"));
+        let custom =
+            json!({"categories":[{"id":"other","name":"Data"},{"id":"system","name":"My files"}]});
+        assert_eq!(groups(&custom), custom["categories"]);
+        assert_eq!(Index::new(&custom).lookup("Data"), Some("other"));
+        assert_eq!(suggestion("data:review", ""), Some("system"));
+        assert_eq!(suggestion("security-audit", ""), Some("security"));
+    }
+
     #[test]
     fn stable_groups() {
         assert_eq!(suggestion("navigateur-agent", ""), Some("web"));

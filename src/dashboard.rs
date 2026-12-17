@@ -39,7 +39,7 @@ fn handle_catalogue() -> Vec<u8> {
         };
         let group = match id {
             "design" | "impeccable" => "design",
-            "customer-support" | "legal" | "sales" | "data" => "business",
+            "customer-support" | "sales" => "business",
             _ => crate::categories::suggestion(id, &plugin.description).unwrap_or("agents"),
         };
         let routed = plugin_servers::relayed(&plugin.dir, hub.as_ref());
@@ -4004,8 +4004,20 @@ async fn handle_connection(
 // Keep the dashboard self-contained without parsing the template on every request.
 static DASHBOARD_HTML: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
     include_str!("../static/dashboard.html")
+        .replace(
+            "/*THEMES*/[]",
+            &serde_json::to_string(crate::categories::THEMES).expect("static themes"),
+        )
         .replace("/*HUB_CSS*/", include_str!("../static/shell.css"))
         .replace("/*HUB_JS*/", include_str!("../static/shell.js"))
+        .replace("/*FOLDERS_CSS*/", include_str!("../static/folders.css"))
+        .replace("/*DISCOVERY_JS*/", include_str!("../static/discovery.js"))
+        .replace("/*VOCABULARY*/", crate::search::VOCABULARY)
+        .replace("/*FOLDERS_JS*/", include_str!("../static/folders.js"))
+        .replace(
+            "/*SKILL_CATALOG*/[]",
+            include_str!("../static/skill-catalog.json"),
+        )
 });
 const BRANDS_JS: &str = include_str!("../static/brands.js");
 const OAUTH_CALLBACK_HTML: &str = include_str!("../static/oauth-callback.html");
@@ -4016,7 +4028,16 @@ mod oauth_page_tests {
 
     #[test]
     fn embedded_dashboard_has_all_sections_and_no_asset_placeholders() {
-        for marker in ["/*HUB_JS*/", "/*HUB_CSS*/"] {
+        for marker in [
+            "/*HUB_JS*/",
+            "/*HUB_CSS*/",
+            "/*FOLDERS_CSS*/",
+            "/*FOLDERS_JS*/",
+            "/*DISCOVERY_JS*/",
+            "/*THEMES*/",
+            "/*VOCABULARY*/",
+            "/*SKILL_CATALOG*/",
+        ] {
             assert!(!DASHBOARD_HTML.contains(marker));
         }
         for view in [
