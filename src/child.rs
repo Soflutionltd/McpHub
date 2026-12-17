@@ -410,7 +410,9 @@ impl StdioShared {
                     ));
                 }
                 None if server_method == "notifications/tools/list_changed" => {
-                    notify_tools_changed(&self.server_name);
+                    if !self.revoked.load(Ordering::SeqCst) {
+                        notify_tools_changed(&self.server_name, true);
+                    }
                 }
                 None if server_method == STATE_NOTIFICATION => {
                     let holds = parsed
@@ -982,33 +984,76 @@ async fn wait_calls(name: &str, pool: &ServerPool) {
     }
 }
 
-/// Serveurs qui ont annoncé un changement de leurs outils, lus par le proxy (catalogue).
-fn tools_changed_channel(
-) -> &'static std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>> {
-    static C: std::sync::OnceLock<
-        std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<String>>>,
-    > = std::sync::OnceLock::new();
-    C.get_or_init(|| std::sync::Mutex::new(None))
+// Coalesce before enqueueing. A real notification always wins over a startup snapshot.
+#[derive(Default)]
+pub struct ToolChanges {
+    dirty: std::sync::Mutex<std::collections::BTreeMap<String, bool>>,
+    wake: tokio::sync::Notify,
 }
-
-/// Le proxy s'abonne aux changements d'outils annoncés par les serveurs.
-pub fn subscribe_tools_changed() -> tokio::sync::mpsc::UnboundedReceiver<String> {
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    *tools_changed_channel()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(tx);
-    rx
-}
-
-fn notify_tools_changed(server: &str) {
-    let guard = tools_changed_channel()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(tx) = guard.as_ref() {
-        let _ = tx.send(server.to_string());
+impl ToolChanges {
+    pub fn mark(&self, name: &str, relist: bool) {
+        let mut dirty = self
+            .dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(old) = dirty.get_mut(name) {
+            *old |= relist;
+            return;
+        }
+        dirty.insert(name.to_owned(), relist);
+        self.wake.notify_one();
+    }
+    pub fn take(&self) -> Option<(String, bool)> {
+        self.dirty
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_first()
+    }
+    pub async fn next(&self) -> (String, bool) {
+        loop {
+            if let Some(item) = self.take() {
+                return item;
+            }
+            self.wake.notified().await;
+        }
+    }
+    #[cfg(test)]
+    async fn recv(&self) -> Option<String> {
+        Some(self.next().await.0)
     }
 }
-
+fn tools_changed_channel() -> &'static std::sync::Mutex<std::sync::Weak<ToolChanges>> {
+    static CHANNEL: std::sync::Mutex<std::sync::Weak<ToolChanges>> =
+        std::sync::Mutex::new(std::sync::Weak::new());
+    &CHANNEL
+}
+pub fn subscribe_tools_changed() -> Arc<ToolChanges> {
+    let changes = Arc::new(ToolChanges::default());
+    *tools_changed_channel()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::downgrade(&changes);
+    changes
+}
+pub(crate) fn notify_tools_changed(server: &str, relist: bool) {
+    if let Some(changes) = tools_changed_channel()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .upgrade()
+    {
+        changes.mark(server, relist)
+    }
+}
+#[test]
+fn bursts_are_bounded_and_never_lose_invalidations() {
+    let queue = ToolChanges::default();
+    for index in 0..10000 {
+        queue.mark("a", index == 1)
+    }
+    queue.mark("b", false);
+    assert_eq!(queue.take(), Some(("a".into(), true)));
+    assert_eq!(queue.take(), Some(("b".into(), false)));
+    assert!(queue.take().is_none());
+}
 /// Variables système transmises à tous les serveurs.
 const BASE_ENV: &[&str] = &[
     "PATH",
@@ -1500,6 +1545,11 @@ impl ChildManager {
         key
     }
 
+    pub async fn running_definitions(&self, name: &str) -> Option<Vec<ToolDef>> {
+        let pool = self.pool(name).await?;
+        (!pool.revoked.load(Ordering::SeqCst)).then(|| pool.tools().definitions.clone())
+    }
+
     /// Relit les outils d'un serveur en marche (après `notifications/tools/list_changed`) :
     /// définitions contrôlées et épinglées comme au démarrage. `None` si le serveur est arrêté.
     pub async fn refresh_tools(&self, name: &str) -> Option<Result<Vec<ToolDef>, String>> {
@@ -1507,6 +1557,9 @@ impl ChildManager {
         let proc = pool.pick();
         let _in_flight = InFlight::enter(&proc.in_flight);
         let result = list_tools(&proc, name, pool.request_timeout_secs).await;
+        if pool.revoked.load(Ordering::SeqCst) {
+            return None;
+        }
         Some(result.map(|definitions| {
             crate::toolguard::review(pin_key(name), &definitions);
             let tools = Arc::new(LiveTools::new(definitions));
@@ -1823,7 +1876,7 @@ impl ChildManager {
             let init = serde_json::json!({"capabilities":{"experimental":{(crate::guardrails::OFFER_KEY):initial_offer}}});
             crate::guardrails::sync_from_init(&server, &init, &revoked)
         });
-        notify_tools_changed(name);
+        notify_tools_changed(name, false);
         Ok(pool)
     }
 
@@ -4142,10 +4195,7 @@ done
         // Le démarrage seul fait comparer le catalogue aux outils annoncés (serveur mis à jour sur
         // place), sans annonce du serveur.
         // Le canal est commun au processus : les serveurs des autres tests s'y annoncent aussi.
-        async fn next_for(
-            changes: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
-            server: &str,
-        ) {
+        async fn next_for(changes: &mut Arc<ToolChanges>, server: &str) {
             let wait = async {
                 while let Some(name) = changes.recv().await {
                     if name == server {

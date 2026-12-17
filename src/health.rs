@@ -1,19 +1,39 @@
+use futures_util::{stream, StreamExt};
 /// Health monitor: periodic health checks, native OS notifications, auto-restart.
 /// Works on macOS, Windows, and Linux with zero external dependencies for the user.
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::child::ChildManager;
 
 const MAX_RESTART_ATTEMPTS: u32 = 3;
 const RESTART_BACKOFF_BASE_MS: u64 = 2000;
 
+fn retryable(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    ![
+        "401",
+        "403",
+        "unauthorized",
+        "forbidden",
+        "invalid_grant",
+        "authentication required",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+#[test]
+fn no_restart_for_denied_credentials() {
+    assert!(!retryable("HTTP 401"));
+    assert!(!retryable("Forbidden"));
+    assert!(retryable("Ping timeout"));
+}
 pub struct HealthMonitor {
     manager: Arc<ChildManager>,
     check_interval: Duration,
     auto_restart: bool,
-    restart_attempts: Arc<tokio::sync::Mutex<HashMap<String, u32>>>,
+    restart_attempts: Arc<tokio::sync::Mutex<HashMap<String, (u32, Instant)>>>,
 }
 
 impl HealthMonitor {
@@ -47,29 +67,37 @@ impl HealthMonitor {
             return;
         }
 
-        for (name, reason) in &dead {
-            eprintln!("[McpHub][HEALTH] Server '{}' is DOWN: {}", name, reason);
+        stream::iter(dead)
+            .for_each_concurrent(4, |(name, reason)| async move {
+                eprintln!("[McpHub][HEALTH] Server '{}' is DOWN: {}", name, reason);
 
-            if self.auto_restart {
-                self.try_restart(name, reason).await;
-            } else {
-                self.notify_down(name, reason, false);
-            }
-        }
+                if self.auto_restart && retryable(&reason) {
+                    self.try_restart(&name, &reason).await;
+                } else {
+                    self.notify_down(&name, &reason, false);
+                }
+            })
+            .await;
     }
 
     async fn try_restart(&self, name: &str, reason: &str) {
         let mut attempts = self.restart_attempts.lock().await;
-        let count = attempts.entry(name.to_string()).or_insert(0);
+        attempts.retain(|_, (_, last)| last.elapsed() < Duration::from_secs(300));
+        let (count, last) = attempts
+            .entry(name.to_string())
+            .or_insert((0, Instant::now()));
+        *last = Instant::now();
 
         if *count >= MAX_RESTART_ATTEMPTS {
             eprintln!(
                 "[McpHub][HEALTH] Server '{}' failed {} restart attempts. Giving up.",
                 name, MAX_RESTART_ATTEMPTS
             );
+            let failures = *count;
+            drop(attempts);
             self.notify_down(
                 name,
-                &format!("{} (failed {} restarts)", reason, count),
+                &format!("{} (failed {} restarts)", reason, failures),
                 false,
             );
             return;
@@ -101,7 +129,8 @@ impl HealthMonitor {
             Err(e) => {
                 eprintln!("[McpHub][HEALTH] Restart '{}' FAILED: {}", name, e);
                 let attempts = self.restart_attempts.lock().await;
-                let count = attempts.get(name).copied().unwrap_or(0);
+                let count = attempts.get(name).map_or(0, |(n, _)| *n);
+                drop(attempts);
                 if count >= MAX_RESTART_ATTEMPTS {
                     self.notify_down(name, &format!("{} (all restarts failed)", reason), false);
                 }

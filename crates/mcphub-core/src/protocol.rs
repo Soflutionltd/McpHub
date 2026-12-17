@@ -200,7 +200,7 @@ fn is_inline_mime_type_allowed(mime_type: &str, media_profile: &MediaProfile) ->
 
 // ─── MCP Tool Types ──────────────────────────────────────────
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ToolDef {
     pub name: String,
     #[serde(default)]

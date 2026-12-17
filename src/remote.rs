@@ -147,7 +147,7 @@ impl RemoteClient {
             ));
         }
         let message = if ctype.starts_with("text/event-stream") {
-            read_sse_response(resp, id).await?
+            read_sse_response(resp, id, &self.server).await?
         } else {
             resp.json::<Value>()
                 .await
@@ -214,7 +214,11 @@ fn is_reply_to(message: &Value, id: u64) -> bool {
         && (message.get("result").is_some() || message.get("error").is_some())
 }
 
-async fn read_sse_response(mut resp: reqwest::Response, id: u64) -> Result<Value, String> {
+async fn read_sse_response(
+    mut resp: reqwest::Response,
+    id: u64,
+    server: &str,
+) -> Result<Value, String> {
     // Octets bruts : un caractère UTF-8 peut être coupé entre deux morceaux réseau, on ne
     // décode donc que des lignes complètes.
     let mut buf: Vec<u8> = Vec::new();
@@ -236,6 +240,9 @@ async fn read_sse_response(mut resp: reqwest::Response, id: u64) -> Result<Value
                 }
             }
             if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                if v.get("id").is_none() && v["method"] == "notifications/tools/list_changed" {
+                    crate::child::notify_tools_changed(server, true);
+                }
                 if is_reply_to(&v, id) {
                     return Ok(v);
                 }
@@ -254,6 +261,11 @@ async fn read_sse_response(mut resp: reqwest::Response, id: u64) -> Result<Value
             if line.is_empty() {
                 if !data.is_empty() {
                     if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                        if v.get("id").is_none()
+                            && v["method"] == "notifications/tools/list_changed"
+                        {
+                            crate::child::notify_tools_changed(server, true);
+                        }
                         if is_reply_to(&v, id) {
                             return Ok(v);
                         }

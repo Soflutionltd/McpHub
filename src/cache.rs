@@ -63,10 +63,12 @@ pub fn save_cache_state(cache: &SchemaCache) {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_string_pretty(cache) {
+        if let Ok(json) = serde_json::to_string(cache) {
             // Écriture atomique : une autre instance (stdio d'une autre fenêtre, démon) peut lire
             // le cache au même moment et ne doit jamais tomber sur un fichier à moitié écrit.
-            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let serial = SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp = path.with_extension(format!("json.{}.{serial}.tmp", std::process::id()));
             if fs::write(&tmp, json).is_err() || fs::rename(&tmp, &path).is_err() {
                 let _ = fs::remove_file(&tmp);
                 eprintln!("[McpHub][ERROR] Cache not saved: {}", path.display());

@@ -7003,11 +7003,7 @@ async fn index_server(
 
 /// Deux listes d'outils identiques : mêmes noms, descriptions et schémas, dans le même ordre.
 fn same_tools(known: &[ToolDef], announced: &[ToolDef]) -> bool {
-    known.len() == announced.len()
-        && known
-            .iter()
-            .zip(announced)
-            .all(|(a, b)| serde_json::to_value(a).ok() == serde_json::to_value(b).ok())
+    known == announced
 }
 
 /// Intervalle minimal entre deux relectures des outils d'un serveur après un argument inconnu.
@@ -7047,50 +7043,72 @@ fn tools_refresh_wait(
 /// les 5 s au plus (un serveur qui répète `tools/list_changed` ne relance pas une relecture et
 /// une revue toutes les 500 ms).
 async fn watch_tools_changed(
-    mut changes: tokio::sync::mpsc::UnboundedReceiver<String>,
+    changes: Arc<crate::child::ToolChanges>,
     manager: Arc<ChildManager>,
     engine: Arc<Mutex<SearchEngine>>,
 ) {
+    use futures_util::{stream, StreamExt};
     let mut last_refresh: HashMap<String, Instant> = HashMap::new();
-    while let Some(first) = changes.recv().await {
+    loop {
+        let first = changes.next().await;
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        let mut names = std::collections::BTreeSet::from([first]);
-        while let Ok(more) = changes.try_recv() {
-            names.insert(more);
-        }
-        let wait = tools_refresh_wait(&names, &last_refresh, Instant::now());
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
-            while let Ok(more) = changes.try_recv() {
-                names.insert(more);
-            }
+        let mut pending = std::collections::BTreeMap::from([first]);
+        while let Some((name, relist)) = changes.take() {
+            *pending.entry(name).or_default() |= relist
         }
         let now = Instant::now();
         last_refresh.retain(|_, at| now.duration_since(*at) < TOOLS_REFRESH_MIN_INTERVAL);
-        for name in &names {
-            last_refresh.insert(name.clone(), now);
+        let mut ready = Vec::new();
+        for (name, relist) in pending {
+            if relist
+                && !tools_refresh_wait(
+                    &std::collections::BTreeSet::from([name.clone()]),
+                    &last_refresh,
+                    now,
+                )
+                .is_zero()
+            {
+                changes.mark(&name, true);
+                continue;
+            }
+            if relist {
+                last_refresh.insert(name.clone(), now);
+            }
+            ready.push((name, relist));
         }
-        // Les outils sont relus d'abord (réseau), puis appliqués au catalogue relu juste avant de
-        // l'écrire : une copie lue avant l'attente effacerait ce qu'une reconstruction y a mis.
+        let mut updates = stream::iter(ready)
+            .map(|(name, relist)| {
+                let manager = manager.clone();
+                async move {
+                    let generation = manager.generation(&name).await;
+                    let tools = if relist {
+                        manager.refresh_tools(&name).await
+                    } else {
+                        manager.running_definitions(&name).await.map(Ok)
+                    };
+                    (name, generation, tools)
+                }
+            })
+            .buffer_unordered(4);
         let mut refreshed = Vec::new();
-        for name in names {
-            match manager.refresh_tools(&name).await {
-                Some(Ok(tools)) => refreshed.push((name, tools)),
-                Some(Err(e)) => eprintln!(
-                    "[McpHub][WARN] {} : relecture des outils impossible : {}",
-                    name, e
-                ),
+        while let Some((name, generation, tools)) = updates.next().await {
+            match tools {
+                Some(Ok(tools)) => refreshed.push((name, generation, tools)),
+                Some(Err(e)) => eprintln!("[McpHub][WARN] Tool refresh failed for {name}: {e}"),
                 None => {}
             }
         }
-        let mut cache = match crate::cache::load_cache() {
-            Some(c) => c,
-            None => continue,
+        if refreshed.is_empty() {
+            continue;
+        }
+        let Ok(Some(mut cache)) = tokio::task::spawn_blocking(crate::cache::load_cache).await
+        else {
+            continue;
         };
         let mut changed = false;
-        for (name, tools) in refreshed {
-            if apply_refreshed_tools(&mut cache, &name, tools) {
-                changed = true;
+        for (name, generation, tools) in refreshed {
+            if generation != 0 && generation == manager.generation(&name).await {
+                changed |= apply_refreshed_tools(&mut cache, &name, tools);
             }
         }
         if changed {
@@ -7098,11 +7116,14 @@ async fn watch_tools_changed(
                 .lock()
                 .await
                 .build_index(indexed_tools_from_servers(&cache.servers));
-            crate::cache::save_cache_state(&cache);
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || crate::cache::save_cache_state(&cache)).await
+            {
+                eprintln!("[McpHub][WARN] Cache writer failed: {error}");
+            }
         }
     }
 }
-
 /// Range au catalogue les outils qu'un serveur démarré vient d'annoncer. Renvoie vrai si le
 /// catalogue a changé.
 fn apply_refreshed_tools(
