@@ -6121,9 +6121,11 @@ fn infer_server_filter(query: &str, server_names: &[String]) -> Option<String> {
     }
 }
 
-const SEARCH_HINT_COMPACT: &str = "Compact mode: each tool's arguments as a signature (`?` = optional). Call mcphub_call directly; re-call with expand=true only for argument details.";
-const SEARCH_HINT_SERVERS: &str = "`servers` names every tool of the servers that fit the task: for one that results leave out, mcphub_search query=<tool> server=<server> returns its schema.";
-const SEARCH_HINT_SERVERS_ONLY: &str = "No tool matches by name or description, but `servers` gives a connected server that fits the task and names its tools: pick one there, then mcphub_search query=<tool> server=<server> returns its schema.";
+const SEARCH_HINT_COMPACT: &str =
+    "Call mcphub_call directly (? optional). For schemas use expand=true.";
+const SEARCH_HINT_SERVERS: &str =
+    "Other tools in servers: mcphub_search query=<tool> server=<server> expand=true.";
+const SEARCH_HINT_SERVERS_ONLY: &str = "No tool match. Pick a tool in servers, then mcphub_search query=<tool> server=<server> expand=true.";
 
 /// Place, en caractères, des noms d'outils d'un serveur décrit avec une recherche.
 const SERVER_TOOL_NAMES_CHARS: usize = 900;

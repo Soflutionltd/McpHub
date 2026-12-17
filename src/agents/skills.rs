@@ -530,7 +530,7 @@ pub fn search_entry(skill: &AgentSkill) -> Value {
         "tool": READ_TOOL,
         "arguments": { "name": skill.name },
         "description": format!(
-            "Agent skill (playbook) to read before a task it covers. {}",
+            "Skill, read first. {}",
             shortened(&skill.description, SEARCH_DESCRIPTION_CHARS)
         ),
     })

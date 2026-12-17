@@ -2007,7 +2007,7 @@ fn la_recherche_trouve_un_skill_par_son_nom_et_sa_description() {
             "server": "mcphub",
             "tool": "skill_read",
             "arguments": { "name": "demo:demo" },
-            "description": "Agent skill (playbook) to read before a task it covers. Polishes a landing page before a release",
+            "description": "Skill, read first. Polishes a landing page before a release",
         }),
         "{:?}",
         results
