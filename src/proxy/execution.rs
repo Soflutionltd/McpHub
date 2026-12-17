@@ -107,10 +107,16 @@ impl ProxyServer {
             .shared_reads
             .join(if mutating { None } else { shared_read });
         let waiting = matches!(reader, Reader::Waiting(_));
+        let login = super::courly_login::HANDOFF
+            .try_with(Clone::clone)
+            .ok()
+            .flatten();
         let call = crate::child::CALL_ROOT.scope(
             crate::child::call_root(),
             crate::child::CALL_SESSION.scope(crate::child::call_session(), async move {
-                reader.run(manager.call_tool(&key, &name, arguments)).await
+                reader
+                    .run(manager.call_tool_with_login(&key, &name, arguments, login))
+                    .await
             }),
         );
         let trace = crate::call_trace::current();
