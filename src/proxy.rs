@@ -2167,8 +2167,11 @@ impl ProxyServer {
             current_profile().as_deref(),
             crate::feedback::thread(&args),
         );
-        let fingerprint =
-            crate::feedback::key((query.trim(), &explicit_server_filter, expand, category_key));
+        let fingerprint = crate::feedback::key((
+            crate::search::feedback_terms(query),
+            &explicit_server_filter,
+            category_key,
+        ));
         let (usage_boost, preferences) = {
             let m = self.metrics.lock().await;
             (
@@ -9159,6 +9162,45 @@ done
         assert_eq!(after[0], before[1]);
         assert_eq!(found_tools(&search_payload(&hub, request(2)).await), before);
     }
+    #[tokio::test]
+    async fn translated_success_breaks_ties_only_in_the_current_project() {
+        let hub = routed_hub().await;
+        hub.search_engine.lock().await.build_index(vec![
+            routed_tool("files", "alpha", "Read file zebranotes"),
+            routed_tool("files", "bravo", "Read file zebranotes"),
+        ]);
+        let request = |root: &str, query: &str, expand| json!({"query":query,"expand":expand,"server":"files","_mcphub_context":{"cwd":root,"session":"window","feedback_thread":3}});
+        let initial = request("/fixture", "lire un fichier zebranotes", true);
+        let before = found_tools(&search_payload(&hub, initial.clone()).await);
+        assert_eq!(before.len(), 2);
+        let origin = CallOrigin::from_args(&initial);
+        let scope = crate::feedback::scope(
+            origin.session.as_ref(),
+            session_root(&origin).as_deref(),
+            None,
+            current_profile().as_deref(),
+            Some(3),
+        )
+        .unwrap();
+        {
+            let mut metrics = hub.metrics.lock().await;
+            let choice = metrics
+                .feedback
+                .choose(scope, "files", before[1].strip_prefix("files/").unwrap())
+                .unwrap();
+            metrics.feedback.finish(choice, true);
+        }
+        let translated = |root| request(root, "read file zebranotes", false);
+        assert_eq!(
+            found_tools(&search_payload(&hub, translated("/other")).await),
+            before
+        );
+        assert_eq!(
+            found_tools(&search_payload(&hub, translated("/fixture")).await)[0],
+            before[1]
+        );
+    }
+
     #[tokio::test]
     async fn mcphub_search_rend_les_serveurs_avec_la_premiere_page() {
         let hub = routed_hub().await;

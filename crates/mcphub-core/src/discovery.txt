@@ -1,21 +1,21 @@
 design designs concevoir conception
-redesign refonte refondre refontes redesigning
+redesign refonte refondre refontes redesigning rethink rethinking repenser
 interface interfaces ui
 screen screens ecran ecrans
 screenshot screenshots screengrab
 browser browsers navigateur navigateurs
-control controls controlling piloter pilotage controler
+control controls controlling piloter pilotage controle controler
 deploy deployment deployments deploys deploying deploiement deploiements deployer deploie
 website site sites websites
 translation translations translate translating traduire traduction traductions localisation localization internationalisation internationalization i18n l10n
-check checks checking verify validate verifier verification valider
-docs doc documentation documentations
-research researching recherche recherches
+check checks checking verify validate verifier verification valider verifications validations
+docs doc documentation documentations guide guides
+research researching recherche recherches etude etudes study studies
 deep approfondi approfondie approfondies approfondis
 search rechercher chercher searches searching trouver find
 file files fichiers fichier
 directory directories folder folders dossier dossiers repertoire repertoires
-read reads reading lire lecture
+read reads reading lire lecture consulter
 write writes ecrire ecriture
 create creates creer creation
 edit edits modifier modification
@@ -27,6 +27,7 @@ library libraries bibliotheque bibliotheques
 dependency dependencies dependances dependance
 audit audits auditer
 security securite
+vulnerabilities vulnerability vulnerabilite vulnerabilites faille failles cve cves
 permission permissions autorisations autorisation
 error errors erreur erreurs
 report reports rapport rapports

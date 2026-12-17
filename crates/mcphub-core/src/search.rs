@@ -226,6 +226,18 @@ impl SearchEngine {
             {
                 searchable.push("browser".into());
             }
+            // Package audit tools may name only the package managers they support.
+            if searchable.iter().any(|w| w == "audit")
+                && searchable.iter().any(|w| w == "vulnerabilities")
+                && searchable.iter().any(|w| {
+                    matches!(
+                        w.as_str(),
+                        "npm" | "yarn" | "pnpm" | "pip" | "cargo" | "composer"
+                    )
+                })
+            {
+                searchable.push("dependency".into());
+            }
             // Index alternate spellings separately so even document frequency
             // and coverage in the strict routing index remain unchanged.
             for word in searchable {
@@ -414,10 +426,38 @@ impl SearchEngine {
                 if full && words.len() > 1 {
                     score += 6.0;
                 }
-                if overlap > 0 && self.tools[doc.tool_idx].server_name.is_empty() {
+                let document = self.tools[doc.tool_idx].server_name.is_empty();
+                // A short opening sentence about the whole task is a stronger
+                // signal than unrelated mentions in a list of capabilities.
+                if document
+                    && full
+                    && (2..=4).contains(&words.len())
+                    && doc.lower_name != query_lower
+                {
+                    let description = &self.tools[doc.tool_idx].description;
+                    let intro = concepts(&discovery_tokens(description));
+                    if intro.iter().take(12).enumerate().any(|(start, term)| {
+                        words.contains(term)
+                            && words.iter().all(|word| {
+                                intro[start..]
+                                    .iter()
+                                    .take(words.len() + 1)
+                                    .any(|w| w == word)
+                            })
+                    }) {
+                        score += 6.0;
+                    }
+                }
+                // An entire operation name inside a longer request carries
+                // more information than the same words scattered in the body.
+                if !document && overlap >= 2 && overlap == doc.title.len() && overlap < words.len()
+                {
+                    score += 4.0;
+                }
+                if overlap > 0 && document {
                     score += 4.0 * overlap as f64 / words.len() as f64;
                     if overlap == doc.title.len() && (doc.title.len() > 1 || words.len() <= 2) {
-                        score += 8.0;
+                        score += 9.0;
                     }
                 }
             }
@@ -445,7 +485,19 @@ impl SearchEngine {
                 }
                 if let Some(&calls) = usage_boost.get(&self.tools[*idx].name) {
                     if calls > 0 {
-                        *score += 1.5 * ((calls + 1) as f64).ln();
+                        let bonus = 1.5 * (calls as f64 + 1.0).ln();
+                        // Popularity must not outweigh covering the whole request.
+                        *score += if !discovery {
+                            bonus
+                        } else if self.docs[*idx]
+                            .title
+                            .iter()
+                            .any(|term| words.contains(term))
+                        {
+                            bonus.min(6.0)
+                        } else {
+                            bonus.min(2.0)
+                        };
                     }
                 }
             }
@@ -709,6 +761,7 @@ fn concepts(tokens: &[String]) -> Vec<String> {
                 | "au"
                 | "aux"
                 | "et"
+                | "ou"
                 | "en"
                 | "par"
                 | "mon"
@@ -721,18 +774,47 @@ fn concepts(tokens: &[String]) -> Vec<String> {
         ) {
             continue;
         }
-        let pair = match (words.last().map(String::as_str), word) {
+        if word == "browser" && words.last().is_some_and(|last: &String| last == "web") {
+            words.pop();
+        }
+        let previous = words.last().map(String::as_str);
+        let replacement = match (previous, word) {
+            (Some("drive"), "browser") => Some("control"),
+            (Some("run" | "lancer"), "query" | "sql") => Some("execute"),
+            (Some("depth" | "profondeur"), "research") => Some("deep"),
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            words.pop();
+            words.push(replacement.to_owned());
+            words.push(word.to_owned());
+            continue;
+        }
+        let pair = match (previous, word) {
+            (Some("research"), "depth" | "profondeur") => {
+                words.push("deep".to_owned());
+                continue;
+            }
             (Some("capture" | "screen"), "screen" | "capture")
                 if words.last().is_some_and(|last| last != word) =>
             {
                 Some("screenshot")
             }
             (Some("open"), "ai") => Some("openai"),
+            (Some("mettre"), "ligne") => Some("deploy"),
+            (Some("take" | "faire"), "screenshot") => Some("screenshot"),
             (Some("garde"), "fou" | "fous") => Some("guardrail"),
             _ => None,
         };
         if let Some(merged) = pair {
             words.pop();
+            if merged == "screenshot"
+                && words
+                    .last()
+                    .is_some_and(|last| matches!(last.as_str(), "faire" | "take"))
+            {
+                words.pop();
+            }
             words.push(merged.to_owned());
         } else {
             words.push(word.to_owned());
@@ -754,6 +836,31 @@ fn discovery_tokens(text: &str) -> Vec<String> {
         tokenize(&text.replace(combining_mark, ""))
     } else {
         tokenize(text)
+    }
+}
+
+/// Ordered discovery terms for short-lived feedback. Keep identifiers,
+/// negations and punctuation literal, including one-character arguments.
+pub fn feedback_terms(query: &str) -> Vec<String> {
+    let query = query.trim();
+    if query.split_whitespace().count() < 2
+        || query
+            .chars()
+            .any(|c| !(c.is_alphabetic() || c.is_whitespace() || combining_mark(c)))
+        || query.split_whitespace().any(|s| {
+            matches!(
+                s.to_lowercase().as_str(),
+                "no" | "not" | "without" | "never" | "ne" | "pas" | "sans" | "non" | "jamais"
+            ) || (s.len() == 1 && !s.eq_ignore_ascii_case("a"))
+        })
+    {
+        return vec![query.to_owned()];
+    }
+    let terms = concepts(&discovery_tokens(query));
+    if terms.len() < 2 {
+        vec![query.to_owned()]
+    } else {
+        terms
     }
 }
 
@@ -1033,6 +1140,118 @@ mod tests {
         let decomposed = [("projet".to_owned(), "De\u{301}ployer".to_owned())];
         assert_eq!(rank_documents(&decomposed, "deploy", 1)[0].1, 0);
         assert!(rank_documents(&items, "nonexistent", 1).is_empty());
+    }
+
+    #[test]
+    fn natural_phrases_do_not_change_literal_routing() {
+        for (fr, en) in [
+            ("repenser une interface", "redesign an interface"),
+            ("mettre en ligne un site", "deploy a website"),
+            ("piloter un navigateur", "drive a web browser"),
+            ("étude approfondie", "in depth research"),
+            ("recherche en profondeur", "research in depth"),
+            ("failles des dépendances", "dependency vulnerabilities"),
+            ("lancer une requête SQL", "execute SQL query"),
+            ("faire une capture écran", "take a screenshot"),
+        ] {
+            assert_eq!(discovery_query(fr), discovery_query(en), "{fr}");
+        }
+        assert_ne!(
+            discovery_query("drive files"),
+            discovery_query("control files")
+        );
+        let mut engine = SearchEngine::new();
+        engine.build_index(vec![tool_on("host", "release", "Deploy a website")]);
+        assert_eq!(engine.search("mettre en ligne", 1).len(), 1);
+        assert!(engine
+            .server_hits("mettre en ligne", None, &HashMap::new())
+            .is_empty());
+    }
+
+    #[test]
+    fn package_audits_are_discoverable_without_widening_the_router() {
+        let mut engine = SearchEngine::new();
+        engine.build_index(vec![
+            tool_on(
+                "demo",
+                "inspect",
+                "Scan for vulnerabilities using npm audit",
+            ),
+            tool_on(
+                "demo",
+                "issues",
+                "Run a vulnerability audit on user permissions",
+            ),
+        ]);
+        assert_eq!(engine.search("dépendances", 10).len(), 1);
+        assert!(engine
+            .server_hits("dependency", None, &HashMap::new())
+            .is_empty());
+    }
+
+    #[test]
+    fn feedback_matches_only_ordered_unambiguous_phrases() {
+        assert_eq!(
+            feedback_terms("vérifier les traductions"),
+            feedback_terms("check translations")
+        );
+        for other in [
+            "read_file",
+            "not read file",
+            "file read",
+            "read file 2",
+            "read file X",
+            "read-file",
+        ] {
+            assert_ne!(feedback_terms(other), feedback_terms("read file"));
+        }
+    }
+
+    #[test]
+    fn opening_phrase_beats_distant_mentions_but_not_an_exact_name() {
+        let docs = [
+            (
+                "general".to_owned(),
+                "Audit invoices, permissions, files and dependencies".to_owned(),
+            ),
+            (
+                "specific".to_owned(),
+                "Audit project dependencies".to_owned(),
+            ),
+            ("dependency audit".to_owned(), "Review packages".to_owned()),
+        ];
+        assert_eq!(
+            rank_documents(&docs[..2], "audit des dépendances", 1)[0].1,
+            1
+        );
+        assert_eq!(rank_documents(&docs, "dependency audit", 1)[0].1, 2);
+    }
+
+    #[test]
+    fn popularity_is_bounded_even_for_large_histories() {
+        let mut engine = SearchEngine::new();
+        engine.build_index(vec![
+            tool_on("demo", "inspect", "Audit dependencies"),
+            tool_on("demo", "audit", "Audit dependencies"),
+        ]);
+        let counts = HashMap::from([
+            ("demo__inspect".to_owned(), 1_000_000),
+            ("demo__audit".to_owned(), 1_000_000),
+        ]);
+        let scores = |usage| {
+            engine
+                .search_scored("audit dependencies", None, usage)
+                .into_iter()
+                .map(|(score, tool)| (tool.original_name.clone(), score))
+                .collect::<HashMap<_, _>>()
+        };
+        let empty = HashMap::new();
+        let baseline = scores(&empty);
+        let boosted = scores(&counts);
+        for (name, limit) in [("audit", 6.0), ("inspect", 2.0)] {
+            assert!(boosted[name] > baseline[name]);
+            assert!(boosted[name] <= baseline[name] + limit);
+        }
     }
 
     #[test]

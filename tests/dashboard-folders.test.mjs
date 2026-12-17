@@ -10,6 +10,14 @@ const folders = read('static/folders.js');
 test('discovery has the same intent in both languages and NFC/NFD',()=>{
   const examples=[
     ['refonte interface','redesign an interface'],
+    ['repenser une interface','rethink the interface'],
+    ['piloter le navigateur','drive a web browser'],
+    ['mettre en ligne un site','deploy a website'],
+    ['faire une capture écran','take a screenshot'],
+    ['lancer une requête SQL','run SQL query'],
+    ['étude approfondie','in depth research'],
+    ['recherche en profondeur','research in depth'],
+    ['failles des dépendances','dependency vulnerabilities'],
     ['piloter le navigateur','control the browser'],
     ['déployer un site Cloudflare','deploy a Cloudflare website'],
     ['vérifier les traductions','check translations'],
