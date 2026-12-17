@@ -2,7 +2,7 @@
 //! nommée, avec son propre port et un dossier temporaire. Jamais ~/.McpHub ni le Trousseau.
 #![cfg(unix)]
 
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -238,4 +238,137 @@ fn secret_de_session_en_parametre_reserve_au_flux_de_journal() {
     assert!(status(&resp).contains(" 401 "), "{}", resp);
     let resp = get(&format!("/api/logs-stream?session={}", secret), None);
     assert!(status(&resp).contains(" 200 "), "{}", resp);
+}
+
+fn connect_http(port: u16) -> BufReader<TcpStream> {
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    BufReader::new(stream)
+}
+
+fn read_block(stream: &mut BufReader<TcpStream>) -> String {
+    let mut block = String::new();
+    loop {
+        let start = block.len();
+        assert_ne!(stream.read_line(&mut block).unwrap(), 0, "unexpected EOF");
+        if block[start..].trim().is_empty() {
+            return block;
+        }
+    }
+}
+
+fn open_events(port: u16) -> (BufReader<TcpStream>, String) {
+    let mut stream = connect_http(port);
+    write!(
+        stream.get_mut(),
+        "GET /sse HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n"
+    )
+    .unwrap();
+    assert!(status(&read_block(&mut stream)).contains(" 200 "));
+    let event = read_block(&mut stream);
+    let path = event
+        .lines()
+        .find_map(|line| line.strip_prefix("data: "))
+        .unwrap();
+    assert!(path.starts_with("/message?sessionId="));
+    (stream, path.to_owned())
+}
+
+fn message(path: &str, body: &str, extra: &str) -> String {
+    format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {TOKEN}\r\n{extra}Content-Length: {}\r\n\r\n{body}",body.len())
+}
+
+const REUSE: &str = "X-McpHub-Reuse: 1\r\n";
+
+#[test]
+fn shared_posts_reuse_one_socket_and_keep_exactly_one_reply_per_id() {
+    let serve = Serve::start("reuse");
+    let (mut events, path) = open_events(serve.port);
+    let mut stream = connect_http(serve.port);
+    let notice = r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#;
+    stream
+        .get_mut()
+        .write_all(message(&path, notice, REUSE).as_bytes())
+        .unwrap();
+    assert!(status(&read_block(&mut stream)).contains(" 200 "));
+    for id in 1..=4 {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"ping","params":{{"text":"{}"}}}}"#,
+            "é".repeat(id * 2100)
+        );
+        stream
+            .get_mut()
+            .write_all(message(&path, &body, REUSE).as_bytes())
+            .unwrap();
+        let ack = read_block(&mut stream);
+        assert!(status(&ack).contains(" 202 "));
+        assert!(ack.contains("Content-Length: 0\r\nConnection: keep-alive"));
+        let event = read_block(&mut events);
+        let payload = event
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let reply: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(reply["id"], id);
+        assert!(reply.get("result").is_some());
+    }
+    for extra in ["", "X-McpHub-Reuse: 1\r\nConnection: close\r\n"] {
+        let response = serve.send(&[message(&path, PING, extra).as_bytes()]);
+        assert!(status(&response).contains(" 202 "));
+        assert!(response.contains("Connection: close"));
+        assert!(response.ends_with(r#"{"ok":true}"#));
+    }
+}
+
+#[test]
+fn reused_posts_check_session_token_origin_and_framing_every_time() {
+    let serve = Serve::start("reuse-checks");
+    let (_events, path) = open_events(serve.port);
+    let (_other_events, other_path) = open_events(serve.port);
+    let valid = message(&path, PING, REUSE);
+    for (bad, expected) in [
+        (message(&other_path, PING, REUSE), " 400 "),
+        (message("/api/servers", PING, REUSE), " 400 "),
+        (valid.replace(TOKEN, "wrong"), " 401 "),
+        (valid.replace("localhost", "example.invalid"), " 403 "),
+        (valid.replace(REUSE, "Origin: null\r\n"), " 403 "),
+        (valid.replace(REUSE, "Content-Length: 1\r\n"), " 400 "),
+        (
+            valid.replace(REUSE, "Transfer-Encoding: chunked\r\n"),
+            " 400 ",
+        ),
+        (
+            valid.replace(REUSE, "Authorization: Bearer other\r\n"),
+            " 400 ",
+        ),
+        (
+            valid.replace("Content-Length:", "Content-Length: +"),
+            " 400 ",
+        ),
+    ] {
+        let mut stream = connect_http(serve.port);
+        stream.get_mut().write_all(valid.as_bytes()).unwrap();
+        assert!(status(&read_block(&mut stream)).contains(" 202 "));
+        stream.get_mut().write_all(bad.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            status(&response).contains(expected),
+            "{}",
+            status(&response)
+        );
+        assert!(response.contains("Connection: close"));
+    }
+    let mut stream = connect_http(serve.port);
+    stream.get_mut().write_all(valid.as_bytes()).unwrap();
+    assert!(status(&read_block(&mut stream)).contains(" 202 "));
+    std::fs::write(
+        serve.root.join("hub/auth-token"),
+        TOKEN.replace("abc", "edf"),
+    )
+    .unwrap();
+    stream.get_mut().write_all(valid.as_bytes()).unwrap();
+    assert!(status(&read_block(&mut stream)).contains(" 401 "));
 }

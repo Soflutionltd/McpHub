@@ -301,50 +301,66 @@ struct HttpRequest {
     body: String,
 }
 
-fn parse_request(raw: &str) -> Option<HttpRequest> {
+/// Decode framing once. A persistent connection must never interpret a second
+/// length, a transfer coding, or part of the next message as a request body.
+fn parse_headers(raw: &str) -> Option<(HttpRequest, usize, bool)> {
     let mut lines = raw.lines();
-    let first = lines.next()?;
-    let parts: Vec<&str> = first.split_whitespace().collect();
-    if parts.len() < 2 {
-        return None;
-    }
-    let method = parts[0].to_string();
-    let path = parts[1].to_string();
-
-    let mut headers = std::collections::HashMap::new();
-    let mut content_length: usize = 0;
-    for line in raw.lines().skip(1) {
-        if line.is_empty() || line == "\r" {
-            break;
+    let mut first = lines.next()?.split_ascii_whitespace();
+    let method = first.next()?.to_owned();
+    let path = first.next()?.to_owned();
+    let http11 = first.next() == Some("HTTP/1.1") && first.next().is_none();
+    let mut headers = HashMap::with_capacity(8);
+    let mut length = 0;
+    for line in lines.take_while(|line| !line.is_empty()) {
+        let (key, value) = line.split_once(':')?;
+        if key.is_empty() || key.bytes().any(|b| !b.is_ascii_graphic()) || value.contains('\r') {
+            return None;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length" {
-                content_length = val.parse().unwrap_or(0);
+        let key = key.to_ascii_lowercase();
+        let value = value.trim();
+        match key.as_str() {
+            "transfer-encoding" => return None,
+            "content-length" => {
+                if !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                length = value.parse().ok()?;
             }
-            headers.insert(key, val);
+            _ => {}
         }
+        if matches!(
+            key.as_str(),
+            "content-length"
+                | "authorization"
+                | "host"
+                | "origin"
+                | "connection"
+                | crate::sse::REUSE_HEADER
+        ) && headers.contains_key(&key)
+        {
+            return None;
+        }
+        headers.insert(key, value.to_owned());
     }
-
-    let body = if content_length > 0 {
-        if let Some(idx) = raw.find("\r\n\r\n") {
-            raw[idx + 4..].to_string()
-        } else if let Some(idx) = raw.find("\n\n") {
-            raw[idx + 2..].to_string()
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-
-    Some(HttpRequest {
-        method,
-        path,
-        headers,
-        body,
-    })
+    let reuse = http11
+        && length > 0
+        && headers.contains_key("host")
+        && headers
+            .get(crate::sse::REUSE_HEADER)
+            .is_some_and(|v| v == "1")
+        && headers
+            .get("connection")
+            .is_none_or(|v| v.eq_ignore_ascii_case("keep-alive"));
+    Some((
+        HttpRequest {
+            method,
+            path,
+            headers,
+            body: String::new(),
+        },
+        length,
+        reuse,
+    ))
 }
 
 fn http_response(status: u16, status_text: &str, content_type: &str, body: &str) -> Vec<u8> {
@@ -3728,117 +3744,151 @@ fn header_end(bytes: &[u8]) -> Option<usize> {
     })
 }
 
+async fn read_request(
+    stream: &mut tokio::net::TcpStream,
+    buf: &mut Vec<u8>,
+) -> Result<(HttpRequest, bool), Vec<u8>> {
+    let mut total: usize = 0;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let offset = loop {
+        let scan_from = total.saturating_sub(3);
+        let count = match tokio::time::timeout_at(deadline, stream.read(&mut buf[total..])).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => return Err(Vec::new()),
+        };
+        total += count;
+        if let Some(end) = header_end(&buf[scan_from..total]) {
+            break scan_from + end;
+        }
+        if total == MAX_HEADER_BYTES {
+            return Err(json_err(431, "Request Header Fields Too Large"));
+        }
+        if total == buf.len() {
+            buf.resize((total * 2).min(MAX_HEADER_BYTES), 0);
+        }
+    };
+    let invalid_utf8 = || json_err(400, "Request is not valid UTF-8");
+    let headers = std::str::from_utf8(&buf[..offset]).map_err(|_| invalid_utf8())?;
+    let (mut req, length, reuse) =
+        parse_headers(headers).ok_or_else(|| json_err(400, "Invalid HTTP headers"))?;
+    if length > 16 * 1024 * 1024 {
+        return Err(json_err(413, "Payload Too Large"));
+    }
+    let initial = &buf[offset..total];
+    if initial.len() > length {
+        return Err(json_err(400, "Unexpected bytes after request"));
+    }
+    // Never hold a large body in an idle connection's header buffer.
+    let mut body = Vec::with_capacity(length);
+    body.extend_from_slice(initial);
+    if body.len() < length {
+        let mut read = body.len();
+        body.resize(length, 0);
+        while read < length {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                stream.read(&mut body[read..]),
+            )
+            .await
+            {
+                Ok(Ok(n)) if n > 0 => read += n,
+                _ => return Err(Vec::new()),
+            }
+        }
+    }
+    req.body = String::from_utf8(body).map_err(|_| invalid_utf8())?;
+    Ok((req, reuse))
+}
+
 async fn handle_connection(
     mut stream: tokio::net::TcpStream,
     proxy: Option<Arc<ProxyServer>>,
     sse: Option<Arc<SseManager>>,
 ) {
-    // Les en-têtes peuvent arriver en plusieurs paquets : on lit jusqu'à la ligne vide, dans
-    // la limite de MAX_HEADER_BYTES et de 10 s au total.
-    let mut buf = vec![0u8; MAX_HEADER_BYTES];
-    let mut total_read = 0;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-    let body_offset = loop {
-        let n = match tokio::time::timeout_at(deadline, stream.read(&mut buf[total_read..])).await {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => return, // Timeout, read error or closed before the end of headers
+    let mut buf = vec![0u8; 4096];
+    let mut pinned_path: Option<String> = None;
+    let (req, auth_token) = loop {
+        let (req, reuse) = match read_request(&mut stream, &mut buf).await {
+            Ok(request) => request,
+            Err(response) => {
+                let _ = stream.write_all(&response).await;
+                return;
+            }
         };
-        total_read += n;
-        if let Some(offset) = header_end(&buf[..total_read]) {
-            break offset;
-        }
-        if total_read == buf.len() {
-            let resp = json_err(431, "Request Header Fields Too Large");
-            let _ = stream.write_all(&resp).await;
-            let _ = stream.shutdown().await;
-            return;
-        }
-    };
-
-    // Check if it's an OPTIONS request early
-    if total_read >= 7 && &buf[..7] == b"OPTIONS" {
-        // Pas d'en-têtes CORS : aucun site tiers n'est autorisé à appeler le hub.
-        let resp = b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let _ = stream.write_all(resp).await;
-        return;
-    }
-
-    // Find Content-Length
-    let headers_str = String::from_utf8_lossy(&buf[..body_offset]);
-    let mut content_length: usize = 0;
-    for line in headers_str.lines() {
-        let lower = line.to_lowercase();
-        if let Some(val) = lower.strip_prefix("content-length:") {
-            content_length = val.trim().parse().unwrap_or(0);
-            break;
-        }
-    }
-
-    // Corps limité à 16 Mo : un Content-Length géant ne doit pas faire planter le démon.
-    if content_length > 16 * 1024 * 1024 {
-        let resp = json_err(413, "Payload Too Large");
-        let _ = stream.write_all(&resp).await;
-        let _ = stream.shutdown().await;
-        return;
-    }
-    // Read the rest of the body if needed
-    let target_size = body_offset + content_length;
-    if target_size > buf.len() {
-        buf.resize(target_size, 0);
-    }
-    while total_read < target_size {
-        let n = match tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            stream.read(&mut buf[total_read..]),
-        )
-        .await
+        let path = req.path.split('?').next().unwrap_or(&req.path);
+        if pinned_path
+            .as_ref()
+            .is_some_and(|target| req.method != "POST" || target != &req.path)
         {
-            Ok(Ok(n)) if n > 0 => n,
-            _ => return, // Timeout or read error
-        };
-        total_read += n;
-    }
-
-    // Pas de remplacement silencieux des octets invalides : la requête serait autre.
-    let raw = match String::from_utf8(buf[..total_read].to_vec()) {
-        Ok(raw) => raw,
-        Err(_) => {
-            let resp = json_err(400, "Request is not valid UTF-8");
+            let _ = stream
+                .write_all(&json_err(400, "Unexpected session or endpoint"))
+                .await;
+            return;
+        }
+        if req.method == "OPTIONS" {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            return;
+        }
+        // Anti DNS rebinding et anti requêtes envoyées par des sites tiers.
+        if !crate::http_guard::host_allowed(
+            req.headers.get("host").map(|s| s.as_str()),
+            crate::instance::port(),
+        ) || !crate::http_guard::origin_allowed(
+            req.headers.get("origin").map(|s| s.as_str()),
+            crate::instance::port(),
+        ) {
+            eprintln!(
+                "[McpHub][SECURITY] Requete refusee (Host={:?}, Origin={:?}) {} {}",
+                req.headers.get("host"),
+                req.headers.get("origin"),
+                req.method,
+                path
+            );
+            let resp = json_err(403, "Forbidden");
             let _ = stream.write_all(&resp).await;
             let _ = stream.shutdown().await;
             return;
         }
+
+        // Reload the credential on every POST so rotation takes effect immediately.
+        let auth_token = get_auth_token();
+        if path != "/message" || req.method != "POST" {
+            break (req, auth_token);
+        }
+        if !crate::http_guard::bearer_matches(&req.headers, &auth_token) {
+            let _ = stream.write_all(&json_err(401, "Unauthorized")).await;
+            return;
+        }
+        let (Some(proxy), Some(manager)) = (&proxy, &sse) else {
+            let _ = stream
+                .write_all(&json_err(503, "SSE not available in dashboard-only mode"))
+                .await;
+            return;
+        };
+        let Some(session_id) = extract_session_id(&req.path) else {
+            let _ = stream
+                .write_all(&json_err(400, "Missing sessionId parameter"))
+                .await;
+            return;
+        };
+        match manager.handle_message(&session_id, &req.body, proxy).await {
+            Ok(ack) => {
+                if stream.write_all(&ack.response(reuse)).await.is_err() || !reuse {
+                    return;
+                }
+                pinned_path.get_or_insert(req.path);
+            }
+            Err(response) => {
+                let _ = stream.write_all(&response).await;
+                return;
+            }
+        }
     };
-
-    let req = match parse_request(&raw) {
-        Some(r) => r,
-        None => return,
-    };
-
-    let path = req.path.split('?').next().unwrap_or(&req.path).to_string();
-
-    let auth_token = get_auth_token();
-
-    // Anti DNS rebinding et anti requêtes envoyées par des sites tiers.
-    if !crate::http_guard::host_allowed(
-        req.headers.get("host").map(|s| s.as_str()),
-        crate::instance::port(),
-    ) || !crate::http_guard::origin_allowed(
-        req.headers.get("origin").map(|s| s.as_str()),
-        crate::instance::port(),
-    ) {
-        eprintln!(
-            "[McpHub][SECURITY] Requete refusee (Host={:?}, Origin={:?}) {} {}",
-            req.headers.get("host"),
-            req.headers.get("origin"),
-            req.method,
-            path
-        );
-        let resp = json_err(403, "Forbidden");
-        let _ = stream.write_all(&resp).await;
-        let _ = stream.shutdown().await;
-        return;
-    }
+    let path = req.path.split('?').next().unwrap_or(&req.path);
 
     // Toute l'API du tableau de bord exige le jeton (Bearer) ou le secret de session. Le secret
     // en paramètre d'URL (`?session=`, qui finit dans l'historique et les journaux) n'est
@@ -3935,31 +3985,6 @@ async fn handle_connection(
             }
         } else {
             json_err(503, "MCP proxy not available in dashboard-only mode")
-        };
-        let _ = stream.write_all(&response).await;
-        let _ = stream.shutdown().await;
-        return;
-    }
-
-    // Message endpoint: process JSON-RPC via SSE session
-    if path == "/message" && req.method == "POST" {
-        if !crate::http_guard::bearer_matches(&req.headers, &auth_token) {
-            let resp = json_err(401, "Unauthorized");
-            let _ = stream.write_all(&resp).await;
-            let _ = stream.shutdown().await;
-            return;
-        }
-
-        let response = if let (Some(proxy_ref), Some(sse_mgr)) = (&proxy, &sse) {
-            if let Some(session_id) = extract_session_id(&req.path) {
-                sse_mgr
-                    .handle_message(&session_id, &req.body, proxy_ref)
-                    .await
-            } else {
-                json_err(400, "Missing sessionId parameter")
-            }
-        } else {
-            json_err(503, "SSE not available in dashboard-only mode")
         };
         let _ = stream.write_all(&response).await;
         let _ = stream.shutdown().await;

@@ -20,7 +20,7 @@ use crate::proxy::ProxyServer;
 /// A single SSE client session.
 struct SseSession {
     bindings: Arc<crate::budget::Bindings>,
-    tx: mpsc::Sender<String>,
+    tx: mpsc::Sender<Vec<u8>>,
     last_activity: Instant,
     /// Profil client choisi à la connexion (GET /sse?profile=...).
     profile: Option<String>,
@@ -31,6 +31,32 @@ struct SseSession {
 /// Conversations d'une connexion, par identifiant. Gardées hors de la session : la connexion les
 /// lit encore après que la session a été retirée (fermée, expirée).
 type Conversations = Arc<std::sync::Mutex<HashMap<String, crate::child::CallSession>>>;
+
+/// Native clients opt in to empty acknowledgements on a reusable POST socket.
+/// JSON-RPC results still travel exclusively on the session's event stream.
+pub const REUSE_HEADER: &str = "x-mcphub-reuse";
+
+#[derive(Debug)]
+pub enum MessageAck {
+    Request,
+    Notification,
+}
+
+impl MessageAck {
+    pub fn response(self, reuse: bool) -> Vec<u8> {
+        match (self, reuse) {
+            (Self::Request, true) => {
+                b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                    .to_vec()
+            }
+            (Self::Notification, true) => {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n".to_vec()
+            }
+            (Self::Request, false) => http_response(202, "Accepted", "{\"ok\":true}"),
+            (Self::Notification, false) => http_response(200, "OK", "{\"ok\":true}"),
+        }
+    }
+}
 
 /// Manages all active SSE sessions.
 pub struct SseManager {
@@ -93,7 +119,7 @@ impl SseManager {
         // native Rust client) can POST `/message?sessionId=...` within sub-millisecond latency
         // after reading the endpoint event, which would otherwise race with the map insert and
         // receive a spurious 404.
-        let (tx, mut rx) = mpsc::channel::<String>(64);
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
         // La conversation déclarée à la connexion : un client reconnecté la porte tout de suite,
         // sans attendre son prochain appel d'outil.
         let conversations = Conversations::default();
@@ -140,7 +166,7 @@ impl SseManager {
                 msg = rx.recv() => {
                     match msg {
                         Some(event) => {
-                            if write_and_flush(&mut stream, event.as_bytes()).await.is_err() {
+                            if write_and_flush(&mut stream, &event).await.is_err() {
                                 break;
                             }
                             touch_session(&self.sessions, &session_id).await;
@@ -185,22 +211,22 @@ impl SseManager {
     }
 
     /// Handle POST /message?sessionId=xxx — process JSON-RPC and send response via SSE.
-    /// Returns HTTP response bytes (202 Accepted or error).
+    /// HTTP errors always close the connection.
     pub async fn handle_message(
         &self,
         session_id: &str,
         body: &str,
         proxy: &Arc<ProxyServer>,
-    ) -> Vec<u8> {
+    ) -> Result<MessageAck, Vec<u8>> {
         // Parse JSON-RPC request
         let request: JsonRpcRequest = match serde_json::from_str(body) {
             Ok(r) => r,
             Err(e) => {
-                return http_response(
+                return Err(http_response(
                     400,
                     "Bad Request",
                     &format!("{{\"error\":\"Invalid JSON-RPC: {}\"}}", e),
-                );
+                ));
             }
         };
 
@@ -209,9 +235,10 @@ impl SseManager {
         // Session vérifiée AVANT d'exécuter : un 404 garantit au client que rien n'a tourné
         // (il peut alors renvoyer la requête sans risque de double exécution).
         let (profile, tx, bindings) = {
-            let sessions = self.sessions.lock().await;
-            match sessions.get(session_id) {
+            let mut sessions = self.sessions.lock().await;
+            match sessions.get_mut(session_id) {
                 Some(s) => {
+                    s.last_activity = Instant::now();
                     if let Some(conversation) = conversation_of(&request) {
                         s.conversations
                             .lock()
@@ -221,7 +248,11 @@ impl SseManager {
                     (s.profile.clone(), s.tx.clone(), s.bindings.clone())
                 }
                 None => {
-                    return http_response(404, "Not Found", "{\"error\":\"Session not found\"}")
+                    return Err(http_response(
+                        404,
+                        "Not Found",
+                        "{\"error\":\"Session not found\"}",
+                    ))
                 }
             }
         };
@@ -231,21 +262,18 @@ impl SseManager {
 
         // Send response through SSE stream
         if let Some(resp) = response {
-            let json = match serde_json::to_string(&resp) {
-                Ok(j) => j,
-                Err(e) => {
-                    eprintln!("[McpHub][SSE] Serialize error: {}", e);
-                    return http_response(
-                        500,
-                        "Internal Server Error",
-                        "{\"error\":\"Serialize failed\"}",
-                    );
-                }
-            };
+            let mut event = Vec::with_capacity(512);
+            event.extend_from_slice(b"event: message\ndata: ");
+            if let Err(e) = serde_json::to_writer(&mut event, &resp) {
+                eprintln!("[McpHub][SSE] Serialize error: {}", e);
+                return Err(http_response(
+                    500,
+                    "Internal Server Error",
+                    "{\"error\":\"Serialize failed\"}",
+                ));
+            }
+            event.extend_from_slice(b"\n\n");
 
-            let event = format!("event: message\ndata: {}\n\n", json);
-
-            touch_session(&self.sessions, session_id).await;
             // Une réponse jetée laisserait le client attendre jusqu'à son délai. Canal plein trop
             // longtemps = client bloqué : la session est fermée, le client voit la coupure.
             match tokio::time::timeout(
@@ -257,7 +285,7 @@ impl SseManager {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => {
                     self.sessions.lock().await.remove(session_id);
-                    return http_response(410, "Gone", "{\"error\":\"Session closed\"}");
+                    return Err(http_response(410, "Gone", "{\"error\":\"Session closed\"}"));
                 }
                 Err(_) => {
                     eprintln!(
@@ -265,21 +293,20 @@ impl SseManager {
                         session_id, SEND_TIMEOUT_SECS
                     );
                     self.sessions.lock().await.remove(session_id);
-                    return http_response(
+                    return Err(http_response(
                         503,
                         "Service Unavailable",
                         "{\"error\":\"Client too slow, session closed\"}",
-                    );
+                    ));
                 }
             }
         }
 
-        // Return 202 Accepted for requests, 200 for notifications
-        if has_id {
-            http_response(202, "Accepted", "{\"ok\":true}")
+        Ok(if has_id {
+            MessageAck::Request
         } else {
-            http_response(200, "OK", "{\"ok\":true}")
-        }
+            MessageAck::Notification
+        })
     }
 
     /// Get active session count.
@@ -424,7 +451,10 @@ mod tests {
         }));
         let manager = SseManager::new();
         let body = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mcphub_status","arguments":{}}}"#;
-        let response = manager.handle_message("absente", body, &proxy).await;
+        let response = manager
+            .handle_message("absente", body, &proxy)
+            .await
+            .unwrap_err();
         assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 404"));
     }
 
@@ -439,7 +469,7 @@ mod tests {
         }));
         let manager = SseManager::new();
         let open = |id: &str| {
-            let (tx, rx) = mpsc::channel::<String>(8);
+            let (tx, rx) = mpsc::channel::<Vec<u8>>(8);
             let conversations = Conversations::default();
             let session = SseSession {
                 bindings: Default::default(),
@@ -460,10 +490,14 @@ mod tests {
         };
         manager
             .handle_message("connexion-1", &call("conv-a"), &proxy)
-            .await;
+            .await
+            .unwrap();
         // Un appel sans conversation déclarée (agent branché sans le client) ne note rien.
         let bare = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mcphub_status","arguments":{}}}"#;
-        manager.handle_message("connexion-1", bare, &proxy).await;
+        manager
+            .handle_message("connexion-1", bare, &proxy)
+            .await
+            .unwrap();
         let ended: Vec<_> = first_seen.lock().unwrap().values().cloned().collect();
         assert_eq!(
             ended,
@@ -479,7 +513,8 @@ mod tests {
         manager.sessions.lock().await.insert(second_id, second);
         manager
             .handle_message("connexion-2", &call("conv-a"), &proxy)
-            .await;
+            .await
+            .unwrap();
         assert!(gone(&manager.sessions, ended.clone()).await.is_empty());
 
         // Plus aucune connexion ne la porte : elle est terminée.
@@ -489,7 +524,7 @@ mod tests {
 
     #[tokio::test]
     async fn touch_session_refreshes_activity_for_keepalive() {
-        let (tx, _rx) = mpsc::channel::<String>(1);
+        let (tx, _rx) = mpsc::channel::<Vec<u8>>(1);
         let sessions = Arc::new(Mutex::new(HashMap::from([(
             "session-1".to_string(),
             SseSession {

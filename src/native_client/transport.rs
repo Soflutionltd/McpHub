@@ -126,6 +126,7 @@ impl std::error::Error for SseError {}
 pub struct SseDaemonTransport {
     http: reqwest::Client,
     post_url: String,
+    reuse_post: bool,
     auth_token: Option<String>,
     incoming_rx: mpsc::Receiver<RxJsonRpcMessage<RoleClient>>,
     reader_task: Option<tokio::task::JoinHandle<()>>,
@@ -140,6 +141,9 @@ impl SseDaemonTransport {
         connect_timeout: Duration,
     ) -> Result<Self, SseError> {
         let http = reqwest::Client::builder()
+            // Retire idle POST sockets before the local server's ten-second deadline.
+            .pool_idle_timeout(Duration::from_secs(5))
+            .pool_max_idle_per_host(4)
             .connect_timeout(connect_timeout)
             .build()
             .map_err(|err| SseError::Connect(err.to_string()))?;
@@ -153,10 +157,10 @@ impl SseDaemonTransport {
             req = req.bearer_auth(token);
         }
 
-        if auth_token.is_some()
+        let local = auth_token.is_some()
             && reqwest::Url::parse(base_url)
-                .is_ok_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "[::1]")))
-        {
+                .is_ok_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "[::1]")));
+        if local {
             req = req.header(
                 crate::budget::HEADER,
                 serde_json::json!(crate::budget::launch_bindings(Some(session_id))).to_string(),
@@ -189,6 +193,7 @@ impl SseDaemonTransport {
 
         Ok(Self {
             http,
+            reuse_post: local && endpoint_rel.starts_with("/message?sessionId="),
             post_url,
             auth_token: auth_token.map(ToOwned::to_owned),
             incoming_rx,
@@ -214,6 +219,7 @@ impl Transport<RoleClient> for SseDaemonTransport {
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
         let http = self.http.clone();
         let url = self.post_url.clone();
+        let reuse_post = self.reuse_post;
         let auth_token = self.auth_token.clone();
         async move {
             let body =
@@ -222,6 +228,9 @@ impl Transport<RoleClient> for SseDaemonTransport {
                 .post(&url)
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(body);
+            if reuse_post {
+                req = req.header(crate::sse::REUSE_HEADER, "1");
+            }
             if let Some(token) = auth_token.as_deref() {
                 req = req.bearer_auth(token);
             }
@@ -274,7 +283,7 @@ fn resolve_endpoint_url(base_url: &str, endpoint: &str) -> String {
 struct SseParser {
     buffer: String,
     event_type: Option<String>,
-    data_lines: Vec<String>,
+    payload: Option<String>,
 }
 
 impl SseParser {
@@ -282,48 +291,72 @@ impl SseParser {
         Self {
             buffer: String::new(),
             event_type: None,
-            data_lines: Vec::new(),
+            payload: None,
         }
     }
 
-    /// Feeds a UTF-8 chunk and returns any complete `(event_type, data)` frames parsed so far.
+    /// Scan only new bytes. A large data line can span dozens of HTTP chunks.
     fn push(&mut self, chunk: &str) -> Vec<(String, String)> {
-        self.buffer.push_str(chunk);
         let mut events = Vec::new();
-        while let Some(newline_pos) = self.buffer.find('\n') {
-            let mut line = self.buffer[..newline_pos].to_string();
-            self.buffer.drain(..=newline_pos);
-            if line.ends_with('\r') {
-                line.pop();
-            }
-            if line.is_empty() {
-                if !self.data_lines.is_empty() {
-                    let kind = self
-                        .event_type
-                        .take()
-                        .unwrap_or_else(|| "message".to_string());
-                    let data = self.data_lines.join("\n");
-                    self.data_lines.clear();
-                    events.push((kind, data));
-                } else {
-                    self.event_type = None;
-                }
-                continue;
-            }
-            if line.starts_with(':') {
-                continue;
-            }
-            let (field, value) = match line.split_once(':') {
-                Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
-                None => (line.as_str(), ""),
+        for part in chunk.split_inclusive('\n') {
+            let Some(tail) = part.strip_suffix('\n') else {
+                self.buffer.push_str(part);
+                break;
             };
-            match field {
-                "event" => self.event_type = Some(value.to_string()),
-                "data" => self.data_lines.push(value.to_string()),
-                _ => {}
+            let line = if self.buffer.is_empty() {
+                tail
+            } else {
+                self.buffer.push_str(tail);
+                &self.buffer
+            };
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if line.is_empty() {
+                let kind = self.event_type.take();
+                if let Some(payload) = self.payload.take() {
+                    events.push((kind.unwrap_or_else(|| "message".to_string()), payload));
+                }
+            } else {
+                let (field, value) = line.split_once(':').unwrap_or((line, ""));
+                let value = value.strip_prefix(' ').unwrap_or(value);
+                match field {
+                    "event" => self.event_type = Some(value.to_owned()),
+                    "data" => match &mut self.payload {
+                        Some(payload) => {
+                            payload.push('\n');
+                            payload.push_str(value);
+                        }
+                        None => self.payload = Some(value.to_owned()),
+                    },
+                    _ => {}
+                }
             }
+            self.buffer.clear();
         }
         events
+    }
+
+    /// Keep only a partial UTF-8 code point between reads. Never repair corrupt JSON.
+    fn feed(
+        &mut self,
+        pending: &mut Vec<u8>,
+        chunk: &[u8],
+    ) -> Result<Vec<(String, String)>, std::str::Utf8Error> {
+        if pending.is_empty() {
+            if let Ok(text) = std::str::from_utf8(chunk) {
+                return Ok(self.push(text));
+            }
+        }
+        pending.extend_from_slice(chunk);
+        let valid = match std::str::from_utf8(pending) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&pending[..error.valid_up_to()])?
+            }
+            Err(error) => return Err(error),
+        };
+        let events = self.push(valid);
+        pending.drain(..valid.len());
+        Ok(events)
     }
 }
 
@@ -339,29 +372,17 @@ async fn drive_sse_stream(
     loop {
         match response.chunk().await {
             Ok(Some(chunk)) => {
-                pending_bytes.extend_from_slice(&chunk);
-                let text = match std::str::from_utf8(&pending_bytes) {
-                    Ok(valid) => {
-                        let owned = valid.to_string();
-                        pending_bytes.clear();
-                        owned
-                    }
-                    Err(err) => {
-                        let valid_up_to = err.valid_up_to();
-                        if valid_up_to == 0 {
-                            if err.error_len().is_some() {
-                                pending_bytes.clear();
-                            }
-                            continue;
+                let events = match parser.feed(&mut pending_bytes, &chunk) {
+                    Ok(events) => events,
+                    Err(error) => {
+                        if let Some(tx) = endpoint_tx.take() {
+                            let _ = tx.send(Err(error.to_string()));
                         }
-                        let owned = std::str::from_utf8(&pending_bytes[..valid_up_to])
-                            .unwrap_or_default()
-                            .to_string();
-                        pending_bytes.drain(..valid_up_to);
-                        owned
+                        eprintln!("[McpHub client] invalid UTF-8 in SSE stream: {error}");
+                        return;
                     }
                 };
-                for (event_type, data) in parser.push(&text) {
+                for (event_type, data) in events {
                     if event_type == "endpoint" {
                         if let Some(tx) = endpoint_tx.take() {
                             let _ = tx.send(Ok(data));
@@ -970,6 +991,30 @@ mod tests {
                 ("message".to_string(), "{\"a\":1,\n\"b\":2}".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn fragmented_frames_preserve_utf8_multiline_data_and_boundaries() {
+        let wire = "event: message\r\ndata: café 🚀\r\ndata:\r\ndata: fin\r\n\r\ndata: next\n\n";
+        for size in 1..=wire.len() {
+            let mut parser = SseParser::new();
+            let mut pending = Vec::new();
+            let mut events = Vec::new();
+            for chunk in wire.as_bytes().chunks(size) {
+                events.extend(parser.feed(&mut pending, chunk).unwrap());
+            }
+            assert!(pending.is_empty());
+            assert_eq!(
+                events,
+                vec![
+                    ("message".to_owned(), "café 🚀\n\nfin".to_owned()),
+                    ("message".to_owned(), "next".to_owned()),
+                ]
+            );
+        }
+        assert!(SseParser::new()
+            .feed(&mut Vec::new(), b"data: \xff\n\n")
+            .is_err());
     }
 
     #[test]
