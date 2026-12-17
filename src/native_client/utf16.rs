@@ -34,6 +34,9 @@ impl std::error::Error for Utf16Error {}
 
 /// Total length of `text` measured in UTF-16 code units (identical to JS `String.prototype.length`).
 pub fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        return text.len();
+    }
     text.chars().map(char::len_utf16).sum()
 }
 
@@ -50,6 +53,10 @@ pub fn byte_to_utf16_offset(text: &str, byte_offset: usize) -> usize {
 /// - An offset landing on the trailing surrogate of a 2-unit character returns
 ///   `Err(Utf16Error::InsideCharacter)`.
 pub fn utf16_to_byte_offset(text: &str, utf16_offset: usize) -> Result<usize, Utf16Error> {
+    let prefix = utf16_offset.min(text.len());
+    if text.as_bytes()[..prefix].is_ascii() {
+        return Ok(prefix);
+    }
     let mut units = 0usize;
     for (byte_idx, ch) in text.char_indices() {
         if units == utf16_offset {
@@ -79,6 +86,14 @@ pub struct Utf16Slice<'a> {
 /// If a 2-unit character straddles `max_units`, it is excluded so the returned slice has
 /// UTF-16 length `<= max_units` and ends on a clean scalar boundary.
 pub fn truncate_utf16(text: &str, max_units: usize) -> Utf16Slice<'_> {
+    let prefix = max_units.min(text.len());
+    if text.as_bytes()[..prefix].is_ascii() {
+        return Utf16Slice {
+            text: &text[..prefix],
+            start_utf16: 0,
+            next_utf16: prefix,
+        };
+    }
     let mut units = 0usize;
     let mut end_byte = text.len();
     for (byte_idx, ch) in text.char_indices() {
@@ -119,6 +134,14 @@ pub fn slice_utf16(
         });
     }
 
+    let prefix = length_units.min(tail.len());
+    if tail.as_bytes()[..prefix].is_ascii() {
+        return Ok(Utf16Slice {
+            text: &tail[..prefix],
+            start_utf16: offset_units,
+            next_utf16: offset_units + prefix,
+        });
+    }
     let mut taken_units = 0usize;
     let mut end_byte = tail.len();
     for (byte_idx, ch) in tail.char_indices() {
@@ -151,6 +174,16 @@ pub fn find_case_insensitive_utf16(haystack: &str, needle: &str) -> Vec<(usize, 
     let lowered_needle: String = needle.chars().flat_map(char::to_lowercase).collect();
     if lowered_needle.is_empty() {
         return Vec::new();
+    }
+
+    // ASCII byte offsets are already original UTF-16 offsets. Avoid
+    // allocating a pair of machine words for every byte of a log.
+    if haystack.is_ascii() {
+        return haystack
+            .to_ascii_lowercase()
+            .match_indices(&lowered_needle)
+            .map(|(start, matched)| (start, start + matched.len()))
+            .collect();
     }
 
     // Build lowered haystack alongside a byte-to-original-UTF-16 start/end table.
@@ -191,6 +224,40 @@ pub fn find_case_insensitive_utf16(haystack: &str, needle: &str) -> Vec<(usize, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ascii_offsets_clamp_and_preserve_non_overlapping_matches() {
+        assert_eq!(find_case_insensitive_utf16("AaAAa", "aA"), [(0, 2), (2, 4)]);
+        assert_eq!(find_case_insensitive_utf16("ok K", "K"), [(1, 2), (3, 4)]);
+        assert_eq!(utf16_to_byte_offset("abcd", usize::MAX), Ok(4));
+        assert_eq!(truncate_utf16("abcd", usize::MAX).next_utf16, 4);
+        assert_eq!(slice_utf16("abcd", 2, usize::MAX).unwrap().text, "cd");
+    }
+
+    #[test]
+    fn mixed_text_offsets_match_standard_utf16_encoding() {
+        for text in ["", "abc", "alpha😀é", "école", "漢字 end", "a😀b😀c"] {
+            let encoded: Vec<_> = text.encode_utf16().collect();
+            assert_eq!(utf16_len(text), encoded.len());
+            for limit in 0..=encoded.len() {
+                let cut = truncate_utf16(text, limit);
+                match String::from_utf16(&encoded[..limit]) {
+                    Ok(expected) => {
+                        assert_eq!(utf16_to_byte_offset(text, limit), Ok(expected.len()));
+                        assert_eq!(cut.text, expected);
+                        assert_eq!(cut.next_utf16, limit);
+                    }
+                    Err(_) => {
+                        assert_eq!(
+                            utf16_to_byte_offset(text, limit),
+                            Err(Utf16Error::InsideCharacter { offset: limit })
+                        );
+                        assert_eq!(cut.next_utf16, limit - 1);
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn emoji_boundary_cut_and_read_match_node_client_tests() {

@@ -603,7 +603,7 @@ pub fn shape_text(
         }
     } else {
         total_u16 = utf16_len(&shaped);
-        if shaped.contains(['\x1b', '\r', '\n']) {
+        if shaped.contains('\n') || shaped.contains('\r') || shaped.contains('\x1b') {
             let quiet = remove_terminal_noise(&shaped);
             let quiet_u16 = utf16_len(&quiet);
             if quiet_u16 < total_u16 {
