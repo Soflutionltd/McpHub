@@ -665,43 +665,109 @@ pub fn rank_documents(
     query: &str,
     limit: usize,
 ) -> Vec<(f64, usize)> {
-    let query_terms = discovery_query(query);
-    if query_terms.is_empty() || documents.is_empty() {
-        return Vec::new();
-    }
-    let mut engine = SearchEngine::new();
-    engine.index(
-        documents
-            .iter()
-            .map(|(name, description)| IndexedTool {
-                name: name.clone(),
-                original_name: name.clone(),
-                server_name: String::new(),
-                description: description.clone(),
-                tool_def: ToolDef::default(),
-                untrusted_output: false,
-            })
-            .collect(),
-    );
-    let mut ranked: Vec<(f64, usize)> = engine
-        .ranked(query, None, &HashMap::new(), true)
-        .into_iter()
-        .filter(|(_, idx)| {
-            let name_terms = &engine.docs[*idx].title;
-            let named =
-                !name_terms.is_empty() && name_terms.iter().all(|term| query_terms.contains(term));
-            let carried = query_terms
+    DocumentIndex::new(documents).rank(query, limit)
+}
+
+pub struct DocumentIndex {
+    source: Vec<(String, String)>,
+    engine: SearchEngine,
+}
+impl DocumentIndex {
+    fn new(documents: &[(String, String)]) -> Self {
+        let mut engine = SearchEngine::new();
+        engine.index(
+            documents
                 .iter()
-                .filter(|term| {
-                    engine.docs[*idx].tf.contains_key(*term)
-                        || engine.docs[*idx].tf.contains_key(&format!("~{term}"))
+                .map(|(name, description)| IndexedTool {
+                    name: name.clone(),
+                    original_name: name.clone(),
+                    server_name: String::new(),
+                    description: description.clone(),
+                    tool_def: ToolDef::default(),
+                    untrusted_output: false,
                 })
-                .count();
-            named || carried * 2 >= query_terms.len()
-        })
-        .collect();
-    ranked.truncate(limit);
-    ranked
+                .collect(),
+        );
+        Self {
+            engine,
+            source: documents.to_vec(),
+        }
+    }
+    fn rank(&self, query: &str, limit: usize) -> Vec<(f64, usize)> {
+        let engine = &self.engine;
+        let query_terms = discovery_query(query);
+        if query_terms.is_empty() || self.source.is_empty() {
+            return Vec::new();
+        }
+        let mut ranked: Vec<(f64, usize)> = engine
+            .ranked(query, None, &HashMap::new(), true)
+            .into_iter()
+            .filter(|(_, idx)| {
+                let name_terms = &engine.docs[*idx].title;
+                let named = !name_terms.is_empty()
+                    && name_terms.iter().all(|term| query_terms.contains(term));
+                let carried = query_terms
+                    .iter()
+                    .filter(|term| {
+                        engine.docs[*idx].tf.contains_key(*term)
+                            || engine.docs[*idx].tf.contains_key(&format!("~{term}"))
+                    })
+                    .count();
+                named || carried * 2 >= query_terms.len()
+            })
+            .collect();
+        ranked.truncate(limit);
+        ranked
+    }
+}
+
+// One immutable snapshot per proxy. Visibility must be evaluated before this lookup.
+// Positions refer to the current caller's list, never a cached permission or response.
+#[derive(Default)]
+pub struct DocumentCache(std::sync::Mutex<Option<std::sync::Arc<DocumentIndex>>>);
+impl DocumentCache {
+    pub fn rank(
+        &self,
+        visible: &[(String, String)],
+        query: &str,
+        limit: usize,
+    ) -> Vec<(f64, usize)> {
+        if visible.is_empty() || query.trim().is_empty() {
+            return Vec::new();
+        }
+        let hit = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|snapshot| snapshot.source == visible)
+            .cloned();
+        let snapshot = hit.unwrap_or_else(|| {
+            let fresh = std::sync::Arc::new(DocumentIndex::new(visible));
+            *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fresh.clone());
+            fresh
+        });
+        snapshot.rank(query, limit)
+    }
+}
+#[test]
+fn discovery_tracks_visible_documents_and_reordering() {
+    let cache = DocumentCache::default();
+    let mut docs = vec![
+        ("license_review".into(), "dependency licenses".into()),
+        ("updates".into(), "dependency updates".into()),
+    ];
+    for query in ["licences des dépendances", "dependency licenses"] {
+        assert_eq!(cache.rank(&docs, query, 1)[0].1, 0);
+    }
+    docs.swap(0, 1);
+    assert_eq!(cache.rank(&docs, "licences", 1)[0].1, 1);
+    assert!(cache.rank(&docs[..1], "licences", 1).is_empty());
+    docs[0].1 = "license".into();
+    assert_eq!(cache.rank(&docs[..1], "licences", 1)[0].1, 0);
 }
 
 #[derive(Debug, serde::Serialize)]

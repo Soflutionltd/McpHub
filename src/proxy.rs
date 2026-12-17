@@ -445,6 +445,7 @@ fn short_cooldown_reason(text: &str) -> String {
 }
 
 pub struct ProxyServer {
+    skill_index: Arc<crate::search::DocumentCache>,
     navigation: crate::navigation::Journal,
     projects: Arc<project_gate::ProjectGate>,
     config: Arc<Mutex<ProxyConfig>>,
@@ -529,6 +530,7 @@ impl ProxyServer {
             metrics: Arc::new(Mutex::new(GlobalMetrics::new())),
             catalog_refresh_in_progress: Arc::new(AtomicBool::new(false)),
             response_cache: Arc::new(response_cache),
+            skill_index: Arc::default(),
             shared_reads: Arc::default(),
             usage_writer: Arc::new(crate::metrics::UsageWriter::new(
                 usage_stats_path(),
@@ -2782,6 +2784,7 @@ impl ProxyServer {
             return Vec::new();
         }
         let query = query.to_string();
+        let skill_index = self.skill_index.clone();
         let targeted = server_filter.is_some();
         let agent = client.to_owned();
         self.skills_served_to(client, &[skills::READ_TOOL], move |root, local| {
@@ -2814,18 +2817,19 @@ impl ProxyServer {
                 .map(|skill| (skill.name.clone(), skill.description.clone()))
                 .collect();
             Some(
-                crate::search::rank_documents(
-                    &documents,
-                    &query,
-                    if category.is_some() {
-                        found.len()
-                    } else {
-                        skills::SEARCH_LIMIT
-                    },
-                )
-                .into_iter()
-                .map(|(score, idx)| (score, skills::search_entry(&found[idx])))
-                .collect(),
+                skill_index
+                    .rank(
+                        &documents,
+                        &query,
+                        if category.is_some() {
+                            found.len()
+                        } else {
+                            skills::SEARCH_LIMIT
+                        },
+                    )
+                    .into_iter()
+                    .map(|(score, idx)| (score, skills::search_entry(&found[idx])))
+                    .collect(),
             )
         })
         .await

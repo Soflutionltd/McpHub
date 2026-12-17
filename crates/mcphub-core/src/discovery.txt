@@ -60,3 +60,10 @@ backup sauvegarde sauvegarder
 sync synchroniser synchronisation
 config configuration configurer
 settings parametres reglages
+license licenses licensing licence licences
+open opens opening ouvrir ouvre ouverture
+page pages
+version versions
+history historique historiques
+update updates updating upgrade upgrades actualiser actualisation
+changelog changelogs
