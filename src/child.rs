@@ -29,6 +29,7 @@ pub const NOT_SENT: &str = "[non transmis]";
 /// d'une réponse `roots/list` : un serveur partagé par plusieurs sessions sait ainsi, appel par appel
 /// et sans aller-retour, dans quel projet il travaille.
 pub const ROOTS_META: &str = "com.soflution.mcphub/roots";
+const COURLY_META: &str = "com.soflution.mcphub/courly-login";
 
 tokio::task_local! {
     /// Dossier de la session dont vient l'appel en cours (`working_dir`, sinon le dossier du client).
@@ -2020,6 +2021,11 @@ impl ChildManager {
             ));
         }
         if method == "tools/call" {
+            // A reload can change the transport after the config check.
+            if matches!(&instance.link, Link::Http(_)) && params["_meta"].get(COURLY_META).is_some()
+            {
+                return Err(CallError::Busy("Courly requires a local process.".into()));
+            }
             pool.note_tool_use(now_ms());
             if let Some(root) = call_root() {
                 instance.note_root(&root).await;
@@ -2183,6 +2189,7 @@ impl ChildManager {
         {
             params["_meta"][crate::navigation::META] = serde_json::json!(1);
         }
+        let private_handoff = login.is_some();
         if let Some(login) = login {
             if remote
                 || pin_key(server_name) != "rocketwright"
@@ -2197,7 +2204,7 @@ impl ChildManager {
             {
                 return Err("Courly requires the local Rocketwright process.".into());
             }
-            params["_meta"]["com.soflution.mcphub/courly-login"] = login;
+            params["_meta"][COURLY_META] = login;
         }
         let session = call_session().filter(|_| !remote);
         if let Some(session) = &session {
@@ -2210,12 +2217,17 @@ impl ChildManager {
                 .and_then(|v| v.as_f64())
                 .is_some_and(|s| s > 0.0);
         let exchange = std::time::Instant::now();
-        let outcome = match self
-            .budgeted_exchange(server_name, &pool, params.clone())
-            .await
-        {
+        // Approval applies to a single dispatch, never to a replacement process.
+        let retry = (!private_handoff).then(|| params.clone());
+        let outcome = match self.budgeted_exchange(server_name, &pool, params).await {
             Ok(result) => Ok(result),
             Err(CallError::Dead(e)) => {
+                let Some(params) = retry else {
+                    self.discard(server_name, &pool).await;
+                    return Err(format!(
+                        "{NOT_SENT} Courly sign-in interrupted. A new approval is required."
+                    ));
+                };
                 eprintln!(
                     "[McpHub][WARN] '{}' unreachable before sending ({}): restarting, then one new attempt",
                     server_name, e
@@ -3190,6 +3202,26 @@ done
             serve_skills: false,
             permission_request: None,
         }
+    }
+
+    #[tokio::test]
+    async fn private_handoff_cannot_reach_a_reconfigured_http_pool() {
+        let (url, peak) = fake_http_server(Duration::ZERO).await;
+        let name = "fake-courly-transport";
+        let manager = ChildManager::new(
+            HashMap::from([(name.to_owned(), remote_config(&url, 10))]),
+            300_000,
+            10,
+        );
+        let pool = manager.ensure_pool(name).await.unwrap();
+        let request =
+            serde_json::json!({"name":"slow","_meta":{(COURLY_META):{"value":"fixture"}}});
+        assert!(matches!(
+            manager.exchange(&pool, "tools/call", request).await,
+            Err(CallError::Busy(_))
+        ));
+        assert_eq!(peak.load(Ordering::SeqCst), 0);
+        manager.stop_all().await;
     }
 
     #[tokio::test]
