@@ -19,10 +19,7 @@ tokio::task_local! {
 pub fn active() -> Option<Session> {
     SESSION.try_with(Clone::clone).ok().flatten()
 }
-pub fn enrolled(server: &str, tool: &str) -> bool {
-    templates(server, tool).is_some()
-}
-fn templates(server: &str, tool: &str) -> Option<Value> {
+pub fn templates(server: &str, tool: &str) -> Option<Value> {
     let file = crate::instance::hub_dir().join("forms.json");
     if !file.try_exists().ok()? {
         return None;
@@ -50,11 +47,11 @@ pub struct Session {
     confidential: Arc<std::sync::Mutex<Vec<Value>>>,
 }
 impl Session {
-    pub fn capture(server: &str, tool: &str, owner: bool) -> Option<Self> {
+    pub fn capture(server: &str, tool: &str, owner: bool, policy: Option<Value>) -> Option<Self> {
         if !owner || server != crate::child::pin_key(server) {
             return None;
         }
-        let policy = templates(server, tool)?;
+        let policy = policy?;
         let peer = PEER.try_with(Clone::clone).ok();
         if peer.is_none() && policy["native"] != true {
             return None;

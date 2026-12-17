@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 pub(super) enum Presentation {
     Discover {
+        form_policy: Option<Value>,
         untrusted: bool,
         defer_after: u64,
         project_digest: Option<[u8; 32]>,
@@ -34,13 +35,20 @@ impl ProxyServer {
         presentation: Presentation,
     ) -> ToolReply {
         let started = Instant::now();
-        let (defer_after, untrusted, boost, project_digest) = match presentation {
+        let (defer_after, untrusted, boost, project_digest, form_policy) = match presentation {
             Presentation::Discover {
                 defer_after,
                 untrusted,
                 project_digest,
-            } => (defer_after, untrusted, true, project_digest),
-            Presentation::Passthrough => (0, false, false, None),
+                form_policy,
+            } => (defer_after, untrusted, true, project_digest, form_policy),
+            Presentation::Passthrough => (
+                0,
+                false,
+                false,
+                None,
+                crate::forms::templates(process_key, &base.tool),
+            ),
         };
 
         // Task locals must be captured before spawning, including for callers
@@ -52,6 +60,7 @@ impl ProxyServer {
             process_key,
             &base.tool,
             base.tenant.is_none() && base.remote_client.is_none(),
+            form_policy,
         );
         let interactive = session.is_some();
         let timeout = (defer_after != 0 && !interactive).then(|| Duration::from_secs(defer_after));

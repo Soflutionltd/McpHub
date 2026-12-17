@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import runpy
 import socket
+import subprocess
 import sys
 import tempfile
 
@@ -89,8 +90,10 @@ def check(executable, interactive):
         root = Path(test)
         client = bench["Agent"]("stdio", 0, root, executable, sock.getsockname()[1], prepare=prepare)
 
-        def write(msg):
-            client.process.stdin.write(bench["encode"]({"jsonrpc": "2.0", **msg}) + b"\n")
+        def write(*frames):
+            client.process.stdin.write(b"".join(
+                bench["encode"]({"jsonrpc": "2.0", **frame}) + b"\n" for frame in frames
+            ))
             client.process.stdin.flush()
 
         try:
@@ -108,8 +111,14 @@ def check(executable, interactive):
                     assert msg.get("method") == "elicitation/create", str(msg)[:350]
                     assert "calendar" in msg["params"]["message"]
                     content = {"reminder": False} if mode == "reminder" else {"title": MARKER}
-                    write({"id": msg["id"], "result": {"action": "accept", "content": content}})
+                    # A queued request and a buffered frame straddle the form response.
+                    write({"id": f"before-{key}", "method": "ping"},
+                          {"id": msg["id"], "result": {"action": "accept", "content": content}},
+                          {"id": f"after-{key}", "method": "ping"})
                     msg = client.receive()
+                    for side in ("before", "after"):
+                        pong = client.receive()
+                        assert pong["id"] == f"{side}-{key}" and pong["result"] == {}
                 expected = "decline"
                 if interactive:
                     expected = {"input": "continued", "legacy": "accept", "unsafe": "decline",
@@ -124,10 +133,35 @@ def check(executable, interactive):
                 assert b"opaque-state" not in path.read_bytes()
 
 
+def check_closed_output(executable):
+    """The mixed proxy must not stop shared sessions on a failed stdout write."""
+    bench = runpy.run_path(str(Path(__file__).with_name("engine-bench.py")))
+    with tempfile.TemporaryDirectory() as test, socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        root = Path(test)
+        env = bench["isolated_env"](root, executable, sock.getsockname()[1])
+        env["MCPHUB_STDIO_DEBUG"] = "1"
+        with tempfile.TemporaryFile() as logs, subprocess.Popen(
+            [executable], cwd=root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=logs
+        ) as process:
+            try:
+                process.stdout.close()
+                process.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n'
+                                    b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n')
+                process.stdin.close()
+                assert process.wait(timeout=30) == 0
+                logs.seek(0)
+                assert logs.read().count(b"[McpHub][STDIO] <- method=ping") == 2
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "fixture":
         server()
     else:
+        check_closed_output(Path(sys.argv[1]).resolve())
         for enabled in (True, False):
             check(Path(sys.argv[1]).resolve(), enabled)
         print("Verified reverse requests, continuation, decline, isolation and hard caps.")

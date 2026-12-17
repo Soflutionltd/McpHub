@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use tokio::io::{self, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{self, AsyncBufReadExt, BufReader};
 use tokio::sync::Mutex;
 
 use crate::audit::{AuditConfig, AuditEntry, AuditLogger};
@@ -1590,32 +1590,50 @@ impl ProxyServer {
 
     pub async fn stdio_loop(&self) {
         crate::budget::CONNECTED
-            .scope(crate::budget::launch_bindings(None), self.serve_stdio())
+            .scope(
+                Arc::new(crate::budget::launch_bindings(None)),
+                self.serve_stdio(),
+            )
             .await
     }
     async fn serve_stdio(&self) {
-        let stdin = io::stdin();
-        let mut stdout = io::stdout();
-        let reader = BufReader::new(stdin);
-        let mut lines = reader.lines();
+        // This loop runs on the main thread under multi-threaded Runtime::block_on.
+        // Ordinary frames need no handoff to the blocking pool. Once an
+        // interactive call starts, retain its async reader and any read-ahead.
+        use std::io::Write;
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
+        let mut async_lines: Option<io::Lines<BufReader<io::Stdin>>> = None;
+        let mut frame = String::new();
         let debug = std::env::var("MCPHUB_STDIO_DEBUG").ok().as_deref() == Some("1");
 
         let mut backlog = std::collections::VecDeque::new();
         let mut interactive = false;
         loop {
-            let line = if let Some(line) = backlog.pop_front() {
-                line
-            } else if let Ok(Some(line)) = lines.next_line().await {
-                line
+            if let Some(line) = backlog.pop_front() {
+                frame = line;
+            } else if let Some(lines) = async_lines.as_mut() {
+                let Ok(Some(next)) = lines.next_line().await else {
+                    break;
+                };
+                frame = next;
             } else {
-                break;
-            };
-            let line = line.trim().to_string();
+                // Keep ordinary request capacity, never pin a large upload for the session.
+                if frame.capacity() > 64 * 1024 {
+                    frame = String::new();
+                } else {
+                    frame.clear();
+                }
+                if matches!(stdin.read_line(&mut frame), Ok(0) | Err(_)) {
+                    break;
+                }
+            }
+            let line = frame.trim();
             if line.is_empty() {
                 continue;
             }
 
-            let request: JsonRpcRequest = match serde_json::from_str(&line) {
+            let request: JsonRpcRequest = match serde_json::from_str(line) {
                 Ok(r) => r,
                 Err(e) => {
                     if debug {
@@ -1632,8 +1650,12 @@ impl ProxyServer {
                 );
             }
 
-            let method_for_log = request.method.clone();
-            let id_for_log = request.id.clone();
+            let method_for_log = if debug {
+                request.method.clone()
+            } else {
+                String::new()
+            };
+            let id_for_log = if debug { request.id.clone() } else { None };
             if request.method == "initialize" {
                 interactive = request
                     .params
@@ -1648,13 +1670,15 @@ impl ProxyServer {
             let response = if interactive && request.method == "tools/call" && request.id.is_some()
             {
                 let parent = request.id.clone().unwrap_or_default();
+                let lines = async_lines.get_or_insert_with(|| BufReader::new(io::stdin()).lines());
+                let mut form_output = io::stdout();
                 let (peer, mut questions) = tokio::sync::mpsc::channel(1);
                 let task = crate::forms::PEER.scope(peer, self.handle_request(request));
                 tokio::pin!(task);
                 loop {
                     tokio::select! {
                         response=&mut task=>break response,
-                        Some(question)=questions.recv()=>crate::forms::relay(question,&mut lines,&mut stdout,&mut backlog,&parent).await,
+                        Some(question)=questions.recv()=>crate::forms::relay(question,lines,&mut form_output,&mut backlog,&parent).await,
                     }
                 }
             } else {
@@ -1672,8 +1696,17 @@ impl ProxyServer {
                         msg.len()
                     );
                 }
-                let _ = stdout.write_all(msg.as_bytes()).await;
-                let _ = stdout.flush().await;
+                let mut output = stdout.lock();
+                // In mixed mode the HTTP sessions share this proxy. Only EOF
+                // on stdin ends the loop, not a closed response pipe.
+                if let Err(error) = output
+                    .write_all(msg.as_bytes())
+                    .and_then(|_| output.flush())
+                {
+                    if debug {
+                        eprintln!("[McpHub][STDIO] Output unavailable: {error}");
+                    }
+                }
             } else if debug {
                 eprintln!(
                     "[McpHub][STDIO] -> (no response) method={} id={:?}",
@@ -4992,21 +5025,20 @@ impl ProxyServer {
         let mut renamed: Vec<(String, String)> = Vec::new();
         let mut tool_schema = tool_schema;
         let mut read_only_hint = read_only_hint;
-        if let Some(mut schema) = tool_schema.clone() {
-            let mut unknown = unknown_arguments(&schema, &arguments);
+        if let Some(schema) = tool_schema.as_mut() {
+            let mut unknown = unknown_arguments(schema, &arguments);
             // Serveur mis à jour sans changement de config : le catalogue garde son ancien schéma
             // et refuserait un argument que la nouvelle version accepte. Ses outils sont relus
             // une fois (au plus une fois par minute et par serveur) avant de répondre.
             if !unknown.is_empty() {
                 if let Some(fresh) = self.relist_tool(route.key(), &tool).await {
                     read_only_hint = fresh.read_only_hint();
-                    schema = fresh.input_schema;
-                    tool_schema = Some(schema.clone());
-                    unknown = unknown_arguments(&schema, &arguments);
+                    *schema = fresh.input_schema;
+                    unknown = unknown_arguments(schema, &arguments);
                 }
             }
             if !unknown.is_empty() {
-                let accepted = accepted_arguments(&schema);
+                let accepted = accepted_arguments(schema);
                 let candidates: Vec<(String, Vec<String>)> = unknown
                     .iter()
                     .map(|name| (name.clone(), closest_argument(name, &accepted)))
@@ -5063,7 +5095,7 @@ impl ProxyServer {
                             "server": indexed_server_name,
                             "tool": tool,
                             "unknown_arguments": unknown,
-                            "signature": crate::signature::qualified(&indexed_server_name, &tool, &schema),
+                            "signature": crate::signature::qualified(&indexed_server_name, &tool, schema),
                         }),
                     );
                 }
@@ -5134,12 +5166,15 @@ impl ProxyServer {
         } else {
             live.read_only_hint().or(read_only_hint)
         };
+        // Use the same enrollment snapshot for cache admission and dispatch.
+        // Sessions still revalidate against disk when handling a question.
+        let form_policy = crate::forms::templates(&server, &tool);
         let (cache_ttl, opted_in, mutating, media_profile, defer_after) = {
             let config = self.config.lock().await;
             let settings = &config.response_cache;
             self.response_cache.set_ttl_secs(settings.ttl_secs);
             (
-                if crate::forms::enrolled(&server, &tool)
+                if form_policy.is_some()
                     || server.eq_ignore_ascii_case("rocketwright")
                     || server.eq_ignore_ascii_case("localvault")
                 {
@@ -5281,6 +5316,7 @@ impl ProxyServer {
                 mutating,
                 shared_read,
                 Presentation::Discover {
+                    form_policy,
                     untrusted: tool_untrusted,
                     defer_after,
                     project_digest,

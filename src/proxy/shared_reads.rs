@@ -58,7 +58,7 @@ pub(super) fn scoped_args(base: &AuditEntry, arguments: &Value, media: &str) -> 
         "decision": base.decision,
         "policy": base.policy,
         "remote": remote_client_label(),
-        "budget":crate::budget::connection(),
+        "budget":crate::budget::connection().as_ref(),
         "agent": call_agent(),
         "session": crate::child::call_session().map(|session| session.to_json()),
         "media": media,

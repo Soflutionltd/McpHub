@@ -19,7 +19,7 @@ use crate::proxy::ProxyServer;
 
 /// A single SSE client session.
 struct SseSession {
-    bindings: crate::budget::Bindings,
+    bindings: Arc<crate::budget::Bindings>,
     tx: mpsc::Sender<String>,
     last_activity: Instant,
     /// Profil client choisi à la connexion (GET /sse?profile=...).
@@ -109,7 +109,7 @@ impl SseManager {
             sessions.insert(
                 session_id.clone(),
                 SseSession {
-                    bindings,
+                    bindings: Arc::new(bindings),
                     tx,
                     last_activity: Instant::now(),
                     profile,

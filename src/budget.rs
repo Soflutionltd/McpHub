@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use time::{OffsetDateTime, UtcOffset};
@@ -17,7 +18,7 @@ pub const DENY: &str = "[non transmis] Budget: ";
 
 #[derive(Default, Clone)]
 pub struct Caller {
-    pub bindings: Bindings,
+    pub bindings: Arc<Bindings>,
     pub remote: Option<String>,
     pub tenant: Option<String>,
 }
@@ -89,7 +90,7 @@ fn nonce() -> Check<String> {
 
 // Only the launcher may bind identities. MCP arguments and clientInfo are not credentials.
 pub type Bindings = BTreeMap<String, String>;
-tokio::task_local! {pub static CONNECTED:Bindings;}
+tokio::task_local! {pub static CONNECTED:Arc<Bindings>;}
 pub const HEADER: &str = "x-mcphub-budget-bindings";
 pub fn launch_bindings(session: Option<&str>) -> Bindings {
     let mut keys = Bindings::new();
@@ -121,7 +122,7 @@ pub fn parse_bindings(raw: Option<&String>) -> Bindings {
         })
         .unwrap_or_default()
 }
-pub fn connection() -> Bindings {
+pub fn connection() -> Arc<Bindings> {
     CONNECTED.try_with(Clone::clone).unwrap_or_default()
 }
 fn binding(key: &str, caller: &Caller) -> Check<String> {
@@ -596,7 +597,7 @@ fn dashboard_at(home: &Path, update: Option<Value>) -> Check<Value> {
         }
         let server = rule.target.as_deref().unwrap_or_default();
         let mut caller = Caller {
-            bindings: launch_bindings(None),
+            bindings: Arc::new(launch_bindings(None)),
             ..Default::default()
         };
         let axis = match rule.scope {
@@ -607,14 +608,16 @@ fn dashboard_at(home: &Path, update: Option<Value>) -> Check<Value> {
             _ => "",
         };
         if !axis.is_empty() {
-            caller.bindings.insert(axis.to_owned(), digest(server));
+            Arc::make_mut(&mut caller.bindings).insert(axis.to_owned(), digest(server));
         }
         let contextual = matches!(rule.period, Period::Conversation);
         if contextual {
             // The owner page has no caller conversation. Validate prices without
             // inventing a balance for that particular connection.
             for axis in ["APPLICATION", "PROJECT", "AGENT", "CONVERSATION"] {
-                caller.bindings.entry(axis.into()).or_default();
+                Arc::make_mut(&mut caller.bindings)
+                    .entry(axis.into())
+                    .or_default();
             }
         }
         if saving {
@@ -751,16 +754,12 @@ mod tests {
             let args =
                 json!({"_mcphub_context":{"client":"example","session":"example","cwd":"example"}});
             assert!(rule.quote("demo", "run", &args, &caller, now).is_err());
-            caller
-                .bindings
-                .insert(axis.to_uppercase(), digest("unrelated"));
+            Arc::make_mut(&mut caller.bindings).insert(axis.to_uppercase(), digest("unrelated"));
             assert!(rule
                 .quote("demo", "run", &args, &caller, now)
                 .unwrap()
                 .is_none());
-            caller
-                .bindings
-                .insert(axis.to_uppercase(), digest("example"));
+            Arc::make_mut(&mut caller.bindings).insert(axis.to_uppercase(), digest("example"));
             assert!(rule
                 .quote("demo", "run", &args, &caller, now)
                 .unwrap()
