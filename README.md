@@ -152,10 +152,12 @@ Linux (amd64, arm64) and Windows (amd64) archives are attached to [every release
 ```bash
 git clone https://github.com/Soflutionltd/McpHub.git
 cd McpHub
-make install      # cargo build --release, install, sign
+make install      # macOS maintainer build, sign, notarize, verify, then install
 ```
 
-`make install` signs with your Developer ID certificate when one is present, so macOS keeps its permissions from one version to the next. Linux and Windows build from source (`cargo build --release`); the macOS sandbox and Keychain features are macOS only.
+On macOS, use the prebuilt release for normal installation. Maintainer builds require Python 3, Xcode tools, the Soflution Developer ID Application identity and an authorized Apple notary account. Set `MCPHUB_NOTARY_PROFILE` to an existing notarytool profile or use a private, local `~/.McpHub/notary.json` containing only `team`, `keyId` and `issuer` identifiers. The Apple tools use the existing key reference under `~/.appstoreconnect/private_keys`. Never commit credentials.
+
+`make build` creates a signed executable in Cargo's `<target-directory>/<macOS-target>/notarized/McpHub`. The build submits only the executable in a ZIP, verifies Apple's acceptance against that archive, then checks the ticket for the executable. `make install`, `make dev` and `install.sh` use the same checks before replacing the installed binary atomically. If the notary service times out, check submission history before retrying. No ad hoc signing fallback. Raw Cargo commands are development builds only and do not submit anything to Apple. Linux and Windows build from source with `cargo build --release`.
 
 </details>
 
@@ -1395,7 +1397,7 @@ Nothing: the daemon keeps running, servers stay warm, and the editor reconnects 
 <details>
 <summary><b>Why does macOS ask for permissions after an update?</b></summary>
 
-macOS remembers permissions per signing identity. `make install` signs with your Developer ID when available; the prebuilt binary is signed by SOFLUTION LTD. Ad-hoc builds get a new identity on every build, so macOS asks again.
+Keep the signing identity stable across upgrades. The official Mac build requires the same Developer ID team and code identifier for each release. Notarization does not grant privacy permissions. macOS can request access separately for different folders, responsible programs and target applications. Check the names in the prompt before allowing access.
 
 </details>
 
