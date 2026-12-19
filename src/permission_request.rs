@@ -201,6 +201,8 @@ pub struct Gate {
 impl Gate {
     /// Prend le tour du serveur, ou rend le temps écoulé depuis la dernière demande.
     fn take_turn(&self, server: &str, now: Instant) -> Result<(), Duration> {
+        // The helper requests the same macOS access in every project. Keep the tenant boundary.
+        let server = crate::child::base_server(server);
         let mut last = self
             .last
             .lock()
@@ -538,6 +540,27 @@ mod tests {
         // Passé 10 minutes, nouvelle demande.
         call("phonesimulator", start + COOLDOWN).await;
         assert_eq!(runs.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn permission_cooldown_is_shared_across_roots_but_not_tenants() {
+        let gate = Gate::default();
+        let now = Instant::now();
+        assert_eq!(gate.take_turn("phonesimulator@alpha#1234", now), Ok(()));
+        assert_eq!(
+            gate.take_turn("phonesimulator@alpha#5678", now),
+            Err(Duration::ZERO)
+        );
+        assert_eq!(
+            gate.take_turn("phonesimulator@alpha", now),
+            Err(Duration::ZERO)
+        );
+        assert_eq!(gate.take_turn("phonesimulator@beta#1234", now), Ok(()));
+        assert_eq!(gate.take_turn("phonesimulator#1234", now), Ok(()));
+        assert_eq!(
+            gate.take_turn("phonesimulator#5678", now + COOLDOWN),
+            Ok(())
+        );
     }
 
     #[tokio::test]
