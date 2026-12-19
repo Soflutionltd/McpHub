@@ -54,18 +54,13 @@ echo ""
 echo "Or, for a client that speaks Streamable HTTP, straight to the daemon:"
 echo ""
 
-AUTH_TOKEN=""
-if [ -f "$HOME/.McpHub/auth-token" ]; then
-    AUTH_TOKEN=$(cat "$HOME/.McpHub/auth-token")
-fi
-
 cat <<EOF
 {
   "mcpServers": {
     "McpHub": {
       "url": "http://127.0.0.1:24680/sse",
       "headers": {
-        "Authorization": "Bearer ${AUTH_TOKEN:-<your-token>}"
+        "Authorization": "Bearer <your-token>"
       }
     }
   }
