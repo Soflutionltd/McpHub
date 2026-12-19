@@ -319,13 +319,18 @@ async fn extract(dir: &Path, archive: &Path) -> Result<PathBuf, String> {
     Ok(binary)
 }
 
-/// Signé par Soflution (Developer ID, équipe TB8CC687M3) : sinon macOS redemanderait l'accès au
-/// Trousseau à chaque version, et un binaire étranger ne passe pas.
+/// Keep the same signing identity and require a valid Apple ticket before replacement.
 #[cfg(target_os = "macos")]
 fn verify_developer_id(binary: &Path) -> Result<(), String> {
-    let requirement = r#"=identifier "com.soflution.mcphub" and anchor apple generic and certificate leaf[subject.OU] = "TB8CC687M3""#;
+    let requirement = r#"=identifier "com.soflution.mcphub" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[subject.OU] = "TB8CC687M3" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and notarized"#;
     let output = std::process::Command::new("/usr/bin/codesign")
-        .args(["--verify", "--strict", "-R", requirement])
+        .args([
+            "--verify",
+            "--strict",
+            "--check-notarization",
+            "-R",
+            requirement,
+        ])
         .arg(binary)
         .output()
         .map_err(|e| format!("codesign unavailable: {}", e))?;
@@ -333,7 +338,7 @@ fn verify_developer_id(binary: &Path) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "the downloaded binary is not signed by Soflution: {}",
+            "could not verify the Soflution signature and Apple notarization: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ))
     }

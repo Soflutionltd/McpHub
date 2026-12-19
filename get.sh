@@ -40,11 +40,12 @@ else
 fi
 
 tar -xzf "$TMP/$ASSET" -C "$TMP"
+if [ "$(uname -s)" = "Darwin" ]; then
+  requirement='=identifier "com.soflution.mcphub" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "TB8CC687M3" and notarized'
+  /usr/bin/codesign --verify --strict --check-notarization -R "$requirement" "$TMP/McpHub"
+fi
 mkdir -p "$INSTALL_DIR"
 install -m 755 "$TMP/McpHub" "$INSTALL_DIR/McpHub"
-if [ "$(uname -s)" = "Darwin" ]; then
-  xattr -d com.apple.quarantine "$INSTALL_DIR/McpHub" 2>/dev/null || true
-fi
 
 echo ""
 echo "McpHub installed: $INSTALL_DIR/McpHub"
