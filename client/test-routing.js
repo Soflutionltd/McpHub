@@ -195,7 +195,7 @@ try {
   assert.ok(linesOf(besideNotice) > 0 && linesOf(besideNotice) < linesOf(inInstructions), besideNotice);
   for (const name of crowd) assert.ok(besideNotice.includes(name), `${name} missing from\n${besideNotice}`);
   const skilledDescription = await callDescription(skilledDesktop.client);
-  assert.match(skilledDescription, /Also serves the user's agent skills [^\n]*\n\nServers connected through McpHub/);
+  assert.match(skilledDescription, /Find playbooks by task with mcphub_search\. [^\n]*\n\nServers connected through McpHub/);
   assert.ok(bytes(skilledDescription) <= routingTextLimit, String(bytes(skilledDescription)));
   assert.ok(linesOf(skilledDescription) > 0 && linesOf(skilledDescription) < linesOf(inDescription), skilledDescription);
 

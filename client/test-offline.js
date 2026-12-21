@@ -31,7 +31,7 @@ const unknownServers = new Map();
 // What an app that does not read the skills on disk is told, word for word what the daemon
 // tells a client connected to it directly (notice in src/agents/skills.rs).
 const skillsNoticeLine =
-  'The user has 3 agent skills (playbooks) this app does not load by itself. List them: mcphub_call server "mcphub", tool "skills_list". Before a task one of them covers, read it: tool "skill_read", arguments {"name":"<skill>"}.';
+  'The user has 3 agent skills (playbooks) this app may need. Find by task with mcphub_search, then mcphub_call server "mcphub", tool "skill_read", arguments {"name":"<skill>"} before use. For the full list use skills_list.';
 
 // The arguments of db/read_row as the schema cache holds them, with what a server writes around
 // them, and those of a tool with nested fields, as the daemon joins them to a refused call.
@@ -568,7 +568,7 @@ try {
   const callDescription =
     'Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the tool\'s signature. For a list result, pass fields and max_rows to keep it small.';
   const skillsToolNote =
-    ' Also serves the user\'s agent skills (playbooks, how-tos) this app does not load: server "mcphub", tool "skills_list" lists them, tool "skill_read" with arguments {"name":"<skill>"} reads one before a task it covers.';
+    ' Find playbooks by task with mcphub_search. Read a match on server "mcphub" with skill_read {"name":"<skill>"}. Use skills_list for the full catalog.';
   const listedTools = (await client.listTools()).tools;
   assert.equal(
     listedTools.find((tool) => tool.name === 'mcphub_call').description,
@@ -576,7 +576,7 @@ try {
   );
   assert.deepEqual(
     listedTools.filter((tool) => /skill/i.test(tool.description)).map((tool) => tool.name),
-    ['mcphub_call']
+    ['mcphub_search', 'mcphub_call']
   );
 
   // A skill read through the hub is cut like any long result, and read on with its handle.
@@ -1334,10 +1334,10 @@ try {
       args: { working_dir: workspace, hints: 'deploy', mode: 'safe', compact: true },
       bypass_cache: true
     });
-    // Nor in a tool description: Claude Code pays for every character of it in each conversation.
+    // Only the generic search description mentions skills in Claude Code.
     assert.deepEqual(
-      (await claudeCode.listTools()).tools.filter((tool) => /skill/i.test(tool.description)),
-      []
+      (await claudeCode.listTools()).tools.filter((tool) => /skill/i.test(tool.description)).map((tool) => tool.name),
+      ['mcphub_search']
     );
     assert.equal(
       (await claudeCode.listTools()).tools.find((tool) => tool.name === 'mcphub_bootstrap').description,
@@ -1515,7 +1515,7 @@ try {
     const versus = savings.versusClaudeCodeDeferredLoading;
     assert.equal(versus.directCatalogBytes, Buffer.byteLength('mcp__db__read_row\n'));
     const hubNames = (await claudeCode.listTools()).tools.map((tool) => `mcp__McpHub__${tool.name}\n`);
-    assert.equal(hubNames.length, 7);
+    assert.equal(hubNames.length, 8);
 
     // A daemon too old to enforce project rules in a script never receives one.
     const runsBefore = runs.length;
@@ -1727,7 +1727,7 @@ try {
     const failure = JSON.parse(text(lateFailure));
     assert.equal(failure.id, 'broken');
     assert.equal(failure.ok, false);
-    assert.equal(failure.status, 'error');
+    assert.equal(failure.status, 'tool_error');
     assert.match(failure.result, /report generation failed/);
   } finally {
     await patient.close();

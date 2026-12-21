@@ -26,6 +26,7 @@ const hubToolNames = [
   'mcphub_search',
   'mcphub_status'
 ];
+const hubToolsWithPlugins = [...hubToolNames, 'mcphub_plugin_read'].sort();
 const clientDirectory = new URL('.', import.meta.url).pathname;
 const token = 'mcphub_test_token';
 
@@ -398,9 +399,9 @@ try {
   const stderrLines = modern.stderr.trim().split('\n');
   assert.equal(new Set(stderrLines).size, stderrLines.length, modern.stderr);
 
-  // The 7 tools still answer, and the hub learns who calls from the request envelope.
+  // The 8 tools still answer, and the hub learns who calls from the request envelope.
   const modernTools = await modern.request('tools/list');
-  assert.deepEqual(modernTools.result.tools.map((tool) => tool.name).sort(), hubToolNames);
+  assert.deepEqual(modernTools.result.tools.map((tool) => tool.name).sort(), hubToolsWithPlugins);
   const status = await modern.request('tools/call', { name: 'mcphub_status', arguments: { all: true } });
   assert.equal(status.result.isError, undefined);
   assert.equal(JSON.parse(status.result.content[0].text).settings.mode, 'discover');
@@ -459,7 +460,7 @@ try {
   );
 
   // -------------------------------------------------------------------------
-  // Setting on, a client of revision 2025-11-25: initialize, the 7 tools, and the skills too.
+  // Setting on, a client of revision 2025-11-25: initialize, the 8 tools, and the skills too.
   // -------------------------------------------------------------------------
   const legacy = open(RawConnection, clientEnv(agents));
   const initialized = await legacy.request('initialize', {
@@ -474,7 +475,7 @@ try {
   });
   legacy.send({ jsonrpc: '2.0', method: 'notifications/initialized' });
   const legacyTools = await legacy.request('tools/list');
-  assert.deepEqual(legacyTools.result.tools.map((tool) => tool.name).sort(), hubToolNames);
+  assert.deepEqual(legacyTools.result.tools.map((tool) => tool.name).sort(), hubToolsWithPlugins);
   const legacySavings = await legacy.request('tools/call', { name: 'mcphub_savings', arguments: {} });
   assert.equal(JSON.parse(legacySavings.result.content[0].text).client, 'older-client');
   const legacyListed = await legacy.request('skills/list', {});
@@ -534,7 +535,7 @@ try {
     const verifiedFile = await sdkSkills.read(listing.skills[0], 'references/REVIEW.md');
     assert.equal(verifiedFile.text, editedReviewMd);
     const { tools } = await sdkClient.listTools();
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), hubToolNames);
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), hubToolsWithPlugins);
     const sdkSavings = await sdkClient.callTool({ name: 'mcphub_savings', arguments: {} });
     assert.equal(JSON.parse(sdkSavings.content[0].text).client, 'sdk-host');
   } finally {
@@ -573,7 +574,7 @@ try {
       -32601
     );
     const offTools = await off.request('tools/list');
-    assert.deepEqual(offTools.result.tools.map((tool) => tool.name).sort(), hubToolNames);
+    assert.deepEqual(offTools.result.tools.map((tool) => tool.name).sort(), hubToolsWithPlugins);
     const offStatus = await off.request('tools/call', { name: 'mcphub_status', arguments: {} });
     assert.equal(offStatus.result.isError, undefined);
     assert.equal(off.stderr, '');
@@ -890,12 +891,14 @@ try {
   // that does not read them on disk. A connected tool gets tools/list byte for byte as without
   // any skill.
   // -------------------------------------------------------------------------
+  // Keep the plugin reader present on both sides of the wire comparison.
+  await mkdir(join(sandbox, 'agents-none', 'plugins'), { recursive: true });
   const announced = join(sandbox, 'agents-announced');
   await writeSkill(announced, 'skills', 'deploy', { 'SKILL.md': skillMarkdown('deploy', 'Ships the site.') });
   await writeSkill(announced, 'plugins/demo/skills', 'demo', { 'SKILL.md': skillMarkdown('demo', 'A demo.') });
   await writeFile(join(announced, '.manifest.json'), JSON.stringify({ tools: ['claude', 'cursor'] }));
   const note =
-    ' Also serves the user\'s agent skills (playbooks, how-tos) this app does not load: server "mcphub", tool "skills_list" lists them, tool "skill_read" with arguments {"name":"<skill>"} reads one before a task it covers.';
+    ' Find playbooks by task with mcphub_search. Read a match on server "mcphub" with skill_read {"name":"<skill>"}. Use skills_list for the full catalog.';
   // The raw line of the tools/list answer, as the app receives it.
   async function toolsOnTheWire(agentsDirectory, appName, modern, extra) {
     const connection = open(modern ? ModernConnection : RawConnection, clientEnv(agentsDirectory, extra));
@@ -916,7 +919,10 @@ try {
   for (const extra of [{}, { MCPHUB_SERVE_SKILLS: '0' }]) {
     for (const modern of [false, true]) {
       const plain = await toolsOnTheWire(join(sandbox, 'agents-none'), 'claude-ai', modern, extra);
-      assert.doesNotMatch(plain, /skill/i);
+      assert.doesNotMatch(
+        plain.replace('Search connected tools and skills', '').replace('Exact plugin:skill or plugin:agent:name', ''),
+        /skill/i
+      );
       for (const appName of ['claude-code', 'cursor', 'cursor-vscode']) {
         assert.equal(await toolsOnTheWire(announced, appName, modern, extra), plain, appName);
       }

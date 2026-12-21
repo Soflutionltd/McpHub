@@ -1984,9 +1984,7 @@ impl ServerHandler for NativeClientServer {
             Some(client_name.as_str())
         };
         let mut tools = self.ctx.base_tools.clone();
-        if self.ctx.agents_directory.join("plugins").is_dir() {
-            tools.push(plugin_read_tool());
-        }
+        tools.extend(plugin_reader(&self.ctx.agents_directory));
         announce_skills_in_tools(&mut tools, &self.ctx.agents_directory, name_opt);
         for tool in &mut tools {
             if tool.name == ROUTING_TOOL_NAME {
@@ -2064,6 +2062,13 @@ impl ServerHandler for NativeClientServer {
 }
 
 const PLUGIN_READ: &str = "mcphub_plugin_read";
+
+pub(super) fn plugin_reader(agents_directory: &Path) -> Option<Tool> {
+    agents_directory
+        .join("plugins")
+        .is_dir()
+        .then(plugin_read_tool)
+}
 
 fn plugin_read_tool() -> Tool {
     let mut schema = merge_schema_props(
@@ -2265,7 +2270,10 @@ pub fn build_base_tools(hub_config_path: &Path, home_dir: &Path) -> Vec<Tool> {
 }
 
 /// Measures the exposed McpHub catalog size for `mcphub_savings` and daily stats stamping.
-pub fn measure_hub_catalog(tools: &[Tool], routing_entries: &[RoutingServer]) -> HubCatalogSize {
+pub fn measure_hub_catalog<'a>(
+    tools: impl IntoIterator<Item = &'a Tool>,
+    routing_entries: &[RoutingServer],
+) -> HubCatalogSize {
     let mut full_bytes = 0u64;
     let mut name_bytes = 0u64;
     let mut call_desc = "";
