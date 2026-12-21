@@ -831,8 +831,7 @@ impl NativeClientServer {
         filtered
     }
 
-    /// Answers the client-local virtual tools (`mcphub/read_result`, `mcphub/search_result`,
-    /// `mcphub/call_result`). Their handles live in this client process, so they must never be
+    /// Answers client-local result tools. Their handles live in this process and must never be
     /// forwarded to the daemon. Returns `None` for any other tool.
     async fn call_local_hub_tool(
         &self,
@@ -853,6 +852,9 @@ impl NativeClientServer {
                 .owner_allows(srv, working_dir, cwd)
         };
         match tool {
+            "focus_result" | "diff_result" => {
+                Some(self.ctx.results.view(tool, inner_args, owner_allows).await)
+            }
             "read_result" | "search_result" if inner_args.contains_key("process") => {
                 Some(self.ctx.results.process(inner_args, owner_allows).await)
             }
@@ -2721,6 +2723,42 @@ mod tests {
             call_status(&json!({"isError":true,"_mcphub":{"status":"unknown_outcome"}})),
             "unknown_outcome"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_can_focus_and_compare_without_replacing_the_memory_result() {
+        let ctx = test_context(false);
+        let text = "first\nphone search\nphone search\n";
+        let old = ctx.results.store(text.into(), "MemoryPilot".into());
+        let next = ctx
+            .results
+            .store("first\nphone search\nlast\n".into(), "MemoryPilot".into());
+        let server = NativeClientServer::new(ctx);
+        let request = json!({"calls":[
+            {"id":"focus","tool":"mcphub/focus_result","arguments":{"handles":[old,next],"query":"phone"}},
+            {"id":"change","server":"mcphub","tool":"diff_result","arguments":{"before":old,"after":next}},
+            {"id":"full","tool":"mcphub/read_result","arguments":{"handle":old}}
+        ]});
+        let response = server
+            .handle_batch(request.as_object().unwrap().clone())
+            .await;
+        let batch: Value = serde_json::from_str(&extract_text(&response)).unwrap();
+        let entry = |id: &str| {
+            let item = batch["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap();
+            assert_eq!(item["ok"], true, "{item}");
+            item["result"].as_str().unwrap()
+        };
+        let focus: Value = serde_json::from_str(entry("focus")).unwrap();
+        assert_eq!(focus["passages"][0]["occurrences"], 3);
+        let change: Value = serde_json::from_str(entry("change")).unwrap();
+        assert_eq!(change["added"][0]["text"], "last\n");
+        assert_eq!(change["removed"][0]["text"], "phone search\n");
+        assert!(entry("full").starts_with(text));
     }
 
     #[tokio::test]
