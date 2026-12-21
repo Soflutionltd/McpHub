@@ -835,15 +835,11 @@ impl NativeClientServer {
     /// forwarded to the daemon. Returns `None` for any other tool.
     async fn call_local_hub_tool(
         &self,
-        server: &str,
         tool: &str,
         inner_args: &Map<String, Value>,
         working_dir: Option<&str>,
         cwd: &str,
     ) -> Option<Value> {
-        if server != HUB_LOCAL_SERVER {
-            return None;
-        }
         let owner_allows = |srv: &str| {
             self.ctx
                 .projects
@@ -912,11 +908,13 @@ impl NativeClientServer {
             Err(err) => return error_value(&err, "error"),
         };
 
-        if let Some(local) = self
-            .call_local_hub_tool(&child_server, &tool, &inner_args, working_dir, &cwd)
-            .await
-        {
-            return local;
+        // Ordinary child calls should never construct a local processing future.
+        if child_server == HUB_LOCAL_SERVER {
+            if let Some(local) =
+                Box::pin(self.call_local_hub_tool(&tool, &inner_args, working_dir, &cwd)).await
+            {
+                return local;
+            }
         }
 
         let mut inner_args = inner_args;
@@ -1083,17 +1081,17 @@ impl NativeClientServer {
                                 });
                             }
                         };
-                    if let Some(local) = server_for_task
-                        .call_local_hub_tool(
-                            &child_server,
+                    if child_server == HUB_LOCAL_SERVER {
+                        if let Some(local) = Box::pin(server_for_task.call_local_hub_tool(
                             &child_tool,
                             &child_args,
                             wdir.as_deref(),
                             &cwd_clone,
-                        )
+                        ))
                         .await
-                    {
-                        return local_batch_entry(id_for_task, &local);
+                        {
+                            return local_batch_entry(id_for_task, &local);
+                        }
                     }
                     let mut child_args = child_args;
                     let policy_check = {
