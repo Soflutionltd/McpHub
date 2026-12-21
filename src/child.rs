@@ -1730,6 +1730,28 @@ impl ChildManager {
             .cloned())
     }
 
+    /// Preloading can hide the state flags behind a keep-alive reason.
+    /// Inspect the actual pool, including session subscriptions before the
+    /// first request, without starting a new process or sharing a response.
+    pub(crate) async fn allows_script_reads(&self, name: &str, live: &ToolDef) -> bool {
+        let Ok(resolved) = self.tool_server(name).await else {
+            return false;
+        };
+        let Some(pool) = self.pool(&resolved).await else {
+            return false;
+        };
+        pool.idle_timeout.is_none()
+            && !pool.revoked.load(Ordering::SeqCst)
+            && !self.pending().contains_key(&resolved)
+            && !pool.holds_state()
+            && !pool.has_sessions()
+            && !pool
+                .procs
+                .iter()
+                .any(|proc| proc.session_events.load(Ordering::SeqCst))
+            && pool.tools().get(&live.name) == Some(live)
+    }
+
     // Bind this private read to a local stdio process, never an HTTP endpoint, alias or
     // tenant override. Reject stale generations and bypass caches, jobs and response logging.
     pub async fn check_vault_pin(&self, expected: &str) -> Result<(), VaultUnavailable> {

@@ -30,6 +30,7 @@ struct AuthorizedTool {
     live: ToolDef,
     project_digest: Option<[u8; 32]>,
 }
+mod script;
 mod shared_reads;
 use execution::{Presentation, ToolReply};
 
@@ -919,6 +920,9 @@ impl ProxyServer {
             }
         };
         let decision = permissions.decide_with(server, tool, tool_def.declared_destructive());
+        if matches!(decision.action, Action::Confirm) {
+            script::barrier().await;
+        }
         let target = GateTarget {
             mode,
             server,
@@ -3051,29 +3055,20 @@ impl ProxyServer {
             );
         }
         let started = Instant::now();
-        let run_state = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let mut running = script::Calls::new(deadline, timeout_secs);
         let mut calls = 0usize;
         let mut outcome: Result<serde_json::Value, String> =
             Err("le programme s'est arrete sans resultat".into());
         let mut logs = serde_json::Value::Array(vec![]);
         loop {
-            let line = match tokio::time::timeout_at(
-                deadline,
-                crate::codemode::read_line_limited(&mut lines, crate::codemode::MAX_LINE),
-            )
-            .await
-            {
-                Err(_) => {
-                    outcome = Err(format!("temps depasse ({} s)", timeout_secs));
+            let line = match running.next_line(&mut lines, &mut child.stdin).await {
+                Ok(Some(line)) => line,
+                Ok(None) => break,
+                Err(reason) => {
+                    outcome = Err(reason);
                     break;
                 }
-                Ok(Ok(Some(l))) => l,
-                Ok(Err(e)) => {
-                    outcome = Err(format!("sortie du code refusee : {}", e));
-                    break;
-                }
-                Ok(Ok(None)) => break,
             };
             if tokio::time::Instant::now() >= deadline {
                 outcome = Err(format!("temps depasse ({} s)", timeout_secs));
@@ -3084,6 +3079,14 @@ impl ProxyServer {
             };
             let kind = msg.get("t").and_then(|v| v.as_str()).unwrap_or("");
             let req_id = msg.get("id").cloned().unwrap_or(serde_json::Value::Null);
+            // Searches see earlier calls. A terminal frame means the worker
+            // has already settled (e.g. Promise.race) and won't read replies.
+            if kind == "search" {
+                if let Err(reason) = running.drain(&mut child.stdin).await {
+                    outcome = Err(reason);
+                    break;
+                }
+            }
             let reply = match kind {
                 "call" => {
                     calls += 1;
@@ -3122,48 +3125,8 @@ impl ProxyServer {
                             "tool": msg.get("tool").cloned().unwrap_or_default(),
                             "arguments": msg.get("args").cloned().unwrap_or(serde_json::json!({})),
                         });
-                        // Le délai couvre aussi les appels : un outil lent ne prolonge pas
-                        // l'exécution au-delà de timeout_secs.
-                        let Ok(resp) = tokio::time::timeout_at(
-                            deadline,
-                            CODE_RUN.scope(
-                                run_state.clone(),
-                                Box::pin(self.handle_execute(None, call_args)),
-                            ),
-                        )
-                        .await
-                        else {
-                            outcome = Err(format!(
-                                "temps depasse ({} s) pendant l'appel {}/{} : son issue est inconnue, ne pas le relancer sans verifier",
-                                timeout_secs,
-                                msg.get("server").and_then(|v| v.as_str()).unwrap_or("?"),
-                                msg.get("tool").and_then(|v| v.as_str()).unwrap_or("?"),
-                            ));
-                            break;
-                        };
-                        match (resp.result, resp.error) {
-                            (_, Some(err)) => {
-                                serde_json::json!({"id": req_id, "ok": false, "error": err.message})
-                            }
-                            (Some(res), None) => {
-                                if res
-                                    .get("_mcphub")
-                                    .and_then(|m| m.get("status"))
-                                    .and_then(|s| s.as_str())
-                                    == Some("confirmation_required")
-                                {
-                                    serde_json::json!({"id": req_id, "ok": false, "error": "confirmation par jeton impossible dans le code : appeler cet outil directement avec mcphub_call"})
-                                } else if res.get("isError").and_then(|v| v.as_bool()) == Some(true)
-                                {
-                                    serde_json::json!({"id": req_id, "ok": false, "error": crate::codemode::simplify_result(&res)})
-                                } else {
-                                    serde_json::json!({"id": req_id, "ok": true, "result": crate::codemode::simplify_result(&res)})
-                                }
-                            }
-                            (None, None) => {
-                                serde_json::json!({"id": req_id, "ok": true, "result": null})
-                            }
-                        }
+                        running.push(self, req_id, call_args);
+                        continue;
                     }
                 }
                 "search" => {
@@ -3238,26 +3201,12 @@ impl ProxyServer {
                 }
                 _ => continue,
             };
-            let line = reply.to_string() + "\n";
-            // Sous la même échéance que le reste : un programme qui ne lit plus son entrée ne
-            // bloque pas mcphub_run pour toujours (il est arrêté juste après la boucle).
-            match tokio::time::timeout_at(deadline, async {
-                child.stdin.write_all(line.as_bytes()).await?;
-                child.stdin.flush().await
-            })
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => break,
-                Err(_) => {
-                    outcome = Err(format!(
-                        "temps depasse ({} s) : le programme ne lit plus les reponses",
-                        timeout_secs
-                    ));
-                    break;
-                }
+            if let Err(reason) = running.send(&mut child.stdin, reply).await {
+                outcome = Err(reason);
+                break;
             }
         }
+        drop(running);
         child.kill().await;
         let stderr_text = stderr_task.await.unwrap_or_default();
         let elapsed = started.elapsed().as_millis() as u64;
@@ -5179,15 +5128,16 @@ impl ProxyServer {
         } else {
             crate::forms::templates(&server, &tool)
         };
-        let (cache_ttl, opted_in, mutating, media_profile, defer_after) = {
+        let interactive = form_policy.is_some()
+            || server.eq_ignore_ascii_case("rocketwright")
+            || server.eq_ignore_ascii_case("localvault");
+        let in_script = script::in_script();
+        let (cache_ttl, opted_in, mutating, media_profile, defer_after, script_read) = {
             let config = self.config.lock().await;
             let settings = &config.response_cache;
             self.response_cache.set_ttl_secs(settings.ttl_secs);
             (
-                if form_policy.is_some()
-                    || server.eq_ignore_ascii_case("rocketwright")
-                    || server.eq_ignore_ascii_case("localvault")
-                {
+                if interactive {
                     None
                 } else {
                     settings.cache_ttl(&server, &tool, read_only_hint)
@@ -5196,6 +5146,7 @@ impl ProxyServer {
                 !settings.is_read(&server, &tool, read_only_hint),
                 config.media_profile.as_str(),
                 config.defer_after_secs,
+                in_script && !interactive && !controls_computer(&server, &config.controls_computer),
             )
         };
         // The user-approved mailbox response must never be cached, coalesced or retained as a deferred result.
@@ -5204,6 +5155,23 @@ impl ProxyServer {
         } else {
             (cache_ttl, defer_after)
         };
+        // A catalog entry alone cannot authorize overlapping script calls.
+        // Confirm live permissions, the tool declaration and the instance state.
+        if script_read
+            && gate_decision == "allow"
+            && confirmation_token.is_none()
+            && !mutating
+            && !private_login
+            && shared_reads::safe_read(&tool, &live)
+            && self
+                .child_manager
+                .allows_script_reads(&process_key, &live)
+                .await
+        {
+            script::admit_read().await;
+        } else if in_script {
+            script::barrier().await;
+        }
         let scoped_args = cache_ttl.map(|_| {
             let mut scoped = shared_reads::scoped_args(&audit_base, &arguments, media_profile);
             scoped["project"] = serde_json::json!(project_digest);
