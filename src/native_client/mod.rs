@@ -179,7 +179,8 @@ async fn run_async() -> Result<(), String> {
     );
 
     let base_tools = build_base_tools(&hub_config_path, &home_dir);
-    let hub_catalog = measure_hub_catalog(&base_tools, &routing_entries);
+    let plugin = server::plugin_reader(&agents_directory);
+    let hub_catalog = measure_hub_catalog(base_tools.iter().chain(plugin.iter()), &routing_entries);
     usage_tracker.set_hub_catalog(hub_catalog);
 
     let target = DaemonTarget {

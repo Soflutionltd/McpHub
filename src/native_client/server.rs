@@ -831,20 +831,15 @@ impl NativeClientServer {
         filtered
     }
 
-    /// Answers the client-local virtual tools (`mcphub/read_result`, `mcphub/search_result`,
-    /// `mcphub/call_result`). Their handles live in this client process, so they must never be
+    /// Answers client-local result tools. Their handles live in this process and must never be
     /// forwarded to the daemon. Returns `None` for any other tool.
     async fn call_local_hub_tool(
         &self,
-        server: &str,
         tool: &str,
         inner_args: &Map<String, Value>,
         working_dir: Option<&str>,
         cwd: &str,
     ) -> Option<Value> {
-        if server != HUB_LOCAL_SERVER {
-            return None;
-        }
         let owner_allows = |srv: &str| {
             self.ctx
                 .projects
@@ -853,6 +848,9 @@ impl NativeClientServer {
                 .owner_allows(srv, working_dir, cwd)
         };
         match tool {
+            "focus_result" | "diff_result" => {
+                Some(self.ctx.results.view(tool, inner_args, owner_allows).await)
+            }
             "read_result" | "search_result" if inner_args.contains_key("process") => {
                 Some(self.ctx.results.process(inner_args, owner_allows).await)
             }
@@ -910,11 +908,13 @@ impl NativeClientServer {
             Err(err) => return error_value(&err, "error"),
         };
 
-        if let Some(local) = self
-            .call_local_hub_tool(&child_server, &tool, &inner_args, working_dir, &cwd)
-            .await
-        {
-            return local;
+        // Ordinary child calls should never construct a local processing future.
+        if child_server == HUB_LOCAL_SERVER {
+            if let Some(local) =
+                Box::pin(self.call_local_hub_tool(&tool, &inner_args, working_dir, &cwd)).await
+            {
+                return local;
+            }
         }
 
         let mut inner_args = inner_args;
@@ -1081,17 +1081,17 @@ impl NativeClientServer {
                                 });
                             }
                         };
-                    if let Some(local) = server_for_task
-                        .call_local_hub_tool(
-                            &child_server,
+                    if child_server == HUB_LOCAL_SERVER {
+                        if let Some(local) = Box::pin(server_for_task.call_local_hub_tool(
                             &child_tool,
                             &child_args,
                             wdir.as_deref(),
                             &cwd_clone,
-                        )
+                        ))
                         .await
-                    {
-                        return local_batch_entry(id_for_task, &local);
+                        {
+                            return local_batch_entry(id_for_task, &local);
+                        }
                     }
                     let mut child_args = child_args;
                     let policy_check = {
@@ -1984,9 +1984,7 @@ impl ServerHandler for NativeClientServer {
             Some(client_name.as_str())
         };
         let mut tools = self.ctx.base_tools.clone();
-        if self.ctx.agents_directory.join("plugins").is_dir() {
-            tools.push(plugin_read_tool());
-        }
+        tools.extend(plugin_reader(&self.ctx.agents_directory));
         announce_skills_in_tools(&mut tools, &self.ctx.agents_directory, name_opt);
         for tool in &mut tools {
             if tool.name == ROUTING_TOOL_NAME {
@@ -2064,6 +2062,13 @@ impl ServerHandler for NativeClientServer {
 }
 
 const PLUGIN_READ: &str = "mcphub_plugin_read";
+
+pub(super) fn plugin_reader(agents_directory: &Path) -> Option<Tool> {
+    agents_directory
+        .join("plugins")
+        .is_dir()
+        .then(plugin_read_tool)
+}
 
 fn plugin_read_tool() -> Tool {
     let mut schema = merge_schema_props(
@@ -2265,7 +2270,10 @@ pub fn build_base_tools(hub_config_path: &Path, home_dir: &Path) -> Vec<Tool> {
 }
 
 /// Measures the exposed McpHub catalog size for `mcphub_savings` and daily stats stamping.
-pub fn measure_hub_catalog(tools: &[Tool], routing_entries: &[RoutingServer]) -> HubCatalogSize {
+pub fn measure_hub_catalog<'a>(
+    tools: impl IntoIterator<Item = &'a Tool>,
+    routing_entries: &[RoutingServer],
+) -> HubCatalogSize {
     let mut full_bytes = 0u64;
     let mut name_bytes = 0u64;
     let mut call_desc = "";
@@ -2713,6 +2721,42 @@ mod tests {
             call_status(&json!({"isError":true,"_mcphub":{"status":"unknown_outcome"}})),
             "unknown_outcome"
         );
+    }
+
+    #[tokio::test]
+    async fn batch_can_focus_and_compare_without_replacing_the_memory_result() {
+        let ctx = test_context(false);
+        let text = "first\nphone search\nphone search\n";
+        let old = ctx.results.store(text.into(), "MemoryPilot".into());
+        let next = ctx
+            .results
+            .store("first\nphone search\nlast\n".into(), "MemoryPilot".into());
+        let server = NativeClientServer::new(ctx);
+        let request = json!({"calls":[
+            {"id":"focus","tool":"mcphub/focus_result","arguments":{"handles":[old,next],"query":"phone"}},
+            {"id":"change","server":"mcphub","tool":"diff_result","arguments":{"before":old,"after":next}},
+            {"id":"full","tool":"mcphub/read_result","arguments":{"handle":old}}
+        ]});
+        let response = server
+            .handle_batch(request.as_object().unwrap().clone())
+            .await;
+        let batch: Value = serde_json::from_str(&extract_text(&response)).unwrap();
+        let entry = |id: &str| {
+            let item = batch["results"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == id)
+                .unwrap();
+            assert_eq!(item["ok"], true, "{item}");
+            item["result"].as_str().unwrap()
+        };
+        let focus: Value = serde_json::from_str(entry("focus")).unwrap();
+        assert_eq!(focus["passages"][0]["occurrences"], 3);
+        let change: Value = serde_json::from_str(entry("change")).unwrap();
+        assert_eq!(change["added"][0]["text"], "last\n");
+        assert_eq!(change["removed"][0]["text"], "phone search\n");
+        assert!(entry("full").starts_with(text));
     }
 
     #[tokio::test]

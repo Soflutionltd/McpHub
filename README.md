@@ -316,6 +316,12 @@ Treat all handles as opaque, private references. Use the exact returned handle, 
 
 `read_result` and `search_result` accept `{"handle":"<returned handle>","process":{"filter":{"field":"status","op":"eq","value":"failed"},"group_by":"region","aggregate":{"op":"count"}}}` as their inner arguments. Processing runs locally on a complete stored JSON array of flat objects (also accepted under one key). It never reruns the upstream call. Use `sort` with `field` and `order` (`asc` or `desc`), and `limit` from 1 to 100. Aggregates are `count`, `sum`, `min`, `max` and `avg`; all except `count` require an integer `field`. Partial inputs, ambiguous keys and unsupported numbers are rejected. Up to 10,000 input rows, 64 columns, 200,000 cells and 1,000 groups. The client keeps at most 16 cut results for 15 minutes.
 
+Two optional client-local views work on the stored text of cut results. Call them through `mcphub_call` or `mcphub_batch` with server `mcphub`. They check access to every handle, never repeat the original tool call and leave `read_result` and `search_result` available.
+
+- `focus_result` takes `{"handles":["<first handle>","<second handle>"],"query":"release date","max_chars":3000}`. It ranks lines by distinct case-insensitive terms. Identical lines share an occurrence count and the first matching location. Results report the number of unique lines left out. A query can span 1 to 16 distinct words and up to 256 characters across 1 to 8 distinct handles.
+- `diff_result` takes `{"before":"<older handle>","after":"<newer handle>"}` from the same server. It compares exact lines including line endings, counts repeated lines and distinguishes a pure reorder from identical text. Check the added and removed counts against the displayed arrays.
+- Both accept an optional `max_chars` of 1,000 to 60,000 UTF-16 units. Focus defaults to 2,000 plus 1,000 per distinct term, up to 10,000. Diff defaults to 8,000. Combined input is limited to 4 MiB and 50,000 lines. A partial excerpt includes a handle and offset for reading on. These views cannot reconstruct content already filtered upstream.
+
 #### Memory server for `mcphub_bootstrap`
 
 `mcphub_bootstrap` asks one server for the context of the folder. Which one is the `memory` entry under `settings` in `~/.McpHub/config.json`, read again at each bootstrap:

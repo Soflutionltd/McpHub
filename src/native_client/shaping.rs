@@ -12,6 +12,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 mod process;
+mod views;
 
 use super::ordered_json::{encode_toon, has_unsafe_json_number, OrderedValue};
 use super::utf16::{

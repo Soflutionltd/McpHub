@@ -240,8 +240,10 @@ impl ProxyServer {
                     return ToolReply::Complete(joined_result(pending.await, &server, &tool));
                 };
                 let reply = crate::jobs::running_value(&handle, &server, &tool, defer_after);
+                let script_permit = super::script::deferred_permit();
                 tokio::spawn(async move {
                     crate::jobs::finish(&handle, joined_result(pending.await, &server, &tool));
+                    drop(script_permit);
                 });
                 base.status = "deferred";
                 base.duration_ms = Some(started.elapsed().as_millis() as u64);

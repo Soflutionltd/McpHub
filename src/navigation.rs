@@ -1,5 +1,6 @@
 //! Coordination only. The browser remains the authority for tab ownership and visibility.
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ struct Entry {
     project: Option<String>,
     origin: Option<String>,
     challenge: bool,
+    prefill_ready: bool,
     uncertain: bool,
     unavailable: bool,
     process: Option<String>,
@@ -36,6 +38,7 @@ impl Entry {
             project: crate::call_trace::current().map(|t| t.session),
             origin: None,
             challenge: false,
+            prefill_ready: false,
             uncertain: false,
             unavailable: false,
             process: None,
@@ -67,6 +70,36 @@ fn tab_id(v: &Value) -> Option<&str> {
             && s.strip_prefix('t')
                 .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()))
     })
+}
+// Only the dedicated browser tool can prefill. Never infer safe fields from
+// page text or allow an action batch through a human handoff.
+fn prefill_matches(entry: &Entry, args: &Value) -> bool {
+    let Some(origin) = args["origin"].as_str() else {
+        return false;
+    };
+    entry.prefill_ready
+        && origin.starts_with("https://")
+        && entry.origin.as_deref() == Some(&format!("{:x}", Sha256::digest(origin)))
+        && args.as_object().is_some_and(|obj| obj.len() == 3)
+        && args["fields"].as_array().is_some_and(|fields| {
+            (1..=32).contains(&fields.len())
+                && fields.iter().all(|field| {
+                    field.as_object().is_some_and(|obj| obj.len() == 2)
+                        && field["ref"]
+                            .as_str()
+                            .and_then(|id| id.strip_prefix('e'))
+                            .is_some_and(|id| {
+                                !id.is_empty()
+                                    && id.len() <= 9
+                                    && id.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        && field["value"].as_str().is_some_and(|value| {
+                            !value.trim().is_empty()
+                                && value.len() <= 1024
+                                && !value.chars().any(char::is_control)
+                        })
+                })
+        })
 }
 fn write(tool: &str) -> bool {
     !matches!(
@@ -103,6 +136,9 @@ impl Journal {
         generation: u64,
     ) -> Result<Ticket, &'static str> {
         let tab = tab_id(&args["tab"]).map(str::to_owned);
+        if tool == "fl_prefill" && tab.is_none() {
+            return Err(VERIFY);
+        }
         let ephemeral = tool == "fl_open" && args["close"] == true;
         let has_actions = args.get("actions").is_some() || args.get("extract").is_some();
         let implicit = tool == "fl_open" && tab.is_none() && (!ephemeral || has_actions);
@@ -203,7 +239,11 @@ impl Journal {
             }
             entry.uncertain |= !entry.delivered.load(Ordering::Acquire);
             if write(tool) {
-                if entry.challenge {
+                if tool == "fl_prefill" {
+                    if !prefill_matches(entry, args) {
+                        return Err(VERIFY);
+                    }
+                } else if entry.challenge {
                     return Err(WAIT);
                 }
                 if entry.unavailable {
@@ -213,6 +253,7 @@ impl Journal {
                     return Err(VERIFY);
                 }
             }
+            entry.prefill_ready = false;
             entry.busy = true;
             entry.delivered = delivered.clone();
         }
@@ -354,6 +395,18 @@ impl Ticket {
                 _ => "none",
             };
             match signal["kind"].as_str() {
+                Some("captcha")
+                    if !failed
+                        && tool == "fl_snapshot"
+                        && origin.is_some()
+                        && process.is_some() =>
+                {
+                    entry.challenge = true;
+                    entry.project = self.project.clone();
+                    entry.generation = self.generation;
+                    entry.uncertain = moved || restarted;
+                    entry.prefill_ready = !entry.uncertain;
+                }
                 Some("captcha" | "3ds") => entry.challenge = true,
                 Some("clear" | "code")
                     if !failed
@@ -394,7 +447,9 @@ impl Ticket {
             && entry.generation == self.generation;
         if entry.challenge || entry.uncertain || entry.generation != self.generation {
             if let Ok(value) = outcome {
-                let note = if entry.challenge {
+                let note = if entry.prefill_ready {
+                    "This tab is waiting for a person. Only fl_prefill for ordinary contact fields is available. Leave the CAPTCHA and submission to the user."
+                } else if entry.challenge {
                     WAIT
                 } else if entry.unavailable {
                     LOST
@@ -588,6 +643,52 @@ mod tests {
         );
     }
 
+    #[test]
+    fn prefill_is_single_use_bound_to_a_fresh_captcha_and_origin() {
+        let journal = Journal::default();
+        let origin = "https://example.test";
+        let args = json!({"tab":"t4","origin":origin,"fields":[{"ref":"e8","value":"Example"}]});
+        let prefill = |args: &Value| journal.start("a".into(), "a".into(), "fl_prefill", args, 1);
+        let read = |kind| {
+            let mut reply = signal(kind, 'a').unwrap();
+            reply["_meta"][META]["origin"] = json!(format!("{:x}", Sha256::digest(origin)));
+            start(&journal, "a", "fl_snapshot", 1)
+                .unwrap()
+                .finish("fl_snapshot", &mut Ok(reply));
+        };
+        assert!(prefill(&args).is_err());
+        for kind in ["clear", "3ds", "unknown", "code"] {
+            read(kind);
+            assert!(prefill(&args).is_err());
+        }
+        read("captcha");
+        assert_eq!(start(&journal, "a", "fl_act", 1).err(), Some(WAIT));
+        for extra in [
+            json!({"origin":"https://other.test"}),
+            json!({"actions":[]}),
+            json!({"fields":[{"ref":"e1","value":"text","do":"click"}]}),
+            json!({"fields":[{"ref":"f2:e1","value":"text"}]}),
+            json!({"fields":[{"ref":"e1","value":"text\n"}]}),
+        ] {
+            let mut invalid = args.clone();
+            invalid
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(prefill(&invalid).is_err());
+        }
+        prefill(&args)
+            .unwrap()
+            .finish("fl_prefill", &mut Ok(json!({})));
+        assert!(prefill(&args).is_err());
+        assert_eq!(start(&journal, "a", "fl_act", 1).err(), Some(WAIT));
+        read("captcha");
+        read("3ds");
+        assert!(prefill(&args).is_err());
+        read("captcha");
+        read("unknown");
+        assert!(prefill(&args).is_err());
+    }
     #[test]
     fn lost_snapshot_and_anonymous_write_require_a_delivered_read() {
         let j = Journal::default();

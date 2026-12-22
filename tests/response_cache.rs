@@ -47,27 +47,33 @@ struct Hub {
 
 impl Hub {
     fn start(tag: &str, response_cache: Value) -> Self {
+        Self::configured(tag, |root| {
+            let script = root.join("fake-server.sh");
+            std::fs::write(&script, FAKE_SERVER).unwrap();
+            json!({
+                "servers": {
+                    "docs": {
+                        "command": "/bin/sh",
+                        "args": [script.to_string_lossy()],
+                        "env": {
+                            "PATH": "/usr/bin:/bin",
+                            "COUNT_FILE": root.join("count").to_string_lossy()
+                        },
+                        "sandbox": false
+                    }
+                },
+                "settings": { "preload": "none", "responseCache": response_cache }
+            })
+        })
+    }
+
+    fn configured(tag: &str, config: impl FnOnce(&std::path::Path) -> Value) -> Self {
         let root =
             std::env::temp_dir().join(format!("response-cache-{}-{}", tag, std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let hub = root.join("hub");
         std::fs::create_dir_all(&hub).unwrap();
-        let script = root.join("fake-server.sh");
-        std::fs::write(&script, FAKE_SERVER).unwrap();
-        let config = json!({
-            "servers": {
-                "docs": {
-                    "command": "/bin/sh",
-                    "args": [script.to_string_lossy()],
-                    "env": {
-                        "PATH": "/usr/bin:/bin",
-                        "COUNT_FILE": root.join("count").to_string_lossy()
-                    },
-                    "sandbox": false
-                }
-            },
-            "settings": { "preload": "none", "responseCache": response_cache }
-        });
+        let config = config(&root);
         std::fs::write(hub.join("config.json"), config.to_string()).unwrap();
         let mut child = Command::new(env!("CARGO_BIN_EXE_McpHub"))
             .arg("stdio")
@@ -273,4 +279,262 @@ fn sans_liste_rien_n_est_servi_par_le_cache() {
     assert_eq!(hub.call("get_page", false), ("call 2".into(), false));
     assert_eq!(hub.call("lookup", false), ("call 3".into(), false));
     assert_eq!(hub.call("lookup", false), ("call 4".into(), false));
+}
+
+// The first reader cannot finish before the second starts. These rendezvous
+// check overlap and ordering without comparing fragile wall-clock timings.
+const SCRIPT_SERVER: &str = r##"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id" ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":%s}}\n' "$id" "$TOOLS" ;;
+    *'"method":"tools/call"'*)
+      label=$(printf '%s' "$line" | sed -n 's/.*"label":"\([a-z0-9]*\)".*/\1/p')
+      printf 'start %s\n' "$label" >> "$ROOT/events"
+      answer="$label"
+      case "$label" in
+        first)
+          attempt=0
+          while [ "$attempt" -lt 150 ]; do
+            attempt=$((attempt + 1))
+            test -f "$ROOT/second" && break
+            sleep 0.02
+          done
+          test -f "$ROOT/second" || answer="sequential" ;;
+        second) touch "$ROOT/second" ;;
+        slow|middle) sleep 0.10 ;;
+        longread|longwrite) sleep 1.4 ;;
+        timeout) IFS= read -r ignored || exit 0 ;;
+        fail)
+          printf '{"jsonrpc":"2.0","id":%s,"result":{"isError":true,"content":[{"type":"text","text":"read failed"}]}}\n' "$id"
+          continue ;;
+      esac
+      printf 'end %s\n' "$label" >> "$ROOT/events"
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s"}]}}\n' "$id" "$answer" ;;
+  esac
+done
+"##;
+
+fn script_hub(tag: &str, max_calls: usize) -> Hub {
+    Hub::configured(tag, |root| {
+        let path = root.join("script-server.sh");
+        std::fs::write(&path, SCRIPT_SERVER).unwrap();
+        let tools = [
+            ("find_conversation", json!({"readOnlyHint":true})),
+            ("get_unknown", json!({})),
+            (
+                "get_conflict",
+                json!({"readOnlyHint":true,"destructiveHint":true}),
+            ),
+            (
+                "get_once",
+                json!({"readOnlyHint":true,"idempotentHint":false}),
+            ),
+            ("add_memory", json!({"readOnlyHint":false})),
+            ("read_private", json!({"readOnlyHint":true})),
+            ("read_confirm", json!({"readOnlyHint":true})),
+        ]
+        .map(|(name, annotations)| {
+            json!({
+                "name":name, "annotations":annotations, "description":"Local fixture",
+                "inputSchema":{"type":"object","properties":{"label":{"type":"string"}}}
+            })
+        });
+        let server = json!({
+            "command":"/bin/sh", "args":[path],
+            "env":{"PATH":"/usr/bin:/bin","ROOT":root,"TOOLS":json!(tools).to_string()}
+        });
+        let mut controller = server.clone();
+        controller["controlsComputer"] = json!(true);
+        let mut persistent = server.clone();
+        persistent["idleTimeout"] = json!(false);
+        json!({
+            "servers":{"MemoryPilot":server,"other":server,"third":server,
+                       "controller":controller,"persistent":persistent},
+            "settings":{"preload":["MemoryPilot"],"codeMode":{"maxCalls":max_calls},
+                "deferAfterSecs":if tag=="parallel-defer" {1} else {45},
+                "permissions":{"confirmVia":"token","rules":[
+                    {"server":"*","tool":"read_private","action":"deny"},
+                    {"server":"*","tool":"read_confirm","action":"confirm"}
+                ]}
+            }
+        })
+    })
+}
+
+fn run_script(hub: &mut Hub, args: Value, failed: bool) -> Value {
+    let reply = hub.request("tools/call", json!({"name":"mcphub_run","arguments":args}));
+    assert_eq!(reply["result"]["isError"], failed, "{reply}");
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn script_parallel_reads_keep_ids_and_wait_for_writes() {
+    let mut hub = script_hub("parallel", 10);
+    let response = run_script(
+        &mut hub,
+        json!({"code":r#"
+        return await Promise.all([
+            mcp.call("MemoryPilot","find_conversation",{label:"first"}),
+            mcp.call("other","find_conversation",{label:"second"}),
+            mcp.call("third","add_memory",{label:"middle"}),
+            mcp.call("MemoryPilot","find_conversation",{label:"last"})
+        ]);
+    "#}),
+        false,
+    );
+    assert_eq!(
+        response["result"],
+        json!(["first", "second", "middle", "last"])
+    );
+    assert_eq!(response["calls"], 4);
+    let log = std::fs::read_to_string(hub.root.join("events")).unwrap();
+    let (reads, rest) = log.split_once("start middle\n").unwrap();
+    assert!(
+        reads.contains("end first\n") && reads.contains("end second\n"),
+        "{log}"
+    );
+    assert_eq!(rest, "end middle\nstart last\nend last\n");
+}
+
+#[test]
+fn script_ambiguous_reads_are_exclusive_in_both_directions() {
+    let mut hub = script_hub("exclusive", 5);
+    let exclusive = [
+        ("other", "get_unknown"),
+        ("other", "get_conflict"),
+        ("other", "get_once"),
+        ("other", "add_memory"),
+        ("controller", "find_conversation"),
+        ("persistent", "find_conversation"),
+    ];
+    for (server, tool) in exclusive {
+        let response = run_script(
+            &mut hub,
+            json!({"code":format!(r#"
+            return Promise.all([
+                mcp.call("MemoryPilot","find_conversation",{{label:"slow"}}),
+                mcp.call("{server}","{tool}",{{label:"middle"}}),
+                mcp.call("third","find_conversation",{{label:"last"}})
+            ]);
+        "#)}),
+            false,
+        );
+        assert_eq!(response["result"], json!(["slow", "middle", "last"]));
+    }
+    let log = std::fs::read_to_string(hub.root.join("events")).unwrap();
+    assert_eq!(
+        log,
+        "start slow\nend slow\nstart middle\nend middle\nstart last\nend last\n"
+            .repeat(exclusive.len())
+    );
+}
+
+#[test]
+fn script_parallel_calls_preserve_permissions_policy_quota_and_errors() {
+    let mut hub = script_hub("parallel-limits", 7);
+    let response = run_script(
+        &mut hub,
+        json!({
+            "policy":{"denied_servers":["third"],"pinned_args":{"MemoryPilot":{"label":"slow"}}},
+            "code":r#"
+            const settled=await Promise.allSettled([
+                mcp.call("MemoryPilot","find_conversation",{label:"slow"}),
+                mcp.call("other","find_conversation",{label:"fail"}),
+                mcp.call("other","read_private",{label:"denied"}),
+                mcp.call("other","read_confirm",{label:"sensitive"}),
+                mcp.call("memory-pilot","find_conversation",{label:"wrong"}),
+                mcp.call("THIRD","find_conversation",{label:"blocked"}),
+                mcp.call("other","find_conversation",{label:"last"}),
+                mcp.call("other","find_conversation",{label:"over"})
+            ]);
+            return settled.map(r=>r.status==="fulfilled"?r.value:r.reason.message);
+        "#
+        }),
+        false,
+    );
+    let values = response["result"].as_array().unwrap();
+    assert_eq!(response["calls"], 8);
+    assert_eq!(values[0], "slow");
+    assert!(values[1].as_str().unwrap().contains("read failed"));
+    assert!(values[3]
+        .as_str()
+        .unwrap()
+        .contains("confirmation par jeton"));
+    assert_eq!(values[6], "last");
+    assert!(values[7].as_str().unwrap().contains("limite de 7"));
+    let mut rows: Vec<_> = std::fs::read_to_string(hub.root.join("events"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| line.strip_prefix("start ").map(str::to_owned))
+        .collect();
+    rows.sort();
+    assert_eq!(rows, ["fail", "last", "slow"]);
+}
+
+#[test]
+fn script_timeout_does_not_dispatch_a_waiting_write() {
+    let mut hub = script_hub("parallel-timeout", 5);
+    let response = run_script(
+        &mut hub,
+        json!({"timeout_secs":5,"code":r#"
+        return Promise.all([
+            mcp.call("MemoryPilot","find_conversation",{label:"timeout"}),
+            mcp.call("other","add_memory",{label:"never"})
+        ]);
+    "#}),
+        true,
+    );
+    assert!(
+        response["error"]
+            .as_str()
+            .unwrap()
+            .contains("temps depasse"),
+        "{response}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(hub.root.join("events")).unwrap(),
+        "start timeout\n"
+    );
+}
+
+#[test]
+fn script_first_settled_promise_does_not_wait_for_a_late_read() {
+    let mut hub = script_hub("parallel-race", 5);
+    let response = run_script(
+        &mut hub,
+        json!({"timeout_secs":5,"code":r#"
+        return Promise.race([
+            mcp.call("MemoryPilot","find_conversation",{label:"timeout"}),
+            mcp.call("other","find_conversation",{label:"fast"})
+        ]);
+    "#}),
+        false,
+    );
+    assert_eq!(response["result"], "fast");
+}
+
+#[test]
+fn script_deferred_handles_keep_reads_and_writes_ordered_until_completion() {
+    let mut hub = script_hub("parallel-defer", 6);
+    let response = run_script(
+        &mut hub,
+        json!({"timeout_secs":10,"code":r#"
+        const replies = await Promise.all([
+            mcp.call("MemoryPilot","find_conversation",{label:"longread"}),
+            mcp.call("other","add_memory",{label:"longwrite"}),
+            mcp.call("third","find_conversation",{label:"last"})
+        ]);
+        return replies.map(r=>r.status==="running" && r.handle ? "deferred" : r);
+    "#}),
+        false,
+    );
+    assert_eq!(response["result"], json!(["deferred", "deferred", "last"]));
+    assert_eq!(
+        std::fs::read_to_string(hub.root.join("events")).unwrap(),
+        "start longread\nend longread\nstart longwrite\nend longwrite\nstart last\nend last\n"
+    );
 }
