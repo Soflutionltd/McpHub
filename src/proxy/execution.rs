@@ -29,7 +29,7 @@ impl ProxyServer {
     pub(super) async fn execute_authorized(
         &self,
         process_key: &str,
-        arguments: Value,
+        mut arguments: Value,
         mut base: AuditEntry,
         mutating: bool,
         shared_read: Option<ReadKey>,
@@ -108,7 +108,10 @@ impl ProxyServer {
                     .navigation
                     .start(scope, owner.id, &tool, &arguments, generation)
                 {
-                    Ok(ticket) => Some(ticket),
+                    Ok(ticket) => {
+                        ticket.protect_verification(&mut arguments);
+                        Some(ticket)
+                    }
                     Err(reason) => {
                         base.status = "blocked";
                         base.decision = "deny";

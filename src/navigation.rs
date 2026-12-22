@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 pub const META: &str = "com.soflution.mcphub/navigation";
 const TTL: Duration = Duration::from_secs(600);
 const VERIFY:&str="Read this tab with fl_snapshot and verify the previous effect before continuing. Never replay a submission.";
+const LOST: &str = "The tab is unavailable. The previous action is unconfirmed. Open a verification page with fl_open without actions or extraction. Never replay a submission.";
 const WAIT:&str="This tab is waiting for a person. Check its focus status, use fl_show with wait if needed, then read fl_snapshot.";
 
 #[derive(Clone, Default)]
@@ -19,6 +20,7 @@ struct Entry {
     origin: Option<String>,
     challenge: bool,
     uncertain: bool,
+    unavailable: bool,
     process: Option<String>,
     confirmed_steps: u64,
     focus: &'static str,
@@ -35,6 +37,7 @@ impl Entry {
             origin: None,
             challenge: false,
             uncertain: false,
+            unavailable: false,
             process: None,
             confirmed_steps: 0,
             focus: "none",
@@ -52,6 +55,7 @@ pub struct Ticket {
     generation: u64,
     project: Option<String>,
     implicit: bool,
+    verification: bool,
     ephemeral: bool,
     has_actions: bool,
     delivered: Arc<AtomicBool>,
@@ -100,12 +104,32 @@ impl Journal {
     ) -> Result<Ticket, &'static str> {
         let tab = tab_id(&args["tab"]).map(str::to_owned);
         let ephemeral = tool == "fl_open" && args["close"] == true;
-        let has_actions = args["actions"].as_array().is_some_and(|v| !v.is_empty());
+        let has_actions = args.get("actions").is_some() || args.get("extract").is_some();
         let implicit = tool == "fl_open" && tab.is_none() && (!ephemeral || has_actions);
+        let mut verification = false;
+        let can_verify = || {
+            implicit
+                && !ephemeral
+                && !has_actions
+                && args["snapshot"] != false
+                && args["evenIfSiteOpen"] != true
+                && args["newWindow"] != true
+                && args.get("extensions").is_none()
+                && args.get("serve").is_none()
+                && args["url"]
+                    .as_str()
+                    .and_then(|url| reqwest::Url::parse(url).ok())
+                    .is_some_and(|url| {
+                        matches!(url.scheme(), "http" | "https")
+                            && url.username().is_empty()
+                            && url.password().is_none()
+                    })
+        };
         let delivered = Arc::new(AtomicBool::new(true));
         let mut store = self.lock();
         // fl_open can reuse any owned tab. Reserve the scope until its actual tab is known.
         let reservation_key = (scope.clone(), String::new());
+        let project = crate::call_trace::current().map(|t| t.session);
         if let Some(pending) = store.get(&reservation_key) {
             if pending.busy && (implicit || tab.is_some()) {
                 return Err("Wait for the current browser navigation to finish.");
@@ -114,17 +138,43 @@ impl Journal {
                 && (pending.uncertain || !pending.delivered.load(Ordering::Acquire))
                 && write(tool)
             {
-                return Err(VERIFY);
+                // An interrupted open may never have returned a tab ID to read.
+                if pending.project != project || !can_verify() {
+                    return Err(VERIFY);
+                }
+                verification = true;
             }
         }
-        let project = crate::call_trace::current().map(|t| t.session);
+        if ephemeral
+            && store
+                .iter()
+                .any(|((key, _), entry)| key == &scope && entry.unavailable)
+        {
+            return Err(LOST);
+        }
         if implicit {
             if store.len() >= 4096 {
                 return Err("Navigation tracking is full.");
             }
-            for (_, entry) in store.iter().filter(|((key, _), _)| key == &scope) {
+            for ((_, id), entry) in store.iter().filter(|((key, _), _)| key == &scope) {
+                if id.is_empty() && verification {
+                    continue;
+                }
                 if entry.challenge {
                     return Err(WAIT);
+                }
+                // A failed observation can retire a handle, never confirm the action.
+                // Keep the old handle locked and allow only a separate verification page.
+                if entry.unavailable
+                    && !entry.busy
+                    && entry.project == project
+                    && entry.delivered.load(Ordering::Acquire)
+                {
+                    if !can_verify() {
+                        return Err(LOST);
+                    }
+                    verification = true;
+                    continue;
                 }
                 if entry.busy
                     || !entry.delivered.load(Ordering::Acquire)
@@ -156,6 +206,9 @@ impl Journal {
                 if entry.challenge {
                     return Err(WAIT);
                 }
+                if entry.unavailable {
+                    return Err(LOST);
+                }
                 if entry.uncertain || entry.generation != generation || entry.project != project {
                     return Err(VERIFY);
                 }
@@ -171,6 +224,7 @@ impl Journal {
             generation,
             project,
             implicit,
+            verification,
             ephemeral,
             has_actions,
             delivered,
@@ -186,6 +240,14 @@ impl Receipt {
     }
 }
 impl Ticket {
+    pub fn protect_verification(&self, args: &mut Value) {
+        if self.verification {
+            // Switching tasks retires existing tabs. Reuse can navigate over unsaved work.
+            args.as_object_mut().unwrap().remove("task");
+            args["newTab"] = json!(true);
+        }
+    }
+
     pub fn receipt(&self) -> Option<Receipt> {
         if self.tab.is_none() && !self.implicit {
             return None;
@@ -249,6 +311,10 @@ impl Ticket {
         }
         entry.busy = false;
         entry.last = Instant::now();
+        if self.verification {
+            // Require a delivered read of the new tab before any follow-up action.
+            entry.uncertain = true;
+        }
         if failed && write(tool) {
             entry.uncertain = true;
         }
@@ -260,6 +326,17 @@ impl Ticket {
                 .as_str()
                 .filter(|s| s.len() == 36 && s.bytes().all(|b| b == b'-' || b.is_ascii_hexdigit()));
             let restarted = entry.process.is_some() && entry.process.as_deref() != process;
+            if failed
+                && tool == "fl_snapshot"
+                && signal["kind"] == "unavailable"
+                && process.is_some()
+                && self.tab.is_some()
+                && entry.project == self.project
+                && (entry.uncertain || restarted || entry.generation != self.generation)
+            {
+                entry.unavailable = true;
+                entry.uncertain = true;
+            }
             if restarted {
                 entry.uncertain = true;
             }
@@ -286,6 +363,7 @@ impl Ticket {
                 {
                     entry.project = self.project.clone();
                     entry.challenge = false;
+                    entry.unavailable = false;
                     entry.uncertain = moved || restarted;
                     entry.generation = self.generation;
                 }
@@ -316,7 +394,13 @@ impl Ticket {
             && entry.generation == self.generation;
         if entry.challenge || entry.uncertain || entry.generation != self.generation {
             if let Ok(value) = outcome {
-                let note = if entry.challenge { WAIT } else { VERIFY };
+                let note = if entry.challenge {
+                    WAIT
+                } else if entry.unavailable {
+                    LOST
+                } else {
+                    VERIFY
+                };
                 if let Some(blocks) = value.get_mut("content").and_then(Value::as_array_mut) {
                     blocks.push(json!({"type":"text","text":format!("McpHub (focus: {}, confirmed operations: {}): {note}",entry.focus,entry.confirmed_steps)}));
                 }
@@ -340,7 +424,7 @@ impl Drop for Ticket {
         if self.implicit {
             let mut store = self.journal.lock();
             let key = (self.scope.clone(), String::new());
-            if !self.has_actions {
+            if !self.has_actions && !self.verification {
                 store.remove(&key);
             } else if let Some(entry) = store.get_mut(&key) {
                 entry.busy = false;
@@ -377,6 +461,133 @@ mod tests {
             json!({"content":[],"_meta":{(META):{"version":1,"kind":kind,"generation":"a0000000-0000-0000-0000-000000000000","origin":origin.to_string().repeat(64),"focus":"requested","tab":"t4"}}}),
         )
     }
+    fn unavailable() -> Result<Value, String> {
+        Ok(
+            json!({"isError":true,"content":[],"_meta":{(META):{"version":1,"kind":"unavailable","generation":"a0000000-0000-0000-0000-000000000000","tab":"t4"}}}),
+        )
+    }
+
+    #[test]
+    fn lost_tab_allows_observation_only_after_delivery() {
+        let j = Journal::default();
+        let open = |args: Value| j.start("a".into(), "a".into(), "fl_open", &args, 1);
+        let page = json!({"url":"https://example.org/settings"});
+        start(&j, "a", "fl_act", 1)
+            .unwrap()
+            .finish("fl_act", &mut Err("interrupted".into()));
+        let read = start(&j, "a", "fl_snapshot", 1).unwrap();
+        let mut receipt = read.receipt().unwrap();
+        let mut lost = unavailable();
+        read.finish("fl_snapshot", &mut lost);
+        assert!(lost.unwrap().to_string().contains(LOST));
+        assert_eq!(open(page.clone()).err(), Some(VERIFY));
+        receipt.delivered();
+        for args in [
+            json!({"actions":[{"do":"click"}]}),
+            json!({"extract":"location.reload()"}),
+            json!({"snapshot":false}),
+            json!({"close":true}),
+            json!({"evenIfSiteOpen":true}),
+            json!({"url":"javascript:submit()"}),
+        ] {
+            let mut request = page.clone();
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(args.as_object().unwrap().clone());
+            assert_eq!(open(request).err(), Some(LOST));
+        }
+        for tool in ["fl_act", "fl_reopen"] {
+            assert_eq!(start(&j, "a", tool, 1).err(), Some(LOST));
+        }
+        let mut fresh = signal("clear", 'b');
+        fresh.as_mut().unwrap()["_meta"][META]["tab"] = json!("t5");
+        let ticket = open(page.clone()).unwrap();
+        let mut args = page;
+        args["task"] = json!("switch");
+        ticket.protect_verification(&mut args);
+        assert!(args.get("task").is_none());
+        assert_eq!(args["newTab"], true);
+        ticket.finish("fl_open", &mut fresh);
+        assert_eq!(start(&j, "a", "fl_act", 1).err(), Some(LOST));
+        let next = |tool| j.start("a".into(), "a".into(), tool, &json!({"tab":"t5"}), 1);
+        assert_eq!(next("fl_act").err(), Some(VERIFY));
+        next("fl_snapshot")
+            .unwrap()
+            .finish("fl_snapshot", &mut fresh);
+        assert!(next("fl_act").is_ok());
+    }
+
+    #[test]
+    fn anonymous_interruption_keeps_the_fence_until_a_new_read() {
+        let j = Journal::default();
+        let open = |args: Value| j.start("a".into(), "a".into(), "fl_open", &args, 1);
+        drop(open(json!({"actions":[{"do":"click"}]})).unwrap());
+        let page = json!({"url":"https://example.org/settings"});
+        drop(open(page.clone()).unwrap());
+        assert_eq!(open(json!({"actions":[{}]})).err(), Some(VERIFY));
+        open(page)
+            .unwrap()
+            .finish("fl_open", &mut signal("clear", 'a'));
+        assert_eq!(start(&j, "a", "fl_act", 1).err(), Some(VERIFY));
+        start(&j, "a", "fl_snapshot", 1)
+            .unwrap()
+            .finish("fl_snapshot", &mut signal("clear", 'a'));
+        assert!(start(&j, "a", "fl_act", 1).is_ok());
+    }
+
+    #[test]
+    fn a_lost_handle_cannot_clear_other_tabs_or_human_checks() {
+        let j = Journal::default();
+        let open = || {
+            j.start(
+                "a".into(),
+                "a".into(),
+                "fl_open",
+                &json!({"url":"https://example.org"}),
+                1,
+            )
+        };
+        drop(start(&j, "a", "fl_act", 1).unwrap());
+        let mut wrong = unavailable();
+        wrong.as_mut().unwrap()["_meta"][META]["tab"] = json!("t5");
+        for mut failure in [
+            wrong,
+            Err("timeout".into()),
+            Ok(json!({"isError":true,"content":[{"text":"unavailable"}]})),
+        ] {
+            start(&j, "a", "fl_snapshot", 1)
+                .unwrap()
+                .finish("fl_snapshot", &mut failure);
+            assert_eq!(open().err(), Some(VERIFY));
+        }
+        start(&j, "a", "fl_snapshot", 1)
+            .unwrap()
+            .finish("fl_snapshot", &mut unavailable());
+        drop(
+            j.start("a".into(), "a".into(), "fl_act", &json!({"tab":"t5"}), 1)
+                .unwrap(),
+        );
+        assert_eq!(open().err(), Some(VERIFY));
+        start(&j, "b", "fl_act", 1)
+            .unwrap()
+            .finish("fl_act", &mut signal("3ds", 'a'));
+        start(&j, "b", "fl_snapshot", 1)
+            .unwrap()
+            .finish("fl_snapshot", &mut unavailable());
+        assert_eq!(
+            j.start(
+                "b".into(),
+                "b".into(),
+                "fl_open",
+                &json!({"url":"https://example.org"}),
+                1
+            )
+            .err(),
+            Some(WAIT)
+        );
+    }
+
     #[test]
     fn lost_snapshot_and_anonymous_write_require_a_delivered_read() {
         let j = Journal::default();

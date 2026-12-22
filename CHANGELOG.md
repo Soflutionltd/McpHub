@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## 5.23.2 (2026-12-22)
+
+- When Rocketwright confirms that an interrupted tab is unavailable, agents can open a verification page without actions. The original action stays unconfirmed. Human checkpoints and other tabs remain protected.
+
 ## Unreleased
 
 ### An isolated server can read back the secrets you allow
