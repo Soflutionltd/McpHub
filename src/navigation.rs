@@ -14,6 +14,11 @@ const WAIT:&str="This tab is waiting for a person. Check its focus status, use f
 
 #[derive(Clone, Default)]
 pub struct Journal(Arc<Mutex<HashMap<(String, String), Entry>>>);
+enum Verification {
+    Unbound,
+    LegacySuccess,
+    Tab(String),
+}
 struct Entry {
     owner: String,
     generation: u64,
@@ -23,9 +28,11 @@ struct Entry {
     prefill_ready: bool,
     uncertain: bool,
     unavailable: bool,
+    verification: Verification,
     process: Option<String>,
     confirmed_steps: u64,
     focus: &'static str,
+    created: Instant,
     last: Instant,
     busy: bool,
     delivered: Arc<AtomicBool>,
@@ -41,9 +48,11 @@ impl Entry {
             prefill_ready: false,
             uncertain: false,
             unavailable: false,
+            verification: Verification::Unbound,
             process: None,
             confirmed_steps: 0,
             focus: "none",
+            created: Instant::now(),
             last: Instant::now(),
             busy: false,
             delivered: Arc::new(AtomicBool::new(true)),
@@ -181,6 +190,7 @@ impl Journal {
                 verification = true;
             }
         }
+        let anonymous = verification;
         if ephemeral
             && store
                 .iter()
@@ -223,6 +233,7 @@ impl Journal {
             }
             let mut reservation = Entry::new(owner.clone(), generation);
             reservation.busy = true;
+            reservation.uncertain = anonymous;
             reservation.delivered = delivered.clone();
             store.insert((scope.clone(), String::new()), reservation);
         }
@@ -323,14 +334,35 @@ impl Ticket {
             .clone()
             .or_else(|| signal.and_then(|m| tab_id(&m["tab"])).map(str::to_owned))
         else {
+            // Legacy servers can return success without an ID. A failed or cancelled
+            // open must instead stay locked until a separate verification tab is bound.
+            if self.implicit && !failed && self.has_actions && signal.is_none() {
+                if let Some(pending) = self
+                    .journal
+                    .lock()
+                    .get_mut(&(self.scope.clone(), String::new()))
+                {
+                    pending.verification = Verification::LegacySuccess;
+                }
+            }
             return;
         };
         let signal = signal.filter(|m| tab_id(&m["tab"]) == Some(&tab));
 
         let mut store = self.journal.lock();
         self.done = true;
-        if self.implicit && store.remove(&(self.scope.clone(), String::new())).is_none() {
-            return;
+        if self.implicit {
+            let reservation = (self.scope.clone(), String::new());
+            let Some(mut pending) = store.remove(&reservation) else {
+                return;
+            };
+            // The interrupted action had no known target. Keep the scope locked until
+            // the caller actually receives an observation of the verification page.
+            if pending.uncertain {
+                pending.busy = false;
+                pending.verification = Verification::Tab(tab.clone());
+                store.insert(reservation, pending);
+            }
         }
         let key = (self.scope.clone(), tab);
         if self.tab.is_none() && store.get(&key).is_some_and(|entry| entry.busy) {
@@ -346,6 +378,7 @@ impl Ticket {
         let entry = store
             .entry(key)
             .or_insert_with(|| Entry::new(self.owner.clone(), self.generation));
+        let first_seen = entry.created;
         if self.tab.is_none() {
             entry.delivered = self.delivered.clone();
             entry.project.clone_from(&self.project);
@@ -463,6 +496,16 @@ impl Ticket {
         }
         if cleared {
             if let Some(pending) = store.get_mut(&(self.scope.clone(), String::new())) {
+                if pending.busy
+                    || pending.project != self.project
+                    || match &pending.verification {
+                        Verification::Unbound => true,
+                        Verification::Tab(expected) => self.tab.as_ref() != Some(expected),
+                        Verification::LegacySuccess => first_seen < pending.created,
+                    }
+                {
+                    return;
+                }
                 pending.uncertain = false;
                 pending.project.clone_from(&self.project);
                 pending.generation = self.generation;
@@ -577,13 +620,41 @@ mod tests {
     fn anonymous_interruption_keeps_the_fence_until_a_new_read() {
         let j = Journal::default();
         let open = |args: Value| j.start("a".into(), "a".into(), "fl_open", &args, 1);
+        let other = |tool| j.start("a".into(), "a".into(), tool, &json!({"tab":"t9"}), 1);
+        let mut unrelated = signal("clear", 'b');
+        unrelated.as_mut().unwrap()["_meta"][META]["tab"] = json!("t9");
+        other("fl_snapshot")
+            .unwrap()
+            .finish("fl_snapshot", &mut unrelated);
         drop(open(json!({"actions":[{"do":"click"}]})).unwrap());
+        let mut unknown = signal("clear", 'b');
+        unknown.as_mut().unwrap()["_meta"][META]["tab"] = json!("t8");
+        j.start(
+            "a".into(),
+            "a".into(),
+            "fl_snapshot",
+            &json!({"tab":"t8"}),
+            1,
+        )
+        .unwrap()
+        .finish("fl_snapshot", &mut unknown);
+        assert_eq!(other("fl_act").err(), Some(VERIFY));
+        for _ in 0..2 {
+            other("fl_snapshot")
+                .unwrap()
+                .finish("fl_snapshot", &mut unrelated);
+            assert_eq!(other("fl_act").err(), Some(VERIFY));
+        }
         let page = json!({"url":"https://example.org/settings"});
         drop(open(page.clone()).unwrap());
         assert_eq!(open(json!({"actions":[{}]})).err(), Some(VERIFY));
         open(page)
             .unwrap()
             .finish("fl_open", &mut signal("clear", 'a'));
+        other("fl_snapshot")
+            .unwrap()
+            .finish("fl_snapshot", &mut unrelated);
+        assert_eq!(other("fl_act").err(), Some(VERIFY));
         assert_eq!(start(&j, "a", "fl_act", 1).err(), Some(VERIFY));
         start(&j, "a", "fl_snapshot", 1)
             .unwrap()
