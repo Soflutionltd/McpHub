@@ -292,6 +292,15 @@ fn un_tenant_n_utilise_jamais_les_jetons_mcphub_et_inversement() {
         assert!(!out.contains("acme-secret"), "{}", out);
     }
 
+    // Direct stdio scripts pass the public workspace fields, without a native envelope.
+    let scoped = hub.request("tools/call", json!({
+        "name":"mcphub_call",
+        "arguments": {"server":"svc", "tool":"get_identity", "arguments":{}, "working_dir": acme_src}
+    }));
+    let identity = scoped["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(identity.contains("token=acme-secret"));
+    assert!(!identity.contains("hub-secret"));
+
     // Depuis le dossier du tenant : son instance, son jeton, rien du démon.
     let out = hub.call("svc", Some(&acme_src), None).unwrap();
     assert!(out.contains("token=acme-secret"), "{}", out);

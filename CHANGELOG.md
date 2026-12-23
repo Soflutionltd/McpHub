@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## 5.23.7 (2026-12-23)
+
+- Route direct local stdio calls by their workspace, checking the project and account before dispatch. Reject ambiguous requests without trying a shared account.
+
 ## 5.23.6 (2026-12-23)
 
 - Return compact, previously successful local tool signatures during project startup, so agents can call unambiguous matches without another search. Keep signatures scoped to the current directory, catalog, profile and permissions. Never replay calls or reuse argument values.

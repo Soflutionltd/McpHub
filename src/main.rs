@@ -58,6 +58,7 @@ mod signature;
 mod skills;
 mod sse;
 mod stats;
+mod stdio_scope;
 mod sync;
 mod telemetry;
 mod tenant;

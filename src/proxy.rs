@@ -1619,6 +1619,7 @@ impl ProxyServer {
 
         let mut backlog = std::collections::VecDeque::new();
         let mut interactive = false;
+        let mut scope = crate::stdio_scope::Scope::local();
         loop {
             if let Some(line) = backlog.pop_front() {
                 frame = line;
@@ -1643,7 +1644,7 @@ impl ProxyServer {
                 continue;
             }
 
-            let request: JsonRpcRequest = match serde_json::from_str(line) {
+            let mut request: JsonRpcRequest = match serde_json::from_str(line) {
                 Ok(r) => r,
                 Err(e) => {
                     if debug {
@@ -1677,7 +1678,9 @@ impl ProxyServer {
                         })
                     });
             }
-            let response = if interactive && request.method == "tools/call" && request.id.is_some()
+            let response = if let Err(message) = scope.bind(&mut request, &self.tenants) {
+                Some(JsonRpcResponse::error(request.id, -32602, message))
+            } else if interactive && request.method == "tools/call" && request.id.is_some()
             {
                 let parent = request.id.clone().unwrap_or_default();
                 let lines = async_lines.get_or_insert_with(|| BufReader::new(io::stdin()).lines());
