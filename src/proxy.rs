@@ -1934,7 +1934,7 @@ impl ProxyServer {
         let mut tools = serde_json::json!([
             {
                 "name": "mcphub_search",
-                "description": "Search tools and skills first, then use `mcphub_call`. Query category:* lists groups; category:design filters. Compact signatures (? optional); expand=true for schemas. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke). A McpHub route guard blocks a call with no allowed path? server=mcphub tool=guardrails_list, then guardrail_set {target: <rule id>|server:<name>|trust:<name>|all|engine, mode: auto|ask|off|default}: a weaker mode waits for the owner's Touch ID or password.",
+                "description": "Skip search if a known tool in mcphub_call fits and its arguments are clear. Otherwise find tools, schemas or skills here. Query category:* lists groups; category:design filters. Compact signatures (? optional); expand=true for schemas. Known services not connected yet (Notion, Linear, GitHub...) come back in `connectable`: server=mcphub tool=connect {name} opens their sign-in, the user only clicks Authorize. Before a task: server=mcphub tool=ready {server, tool?} says what is missing. Nothing fits? server=mcphub tool=registry_search finds installable MCP servers. Manage servers: server=mcphub tool=servers_list | server_add | server_remove | server_enable | server_disable | catalog_list. A sandboxed server needs a file or an app? server=mcphub tool=permission_request {server, read: \"~/file\"} or {server, launch: {id, app, args}}: the user approves it in a McpHub window (permissions_list, permission_revoke). A McpHub route guard blocks a call with no allowed path? server=mcphub tool=guardrails_list, then guardrail_set {target: <rule id>|server:<name>|trust:<name>|all|engine, mode: auto|ask|off|default}: a weaker mode waits for the owner's Touch ID or password.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -1984,12 +1984,12 @@ impl ProxyServer {
                     "properties": {
                         "server": {
                             "type": "string",
-                            "description": "Server name (use `mcphub_search` to find it).",
+                            "description": "Server name.",
                             "enum": server_enum
                         },
                         "tool": {
                             "type": "string",
-                            "description": "Tool name (from mcphub_search results)."
+                            "description": "Tool name."
                         },
                         "arguments": {
                             "type": "object",
@@ -2041,8 +2041,8 @@ impl ProxyServer {
                 {
                     call["description"] = format!(
                         "{}{}",
-                        call["description"].as_str().unwrap_or_default(),
-                        hints
+                        hints,
+                        call["description"].as_str().unwrap_or_default()
                     )
                     .into();
                 }

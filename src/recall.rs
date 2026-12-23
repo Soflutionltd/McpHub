@@ -191,7 +191,7 @@ impl Recall {
             return String::new();
         }
         format!(
-            " Recent server.tool(required keys), call directly if relevant: {}.",
+            "Known here (server.tool with required keys): {}. On a clear match, skip mcphub_search and call directly with current arguments. Approvals still apply. ",
             items.join(", ")
         )
     }

@@ -194,8 +194,8 @@ async fn run_async() -> Result<(), String> {
             call.description = Some(
                 format!(
                     "{}{}",
-                    call.description.as_deref().unwrap_or_default(),
-                    hints
+                    hints,
+                    call.description.as_deref().unwrap_or_default()
                 )
                 .into(),
             );

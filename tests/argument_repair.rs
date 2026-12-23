@@ -283,7 +283,21 @@ fn discovery_remembers_only_successful_tool_names_without_replaying() {
         .call("audit", json!({"project":"private-value"}))
         .get("error")
         .is_none());
-    let hints = catalog(&mut hub);
+    let tools = hub.request("tools/list", json!({}));
+    let description = |name: &str| {
+        tools["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap()["description"]
+            .as_str()
+            .unwrap()
+    };
+    assert!(description("mcphub_search").starts_with("Skip search"));
+    assert!(description("mcphub_call").starts_with("Known here"));
+    assert!(description("mcphub_call").contains("skip mcphub_search"));
+    let hints = tools.to_string();
     assert!(hints.contains("deps.audit("));
     assert!(!hints.contains("deps.deploy("));
     assert!(!hints.contains("private-value"));

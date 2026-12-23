@@ -2248,7 +2248,7 @@ pub fn build_base_tools(hub_config_path: &Path, home_dir: &Path) -> Vec<Tool> {
         ),
         Tool::new(
             "mcphub_search",
-            "Search connected tools and skills before reporting a missing capability or using a built-in or CLI for a server's job. Query category:* lists dashboard groups. Prefix a query with category:design to filter. For known tools call directly. mcphub_call suggests matches for unknown tools and returns schemas on argument errors. Project permissions apply.",
+            "Skip search if a known tool in mcphub_call fits and its arguments are clear. Otherwise find tools, schemas or skills here before using built-ins, CLI or reporting a missing capability. Query category:* lists groups. Prefix category:design to filter. Project permissions apply.",
             Arc::new(search_schema),
         ),
         Tool::new(
@@ -2967,9 +2967,26 @@ mod tests {
         .unwrap();
 
         let tools = client.peer().list_tools(None).await.unwrap();
-        let call = tools.tools.iter().find(|t| t.name == "mcphub_call").unwrap();
+        let search = tools
+            .tools
+            .iter()
+            .find(|t| t.name == "mcphub_search")
+            .unwrap();
+        assert!(search
+            .description
+            .as_deref()
+            .unwrap()
+            .starts_with("Skip search"));
+        let call = tools
+            .tools
+            .iter()
+            .find(|t| t.name == "mcphub_call")
+            .unwrap();
         assert_eq!(call.title.as_deref(), Some("McpHub"));
-        assert_eq!(call.annotations.as_ref().and_then(|a| a.title.as_deref()), Some("McpHub"));
+        assert_eq!(
+            call.annotations.as_ref().and_then(|a| a.title.as_deref()),
+            Some("McpHub")
+        );
         let mut names: Vec<&str> = tools.tools.iter().map(|t| t.name.as_ref()).collect();
         names.sort();
         assert_eq!(
