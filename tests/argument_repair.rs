@@ -269,3 +269,26 @@ fn schema_relu_reste_soumis_a_l_epinglage() {
     assert!(message.contains("Bloque par McpHub"), "{}", message);
     assert_eq!(hub.calls().len(), 1, "rien d'autre n'est parti");
 }
+
+#[test]
+fn discovery_remembers_only_successful_tool_names_without_replaying() {
+    let mut hub = Hub::start("recall", json!({}));
+    let catalog = |hub: &mut Hub| hub.request("tools/list", json!({})).to_string();
+    assert!(!catalog(&mut hub).contains("deps.audit("));
+    assert!(hub
+        .call("deploy", json!({"path":"private-value"}))
+        .get("error")
+        .is_some());
+    assert!(hub
+        .call("audit", json!({"project":"private-value"}))
+        .get("error")
+        .is_none());
+    let hints = catalog(&mut hub);
+    assert!(hints.contains("deps.audit("));
+    assert!(!hints.contains("deps.deploy("));
+    assert!(!hints.contains("private-value"));
+    let saved = std::fs::read_to_string(hub.root.join("hub/tool-recall.json")).unwrap();
+    assert!(!saved.contains("private-value"));
+    assert!(!saved.contains("deploy"));
+    assert_eq!(hub.calls().len(), 1);
+}

@@ -178,7 +178,29 @@ async fn run_async() -> Result<(), String> {
         &mut schema_cache_reader,
     );
 
-    let base_tools = build_base_tools(&hub_config_path, &home_dir);
+    let mut base_tools = build_base_tools(&hub_config_path, &home_dir);
+    let recall = local_recall(&hub_dir, &projects_state);
+    if let Some((memory, _)) = &recall {
+        let hints = local_hints(
+            memory,
+            &hub_config_path,
+            &routing_entries,
+            &mut schema_cache_reader,
+        );
+        if let Some(call) = base_tools
+            .iter_mut()
+            .find(|t| t.name == "mcphub_call" && !hints.is_empty())
+        {
+            call.description = Some(
+                format!(
+                    "{}{}",
+                    call.description.as_deref().unwrap_or_default(),
+                    hints
+                )
+                .into(),
+            );
+        }
+    }
     let plugin = server::plugin_reader(&agents_directory);
     let hub_catalog = measure_hub_catalog(base_tools.iter().chain(plugin.iter()), &routing_entries);
     usage_tracker.set_hub_catalog(hub_catalog);
@@ -224,6 +246,7 @@ async fn run_async() -> Result<(), String> {
     let allow_modern = skills.is_some();
 
     let ctx = Arc::new(ClientContext {
+        recall,
         hub_config_path,
         agents_directory,
         home_directory: home_dir,
@@ -353,6 +376,57 @@ fn read_routing_entries(
         |srv| *calls.get(&server_key(srv)).unwrap_or(&0),
         |srv| tool_names_map.get(srv).cloned().unwrap_or_default(),
     )
+}
+
+fn local_recall(
+    home: &Path,
+    projects: &ProjectsState,
+) -> Option<(crate::recall::Recall, Option<[u8; 32]>)> {
+    let path = std::env::current_dir().ok()?;
+    let cwd = path.to_str()?;
+    let project = projects
+        .resolve_project(None, Some(cwd), cwd)
+        .ok()?
+        .map(|(_, cfg)| cfg);
+    if project.is_some_and(|cfg| cfg.tenant.is_some()) {
+        return None;
+    }
+    let policy = project.map(|cfg| cfg.policy_digest);
+    let memory = crate::recall::Recall::local(home)?.for_policy(policy);
+    Some((memory, policy))
+}
+
+fn local_hints(
+    memory: &crate::recall::Recall,
+    config_path: &Path,
+    entries: &[RoutingServer],
+    cache: &mut SchemaCacheReader,
+) -> String {
+    use crate::permissions::{Action, PermissionsConfig};
+    let profile = crate::proxy::current_profile();
+    let mut policy = None;
+    memory.hints(|server, tool| {
+        let entry = entries.iter().find(|r| r.name == server)?;
+        if !entry.tools.iter().any(|name| name == tool) {
+            return None;
+        }
+        if policy.is_none() {
+            let config: Value = serde_json::from_slice(&std::fs::read(config_path).ok()?).ok()?;
+            let permissions = match config.pointer("/settings/permissions") {
+                Some(raw) => PermissionsConfig::from_json(raw).ok()?,
+                None => PermissionsConfig::default(),
+            };
+            crate::toolguard::configure(crate::toolguard::parse_guard_config(&config));
+            policy = Some(permissions);
+        }
+        if policy.as_ref()?.decide(server, tool).action == Action::Deny
+            || crate::toolguard::block_reason(server, tool, None, profile.as_deref()).is_some()
+        {
+            return None;
+        }
+        let schema = cache.cached_input_schema(server, tool)?;
+        crate::recall::keys(&serde_json::from_str(&schema.to_json_string()).ok()?)
+    })
 }
 
 fn is_valid_instance_name(name: &str) -> bool {

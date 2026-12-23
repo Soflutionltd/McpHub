@@ -199,6 +199,7 @@ where
 
 /// Runtime paths and configuration shared across every handler on `NativeClientServer`.
 pub struct ClientContext {
+    pub recall: Option<(crate::recall::Recall, Option<[u8; 32]>)>,
     pub hub_config_path: PathBuf,
     pub agents_directory: PathBuf,
     pub home_directory: PathBuf,
@@ -1690,6 +1691,15 @@ impl NativeClientServer {
             Ok(res) => {
                 let val = serde_json::to_value(res).unwrap_or(Value::Null);
                 if val.get("isError").and_then(Value::as_bool) != Some(true) {
+                    if let Some((memory, policy)) = &self.ctx.recall {
+                        if server != HUB_LOCAL_SERVER
+                            && *policy == project_config.map(|cfg| cfg.policy_digest)
+                            && working_dir.is_none_or(|dir| dir == Self::process_cwd())
+                            && completed(&val)
+                        {
+                            memory.remember(server, tool);
+                        }
+                    }
                     if server == "mcphub" && tool == "skill_read" {
                         self.event(&self.current_caller_name(), "skillRead");
                     }
@@ -2387,6 +2397,26 @@ fn local_batch_entry(id: String, result: &Value) -> Value {
     }
 }
 
+pub(crate) fn completed(result: &Value) -> bool {
+    if !matches!(call_status(result).as_str(), "ok" | "success" | "cache_hit") {
+        return false;
+    }
+    // Older daemons return a job ticket as the final text block, after any argument notes.
+    let ticket = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.last())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str);
+    !ticket.is_some_and(|text| {
+        text.len() <= 8192
+            && text.contains("\"running\"")
+            && serde_json::from_str::<Value>(text).is_ok_and(|job| {
+                job["status"] == "running" && job["handle"].is_string() && job["tool"].is_string()
+            })
+    })
+}
+
 fn call_status(result: &Value) -> String {
     // Metadata can refine a failure, never turn an explicit tool error into success.
     if result.get("isError") == Some(&Value::Bool(true)) {
@@ -2689,6 +2719,7 @@ mod tests {
         };
 
         Arc::new(ClientContext {
+            recall: None,
             hub_config_path: config_path,
             agents_directory: agents_dir,
             home_directory: dir,
@@ -2704,6 +2735,30 @@ mod tests {
             base_tools,
             hub_catalog,
         })
+    }
+
+    #[test]
+    fn recall_only_accepts_completed_calls() {
+        let ticket = crate::jobs::running_value("job", "git", "view", 5);
+        assert!(!completed(
+            &json!({"content":[{"type":"text","text":"note"},
+            {"type":"text","text":ticket.to_string()}]})
+        ));
+        for status in [
+            "confirmation_required",
+            "pending",
+            "running",
+            "blocked",
+            "deferred",
+            "error",
+            "unknown_outcome",
+        ] {
+            assert!(!completed(&json!({"_meta":{"mcphub":{"status":status}}})));
+        }
+        assert!(!completed(
+            &json!({"isError":true,"_meta":{"mcphub":{"status":"ok"}}})
+        ));
+        assert!(completed(&json!({"content":[{"type":"text","text":"ok"}]})));
     }
 
     #[test]

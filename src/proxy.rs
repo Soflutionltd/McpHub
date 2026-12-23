@@ -447,6 +447,7 @@ fn short_cooldown_reason(text: &str) -> String {
 }
 
 pub struct ProxyServer {
+    local_recall: std::sync::OnceLock<crate::recall::Recall>,
     skill_index: Arc<crate::search::DocumentCache>,
     navigation: crate::navigation::Journal,
     projects: Arc<project_gate::ProjectGate>,
@@ -524,6 +525,7 @@ impl ProxyServer {
         child_manager.set_exclusive(config.controls_computer.clone());
 
         Self {
+            local_recall: Default::default(),
             navigation: Default::default(),
             projects: Arc::new(project_gate::ProjectGate::local()),
             config: Arc::new(Mutex::new(config)),
@@ -1491,6 +1493,9 @@ impl ProxyServer {
     /// Seule tâche de fond : sans cache, ou pour les serveurs configurés que le cache ne connaît
     /// pas, le catalogue est construit une fois (sinon la recherche ne trouverait jamais rien).
     pub async fn init_minimal(&self) {
+        if let Some(recall) = crate::recall::Recall::local(&crate::instance::hub_dir()) {
+            let _ = self.local_recall.set(recall);
+        }
         let configured = self.configured_server_names().await;
         let cached = crate::cache::load_cache();
         if let Some(cached) = &cached {
@@ -2007,6 +2012,42 @@ impl ProxyServer {
                 }
             }
         ]);
+        if let Some(recall) = self.local_recall.get().filter(|_| !is_remote_call()) {
+            let permissions = self.config.lock().await.permissions.clone();
+            let engine = self.search_engine.lock().await;
+            let hints = recall.hints(|server, tool| {
+                let indexed = engine.find_tool(server, tool)?;
+                if !server_names.iter().any(|name| name == server)
+                    || permissions
+                        .decide_with(server, tool, indexed.tool_def.declared_destructive())
+                        .action
+                        == Action::Deny
+                    || crate::toolguard::block_reason(
+                        server,
+                        tool,
+                        Some(&indexed.tool_def),
+                        profile.as_deref(),
+                    )
+                    .is_some()
+                {
+                    return None;
+                }
+                crate::recall::keys(&indexed.tool_def.input_schema)
+            });
+            if !hints.is_empty() {
+                if let Some(call) = tools
+                    .as_array_mut()
+                    .and_then(|list| list.iter_mut().find(|t| t["name"] == "mcphub_call"))
+                {
+                    call["description"] = format!(
+                        "{}{}",
+                        call["description"].as_str().unwrap_or_default(),
+                        hints
+                    )
+                    .into();
+                }
+            }
+        }
         if self.config.lock().await.code_mode.enabled {
             if let Some(arr) = tools.as_array_mut() {
                 arr.push(crate::codemode::tool_definition());
@@ -5338,6 +5379,15 @@ impl ProxyServer {
         match res {
             Ok(result) => {
                 let mut normalized = self.normalize_result_for_profile(result).await;
+                if let Some(recall) = self.local_recall.get() {
+                    if !is_remote_call()
+                        && matches!(ctx, Context::Hub)
+                        && crate::child::call_root().is_none()
+                        && crate::native_client::server::completed(&normalized)
+                    {
+                        recall.remember(&indexed_server_name, &tool);
+                    }
+                }
                 if let Some(err_text) = extract_tool_error_text(&normalized) {
                     if let Some(kind) = classify_cooldown_error(&err_text) {
                         self.record_cooldown(&process_key, kind, &err_text);

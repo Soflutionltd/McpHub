@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## 5.23.4 (2026-12-23)
+
+- Remember up to three recently successful tools per local folder for seven days. The next tool catalog offers compact shortcuts using current required keys. Calls still use the usual permission checks. No request values or results are saved by this feature.
+
 ## 5.23.3 (2026-12-23)
 
 - New and migrated plugin catalogs use McpHub. Existing installations retain their previous identifier until their client settings and caches are migrated together.

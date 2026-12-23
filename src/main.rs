@@ -38,6 +38,7 @@ mod owner_check;
 mod permission_request;
 mod permissions;
 mod proxy;
+mod recall;
 mod quality;
 mod redaction;
 mod registry;
