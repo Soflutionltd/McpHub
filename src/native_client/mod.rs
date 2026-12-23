@@ -180,13 +180,15 @@ async fn run_async() -> Result<(), String> {
 
     let mut base_tools = build_base_tools(&hub_config_path, &home_dir);
     let recall = local_recall(&hub_dir, &projects_state);
+    let mut shortcuts = Vec::new();
     if let Some((memory, _)) = &recall {
-        let hints = local_hints(
+        shortcuts = local_hints(
             memory,
             &hub_config_path,
             &routing_entries,
             &mut schema_cache_reader,
         );
+        let hints = crate::recall::Recall::describe(&shortcuts);
         if let Some(call) = base_tools
             .iter_mut()
             .find(|t| t.name == "mcphub_call" && !hints.is_empty())
@@ -247,6 +249,7 @@ async fn run_async() -> Result<(), String> {
 
     let ctx = Arc::new(ClientContext {
         recall,
+        shortcuts,
         hub_config_path,
         agents_directory,
         home_directory: home_dir,
@@ -401,11 +404,11 @@ fn local_hints(
     config_path: &Path,
     entries: &[RoutingServer],
     cache: &mut SchemaCacheReader,
-) -> String {
+) -> Vec<String> {
     use crate::permissions::{Action, PermissionsConfig};
     let profile = crate::proxy::current_profile();
     let mut policy = None;
-    memory.hints(|server, tool| {
+    memory.signatures(|server, tool| {
         let entry = entries.iter().find(|r| r.name == server)?;
         if !entry.tools.iter().any(|name| name == tool) {
             return None;

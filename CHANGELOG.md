@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## 5.23.6 (2026-12-23)
+
+- Return compact, previously successful local tool signatures during project startup, so agents can call unambiguous matches without another search. Keep signatures scoped to the current directory, catalog, profile and permissions. Never replay calls or reuse argument values.
+
 ## 5.23.5 (2026-12-23)
 
 - Put known tool signatures first and direct agents to skip redundant discovery on a clear match. Use current arguments and keep all approval checks. Search remains available for unfamiliar tools or missing schemas.

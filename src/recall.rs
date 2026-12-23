@@ -19,6 +19,7 @@ struct Entry {
     seen: u64,
 }
 
+#[derive(PartialEq, Eq)]
 pub struct Recall {
     file: PathBuf,
     scope: String,
@@ -168,7 +169,10 @@ impl Recall {
     }
 
     /// The caller resolves only visible tools against its current catalog.
-    pub fn hints(&self, mut lookup: impl FnMut(&str, &str) -> Option<Vec<String>>) -> String {
+    pub fn signatures(
+        &self,
+        mut lookup: impl FnMut(&str, &str) -> Option<Vec<String>>,
+    ) -> Vec<String> {
         let mut items = Vec::new();
         for entry in self
             .read(now())
@@ -187,11 +191,19 @@ impl Recall {
                 items.push(hint);
             }
         }
+        items
+    }
+
+    pub fn hints(&self, lookup: impl FnMut(&str, &str) -> Option<Vec<String>>) -> String {
+        Self::describe(&self.signatures(lookup))
+    }
+
+    pub fn describe(items: &[String]) -> String {
         if items.is_empty() {
             return String::new();
         }
         format!(
-            "Known here (server.tool with required keys): {}. On a clear match, skip mcphub_search and call directly with current arguments. Approvals still apply. ",
+            "Known here (server.tool, required keys): {}. If clear, skip mcphub_search. Use fresh arguments. Approvals apply. ",
             items.join(", ")
         )
     }
@@ -243,6 +255,13 @@ mod tests {
         let show = |m: &Recall| m.hints(|_, _| keys(&schema));
         memory.remember("git", "view");
         assert!(show(&scoped("alpha", None)).contains("git.view(issue)"));
+        assert_eq!(memory.signatures(|_, _| keys(&schema)), ["git.view(issue)"]);
+        assert!(scoped("beta", None)
+            .signatures(|_, _| keys(&schema))
+            .is_empty());
+        assert!(memory
+            .signatures(|_, _| keys(&json!({"required":["bad key"]})))
+            .is_empty());
         assert!(show(&scoped("beta", None)).is_empty());
         assert!(show(&scoped("alpha", None).for_policy(Some([1; 32]))).is_empty());
         assert!(show(&scoped("alpha", Some("other"))).is_empty());

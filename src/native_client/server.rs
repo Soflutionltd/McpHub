@@ -200,6 +200,7 @@ where
 /// Runtime paths and configuration shared across every handler on `NativeClientServer`.
 pub struct ClientContext {
     pub recall: Option<(crate::recall::Recall, Option<[u8; 32]>)>,
+    pub shortcuts: Vec<String>,
     pub hub_config_path: PathBuf,
     pub agents_directory: PathBuf,
     pub home_directory: PathBuf,
@@ -539,6 +540,27 @@ impl NativeClientServer {
             "project".into(),
             project_name.map(Value::String).unwrap_or(Value::Null),
         );
+        // A client can bootstrap a different project than its startup directory.
+        // Never attach routes for another directory, tenant or changed policy.
+        if !self.ctx.shortcuts.is_empty()
+            && !out.contains_key("securityAlerts")
+            && working_dir == Some(cwd.as_str())
+            && project_config
+                .as_ref()
+                .is_none_or(|cfg| cfg.tenant.is_none())
+            && self.ctx.recall.as_ref().is_some_and(|(saved, policy)| {
+                *policy == project_config.as_ref().map(|cfg| cfg.policy_digest)
+                    && self
+                        .ctx
+                        .hub_config_path
+                        .parent()
+                        .and_then(crate::recall::Recall::local)
+                        .is_some_and(|current| current.for_policy(*policy) == *saved)
+            })
+        {
+            out.insert("knownTools".into(), json!(self.ctx.shortcuts));
+            out.insert("next".into(), json!("Exact match: use mcphub_call directly with current arguments. Otherwise search. Permissions apply."));
+        }
         out.insert("workspace".into(), Value::String(workspace));
 
         if let Some(cfg) = project_config {
@@ -2720,6 +2742,7 @@ mod tests {
 
         Arc::new(ClientContext {
             recall: None,
+            shortcuts: Vec::new(),
             hub_config_path: config_path,
             agents_directory: agents_dir,
             home_directory: dir,

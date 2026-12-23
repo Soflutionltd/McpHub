@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "mcp-hub"
-version = "5.23.5"
+version = "5.23.6"
 dependencies = [
  "block2",
  "chacha20poly1305",
