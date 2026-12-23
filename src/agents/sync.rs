@@ -3,7 +3,7 @@
 //! Le dossier `agents` (voir `layout.rs` pour son emplacement) contient `rules/AGENTS.md`, `skills/<nom>/SKILL.md` (format Agent
 //! Skills), `vendor/<nom>/SKILL.md` (skills importés, liés comme les siens) et
 //! `plugins/<nom>/` (plugins entiers, voir `plugins.rs`) : Claude Code les installe comme
-//! plugins de la place de marché générée `memorypilot`, Cursor lie leur variante `cursor/`
+//! plugins de la place de marché locale, Cursor lie leur variante `cursor/`
 //! dans `~/.cursor/plugins/local/`, et les autres outils reçoivent leurs skills.
 //! McpHub n'en fournit aucun : il crée seulement le dossier vide et le branche dans les outils
 //! choisis.
@@ -20,9 +20,8 @@
 //! `McpHub agents uninstall [--tools a,b]` : retire exactement ce que le manifeste liste et
 //! qui n'a pas été modifié, jamais le dossier lui-même.
 //!
-//! Le manifeste, les marqueurs écrits dans les fichiers des outils et le nom de la place de
-//! marché sont ceux de MemoryPilot, qui tourne encore sur le dossier tant qu'il est à son
-//! ancien emplacement. `retarget` suit un dossier déplacé (`agents move`).
+//! Keep the existing marketplace identity when moving an older installation.
+//! Client registries and cached plugins must be migrated together, separately from a move.
 
 use super::coverage::{self, Content, State};
 use super::{
@@ -240,7 +239,7 @@ enum Entry {
         #[serde(default)]
         created_file: bool,
     },
-    /// Dossier de plugin `path` installé dans Claude Code sous `<name>@memorypilot` ;
+    /// Dossier de plugin `path` installé dans Claude Code sous `<name>@<marketplace>` ;
     /// `sha256` de son contenu à la dernière installation ou mise à jour.
     ClaudePlugin {
         tool: String,
@@ -1528,8 +1527,9 @@ impl Ctx<'_> {
                 name,
                 sha256,
             } => {
-                let id = format!("{}@{}", name, plugins::MARKETPLACE);
                 let root = self.paths.plugins();
+                let marketplace = plugins::marketplace_id(&root);
+                let id = format!("{name}@{marketplace}");
                 // Relue après la reprise : un serveur que le hub vient d'ajouter en fait partie.
                 if !self.dry_run && !self.hand_servers_to_hub(&root, &path, &name) {
                     return old.cloned();
@@ -1547,11 +1547,11 @@ impl Ctx<'_> {
                 }
                 let claude = self.paths.claude.clone();
                 let home = self.paths.home.clone();
-                if !plugins::marketplace_known(&claude) {
+                if !plugins::marketplace_known(&claude, marketplace) {
                     if self.dry_run {
                         self.did(format!(
                             "add marketplace {} to Claude Code",
-                            plugins::MARKETPLACE
+                            marketplace
                         ));
                     } else if let Err(e) = plugins::claude_cli(
                         &home,
@@ -1562,17 +1562,17 @@ impl Ctx<'_> {
                     } else {
                         self.did(format!(
                             "add marketplace {} to Claude Code",
-                            plugins::MARKETPLACE
+                            marketplace
                         ));
                     }
                 }
-                let installed = plugins::plugin_installed(&claude, &name);
+                let installed = plugins::plugin_installed(&claude, &id);
                 let changed = !matches!(old, Some(Entry::ClaudePlugin { sha256: old_sha, .. }) if *old_sha == sha256);
                 let steps: Vec<Vec<&str>> = if !installed {
                     vec![vec!["plugin", "install", &id, "--scope", "user"]]
                 } else if changed {
                     vec![
-                        vec!["plugin", "marketplace", "update", plugins::MARKETPLACE],
+                        vec!["plugin", "marketplace", "update", marketplace],
                         vec!["plugin", "update", &id, "--scope", "user", "--json"],
                     ]
                 } else {
@@ -1589,7 +1589,7 @@ impl Ctx<'_> {
                     format!("install Claude Code plugin {}", id)
                 };
                 if !self.dry_run {
-                    let disabled = plugins::plugin_disabled(&claude, &name);
+                    let disabled = plugins::plugin_disabled(&claude, &id);
                     let mut refreshed = false;
                     for step in &steps {
                         match plugins::claude_cli_output(&home, step) {
@@ -1701,10 +1701,10 @@ impl Ctx<'_> {
     }
 
     fn uninstall_claude_plugin(&mut self, name: &str) -> bool {
-        if !plugins::plugin_installed(&self.paths.claude, name) {
+        let id = format!("{}@{}", name, plugins::marketplace_id(&self.paths.plugins()));
+        if !plugins::plugin_installed(&self.paths.claude, &id) {
             return true;
         }
-        let id = format!("{}@{}", name, plugins::MARKETPLACE);
         if !self.dry_run {
             if let Err(e) = plugins::claude_cli(
                 &self.paths.home,
@@ -2319,7 +2319,7 @@ impl Ctx<'_> {
         entries
     }
 
-    /// Quand plus aucun plugin n'est installé par elle, retire la place de marché `memorypilot`
+    /// Quand plus aucun plugin n'est installé par elle, retire la place de marché locale
     /// de Claude Code et son fichier généré.
     fn drop_marketplace_if_unused(&mut self, entries: &[Entry]) {
         if entries
@@ -2328,11 +2328,12 @@ impl Ctx<'_> {
         {
             return;
         }
-        if plugins::marketplace_known(&self.paths.claude) {
+        let marketplace = plugins::marketplace_id(&self.paths.plugins());
+        if plugins::marketplace_known(&self.paths.claude, marketplace) {
             if !self.dry_run {
                 if let Err(e) = plugins::claude_cli(
                     &self.paths.home,
-                    &["plugin", "marketplace", "remove", plugins::MARKETPLACE],
+                    &["plugin", "marketplace", "remove", marketplace],
                 ) {
                     self.fail(e);
                     return;
@@ -2340,7 +2341,7 @@ impl Ctx<'_> {
             }
             self.did(format!(
                 "remove marketplace {} from Claude Code",
-                plugins::MARKETPLACE
+                marketplace
             ));
         }
         let market = plugins::marketplace_path(&self.paths.plugins());
@@ -3418,6 +3419,7 @@ pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
         }
     };
     outcome.set_up = true;
+    let marketplace = plugins::marketplace_id(&paths.plugins());
     paths.agents = new.to_path_buf();
     let mut ctx = Ctx {
         paths: &paths,
@@ -3490,13 +3492,13 @@ pub fn retarget(old: &Path, new: &Path, dry_run: bool) -> SyncOutcome {
     for file in &import_files {
         ctx.repoint_import(file, old, new);
     }
-    let market_moved = plugins::marketplace_location(&paths.claude)
+    let market_moved = plugins::marketplace_location(&paths.claude, marketplace)
         .is_some_and(|location| location.starts_with(old));
     if has_plugins && market_moved {
         let root = paths.plugins();
         let what = format!(
             "point Claude Code marketplace {} at {}",
-            plugins::MARKETPLACE,
+            marketplace,
             display(&paths, &root)
         );
         // Ajoutée de nouveau sous le même nom, la place de marché change d'adresse : les
@@ -3620,8 +3622,9 @@ pub fn still_pointing_at(old: &Path) -> Vec<String> {
             found.push(format!("rules in {}", display(&paths, &file)));
         }
     }
-    if plugins::marketplace_location(&paths.claude).is_some_and(|at| at.starts_with(old)) {
-        found.push(format!("Claude Code marketplace {}", plugins::MARKETPLACE));
+    let marketplace = plugins::marketplace_id(&paths.plugins());
+    if plugins::marketplace_location(&paths.claude, marketplace).is_some_and(|at| at.starts_with(old)) {
+        found.push(format!("Claude Code marketplace {}", marketplace));
     }
     found
 }
@@ -3991,7 +3994,7 @@ fn plugins_content(paths: &Paths, manifest: &Manifest, tool: &str) -> Option<Con
         _ if from_claude => {
             let location = Some(format!(
                 "Claude Code marketplace {}",
-                plugins::MARKETPLACE
+                plugins::marketplace_id(&paths.plugins())
             ));
             if installed < known.len() {
                 content(

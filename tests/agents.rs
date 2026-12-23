@@ -1132,7 +1132,7 @@ P="$HOME/.claude/plugins"
 mkdir -p "$P"
 echo "$*" >> "$HOME/claude-calls.log"
 case "$1 $2 $3" in
-  "plugin marketplace add") echo '{"memorypilot":{}}' > "$P/known_marketplaces.json" ;;
+  "plugin marketplace add") echo '{"McpHub":{}}' > "$P/known_marketplaces.json" ;;
   "plugin marketplace remove") echo '{}' > "$P/known_marketplaces.json" ;;
 esac
 case "$1 $2" in
@@ -1192,14 +1192,14 @@ fn les_plugins_s_installent_dans_claude_code_une_fois_pour_cursor_et_se_mettent_
         calls,
         vec![
             format!("plugin marketplace add {}", home.p(plugins).display()),
-            "plugin install kit@memorypilot --scope user".to_string(),
-            "plugin install solo@memorypilot --scope user".to_string(),
+            "plugin install kit@McpHub --scope user".to_string(),
+            "plugin install solo@McpHub --scope user".to_string(),
         ]
     );
     let market: Value =
         serde_json::from_str(&home.read(&format!("{}/.claude-plugin/marketplace.json", plugins)))
             .unwrap();
-    assert_eq!(market["name"], "memorypilot");
+    assert_eq!(market["name"], "McpHub");
     assert_eq!(market["plugins"].as_array().unwrap().len(), 2);
     // Cursor importe les plugins de Claude Code : ni variante Cursor, ni lien de skill partagé.
     assert!(
@@ -1240,8 +1240,8 @@ fn les_plugins_s_installent_dans_claude_code_une_fois_pour_cursor_et_se_mettent_
     assert_eq!(
         claude_calls(&home)[3..],
         [
-            "plugin marketplace update memorypilot".to_string(),
-            "plugin update kit@memorypilot --scope user --json".to_string()
+            "plugin marketplace update McpHub".to_string(),
+            "plugin update kit@McpHub --scope user --json".to_string()
         ]
     );
 
@@ -1257,9 +1257,9 @@ fn les_plugins_s_installent_dans_claude_code_une_fois_pour_cursor_et_se_mettent_
     assert_eq!(
         claude_calls(&home)[5..],
         [
-            "plugin uninstall kit@memorypilot --scope user".to_string(),
-            "plugin uninstall solo@memorypilot --scope user".to_string(),
-            "plugin marketplace remove memorypilot".to_string(),
+            "plugin uninstall kit@McpHub --scope user".to_string(),
+            "plugin uninstall solo@McpHub --scope user".to_string(),
+            "plugin marketplace remove McpHub".to_string(),
         ]
     );
     assert!(!home
@@ -1305,7 +1305,7 @@ fn un_appel_claude_en_echec_est_retente_a_la_synchronisation_suivante() {
     home.run(&["agents", "sync"]);
     assert_eq!(
         claude_calls(&home).last().unwrap(),
-        "plugin install kit@memorypilot --scope user"
+        "plugin install kit@McpHub --scope user"
     );
 }
 
@@ -1719,7 +1719,7 @@ fn un_premier_branchement_en_echec_est_retente_a_la_synchronisation_suivante() {
     home.run(&["agents", "sync"]);
     assert_eq!(
         claude_calls(&home).last().unwrap(),
-        "plugin install kit@memorypilot --scope user"
+        "plugin install kit@McpHub --scope user"
     );
     assert_ne!(home.manifest()["inputs"], "");
     // Un branchement sans erreur note son empreinte : la synchronisation n'a rien à refaire.
@@ -1952,13 +1952,13 @@ fn un_plugin_renomme_remplace_l_ancien() {
     home.run(&["agents", "sync"]);
     let calls = claude_calls(&home);
     assert!(
-        calls.contains(&"plugin uninstall kit@memorypilot --scope user".to_string()),
+        calls.contains(&"plugin uninstall kit@McpHub --scope user".to_string()),
         "{:?}",
         calls
     );
     assert_eq!(
         calls.last().unwrap(),
-        "plugin install kit2@memorypilot --scope user"
+        "plugin install kit2@McpHub --scope user"
     );
 }
 
@@ -2466,6 +2466,10 @@ fn legacy_install(tag: &str) -> Home {
     let home = Home::new(tag);
     home.all_tools();
     fake_claude_with_marketplace_path(&home);
+    home.write(
+        &format!("{}/plugins/.claude-plugin/marketplace.json", OLD),
+        r#"{"name":"memorypilot"}"#,
+    );
     home.write(&format!("{}/skills/mine/SKILL.md", OLD), &skill_md("mine"));
     home.write(
         &format!("{}/vendor/theirs/SKILL.md", OLD),
@@ -4525,7 +4529,7 @@ fn sync_discovers_versioned_cli_without_shell_startup() {
     assert!(!home.p("profile-executed").exists());
     assert_eq!(
         claude_calls(&home).last().unwrap(),
-        "plugin install kit@memorypilot --scope user"
+        "plugin install kit@McpHub --scope user"
     );
     let health: serde_json::Value =
         serde_json::from_str(&home.read(".McpHub/agents-state/state/agent-health.json")).unwrap();

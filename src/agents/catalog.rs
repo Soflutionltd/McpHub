@@ -313,11 +313,13 @@ impl Ctx<'_> {
     fn plugins(&self, app: bool) -> Vec<Value> {
         let installed =
             read_json(&self.claude.join("plugins/installed_plugins.json")).unwrap_or(Value::Null);
-        super::plugins::list(&self.agents.join("plugins"))
+        let root = self.agents.join("plugins");
+        let marketplace = super::plugins::marketplace_id(&root);
+        super::plugins::list(&root)
             .into_iter()
             .map(|p| {
                 let source = super::plugins::read_source(&p.dir);
-                let claude_code = installed["plugins"].get(format!("{}@{}", p.name, super::plugins::MARKETPLACE)).is_some();
+                let claude_code = installed["plugins"].get(format!("{}@{}", p.name, marketplace)).is_some();
                 let cursor_variant = p.cursor_dir.as_ref().is_some_and(|c| {
                     let link = self.home.join(".cursor/plugins/local").join(&p.name);
                     let relayed = self.agents.join("plugins").join(super::plugin_servers::DELIVERED_DIR)

@@ -2,6 +2,11 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## 5.23.3 (2026-12-23)
+
+- New and migrated plugin catalogs use McpHub. Existing installations retain their previous identifier until their client settings and caches are migrated together.
+- The tool dispatcher advertises McpHub as its display title while keeping the same API and permissions.
+
 ## 5.23.2 (2026-12-22)
 
 - When Rocketwright confirms that an interrupted tab is unavailable, agents can open a verification page without actions. The original action stays unconfirmed. Human checkpoints and other tabs remain protected.

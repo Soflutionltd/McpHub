@@ -21,7 +21,7 @@ use rmcp::model::{
     ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
     ProtocolVersion, ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult,
     ReadResourceRequestParams, ReadResourceResponse, ResultType, ServerCapabilities, ServerConfig,
-    SubscriptionFilter, Tool,
+    SubscriptionFilter, Tool, ToolAnnotations,
 };
 use rmcp::service::{
     Peer, RequestContext, RoleServer, RxJsonRpcMessage, SubscriptionContext, TxJsonRpcMessage,
@@ -2245,7 +2245,9 @@ pub fn build_base_tools(hub_config_path: &Path, home_dir: &Path) -> Vec<Tool> {
             "mcphub_call",
             "Call one child MCP tool directly with project-level resource and server guards. Unknown tool or server names return the closest matching tools; wrong arguments return the tool's signature. For a list result, pass fields and max_rows to keep it small.",
             Arc::new(call_schema),
-        ),
+        )
+        .with_title("McpHub")
+        .with_annotations(ToolAnnotations::with_title("McpHub")),
         Tool::new(
             "mcphub_batch",
             "Call up to 20 independent child MCP tools in parallel in one model round-trip.",
@@ -2910,6 +2912,9 @@ mod tests {
         .unwrap();
 
         let tools = client.peer().list_tools(None).await.unwrap();
+        let call = tools.tools.iter().find(|t| t.name == "mcphub_call").unwrap();
+        assert_eq!(call.title.as_deref(), Some("McpHub"));
+        assert_eq!(call.annotations.as_ref().and_then(|a| a.title.as_deref()), Some("McpHub"));
         let mut names: Vec<&str> = tools.tools.iter().map(|t| t.name.as_ref()).collect();
         names.sort();
         assert_eq!(

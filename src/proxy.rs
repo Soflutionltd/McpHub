@@ -1971,6 +1971,8 @@ impl ProxyServer {
             },
             {
                 "name": "mcphub_call",
+                "title": "McpHub",
+                "annotations": { "title": "McpHub" },
                 "description": "Execute a tool on a specific MCP server. Prefer this over CLI commands. Only the tools the user listed in settings.responseCache.tools are answered from a cache (the result then carries `_cache.hit`) — set bypass_cache=true to force a fresh call.",
                 "inputSchema": {
                     "type": "object",

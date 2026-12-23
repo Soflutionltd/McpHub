@@ -239,7 +239,7 @@ P="$HOME/.claude/plugins"
 mkdir -p "$P"
 echo "$*" >> "$HOME/claude-calls.log"
 case "$1 $2 $3" in
-  "plugin marketplace add") echo '{"memorypilot":{}}' > "$P/known_marketplaces.json" ;;
+  "plugin marketplace add") echo '{"McpHub":{}}' > "$P/known_marketplaces.json" ;;
 esac
 case "$1 $2" in
   "plugin install") echo "$3" >> "$P/installed.list" ;;
@@ -2656,17 +2656,17 @@ fn les_serveurs_distants_d_un_plugin_passent_par_le_hub() {
     let calls = sandbox.read("home/claude-calls.log");
     let added = &calls[before.len()..];
     assert!(
-        added.contains("plugin update kit@memorypilot --scope user --json"),
+        added.contains("plugin update kit@McpHub --scope user --json"),
         "{}",
         added
     );
     assert!(
-        added.contains("plugin uninstall kit@memorypilot"),
+        added.contains("plugin uninstall kit@McpHub"),
         "{}",
         added
     );
     assert!(
-        added.contains("plugin install kit@memorypilot"),
+        added.contains("plugin install kit@McpHub"),
         "{}",
         added
     );
@@ -2675,7 +2675,7 @@ fn les_serveurs_distants_d_un_plugin_passent_par_le_hub() {
     // Un plug-in que l'utilisateur avait désactivé le reste après la réinstallation.
     sandbox.write(
         "home/.claude/settings.json",
-        r#"{"enabledPlugins":{"kit@memorypilot":false}}"#,
+        r#"{"enabledPlugins":{"kit@McpHub":false}}"#,
     );
     sandbox.write_agents(
         "plugins/kit/skills/audit/SKILL.md",
@@ -2686,7 +2686,7 @@ fn les_serveurs_distants_d_un_plugin_passent_par_le_hub() {
     assert_eq!(code, 0, "{}{}", out, err);
     let calls = sandbox.read("home/claude-calls.log");
     assert!(
-        calls[before.len()..].contains("plugin disable kit@memorypilot --scope user"),
+        calls[before.len()..].contains("plugin disable kit@McpHub --scope user"),
         "{}",
         &calls[before.len()..]
     );
