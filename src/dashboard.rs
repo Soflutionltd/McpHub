@@ -2083,6 +2083,7 @@ fn tenants_snapshot() -> Result<Value, String> {
         "tenants": out,
         "available": available,
         "global_servers": open.global,
+        "isolated_servers": open.isolated,
         "global_refused": open.refused,
         "account_refused": open.account_refused,
         "config_error": config_error,

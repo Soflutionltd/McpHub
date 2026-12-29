@@ -1549,10 +1549,7 @@ impl Ctx<'_> {
                 let home = self.paths.home.clone();
                 if !plugins::marketplace_known(&claude, marketplace) {
                     if self.dry_run {
-                        self.did(format!(
-                            "add marketplace {} to Claude Code",
-                            marketplace
-                        ));
+                        self.did(format!("add marketplace {} to Claude Code", marketplace));
                     } else if let Err(e) = plugins::claude_cli(
                         &home,
                         &["plugin", "marketplace", "add", &root.to_string_lossy()],
@@ -1560,10 +1557,7 @@ impl Ctx<'_> {
                         self.fail(e);
                         return old.cloned();
                     } else {
-                        self.did(format!(
-                            "add marketplace {} to Claude Code",
-                            marketplace
-                        ));
+                        self.did(format!("add marketplace {} to Claude Code", marketplace));
                     }
                 }
                 let installed = plugins::plugin_installed(&claude, &id);
@@ -1701,7 +1695,11 @@ impl Ctx<'_> {
     }
 
     fn uninstall_claude_plugin(&mut self, name: &str) -> bool {
-        let id = format!("{}@{}", name, plugins::marketplace_id(&self.paths.plugins()));
+        let id = format!(
+            "{}@{}",
+            name,
+            plugins::marketplace_id(&self.paths.plugins())
+        );
         if !plugins::plugin_installed(&self.paths.claude, &id) {
             return true;
         }
@@ -3623,7 +3621,9 @@ pub fn still_pointing_at(old: &Path) -> Vec<String> {
         }
     }
     let marketplace = plugins::marketplace_id(&paths.plugins());
-    if plugins::marketplace_location(&paths.claude, marketplace).is_some_and(|at| at.starts_with(old)) {
+    if plugins::marketplace_location(&paths.claude, marketplace)
+        .is_some_and(|at| at.starts_with(old))
+    {
         found.push(format!("Claude Code marketplace {}", marketplace));
     }
     found

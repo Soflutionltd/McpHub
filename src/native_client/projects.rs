@@ -358,8 +358,10 @@ impl ProjectsState {
                                 if obj.get("disabled").and_then(Value::as_bool) == Some(true) {
                                     continue;
                                 }
-                                let is_global =
-                                    obj.get("scope").and_then(Value::as_str) == Some("global");
+                                let is_global = matches!(
+                                    obj.get("scope").and_then(Value::as_str),
+                                    Some("global" | "tenant")
+                                );
                                 let has_secret = entry.to_string().contains("${");
                                 if is_global || has_secret {
                                     open.insert(name.clone());

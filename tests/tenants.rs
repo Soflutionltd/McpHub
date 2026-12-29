@@ -401,6 +401,9 @@ fn serveurs_globaux_et_serveurs_a_compte_depuis_un_tenant() {
         "sandbox": false,
         "scope": "global"
     });
+    // Sans aucun compte, mais il lit des fichiers : une instance par client.
+    config["servers"]["fichiers"] = config["servers"]["outil"].clone();
+    config["servers"]["fichiers"]["scope"] = json!("tenant");
     // Marqué global alors qu'il porte un secret de McpHub.
     config["servers"]["piege"] = config["servers"]["svc"].clone();
     config["servers"]["piege"]["scope"] = json!("global");
@@ -432,6 +435,15 @@ fn serveurs_globaux_et_serveurs_a_compte_depuis_un_tenant() {
         "{}",
         out
     );
+
+    // Par client : sa propre instance, son propre dossier personnel. Ailleurs, celle de McpHub.
+    if cfg!(target_os = "macos") {
+        let own = format!("home={}", fx.homes.join("acme").join("home").display());
+        let out = hub.call("fichiers", Some(&fx.acme), None).unwrap();
+        assert!(out.contains(&own), "{}", out);
+        let out = hub.call("fichiers", None, None).unwrap();
+        assert!(!out.contains(&own), "{}", out);
+    }
 
     // Le garde-fou : marqué global avec un secret McpHub, il ne répond jamais avec ce secret.
     let err = hub.call("piege", Some(&fx.acme), None).unwrap_err();

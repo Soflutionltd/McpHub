@@ -2,6 +2,10 @@
 
 What changed for users, newest first. Earlier releases are listed on the [releases page](https://github.com/Soflutionltd/McpHub/releases).
 
+## 5.23.8 (2026-12-29)
+
+- **Local file and shell servers work in every client folder.** Mark a server without an account `"scope": "tenant"` and each client gets its own instance, which reads and writes only that client's folders. Your files, your other clients, your conversations and your keys stay out of reach, even for the commands it runs.
+
 ## 5.23.7 (2026-12-23)
 
 - Route direct local stdio calls by their workspace, checking the project and account before dispatch. Reject ambiguous requests without trying a shared account.

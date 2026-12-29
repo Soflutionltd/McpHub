@@ -4063,10 +4063,11 @@ function clientCfBlock(t){
 }
 function clientGlobalBlock(t){
   const chips=(clients.global_servers||[]).map(s=>`<span class="chip">${esc(s)}</span>`).join('')||'<span class="note">none: mark a server without any account with "scope": "global" in config.json</span>';
+  const apart=(clients.isolated_servers||[]).map(s=>`<span class="chip">${esc(s)} <span class="muted">limited to this client's folders</span></span>`).join('');
   const ready=(t.account_ready||[]).map(s=>`<span class="chip">${esc(s)} <span class="muted">client tokens</span></span>`).join('');
-  const refused=Object.entries(clients.global_refused||{}).map(([s,r])=>`<p class="note is-bad">${esc(s)} is marked global but stays closed to clients: ${esc(r)}.</p>`).join('');
+  const refused=Object.entries(clients.global_refused||{}).map(([s,r])=>`<p class="note is-bad">${esc(s)} has a scope but stays closed to clients: ${esc(r)}.</p>`).join('');
   const closed=Object.entries(clients.account_refused||{}).map(([s,r])=>`<p class="note is-fair">${esc(s)} only answers for a client that declares it under Servers: ${esc(r)}.</p>`).join('');
-  return chips+ready+refused+closed;
+  return chips+apart+ready+refused+closed;
 }
 function clientCard(t,ti){
   const rows=t.servers.map((s,si)=>clientServerRow(t,ti,s,si)).join('');

@@ -49,6 +49,9 @@ pub struct SandboxSpec {
     /// Isolation impossible sur cette machine (pas de bwrap, pas de sandbox-exec) : `false`
     /// (défaut) refuse le démarrage ; `true` (`"ifUnavailable": "run"`) lance sans isolation.
     pub run_if_unavailable: bool,
+    /// Instance d'un client (`"scope": "tenant"`) : de tout le dossier personnel, elle ne lit que
+    /// les outils de développement et n'écrit que dans ces dossiers (les siens).
+    pub only: Option<Vec<String>>,
 }
 
 /// Secrets jamais lisibles par un serveur isolé (relatifs au dossier personnel).
@@ -149,6 +152,62 @@ const BLOCKED_EXEC: &[(&str, &str)] = &[
 /// défaut, sauf réglage explicite sur le serveur.
 const UNSANDBOXED_BY_DEFAULT: &[&str] = &["desktop-commander", "kilnshell"];
 
+/// Ce que l'instance d'un client lit encore du dossier personnel : des outils, aucun projet, aucune
+/// conversation ni aucun compte. Les secrets qui s'y trouvent restent interdits.
+const TOOLCHAINS: &[&str] = &[
+    ".cargo",
+    ".rustup",
+    ".nvm",
+    ".volta",
+    ".fnm",
+    ".bun",
+    ".deno",
+    ".npm",
+    ".pub-cache",
+    ".fvm",
+    ".rbenv",
+    ".pyenv",
+    ".local/bin",
+    ".local/share/uv/python",
+    "development/flutter",
+    "flutter",
+    "Library/Android/sdk",
+    "Library/Java",
+    "Library/pnpm",
+    ".local/share/pnpm",
+];
+
+/// Dossier du programme d'un serveur installé dans le dossier personnel : le paquet qui le contient,
+/// sinon son dossier. Jamais un dossier situé directement dans le dossier personnel.
+fn program_dirs(command: &str, args: &[String], home: &str) -> Vec<String> {
+    let home = Path::new(home);
+    let mut out: Vec<String> = Vec::new();
+    for word in std::iter::once(command).chain(args.iter().map(String::as_str)) {
+        let Ok(real) = Path::new(word).canonicalize() else {
+            continue;
+        };
+        if !Path::new(word).is_absolute() || !real.is_file() {
+            continue;
+        }
+        let deep = |dir: &Path| {
+            dir.strip_prefix(home)
+                .is_ok_and(|rest| rest.components().count() > 1)
+        };
+        let own = real
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| deep(dir))
+            .find(|dir| dir.join("package.json").is_file())
+            .or_else(|| real.parent().filter(|dir| deep(dir)));
+        if let Some(own) = own.map(|dir| dir.to_string_lossy().to_string()) {
+            if !out.contains(&own) {
+                out.push(own);
+            }
+        }
+    }
+    out
+}
+
 fn str_list(server_name: &str, key: &str, v: Option<&Value>) -> Result<Vec<String>, String> {
     let Some(v) = v else { return Ok(Vec::new()) };
     v.as_array()
@@ -219,6 +278,7 @@ pub fn resolve(
         allow_write: Vec::new(),
         allow_exec: Vec::new(),
         run_if_unavailable: false,
+        only: None,
     };
     match &spec_value {
         Value::Bool(true) => {}
@@ -359,8 +419,31 @@ pub fn referenced_paths(env: &HashMap<String, String>, args: &[String], home: &s
 
 /// Profil SBPL. Dans ce langage, la dernière règle qui correspond l'emporte : on interdit
 /// d'abord, puis on rouvre ce que le serveur référence ou ce qui est autorisé explicitement.
-pub fn profile(spec: &SandboxSpec, home: &str, referenced: &[String]) -> String {
+pub fn profile(
+    spec: &SandboxSpec,
+    home: &str,
+    referenced: &[String],
+    programs: &[String],
+) -> String {
     let mut p = String::from("(version 1)\n(allow default)\n");
+    if spec.only.is_some() {
+        // Avant les secrets, qui restent donc interdits dans les dossiers rouverts ici. Le nom et la
+        // taille d'un fichier restent visibles : sans eux, aucun chemin ne se résout.
+        p.push_str(&format!(
+            "(deny file-read* file-write* (subpath {}) (subpath \"/Volumes\"))\n(allow file-read-metadata (subpath {}))\n",
+            q(home),
+            q(home)
+        ));
+        let tools: Vec<String> = TOOLCHAINS
+            .iter()
+            .map(|d| format!("{}/{}", home, d))
+            .chain(programs.iter().cloned())
+            .map(|d| format!("(subpath {})", q(&d)))
+            .collect();
+        p.push_str(&format!("(allow file-read* {})\n", tools.join(" ")));
+        // Ni les processus des autres clients, ni ceux de l'utilisateur.
+        p.push_str("(deny signal)\n(allow signal (target same-sandbox))\n");
+    }
     let mut denied: Vec<String> = SECRET_DIRS
         .iter()
         .map(|d| format!("(subpath {})", q(&format!("{}/{}", home, d))))
@@ -433,6 +516,19 @@ pub fn profile(spec: &SandboxSpec, home: &str, referenced: &[String]) -> String 
             "(allow file-read* file-write* {})\n",
             writes.join(" ")
         ));
+    }
+    if let Some(only) = &spec.only {
+        let own: Vec<String> = only
+            .iter()
+            .filter(|dir| dir.starts_with('/') && !is_ancestor_of_secret(dir, home))
+            .map(|dir| format!("(subpath {})", q(dir)))
+            .collect();
+        if !own.is_empty() {
+            p.push_str(&format!(
+                "(allow file-read* file-write* {})\n",
+                own.join(" ")
+            ));
+        }
     }
     // En dernier : ni le mode strict ni `allowWrite` ne rouvrent ces chemins.
     let protected: Vec<String> = WRITE_PROTECTED
@@ -508,7 +604,12 @@ fn hub_dirs(home: &str) -> Vec<String> {
     out
 }
 
-pub fn bwrap_args(spec: &SandboxSpec, home: &str, referenced: &[String]) -> Vec<String> {
+pub fn bwrap_args(
+    spec: &SandboxSpec,
+    home: &str,
+    referenced: &[String],
+    programs: &[String],
+) -> Vec<String> {
     let mut a: Vec<String> = vec!["--die-with-parent".into(), "--new-session".into()];
     let push = |a: &mut Vec<String>, parts: &[&str]| a.extend(parts.iter().map(|p| p.to_string()));
     if spec.mode == SandboxMode::Strict {
@@ -534,6 +635,18 @@ pub fn bwrap_args(spec: &SandboxSpec, home: &str, referenced: &[String]) -> Vec<
         }
     } else {
         push(&mut a, &["--dev-bind", "/", "/"]);
+    }
+    if spec.only.is_some() {
+        push(
+            &mut a,
+            &["--tmpfs", home, "--unshare-pid", "--proc", "/proc"],
+        );
+        let tools = TOOLCHAINS.iter().map(|d| format!("{}/{}", home, d));
+        for d in tools.chain(programs.iter().cloned()) {
+            if Path::new(&d).exists() {
+                push(&mut a, &["--ro-bind", &d, &d]);
+            }
+        }
     }
     // Secrets : dossiers vides, fichiers remplacés par /dev/null.
     let mut hidden: Vec<String> = SECRET_DIRS
@@ -578,6 +691,11 @@ pub fn bwrap_args(spec: &SandboxSpec, home: &str, referenced: &[String]) -> Vec<
     for w in spec.allow_write.iter().map(|w| expand(w, home)) {
         if SECRET_DIRS.iter().any(|d| w == format!("{}/{}", home, d)) && Path::new(&w).is_dir() {
             push(&mut a, &["--bind", &w, &w]);
+        }
+    }
+    for d in spec.only.iter().flatten() {
+        if !is_ancestor_of_secret(d, home) && Path::new(d).is_dir() {
+            push(&mut a, &["--bind", d, d]);
         }
     }
     if !spec.network {
@@ -709,7 +827,8 @@ pub fn wrap(
     if cfg!(target_os = "linux") {
         if let Some(bwrap) = bwrap_path() {
             let referenced = referenced_paths(env, args, &home);
-            let mut new_args = bwrap_args(spec, &home, &referenced);
+            let programs = program_dirs(command, args, &home);
+            let mut new_args = bwrap_args(spec, &home, &referenced, &programs);
             new_args.push("--".into());
             new_args.push(command.to_string());
             new_args.extend(args.iter().cloned());
@@ -736,7 +855,12 @@ pub fn wrap(
     let referenced = referenced_paths(env, args, &home);
     let mut new_args = vec![
         "-p".to_string(),
-        profile(spec, &home, &referenced),
+        profile(
+            spec,
+            &home,
+            &referenced,
+            &program_dirs(command, args, &home),
+        ),
         command.to_string(),
     ];
     new_args.extend(args.iter().cloned());
@@ -747,6 +871,64 @@ pub fn wrap(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Le vrai bac à sable de macOS : ce que l'instance d'un client atteint de la machine.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn un_client_ne_voit_que_ses_dossiers() {
+        let root = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("mcphub-only-{}", std::process::id()));
+        let home = root.join("me");
+        for dir in ["Acme", "Other", ".cargo", "Tools/shell/dist"] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        for (file, text) in [
+            ("Acme/a", "acme"),
+            ("Other/b", "other"),
+            (".cargo/config", "tool"),
+            (".cargo/credentials.toml", "secret"),
+            ("Tools/shell/package.json", "{}"),
+            ("Tools/shell/dist/main.js", "program"),
+        ] {
+            std::fs::write(home.join(file), text).unwrap();
+        }
+        let path = |file: &str| home.join(file).to_string_lossy().to_string();
+        let mut spec = resolve("x", &json!({"sandbox": "shield"}), None, "npx", &[])
+            .unwrap()
+            .unwrap();
+        spec.only = Some(vec![path("Acme")]);
+        let user = path("").trim_end_matches('/').to_string();
+        let programs = program_dirs("/bin/sh", &[path("Tools/shell/dist/main.js")], &user);
+        assert_eq!(programs, [path("Tools/shell")]);
+        let rules = profile(&spec, &user, &[], &programs);
+        let run = |script: String| {
+            std::process::Command::new("/usr/bin/sandbox-exec")
+                .args(["-p", &rules, "/bin/sh", "-c", &script])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        for file in ["Acme/a", ".cargo/config", "Tools/shell/dist/main.js"] {
+            assert!(run(format!("cat '{}'", path(file))), "{}", file);
+        }
+        for file in ["Other/b", ".cargo/credentials.toml"] {
+            assert!(!run(format!("cat '{}'", path(file))), "{}", file);
+        }
+        assert!(!run(format!("ls '{}'", path("Other"))));
+        assert!(run(format!("echo x > '{}'", path("Acme/new"))));
+        for file in ["Other/new", ".cargo/new", "Tools/shell/new", "new"] {
+            assert!(!run(format!("echo x > '{}'", path(file))), "{}", file);
+        }
+        // Un lien posé dans son dossier n'ouvre rien.
+        std::os::unix::fs::symlink(home.join("Other/b"), home.join("Acme/link")).unwrap();
+        assert!(!run(format!("cat '{}'", path("Acme/link"))));
+        assert!(!run(format!("kill -0 {}", std::process::id())));
+        assert!(run("sleep 5 & kill $!".into()));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn refus_expliques() {
@@ -929,6 +1111,7 @@ mod tests {
             allow_write: vec![],
             allow_exec: vec![],
             run_if_unavailable: false,
+            only: None,
         };
         let env = HashMap::from([("KEY".to_string(), "/Users/a/.private_keys/k.p8".to_string())]);
         let refs = referenced_paths(&env, &["--file=/Users/a/doc.txt".into()], "/Users/a");
@@ -954,7 +1137,7 @@ mod tests {
                 evil
             );
         }
-        let p = profile(&spec, "/Users/a", &refs);
+        let p = profile(&spec, "/Users/a", &refs, &[]);
         assert!(p.contains("(deny file-read* file-write* (subpath \"/Users/a/.ssh\")"));
         assert!(p.contains("(deny process-exec (literal \"/usr/bin/security\")"));
         let deny_at = p.find("(deny file-read*").unwrap();
@@ -996,8 +1179,9 @@ mod tests {
                 allow_write: vec![repo.to_string_lossy().into_owned()],
                 allow_exec: vec![],
                 run_if_unavailable: false,
+                only: None,
             };
-            let p = profile(&spec, home.to_str().unwrap(), &[]);
+            let p = profile(&spec, home.to_str().unwrap(), &[], &[]);
             let run = |script: &str| {
                 std::process::Command::new("/usr/bin/sandbox-exec")
                     .args(["-p", &p, "/bin/sh", "-c", script])
@@ -1053,8 +1237,9 @@ mod tests {
             allow_write: vec!["~/out".into(), "~".into()],
             allow_exec: vec!["open".into()],
             run_if_unavailable: false,
+            only: None,
         };
-        let p = profile(&spec, "/Users/a", &[]);
+        let p = profile(&spec, "/Users/a", &[], &[]);
         assert!(p.contains("(deny file-write*)\n"));
         assert!(p.contains("(deny network*)"));
         assert!(
@@ -1080,9 +1265,10 @@ mod tests {
             allow_write: vec!["~/.mcp-auth".into()],
             allow_exec: vec![],
             run_if_unavailable: false,
+            only: None,
         };
         let key = format!("{}/.ssh/deploy.p8", h);
-        let a = bwrap_args(&shield, &h, std::slice::from_ref(&key)).join(" ");
+        let a = bwrap_args(&shield, &h, std::slice::from_ref(&key), &[]).join(" ");
         assert!(
             a.starts_with("--die-with-parent --new-session --dev-bind / /"),
             "{}",
@@ -1102,8 +1288,9 @@ mod tests {
             allow_write: vec!["~".into()],
             allow_exec: vec![],
             run_if_unavailable: false,
+            only: None,
         };
-        let b = bwrap_args(&strict, &h, &[]).join(" ");
+        let b = bwrap_args(&strict, &h, &[], &[]).join(" ");
         assert!(b.contains("--ro-bind / / --dev /dev --proc /proc"));
         assert!(b.contains("--bind /tmp /tmp"));
         assert!(

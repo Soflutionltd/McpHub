@@ -38,8 +38,8 @@ mod owner_check;
 mod permission_request;
 mod permissions;
 mod proxy;
-mod recall;
 mod quality;
+mod recall;
 mod redaction;
 mod registry;
 mod remote;
@@ -527,7 +527,7 @@ async fn async_main(args: Vec<String>) {
                                 .map(|h| h.to_string_lossy().to_string())
                                 .unwrap_or_default();
                             let refs = sandbox::referenced_paths(&sc.env, &sc.args, &home);
-                            println!("{}", sandbox::profile(spec, &home, &refs));
+                            println!("{}", sandbox::profile(spec, &home, &refs, &[]));
                         }
                         None => println!("{} : pas d'isolation", name),
                     },

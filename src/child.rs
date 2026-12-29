@@ -1262,6 +1262,11 @@ pub fn local_command(name: &str, config: &ServerConfig) -> Result<Command, Strin
     for (k, v) in &config.env {
         cmd.env(k, v);
     }
+    // Le premier dossier du client : le démon tourne ailleurs, où cette instance ne lit rien.
+    let own = config.sandbox.as_ref().and_then(|spec| spec.only.as_ref());
+    if let Some(dir) = own.and_then(|only| only.first()) {
+        cmd.current_dir(dir);
+    }
     // Le serveur peut ainsi expliquer lui-même un refus : il sait qu'il est isolé, et à quel niveau.
     if let Some(spec) = config
         .sandbox

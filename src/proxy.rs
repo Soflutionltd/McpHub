@@ -1680,8 +1680,7 @@ impl ProxyServer {
             }
             let response = if let Err(message) = scope.bind(&mut request, &self.tenants) {
                 Some(JsonRpcResponse::error(request.id, -32602, message))
-            } else if interactive && request.method == "tools/call" && request.id.is_some()
-            {
+            } else if interactive && request.method == "tools/call" && request.id.is_some() {
                 let parent = request.id.clone().unwrap_or_default();
                 let lines = async_lines.get_or_insert_with(|| BufReader::new(io::stdin()).lines());
                 let mut form_output = io::stdout();

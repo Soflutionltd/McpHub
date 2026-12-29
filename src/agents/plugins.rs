@@ -248,9 +248,8 @@ pub fn update_was_noop(output: &str) -> bool {
 
 /// Le plugin a-t-il été désactivé dans Claude Code (`enabledPlugins` à `false`) ?
 pub fn plugin_disabled(claude_dir: &Path, id: &str) -> bool {
-    read_json(&claude_dir.join("settings.json")).is_some_and(|v| {
-        v["enabledPlugins"][id] == serde_json::json!(false)
-    })
+    read_json(&claude_dir.join("settings.json"))
+        .is_some_and(|v| v["enabledPlugins"][id] == serde_json::json!(false))
 }
 
 /// La place de marché locale est-elle enregistrée dans Claude Code ?
@@ -271,9 +270,8 @@ pub fn marketplace_location(claude_dir: &Path, marketplace: &str) -> Option<Path
 
 /// `<name>@<marketplace>` est-il installé dans Claude Code ?
 pub fn plugin_installed(claude_dir: &Path, id: &str) -> bool {
-    read_json(&claude_dir.join("plugins/installed_plugins.json")).is_some_and(|v| {
-        v["plugins"].get(id).is_some()
-    })
+    read_json(&claude_dir.join("plugins/installed_plugins.json"))
+        .is_some_and(|v| v["plugins"].get(id).is_some())
 }
 
 // ─── Mises à jour des plugins de tiers ───────────────────────────────────

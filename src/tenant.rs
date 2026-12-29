@@ -603,6 +603,9 @@ pub fn route(ctx: &Context, server: &str, open: &OpenServers) -> Result<Route, S
     if t.shared_servers.contains(server) || open.global.contains(server) {
         return Ok(Route::Hub(server.to_string()));
     }
+    if open.isolated.contains(server) {
+        return Ok(own_instance());
+    }
     // Serveur à compte non déclaré par le tenant : sa propre instance, avec les secrets de son
     // coffre (un secret absent bloque le démarrage, jamais de repli sur ceux de McpHub).
     if open.account.contains_key(server) {
@@ -611,12 +614,7 @@ pub fn route(ctx: &Context, server: &str, open: &OpenServers) -> Result<Route, S
     let marked = open
         .refused
         .get(server)
-        .map(|reason| {
-            format!(
-                " Marque \"scope\": \"global\" mais refuse comme tel : {}.",
-                reason
-            )
-        })
+        .map(|reason| format!(" Son \"scope\" est refuse comme tel : {}.", reason))
         .or_else(|| {
             open.account_refused.get(server).map(|reason| {
                 format!(
@@ -627,12 +625,13 @@ pub fn route(ctx: &Context, server: &str, open: &OpenServers) -> Result<Route, S
         })
         .unwrap_or_default();
     Err(format!(
-        "serveur \"{}\" refuse dans le dossier du tenant {} : seuls ses serveurs ({}), les serveurs partages ({}), les serveurs globaux ({}) et les serveurs a compte avec les secrets du tenant y repondent.{}",
+        "serveur \"{}\" refuse dans le dossier du tenant {} : seuls ses serveurs ({}), les serveurs partages ({}), les serveurs globaux ({}), ceux qui ont une instance par client ({}) et les serveurs a compte avec les secrets du tenant y repondent.{}",
         server,
         t.id,
         join_or_none(t.credentials.keys()),
         join_or_none(t.shared_servers.iter()),
         join_or_none(open.global.iter()),
+        join_or_none(open.isolated.iter()),
         marked,
     ))
 }
@@ -647,6 +646,7 @@ pub fn visible(ctx: &Context, server: &str, open: &OpenServers, stored: &BTreeSe
             t.owns(server)
                 || t.shared_servers.contains(server)
                 || open.global.contains(server)
+                || open.isolated.contains(server)
                 || open
                     .account
                     .get(server)
@@ -661,13 +661,18 @@ pub fn visible(ctx: &Context, server: &str, open: &OpenServers, stored: &BTreeSe
 
 /// Valeur de `"scope"` qui ouvre un serveur sans compte dans le dossier de tous les tenants.
 pub const SCOPE_GLOBAL: &str = "global";
+/// Valeur de `"scope"` qui donne à chaque tenant sa propre instance d'un serveur sans compte,
+/// limitée à ses dossiers : un serveur de fichiers ou de commandes ne peut pas être partagé.
+pub const SCOPE_TENANT: &str = "tenant";
 
 /// Ce que `config.json` ouvre dans le dossier de tout tenant, sans déclaration par projet.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OpenServers {
     /// Serveurs `"scope": "global"` sans identifiant : l'instance McpHub répond.
     pub global: BTreeSet<String>,
-    /// Marqués global mais refusés comme tels : serveur → raison (noms seulement).
+    /// Serveurs `"scope": "tenant"` sans identifiant : `serveur@tenant` répond.
+    pub isolated: BTreeSet<String>,
+    /// Marqués global ou tenant mais refusés comme tels : serveur → raison (noms seulement).
     pub refused: BTreeMap<String, String>,
     /// Serveurs à compte : variables que le coffre du tenant doit fournir à `serveur@tenant`.
     pub account: BTreeMap<String, BTreeSet<String>>,
@@ -844,8 +849,16 @@ pub fn open_servers(servers: &BTreeMap<String, Value>, tenants: &Tenants) -> Ope
     for (name, raw) in servers {
         match raw.get("scope") {
             None => {}
-            Some(scope) if scope.as_str() == Some(SCOPE_GLOBAL) => {
-                match global_refusal(name, raw, tenants) {
+            Some(scope) if matches!(scope.as_str(), Some(SCOPE_GLOBAL | SCOPE_TENANT)) => {
+                let isolated = scope.as_str() == Some(SCOPE_TENANT);
+                let reason = global_refusal(name, raw, tenants).or_else(|| {
+                    let remote = isolated && raw.get("url").is_some();
+                    remote.then(|| "un serveur distant n'a pas d'instance a limiter".into())
+                });
+                match reason {
+                    None if isolated => {
+                        open.isolated.insert(name.clone());
+                    }
                     None => {
                         open.global.insert(name.clone());
                     }
@@ -857,7 +870,7 @@ pub fn open_servers(servers: &BTreeMap<String, Value>, tenants: &Tenants) -> Ope
             Some(_) => {
                 open.refused.insert(
                     name.clone(),
-                    "valeur de \"scope\" inconnue (seule \"global\" existe)".into(),
+                    "valeur de \"scope\" inconnue (\"global\" ou \"tenant\")".into(),
                 );
             }
         }
@@ -913,6 +926,8 @@ pub fn derive_config(
     // Serveur déclaré par le tenant, sinon serveur à compte : chaque variable attendue par la
     // config vient du secret du même nom.
     let implicit: BTreeMap<String, String>;
+    let isolated = !tenant.credentials.contains_key(server)
+        && raw_server.get("scope").and_then(Value::as_str) == Some(SCOPE_TENANT);
     let vars = match tenant.credentials.get(server) {
         Some(vars) => vars,
         None => {
@@ -920,14 +935,15 @@ pub fn derive_config(
                 .into_iter()
                 .map(|var| (var.clone(), var))
                 .collect();
-            if implicit.is_empty() {
+            if implicit.is_empty() && !isolated {
                 return Err(format!(
                     "{} n'est pas un serveur du tenant {}",
                     server, tenant.id
                 ));
             }
             // Même contrôle que le routage : la config a pu changer depuis.
-            if let Some(reason) = literal_marks(raw_server) {
+            let marked = isolated.then(|| account_marks(raw_server)).flatten();
+            if let Some(reason) = marked.or_else(|| literal_marks(raw_server)) {
                 return Err(format!(
                     "{} ferme au tenant {} sans declaration dans \"credentials\" : {}",
                     server, tenant.id, reason
@@ -1021,8 +1037,38 @@ pub fn derive_config(
                 .or_insert_with(|| real_home.join(".npm").to_string_lossy().into_owned());
         }
         config.env.insert("MCPHUB_TENANT".into(), tenant.id.clone());
+        if isolated {
+            confine(&mut config, tenant, &home);
+        }
     }
     Ok(config)
+}
+
+/// Limite une instance aux dossiers de son tenant, quel que soit le réglage `sandbox` du serveur :
+/// `false` vaut pour l'instance de McpHub, jamais pour celle d'un client.
+fn confine(config: &mut ServerConfig, tenant: &TenantDef, home: &Path) {
+    use crate::sandbox::{SandboxMode, SandboxSpec};
+    let mut spec = config.sandbox.take().unwrap_or(SandboxSpec {
+        mode: SandboxMode::Shield,
+        network: true,
+        allow_read: Vec::new(),
+        allow_write: Vec::new(),
+        allow_exec: Vec::new(),
+        run_if_unavailable: false,
+        only: None,
+    });
+    // Réglés pour l'instance de McpHub : ils ouvriraient ses dossiers à ce client.
+    spec.allow_read.clear();
+    spec.allow_write.clear();
+    spec.allow_exec.clear();
+    spec.run_if_unavailable = false;
+    let own = tenant.workspaces.iter().map(PathBuf::as_path).chain([home]);
+    let own = own.map(|dir| dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf()));
+    spec.only = Some(own.map(|dir| dir.to_string_lossy().into_owned()).collect());
+    config.sandbox = Some(spec);
+    let temporary = home.join("tmp");
+    let temporary = temporary.to_string_lossy().into_owned();
+    config.env.insert("TMPDIR".into(), temporary);
 }
 
 /// Config brute d'un serveur et réglages globaux, lus dans config.json.
@@ -1060,12 +1106,14 @@ pub fn raw_server_config(server: &str) -> Result<(Value, Option<Value>), String>
 pub fn derive_from_vault(tenant: &TenantDef, server: &str) -> Result<ServerConfig, String> {
     let (raw, settings) = raw_server_config(server)?;
     let scope = Scope::Tenant(tenant.id.clone());
+    // Créé d'abord : le bac à sable a besoin de son vrai chemin.
+    let home = tenant_home(&tenant.id);
+    let temporary = home.join("tmp");
+    std::fs::create_dir_all(&temporary).map_err(|e| format!("{} : {}", home.display(), e))?;
     let config = derive_config(tenant, server, &raw, settings.as_ref(), &|name| {
         crate::vault::get_in(&scope, name)
     })?;
     if config.url.is_none() {
-        let home = tenant_home(&tenant.id);
-        std::fs::create_dir_all(&home).map_err(|e| format!("{} : {}", home.display(), e))?;
         crate::vault::restrict_dir_permissions(&home);
     }
     Ok(config)
@@ -1158,10 +1206,7 @@ impl Registry {
             (_, Err(_)) => OpenServers::default(),
         });
         for (server, reason) in &open.refused {
-            eprintln!(
-                "[McpHub][WARN] {} : \"scope\": \"global\" ignore, {}",
-                server, reason
-            );
+            eprintln!("[McpHub][WARN] {} : \"scope\" ignore, {}", server, reason);
         }
         *self.open.lock().unwrap_or_else(|e| e.into_inner()) = Some((stamps, open.clone()));
         open
@@ -1934,6 +1979,12 @@ fn print_tenant(t: &TenantDef, servers: &BTreeMap<String, Value>, open: &OpenSer
             join_or_none(redundant)
         );
     }
+    if !open.isolated.is_empty() {
+        println!(
+            "  par client {}  (limites a ses dossiers)",
+            join_or_none(open.isolated.iter())
+        );
+    }
     // Serveurs à compte non déclarés : utilisables dès que le coffre du tenant a leurs secrets.
     for (server, vars) in &open.account {
         if t.owns(server) || t.shared_servers.contains(server) {
@@ -2382,6 +2433,47 @@ mod tests {
             .map(|(name, raw)| (name.clone(), raw.clone()))
             .collect();
         open_servers(&servers, &tenants())
+    }
+
+    #[test]
+    fn instance_par_client_limitee_a_ses_dossiers() {
+        let open = open_for(json!({
+            "kilnshell": { "command": "kilnshell", "scope": "tenant", "sandbox": false },
+            "cle": { "command": "x", "env": { "API_KEY": "abc" }, "scope": "tenant" },
+            "distant": { "url": "https://docs.example.com/mcp", "auth": "none", "scope": "tenant" }
+        }));
+        assert_eq!(open.isolated, BTreeSet::from(["kilnshell".to_string()]));
+        assert!(open.global.is_empty());
+        assert_eq!(open.refused.len(), 2, "{:?}", open.refused);
+        let acme = ctx(Some("/w/Clients/Acme"), None).unwrap();
+        // Jamais l'instance de McpHub, qui lit toute la machine.
+        assert!(matches!(
+            route(&acme, "kilnshell", &open).unwrap(),
+            Route::Tenant { instance, .. } if instance == "kilnshell@acme"
+        ));
+        assert!(visible(&acme, "kilnshell", &open, &BTreeSet::new()));
+        assert!(route(&acme, "cle", &open).is_err());
+        assert!(matches!(
+            route(&Context::Hub, "kilnshell", &open).unwrap(),
+            Route::Hub(_)
+        ));
+
+        let acme = tenants().get("acme").unwrap().clone();
+        let raw = json!({
+            "command": "kilnshell", "scope": "tenant",
+            "sandbox": { "allowRead": ["~/.ssh/id"], "allowWrite": ["~/Autre"], "ifUnavailable": "run" }
+        });
+        let cfg = derive_config(&acme, "kilnshell", &raw, None, &vault).unwrap();
+        let spec = cfg.sandbox.unwrap();
+        assert!(spec.allow_read.is_empty() && spec.allow_write.is_empty());
+        assert!(!spec.run_if_unavailable);
+        let only = spec.only.unwrap();
+        assert_eq!(only.len(), acme.workspaces.len() + 1);
+        assert!(only.last().unwrap().ends_with("acme/home"), "{:?}", only);
+        // `"sandbox": false` vaut pour l'instance de McpHub, pas pour celle du client.
+        let raw = json!({ "command": "kilnshell", "scope": "tenant", "sandbox": false });
+        let cfg = derive_config(&acme, "kilnshell", &raw, None, &vault).unwrap();
+        assert!(cfg.sandbox.unwrap().only.is_some());
     }
 
     #[test]

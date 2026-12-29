@@ -2660,16 +2660,8 @@ fn les_serveurs_distants_d_un_plugin_passent_par_le_hub() {
         "{}",
         added
     );
-    assert!(
-        added.contains("plugin uninstall kit@McpHub"),
-        "{}",
-        added
-    );
-    assert!(
-        added.contains("plugin install kit@McpHub"),
-        "{}",
-        added
-    );
+    assert!(added.contains("plugin uninstall kit@McpHub"), "{}", added);
+    assert!(added.contains("plugin install kit@McpHub"), "{}", added);
     assert!(!added.contains("plugin disable"), "{}", added);
 
     // Un plug-in que l'utilisateur avait désactivé le reste après la réinstallation.
